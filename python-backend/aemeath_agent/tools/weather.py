@@ -29,7 +29,9 @@ def get_weather(location: str, units: str = "metric") -> str:
     """
     try:
         if not _api_key:
-            return json.dumps({"status": "error", "message": "OpenWeatherMap API key not configured."})
+            return json.dumps(
+                {"status": "error", "message": "OpenWeatherMap API key not configured."}
+            )
 
         response = httpx.get(
             "https://api.openweathermap.org/data/2.5/weather",
@@ -51,7 +53,9 @@ def get_weather(location: str, units: str = "metric") -> str:
         return json.dumps({"status": "success", "data": weather})
     except httpx.HTTPStatusError as e:
         logger.warning("Weather API HTTP error: %s", e.response.status_code)
-        return json.dumps({"status": "error", "message": f"Weather API error: {e.response.status_code}"})
+        return json.dumps(
+            {"status": "error", "message": f"Weather API error: {e.response.status_code}"}
+        )
     except Exception as e:
         logger.exception("Weather tool failed")
         return json.dumps({"status": "error", "message": str(e)})

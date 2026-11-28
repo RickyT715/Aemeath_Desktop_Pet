@@ -1,30 +1,8 @@
 """Tests for the LangGraph agent factory (agent/graph.py)."""
 
-import sys
-from types import ModuleType
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-
-
-# The langgraph.checkpoint.sqlite package is optional and may not be installed.
-# We need to mock it so that importing aemeath_agent.agent.graph (which imports
-# checkpointer, which imports AsyncSqliteSaver) doesn't fail at collection time.
-
-def _ensure_checkpoint_mock():
-    """Insert a fake langgraph.checkpoint.sqlite.aio module if missing."""
-    key = "langgraph.checkpoint.sqlite"
-    key_aio = "langgraph.checkpoint.sqlite.aio"
-    if key not in sys.modules:
-        fake_sqlite = ModuleType(key)
-        fake_aio = ModuleType(key_aio)
-        fake_aio.AsyncSqliteSaver = MagicMock(name="AsyncSqliteSaver")
-        fake_sqlite.aio = fake_aio
-        sys.modules[key] = fake_sqlite
-        sys.modules[key_aio] = fake_aio
-
-
-_ensure_checkpoint_mock()
 
 from aemeath_agent.config import Settings
 
@@ -51,6 +29,7 @@ def test_model_string_gemini():
 
 def test_model_string_proxy_sets_base_url_and_returns_anthropic():
     import os
+
     from aemeath_agent.agent.graph import _get_model_string
 
     settings = _make_settings(ai_provider="proxy", proxy_base_url="http://localhost:42069")

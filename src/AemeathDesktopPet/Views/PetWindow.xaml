@@ -39,29 +39,63 @@
                 Height="{Binding SpriteSize}"
                 Margin="-40,-80,0,0"/>
 
-        <!-- Click-through indicator (small icon at top-right corner) -->
+        <!-- Click-through indicator (high-contrast vector badge at top-right corner) -->
         <Border x:Name="ClickThroughIndicator"
                 Visibility="Collapsed"
                 IsHitTestVisible="False"
                 HorizontalAlignment="Right"
                 VerticalAlignment="Top"
                 Margin="0,4,4,0"
-                Background="#88000000"
-                CornerRadius="8"
-                Padding="4,2">
-            <TextBlock Text="&#x1F441;"
-                       FontSize="10"
-                       Foreground="#AAE0E0E0"
+                Background="{StaticResource SurfaceCardBrush}"
+                BorderBrush="{StaticResource AccentCyanBrush}"
+                BorderThickness="1"
+                CornerRadius="10"
+                Padding="6,2">
+            <TextBlock Text="Pass-through"
+                       FontSize="10" FontWeight="SemiBold"
+                       Foreground="{StaticResource AccentCyanBrush}"
                        ToolTip="Click-through mode ON"/>
         </Border>
 
-        <!-- Screen awareness indicator -->
+        <!-- Screen awareness / Explicit context active badge -->
         <Border x:Name="ScreenWatchBadge" Visibility="Collapsed"
-                IsHitTestVisible="False"
-                Background="#44000000" CornerRadius="8" Padding="6,2"
-                HorizontalAlignment="Left" VerticalAlignment="Top" Margin="4">
-            <TextBlock Text="&#x1F441; Aemeath can see" FontSize="10" Foreground="#AAAAAAAA"
-                       ToolTip="Screen awareness is active &#x2014; Aemeath periodically captures screenshots to comment on your activity"/>
+                Background="{StaticResource PillDangerBgBrush}"
+                BorderBrush="{StaticResource AccentDangerBrush}"
+                BorderThickness="1"
+                CornerRadius="10" Padding="8,2"
+                HorizontalAlignment="Left" VerticalAlignment="Top" Margin="4"
+                Cursor="Hand"
+                MouseLeftButtonUp="ScreenWatchBadge_Click"
+                AutomationProperties.AutomationId="PetCaptureIndicator"
+                AutomationProperties.Name="Context Capture Active - Click to Stop">
+            <TextBlock Text="Capturing • Stop" FontSize="10" FontWeight="SemiBold"
+                       Foreground="{StaticResource AccentDangerBrush}"
+                       ToolTip="Desktop context capture is active — click to stop and clear immediately"/>
+        </Border>
+
+        <!-- Compact Assistant Status Pill (derived from single AssistantPresentationReducer) -->
+        <Border x:Name="AssistantStatusPill"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Bottom"
+                Margin="0,0,0,4"
+                Background="{StaticResource SurfaceCardBrush}"
+                BorderBrush="{StaticResource BorderInteractiveBrush}"
+                BorderThickness="1"
+                CornerRadius="12"
+                Padding="9,3"
+                Cursor="Hand"
+                MouseLeftButtonUp="StatusPill_Click"
+                AutomationProperties.AutomationId="PetStatusPill"
+                AutomationProperties.Name="Aemeath Assistant Status">
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Ellipse x:Name="StatusDot" Width="7" Height="7"
+                         Fill="{StaticResource AccentCyanBrush}" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                <TextBlock x:Name="StatusPillLabel"
+                           Text="{Binding AssistantStatus.Label}"
+                           FontSize="10.5" FontWeight="SemiBold"
+                           Foreground="{StaticResource TextPrimaryBrush}"
+                           VerticalAlignment="Center"/>
+            </StackPanel>
         </Border>
 
         <!-- Speech bubble (anchored above pet) -->

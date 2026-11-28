@@ -8,6 +8,7 @@ using System.Windows.Threading;
 using AemeathDesktopPet.Engine;
 using AemeathDesktopPet.Interop;
 using AemeathDesktopPet.Models;
+using AemeathDesktopPet.Services;
 using AemeathDesktopPet.ViewModels;
 
 namespace AemeathDesktopPet.Views;
@@ -17,11 +18,14 @@ public partial class PetWindow : Window
     private readonly PetViewModel _vm;
     private readonly DispatcherTimer _hoverTimer;
     private readonly DispatcherTimer _idleBubbleTimer;
+    private readonly DispatcherTimer _distillationTimer;
     private Hardcodet.Wpf.TaskbarNotification.TaskbarIcon? _trayIcon;
 
     // Child windows
     private CatWindow? _catWindow;
     private ChatWindow? _chatWindow;
+    private CommandCenterWindow? _commandCenterWindow;
+    private QuickInputWindow? _quickInputWindow;
 
     // Particle TextBlocks pool
     private readonly Dictionary<Particle, TextBlock> _particleElements = new();
@@ -32,6 +36,9 @@ public partial class PetWindow : Window
 
     // Drag state
     private Point _dragClickOffset;
+    private Point _mouseDownPoint;
+    private bool _isPointerDown;
+    private bool _hasDragged;
 
     // Activity monitor time tracking
     private DateTime _lastSpeechTime = DateTime.Now;
@@ -62,6 +69,13 @@ public partial class PetWindow : Window
         };
         _idleBubbleTimer.Tick += OnIdleBubbleTick;
 
+        // Observation distillation timer (every 30 minutes)
+        _distillationTimer = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromMinutes(30)
+        };
+        _distillationTimer.Tick += OnDistillationTick;
+
         // Bind position to window location
         _vm.PropertyChanged += (_, args) =>
         {
@@ -74,6 +88,10 @@ public partial class PetWindow : Window
             {
                 Width = _vm.SpriteSize;
                 Height = _vm.SpriteSize;
+            }
+            if (args.PropertyName == nameof(PetViewModel.AssistantStatus))
+            {
+                Dispatcher.BeginInvoke(UpdateAssistantStatusVisuals);
             }
         };
 
@@ -126,15 +144,42 @@ public partial class PetWindow : Window
         // Suppress auto-singing when no music folder configured
         UpdateSuppressSinging();
 
-        // Screen awareness indicator
+        // Start observation distillation timer
+        _distillationTimer.Start();
+
+        // Screen awareness & Assistant status indicator
         UpdateScreenWatchBadge();
+        UpdateAssistantStatusVisuals();
+
+        // Surface local due reminders as Aemeath speech bubbles
+        if (_vm.AssistantHost != null)
+        {
+            _vm.AssistantHost.Scheduler.ReminderDue += reminder =>
+            {
+                Dispatcher.BeginInvoke(() =>
+                {
+                    SpeechBubbleControl.ShowMessage($"Reminder: {reminder.Title}", 8.0);
+                    _vm.RefreshAssistantStatus();
+                });
+            };
+        }
+
+        // Optional startup flag to immediately open Command Center (used by shortcuts & E2E tests)
+        if (string.Equals(Environment.GetEnvironmentVariable("AEMEATH_OPEN_CENTER"), "1", StringComparison.Ordinal))
+        {
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+                OpenCommandCenter(CommandCenterSection.Today)));
+        }
     }
 
     private void OnClosing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
         _idleBubbleTimer.Stop();
+        _distillationTimer.Stop();
         _catWindow?.Close();
         _chatWindow?.Close();
+        _quickInputWindow?.Close();
+        _commandCenterWindow?.Close();
         _vm.Shutdown();
         _trayIcon?.Dispose();
     }
@@ -147,12 +192,17 @@ public partial class PetWindow : Window
 
         if (e.ClickCount == 2)
         {
+            _isPointerDown = false;
+            _hasDragged = false;
             OpenChat();
+            e.Handled = true;
             return;
         }
 
         _dragClickOffset = e.GetPosition(this);
-        _vm.OnDragStart();
+        _mouseDownPoint = _dragClickOffset;
+        _isPointerDown = true;
+        _hasDragged = false;
         CaptureMouse();
         e.Handled = true;
     }
@@ -161,9 +211,22 @@ public partial class PetWindow : Window
     {
         base.OnMouseMove(e);
 
-        if (IsMouseCaptured && e.LeftButton == MouseButtonState.Pressed)
+        if (_isPointerDown && IsMouseCaptured && e.LeftButton == MouseButtonState.Pressed)
         {
             var currentPos = e.GetPosition(this);
+            if (!_hasDragged)
+            {
+                var dx = Math.Abs(currentPos.X - _mouseDownPoint.X);
+                var dy = Math.Abs(currentPos.Y - _mouseDownPoint.Y);
+                var thresholdX = Math.Max(SystemParameters.MinimumHorizontalDragDistance, 5.0);
+                var thresholdY = Math.Max(SystemParameters.MinimumVerticalDragDistance, 5.0);
+                if (dx < thresholdX && dy < thresholdY)
+                    return;
+
+                _hasDragged = true;
+                _vm.OnDragStart();
+            }
+
             double newLeft = Left + (currentPos.X - _dragClickOffset.X);
             double newTop = Top + (currentPos.Y - _dragClickOffset.Y);
             _vm.OnDragMove(newLeft, newTop);
@@ -174,12 +237,19 @@ public partial class PetWindow : Window
     {
         base.OnMouseLeftButtonUp(e);
 
+        var wasPointerDown = _isPointerDown;
+        var wasDragged = _hasDragged;
+        _isPointerDown = false;
+        _hasDragged = false;
+
         if (IsMouseCaptured)
-        {
             ReleaseMouseCapture();
+
+        if (wasDragged)
+        {
             _vm.OnDragEnd();
         }
-        else
+        else if (wasPointerDown)
         {
             _vm.OnLeftClick();
         }
@@ -209,6 +279,17 @@ public partial class PetWindow : Window
     {
         var menu = new ContextMenu();
 
+        // Command Center (primary V2 personal assistant workspace)
+        var centerItem = new MenuItem { Header = "Open Command Center", FontWeight = FontWeights.SemiBold };
+        centerItem.Click += (_, _) => OpenCommandCenter(CommandCenterSection.Today);
+
+        var quickInputItem = new MenuItem { Header = "Quick Input" };
+        quickInputItem.Click += (_, _) => OpenQuickInput();
+
+        // Chat (legacy compact chat window retained for compatibility)
+        var chatItem = new MenuItem { Header = "Chat with Aemeath" };
+        chatItem.Click += (_, _) => OpenChat();
+
         // Sing
         var singItem = new MenuItem { Header = "Sing a Song" };
         if (_vm.Music.HasSongs)
@@ -219,16 +300,15 @@ public partial class PetWindow : Window
             singItem.IsEnabled = false;
         }
 
-        // Chat
-        var chatItem = new MenuItem { Header = "Chat with Aemeath" };
-        chatItem.Click += (_, _) => OpenChat();
-
         // Paper Plane
         var planeItem = new MenuItem { Header = "Throw Paper Plane" };
         planeItem.Click += (_, _) => _vm.OnPaperPlaneRequested();
 
-        menu.Items.Add(singItem);
+        menu.Items.Add(centerItem);
+        menu.Items.Add(quickInputItem);
+        menu.Items.Add(new Separator());
         menu.Items.Add(chatItem);
+        menu.Items.Add(singItem);
         menu.Items.Add(planeItem);
         menu.Items.Add(new Separator());
 
@@ -293,7 +373,7 @@ public partial class PetWindow : Window
 
     private void OpenSettings()
     {
-        var settings = new SettingsWindow(_vm.Config, _vm.Music)
+        var settings = new SettingsWindow(_vm.Config, _vm.Music, _vm.BackendManager)
         {
             Owner = this
         };
@@ -313,6 +393,101 @@ public partial class PetWindow : Window
         }
     }
 
+    private void OpenCommandCenter(CommandCenterSection initialSection = CommandCenterSection.Today)
+    {
+        if (_vm.AssistantHost == null)
+        {
+            OpenChat();
+            return;
+        }
+
+        if (_commandCenterWindow != null && _commandCenterWindow.IsVisible)
+        {
+            _commandCenterWindow.ViewModel.SelectedSection = initialSection;
+            _commandCenterWindow.Activate();
+            return;
+        }
+
+        var vm = new CommandCenterViewModel(
+            _vm.AssistantHost,
+            () => _vm.Chat,
+            () => _vm.BackendManager,
+            _vm.Memory)
+        {
+            SelectedSection = initialSection
+        };
+        _commandCenterWindow = new CommandCenterWindow(
+            vm,
+            openSettingsAction: OpenSettings,
+            openQuickInputAction: OpenQuickInput);
+        _commandCenterWindow.Closed += (_, _) => _commandCenterWindow = null;
+        _commandCenterWindow.Show();
+    }
+
+    private void OpenQuickInput()
+    {
+        if (_vm.AssistantHost == null)
+            return;
+
+        if (_quickInputWindow != null && _quickInputWindow.IsVisible)
+        {
+            _quickInputWindow.Activate();
+            return;
+        }
+
+        _quickInputWindow = new QuickInputWindow(
+            _vm.AssistantHost.Coordinator,
+            () => _vm.Chat,
+            () => OpenCommandCenter(CommandCenterSection.Conversation));
+        _quickInputWindow.Closed += (_, _) => _quickInputWindow = null;
+        _quickInputWindow.Show();
+    }
+
+    private void StatusPill_Click(object sender, MouseButtonEventArgs e)
+    {
+        e.Handled = true;
+        var target = _vm.AssistantStatus.State switch
+        {
+            AssistantVisualState.NeedsApproval => CommandCenterSection.Approvals,
+            AssistantVisualState.CapturingContext => CommandCenterSection.Conversation,
+            _ => CommandCenterSection.Today
+        };
+        OpenCommandCenter(target);
+    }
+
+    private void ScreenWatchBadge_Click(object sender, MouseButtonEventArgs e)
+    {
+        e.Handled = true;
+        _vm.AssistantHost?.ContextCapture.ClearAll("Stopped from PetWindow indicator");
+        UpdateScreenWatchBadge();
+        UpdateAssistantStatusVisuals();
+    }
+
+    private void UpdateAssistantStatusVisuals()
+    {
+        if (StatusDot == null || ScreenWatchBadge == null)
+            return;
+
+        var status = _vm.AssistantStatus;
+        var brushKey = status.State switch
+        {
+            AssistantVisualState.Error => "AccentDangerBrush",
+            AssistantVisualState.CapturingContext => "AccentDangerBrush",
+            AssistantVisualState.NeedsApproval => "AccentAmberBrush",
+            AssistantVisualState.Ready => "AccentSuccessBrush",
+            AssistantVisualState.Thinking => "AccentPinkBrush",
+            _ => "AccentCyanBrush"
+        };
+
+        if (TryFindResource(brushKey) is Brush dotBrush)
+            StatusDot.Fill = dotBrush;
+
+        var saConfig = _vm.Config.Config.ScreenAwareness;
+        ScreenWatchBadge.Visibility = (status.IsCapturingContext || (saConfig.Enabled && saConfig.ShowScreenWatchIndicator))
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
     private void OpenChat()
     {
         if (_chatWindow != null && _chatWindow.IsVisible)
@@ -326,7 +501,8 @@ public partial class PetWindow : Window
         var chatVm = new ChatViewModel(
             _vm.Chat, _vm.Memory, _vm.Stats,
             _vm.Tts, _vm.VoiceInput, _vm.Stt,
-            () => _vm.Config.Config);
+            () => _vm.Config.Config,
+            _vm.MemoryBridge);
         _chatWindow = new ChatWindow(chatVm);
         _chatWindow.Closed += (_, _) =>
         {
@@ -343,8 +519,6 @@ public partial class PetWindow : Window
     private void SetupGlobalHotkey()
     {
         var vi = _vm.Config.Config.VoiceInput;
-        if (!vi.Enabled)
-            return;
 
         _vm.GlobalHotkey.Configure(vi.Hotkey);
         _vm.GlobalHotkey.HotkeyPressed += () =>
@@ -371,7 +545,9 @@ public partial class PetWindow : Window
                 }
             });
         };
-        _vm.GlobalHotkey.Start();
+
+        if (vi.Enabled)
+            _vm.GlobalHotkey.Start();
     }
 
     // --- Pomodoro Integration ---
@@ -422,6 +598,8 @@ public partial class PetWindow : Window
         {
             _workStartedTime = DateTime.Now;
             UpdateSuppressSinging();
+            _vm.ObservationBuffer.AddObservation("pomodoro",
+                $"Work session started: \"{taskTitle}\" ({duration} min)", "PomodoroWork");
             var prompt = BuildPomodoroPrompt(
                 _vm.Config.Config.PomodoroIntegration.WorkStartedPrompt,
                 taskTitle, duration);
@@ -435,6 +613,8 @@ public partial class PetWindow : Window
         pomo.WorkFinished += async (taskTitle) =>
         {
             UpdateSuppressSinging();
+            _vm.ObservationBuffer.AddObservation("pomodoro",
+                $"Work session finished: \"{taskTitle}\"", "PomodoroWork");
             var prompt = BuildPomodoroPrompt(
                 _vm.Config.Config.PomodoroIntegration.WorkFinishedPrompt,
                 taskTitle);
@@ -451,6 +631,8 @@ public partial class PetWindow : Window
         pomo.BreakStarted += async (breakType, duration) =>
         {
             UpdateSuppressSinging();
+            _vm.ObservationBuffer.AddObservation("pomodoro",
+                $"Break started: {breakType} ({duration} min)", "PomodoroBreak");
             var prompt = BuildPomodoroPrompt(
                 _vm.Config.Config.PomodoroIntegration.BreakStartedPrompt,
                 breakType: breakType == "long" ? "long" : "short",
@@ -466,6 +648,8 @@ public partial class PetWindow : Window
         pomo.BreakFinished += async () =>
         {
             UpdateSuppressSinging();
+            _vm.ObservationBuffer.AddObservation("pomodoro",
+                "Break finished", "PomodoroBreak");
             var prompt = BuildPomodoroPrompt(
                 _vm.Config.Config.PomodoroIntegration.BreakFinishedPrompt);
             prompt = AppendActivitySummary(prompt, DateTime.Now.AddMinutes(-5));
@@ -476,6 +660,8 @@ public partial class PetWindow : Window
 
         pomo.TaskAdded += async (taskTitle) =>
         {
+            _vm.ObservationBuffer.AddObservation("pomodoro",
+                $"Task added: \"{taskTitle}\"", "Default");
             var prompt = BuildPomodoroPrompt(
                 _vm.Config.Config.PomodoroIntegration.TaskAddedPrompt,
                 taskTitle);
@@ -500,6 +686,20 @@ public partial class PetWindow : Window
         var saConfig = _vm.Config.Config.ScreenAwareness;
         ScreenWatchBadge.Visibility = (saConfig.Enabled && saConfig.ShowScreenWatchIndicator)
             ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    // --- Observation Distillation ---
+
+    private async void OnDistillationTick(object? sender, EventArgs e)
+    {
+        if (_vm.MemoryBridge == null)
+            return;
+
+        // Purge expired observations first
+        _vm.ObservationBuffer.PurgeExpired();
+
+        // Submit pending observations for distillation
+        await _vm.MemoryBridge.SubmitObservationsAsync();
     }
 
     // --- Cat Window ---
@@ -637,6 +837,9 @@ public partial class PetWindow : Window
         var screenComment = _vm.ScreenAwareness.ConsumeLatestCommentary();
         if (!string.IsNullOrEmpty(screenComment))
         {
+            // Log screen observation to buffer for memory distillation
+            _vm.ObservationBuffer.AddObservation("screen", screenComment, context.ToString());
+
             SpeechBubbleControl.ShowMessage(screenComment, 5.0);
             _lastSpeechTime = DateTime.Now;
             if (_vm.Config.Config.Tts.SpeakIdleChatter && _vm.Tts.IsAvailable)
@@ -651,6 +854,12 @@ public partial class PetWindow : Window
             var cameraSummary = _vm.ActivityMonitor.GetCameraSummary(_lastSpeechTime, DateTime.Now);
             if (!string.IsNullOrEmpty(activitySummary) || !string.IsNullOrEmpty(cameraSummary))
             {
+                // Log activity and camera observations to buffer
+                if (!string.IsNullOrEmpty(activitySummary))
+                    _vm.ObservationBuffer.AddObservation("activity", activitySummary, context.ToString());
+                if (!string.IsNullOrEmpty(cameraSummary))
+                    _vm.ObservationBuffer.AddObservation("camera", cameraSummary, context.ToString());
+
                 var activityContext = string.Join(" ", new[] { activitySummary, cameraSummary }.Where(s => !string.IsNullOrEmpty(s)));
                 var prompt = $"[Idle Chatter] You're Aemeath, commenting on what the user has been doing recently and how they seem. {activityContext} Say something short (1-2 sentences) — react to their activity or emotional state, make a casual observation, or ask a related question. Stay in character.";
                 var text = await GetPomodoroAiResponseAsync(prompt, OfflineResponses.IdleChatter);
@@ -727,6 +936,16 @@ public partial class PetWindow : Window
             Activate();
         };
 
+        var centerTrayItem = new MenuItem { Header = "Open Command Center", FontWeight = FontWeights.SemiBold };
+        centerTrayItem.Click += (_, _) =>
+        {
+            Show();
+            OpenCommandCenter(CommandCenterSection.Today);
+        };
+
+        var quickTrayItem = new MenuItem { Header = "Quick Input" };
+        quickTrayItem.Click += (_, _) => OpenQuickInput();
+
         var chatTrayItem = new MenuItem { Header = "Chat" };
         chatTrayItem.Click += (_, _) =>
         {
@@ -759,6 +978,9 @@ public partial class PetWindow : Window
         var quitItem = new MenuItem { Header = "Quit" };
         quitItem.Click += (_, _) => Application.Current.Shutdown();
 
+        trayMenu.Items.Add(centerTrayItem);
+        trayMenu.Items.Add(quickTrayItem);
+        trayMenu.Items.Add(new Separator());
         trayMenu.Items.Add(showItem);
         trayMenu.Items.Add(chatTrayItem);
         trayMenu.Items.Add(planeTrayItem);

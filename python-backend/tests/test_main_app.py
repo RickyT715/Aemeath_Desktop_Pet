@@ -1,6 +1,5 @@
 """Tests for the FastAPI application factory (main.py)."""
 
-from unittest.mock import patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -51,8 +50,6 @@ def test_cors_middleware_present():
     from aemeath_agent.main import create_app
 
     app = create_app()
-    # Check middleware stack includes CORSMiddleware
-    middleware_classes = [type(m).__name__ for m in app.user_middleware]
     # FastAPI stores user middleware as Middleware objects with cls attribute
     middleware_cls_names = [m.cls.__name__ for m in app.user_middleware]
     assert "CORSMiddleware" in middleware_cls_names

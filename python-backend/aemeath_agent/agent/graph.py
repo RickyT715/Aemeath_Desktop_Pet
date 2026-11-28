@@ -14,6 +14,16 @@ from aemeath_agent.config import Settings
 logger = logging.getLogger(__name__)
 
 
+def _export_provider_env(settings: Settings) -> None:
+    """Propagate AEMEATH_* credentials into standard provider environment variables."""
+    if settings.anthropic_api_key:
+        os.environ["ANTHROPIC_API_KEY"] = settings.anthropic_api_key
+    if settings.google_api_key:
+        os.environ["GOOGLE_API_KEY"] = settings.google_api_key
+    if settings.openai_api_key:
+        os.environ["OPENAI_API_KEY"] = settings.openai_api_key
+
+
 def _get_model_string(settings: Settings) -> str:
     """Return the LangGraph model string based on configured provider."""
     if settings.ai_provider == "gemini":
@@ -25,23 +35,10 @@ def _get_model_string(settings: Settings) -> str:
 
 
 async def create_aemeath_agent(settings: Settings) -> Any:
-    """Create and return a fully configured LangGraph ReAct agent.
-
-    The agent is configured with:
-    - Model selection based on ai_provider setting
-    - All 9 tools + save_memory
-    - SQLite checkpointer for conversation persistence
-    - InMemoryStore for long-term cross-session memory
-    - Aemeath's character system prompt
-
-    Args:
-        settings: Application settings with API keys and paths.
-
-    Returns:
-        A compiled LangGraph agent ready for invoke/astream.
-    """
+    """Create and return a fully configured LangGraph ReAct agent."""
     from aemeath_agent.tools import get_all_tools
 
+    _export_provider_env(settings)
     model = _get_model_string(settings)
     logger.info("Creating agent with model: %s", model)
 

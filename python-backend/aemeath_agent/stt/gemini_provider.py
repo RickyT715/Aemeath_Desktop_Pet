@@ -1,6 +1,5 @@
 """Gemini STT transcription provider."""
 
-import base64
 import logging
 
 import httpx

@@ -1,0 +1,1032 @@
+<Window x:Class="AemeathDesktopPet.Views.CommandCenterWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Aemeath Assistant"
+        Width="1060" Height="700"
+        MinWidth="860" MinHeight="580"
+        WindowStartupLocation="CenterScreen"
+        Background="{StaticResource SurfaceCanvasBrush}"
+        Foreground="{StaticResource TextPrimaryBrush}"
+        FontFamily="{StaticResource UiFontFamily}"
+        AutomationProperties.AutomationId="CommandCenterWindow"
+        AutomationProperties.Name="Aemeath Assistant Command Center">
+
+  <Window.Resources>
+    <BooleanToVisibilityConverter x:Key="BoolToVis"/>
+  </Window.Resources>
+
+  <Grid>
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="224"/>
+      <ColumnDefinition Width="*"/>
+    </Grid.ColumnDefinitions>
+
+    <!-- Left Navigation Rail -->
+    <Border Grid.Column="0"
+            Background="{StaticResource SurfaceRailBrush}"
+            BorderBrush="{StaticResource BorderSubtleBrush}"
+            BorderThickness="0,0,1,0"
+            Padding="14,18">
+      <DockPanel LastChildFill="True">
+        <!-- Brand Header -->
+        <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="4,0,4,22">
+          <Border Width="34" Height="34" CornerRadius="10"
+                  Background="{StaticResource PillPinkBgBrush}"
+                  BorderBrush="{StaticResource AccentPinkBrush}" BorderThickness="1">
+            <Path Data="{StaticResource IconSparkle}"
+                  Width="18" Height="18" Stretch="Uniform"
+                  Fill="{StaticResource AccentPinkBrush}"
+                  HorizontalAlignment="Center" VerticalAlignment="Center"/>
+          </Border>
+          <StackPanel Margin="10,0,0,0" VerticalAlignment="Center">
+            <TextBlock Text="Aemeath" FontSize="15" FontWeight="Bold"
+                       Foreground="{StaticResource TextPrimaryBrush}"/>
+            <TextBlock Text="Personal AI Assistant" FontSize="11.5"
+                       Foreground="{StaticResource TextMutedBrush}"/>
+          </StackPanel>
+        </StackPanel>
+
+        <!-- Bottom Profile Card -->
+        <Border DockPanel.Dock="Bottom"
+                Background="{StaticResource SurfaceCardBrush}"
+                BorderBrush="{StaticResource BorderSubtleBrush}"
+                BorderThickness="1" CornerRadius="10" Padding="12,10" Margin="0,12,0,0">
+          <StackPanel>
+            <TextBlock Text="EXECUTION PROFILE" FontSize="10" FontWeight="SemiBold"
+                       Foreground="{StaticResource TextMutedBrush}"/>
+            <TextBlock x:Name="RailProfileLabel"
+                       Text="{Binding ExecutionProfileDisplay}"
+                       FontSize="12.5" FontWeight="SemiBold" Margin="0,4,0,0"
+                       Foreground="{StaticResource AccentCyanBrush}"
+                       TextWrapping="Wrap"
+                       AutomationProperties.AutomationId="RailProfileLabel"/>
+          </StackPanel>
+        </Border>
+
+        <!-- Nav Buttons -->
+        <StackPanel>
+          <Button x:Name="NavTodayButton" Style="{StaticResource NavRailButtonStyle}"
+                  Click="NavToday_Click"
+                  AutomationProperties.AutomationId="NavTodayButton"
+                  AutomationProperties.Name="Today and Daily Brief">
+            <DockPanel LastChildFill="True" Width="172">
+              <Border DockPanel.Dock="Right" Background="{StaticResource PillAmberBgBrush}"
+                      CornerRadius="10" Padding="7,2" VerticalAlignment="Center"
+                      Visibility="{Binding HasDueReminders, Converter={StaticResource BoolToVis}}">
+                <TextBlock Text="{Binding DueRemindersBadge}" FontSize="11" FontWeight="Bold"
+                           Foreground="{StaticResource AccentAmberBrush}"/>
+              </Border>
+              <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Path Data="{StaticResource IconToday}" Width="16" Height="16" Stretch="Uniform"
+                      Stroke="{StaticResource AccentCyanBrush}" StrokeThickness="1.8" Margin="0,0,10,0"/>
+                <TextBlock Text="Today" VerticalAlignment="Center"/>
+              </StackPanel>
+            </DockPanel>
+          </Button>
+
+          <Button x:Name="NavConversationButton" Style="{StaticResource NavRailButtonStyle}"
+                  Click="NavConversation_Click"
+                  AutomationProperties.AutomationId="NavConversationButton"
+                  AutomationProperties.Name="Conversation and Context">
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+              <Path Data="{StaticResource IconChat}" Width="16" Height="16" Stretch="Uniform"
+                    Stroke="{StaticResource AccentPinkBrush}" StrokeThickness="1.8" Margin="0,0,10,0"/>
+              <TextBlock Text="Conversation" VerticalAlignment="Center"/>
+            </StackPanel>
+          </Button>
+
+          <Button x:Name="NavKnowledgeButton" Style="{StaticResource NavRailButtonStyle}"
+                  Click="NavKnowledge_Click"
+                  AutomationProperties.AutomationId="NavKnowledgeButton"
+                  AutomationProperties.Name="Knowledge Base and Read-Only Feeds">
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+              <Path Data="{StaticResource IconBook}" Width="16" Height="16" Stretch="Uniform"
+                    Stroke="{StaticResource AccentCyanBrush}" StrokeThickness="1.8" Margin="0,0,10,0"/>
+              <TextBlock Text="Knowledge &amp; Feeds" VerticalAlignment="Center"/>
+            </StackPanel>
+          </Button>
+
+          <Button x:Name="NavApprovalsButton" Style="{StaticResource NavRailButtonStyle}"
+                  Click="NavApprovals_Click"
+                  AutomationProperties.AutomationId="NavApprovalsButton"
+                  AutomationProperties.Name="Tasks and Approvals">
+            <DockPanel LastChildFill="True" Width="172">
+              <Border x:Name="ApprovalsBadgeBorder" DockPanel.Dock="Right"
+                      Background="{StaticResource PillPinkBgBrush}"
+                      CornerRadius="10" Padding="7,2" VerticalAlignment="Center"
+                      Visibility="Collapsed">
+                <TextBlock x:Name="ApprovalsBadgeText" Text="{Binding PendingApprovalsBadge}"
+                           FontSize="11" FontWeight="Bold"
+                           Foreground="{StaticResource AccentPinkBrush}"/>
+              </Border>
+              <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Path Data="{StaticResource IconShieldCheck}" Width="16" Height="16" Stretch="Uniform"
+                      Stroke="{StaticResource AccentAmberBrush}" StrokeThickness="1.8" Margin="0,0,10,0"/>
+                <TextBlock Text="Tasks &amp; Approvals" VerticalAlignment="Center"/>
+              </StackPanel>
+            </DockPanel>
+          </Button>
+
+          <Button x:Name="NavMemoryButton" Style="{StaticResource NavRailButtonStyle}"
+                  Click="NavMemory_Click"
+                  AutomationProperties.AutomationId="NavMemoryButton"
+                  AutomationProperties.Name="Memory Center">
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+              <Path Data="{StaticResource IconMemory}" Width="16" Height="16" Stretch="Uniform"
+                    Stroke="{StaticResource AccentSuccessBrush}" StrokeThickness="1.8" Margin="0,0,10,0"/>
+              <TextBlock Text="Memory Center" VerticalAlignment="Center"/>
+            </StackPanel>
+          </Button>
+
+          <Button x:Name="NavPrivacyButton" Style="{StaticResource NavRailButtonStyle}"
+                  Click="NavPrivacy_Click"
+                  AutomationProperties.AutomationId="NavPrivacyButton"
+                  AutomationProperties.Name="Privacy and Diagnostics">
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+              <Path Data="{StaticResource IconPrivacy}" Width="16" Height="16" Stretch="Uniform"
+                    Stroke="{StaticResource TextSecondaryBrush}" StrokeThickness="1.8" Margin="0,0,10,0"/>
+              <TextBlock Text="Privacy &amp; Status" VerticalAlignment="Center"/>
+            </StackPanel>
+          </Button>
+        </StackPanel>
+      </DockPanel>
+    </Border>
+
+    <!-- Main Content Workspace -->
+    <Grid Grid.Column="1">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="*"/>
+      </Grid.RowDefinitions>
+
+      <!-- Top Status Header -->
+      <Border Grid.Row="0"
+              Background="{StaticResource SurfaceCanvasBrush}"
+              BorderBrush="{StaticResource BorderSubtleBrush}"
+              BorderThickness="0,0,0,1"
+              Padding="24,14">
+        <Grid>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+
+          <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,16,0">
+            <TextBlock x:Name="HeaderSectionTitle"
+                       Text="{Binding SectionTitle}"
+                       FontSize="20" FontWeight="Bold"
+                       Foreground="{StaticResource TextPrimaryBrush}"
+                       AutomationProperties.AutomationId="HeaderSectionTitle"/>
+            <TextBlock Text="{Binding SectionSubtitle}"
+                       FontSize="12.5" Margin="0,2,0,0"
+                       Foreground="{StaticResource TextSecondaryBrush}"
+                       TextWrapping="Wrap"/>
+          </StackPanel>
+
+          <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+            <!-- Always-visible explicit capture kill-switch when context is active -->
+            <Button x:Name="GlobalStopContextButton"
+                    Style="{StaticResource DangerButtonStyle}"
+                    Visibility="{Binding HasActiveContext, Converter={StaticResource BoolToVis}}"
+                    Click="ClearContext_Click"
+                    Margin="0,0,8,0"
+                    ToolTip="Stop and clear all explicit desktop context attachments immediately"
+                    AutomationProperties.AutomationId="GlobalStopContextButton"
+                    AutomationProperties.Name="Stop and Clear Context Capture">
+              <TextBlock Text="Stop Capture"/>
+            </Button>
+
+            <!-- Live Status Pill -->
+            <Border Background="{StaticResource PillCyanBgBrush}"
+                    BorderBrush="{StaticResource AccentCyanBrush}" BorderThickness="1"
+                    CornerRadius="14" Padding="11,5" Margin="0,0,8,0" VerticalAlignment="Center">
+              <TextBlock x:Name="HeaderStatusPillText"
+                         Text="{Binding StatusSnapshot.Label}"
+                         FontSize="12" FontWeight="SemiBold"
+                         Foreground="{StaticResource AccentCyanBrush}"
+                         AutomationProperties.AutomationId="HeaderStatusPillText"/>
+            </Border>
+
+            <Button x:Name="OpenQuickInputButton"
+                    Style="{StaticResource SecondaryButtonStyle}"
+                    Click="OpenQuickInput_Click"
+                    Margin="0,0,8,0"
+                    AutomationProperties.AutomationId="OpenQuickInputButton"
+                    AutomationProperties.Name="Open Quick Input Bar">
+              <StackPanel Orientation="Horizontal">
+                <Path Data="{StaticResource IconBolt}" Width="13" Height="13" Stretch="Uniform"
+                      Fill="{StaticResource AccentAmberBrush}" Margin="0,0,6,0"/>
+                <TextBlock Text="Quick Input"/>
+              </StackPanel>
+            </Button>
+
+            <Button x:Name="OpenSettingsButton"
+                    Style="{StaticResource SecondaryButtonStyle}"
+                    Click="OpenSettings_Click"
+                    AutomationProperties.AutomationId="OpenSettingsButton"
+                    AutomationProperties.Name="Open Full Settings">
+              <StackPanel Orientation="Horizontal">
+                <Path Data="{StaticResource IconSettings}" Width="13" Height="13" Stretch="Uniform"
+                      Stroke="{StaticResource TextSecondaryBrush}" StrokeThickness="1.8" Margin="0,0,6,0"/>
+                <TextBlock Text="Settings"/>
+              </StackPanel>
+            </Button>
+          </StackPanel>
+        </Grid>
+      </Border>
+
+      <!-- Live Inline Feedback Banner -->
+      <Border Grid.Row="1"
+              Background="{StaticResource PillSuccessBgBrush}"
+              BorderBrush="{StaticResource AccentSuccessBrush}"
+              BorderThickness="0,0,0,1"
+              Padding="24,8"
+              Visibility="{Binding HasStatusNotice, Converter={StaticResource BoolToVis}}">
+        <TextBlock x:Name="StatusNoticeText"
+                   Text="{Binding StatusNotice}"
+                   FontSize="12.5" FontWeight="Medium"
+                   Foreground="{StaticResource AccentSuccessBrush}"
+                   TextWrapping="Wrap"
+                   AutomationProperties.AutomationId="StatusNoticeText"/>
+      </Border>
+
+      <!-- SECTION 1: TODAY (Daily Brief + Local Reminders) -->
+      <ScrollViewer Grid.Row="2" x:Name="TodaySectionView"
+                    Visibility="{Binding IsTodaySelected, Converter={StaticResource BoolToVis}}"
+                    VerticalScrollBarVisibility="Auto" Padding="24,20">
+        <StackPanel>
+          <!-- Daily Brief Card -->
+          <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,16">
+            <StackPanel>
+              <DockPanel Margin="0,0,0,10">
+                <Button DockPanel.Dock="Right" x:Name="ImportIcsButton"
+                        Style="{StaticResource SecondaryButtonStyle}"
+                        Click="ImportIcs_Click"
+                        AutomationProperties.AutomationId="ImportIcsButton"
+                        AutomationProperties.Name="Import ICS Calendar File">
+                  <TextBlock Text="Import .ics"/>
+                </Button>
+                <TextBlock Text="{Binding BriefGreeting}"
+                           FontSize="16" FontWeight="SemiBold"
+                           Foreground="{StaticResource AccentPinkBrush}"
+                           VerticalAlignment="Center"/>
+              </DockPanel>
+              <TextBlock x:Name="DailyBriefSummaryText"
+                         Text="{Binding BriefSummary}"
+                         FontSize="13" LineHeight="20"
+                         Foreground="{StaticResource TextPrimaryBrush}"
+                         TextWrapping="Wrap"
+                         AutomationProperties.AutomationId="DailyBriefSummaryText"/>
+            </StackPanel>
+          </Border>
+
+          <!-- Quick Add Local Reminder -->
+          <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,16">
+            <StackPanel>
+              <TextBlock Text="Add Local Reminder (Offline-Ready)"
+                         FontSize="14" FontWeight="SemiBold" Margin="0,0,0,4"
+                         Foreground="{StaticResource TextPrimaryBrush}"/>
+              <TextBlock Text="Try natural time phrases like 'remind me in 20m to stretch' or '每天 21:00 复盘'."
+                         FontSize="12" Margin="0,0,0,10"
+                         Foreground="{StaticResource TextMutedBrush}"/>
+              <DockPanel>
+                <Button DockPanel.Dock="Right" x:Name="AddReminderButton"
+                        Style="{StaticResource PrimaryButtonStyle}"
+                        Click="AddReminder_Click" Margin="10,0,0,0"
+                        AutomationProperties.AutomationId="AddReminderButton"
+                        AutomationProperties.Name="Schedule Reminder">
+                  <TextBlock Text="Schedule"/>
+                </Button>
+                <TextBox x:Name="QuickReminderInputBox"
+                         Style="{StaticResource ModernTextBoxStyle}"
+                         Tag="e.g. remind me in 20m to stretch"
+                         Text="{Binding QuickReminderInput, UpdateSourceTrigger=PropertyChanged}"
+                         KeyDown="QuickReminderBox_KeyDown"
+                         AutomationProperties.AutomationId="QuickReminderInputBox"
+                         AutomationProperties.Name="Reminder Description"/>
+              </DockPanel>
+            </StackPanel>
+          </Border>
+
+          <!-- Active Reminders List -->
+          <Border Style="{StaticResource CardBorderStyle}">
+            <StackPanel>
+              <TextBlock Text="Active Reminders" FontSize="14" FontWeight="SemiBold"
+                         Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,0,12"/>
+              <ItemsControl x:Name="RemindersItemsControl" ItemsSource="{Binding Reminders}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate>
+                    <Border Background="{StaticResource SurfaceElevatedBrush}"
+                            BorderBrush="{StaticResource BorderSubtleBrush}"
+                            BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,0,0,8">
+                      <DockPanel>
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                          <Button Style="{StaticResource SecondaryButtonStyle}"
+                                  Content="Complete" Tag="{Binding Id}"
+                                  Click="CompleteReminder_Click" Margin="0,0,6,0"
+                                  AutomationProperties.Name="Complete Reminder"/>
+                          <Button Style="{StaticResource SecondaryButtonStyle}"
+                                  Content="+15m" Tag="{Binding Id}"
+                                  Click="SnoozeReminder_Click" Margin="0,0,6,0"
+                                  AutomationProperties.Name="Snooze 15 Minutes"/>
+                          <Button Style="{StaticResource DangerButtonStyle}"
+                                  Content="Delete" Tag="{Binding Id}"
+                                  Click="DeleteReminder_Click"
+                                  AutomationProperties.Name="Delete Reminder"/>
+                        </StackPanel>
+                        <StackPanel VerticalAlignment="Center">
+                          <TextBlock Text="{Binding Title}" FontSize="13.5" FontWeight="SemiBold"
+                                     Foreground="{StaticResource TextPrimaryBrush}" TextWrapping="Wrap"/>
+                          <TextBlock FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,2,0,0">
+                            <Run Text="Due: "/><Run Text="{Binding DueDisplayLocal, Mode=OneWay}"/>
+                            <Run Text="  •  Status: "/><Run Text="{Binding Status}"/>
+                          </TextBlock>
+                        </StackPanel>
+                      </DockPanel>
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+      </ScrollViewer>
+
+      <!-- SECTION 2: CONVERSATION + EXPLICIT CONTEXT TRAY -->
+      <Grid Grid.Row="2" x:Name="ConversationSectionView"
+            Visibility="{Binding IsConversationSelected, Converter={StaticResource BoolToVis}}"
+            Margin="24,16,24,18">
+        <Grid.RowDefinitions>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="*"/>
+          <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Explicit Opt-In Context Capture Toolbar + Active Chips -->
+        <Border Grid.Row="0" Style="{StaticResource CardBorderStyle}" Padding="14,12" Margin="0,0,0,12">
+          <StackPanel>
+            <StackPanel Margin="0,0,0,10">
+              <TextBlock Text="Explicit Desktop Context (Opt-In Only)"
+                         FontSize="13" FontWeight="SemiBold"
+                         Foreground="{StaticResource TextPrimaryBrush}"/>
+              <TextBlock Text="Zero silent background capture. Attached snapshots auto-redact secrets &amp; expire in 10m."
+                         FontSize="11.5" Margin="0,2,0,0"
+                         Foreground="{StaticResource TextMutedBrush}" TextWrapping="Wrap"/>
+            </StackPanel>
+            <WrapPanel Orientation="Horizontal">
+              <Button x:Name="AttachWindowButton" Style="{StaticResource SecondaryButtonStyle}"
+                      Click="CaptureWindow_Click" Margin="0,0,8,4"
+                      AutomationProperties.AutomationId="AttachWindowButton"
+                      AutomationProperties.Name="Attach Active Window Text">
+                <StackPanel Orientation="Horizontal">
+                  <Path Data="{StaticResource IconWindow}" Width="13" Height="13" Stretch="Uniform"
+                        Stroke="{StaticResource AccentCyanBrush}" StrokeThickness="1.8" Margin="0,0,6,0"/>
+                  <TextBlock Text="Window Text"/>
+                </StackPanel>
+              </Button>
+              <Button x:Name="AttachScreenshotButton" Style="{StaticResource SecondaryButtonStyle}"
+                      Click="CaptureScreenshot_Click" Margin="0,0,8,4"
+                      AutomationProperties.AutomationId="AttachScreenshotButton"
+                      AutomationProperties.Name="Attach Explicit Screenshot">
+                <StackPanel Orientation="Horizontal">
+                  <Path Data="{StaticResource IconCamera}" Width="13" Height="13" Stretch="Uniform"
+                        Stroke="{StaticResource AccentPinkBrush}" StrokeThickness="1.8" Margin="0,0,6,0"/>
+                  <TextBlock Text="Screenshot"/>
+                </StackPanel>
+              </Button>
+              <Button x:Name="AttachClipboardButton" Style="{StaticResource SecondaryButtonStyle}"
+                      Click="AttachClipboard_Click" Margin="0,0,8,4"
+                      AutomationProperties.AutomationId="AttachClipboardButton"
+                      AutomationProperties.Name="Attach Clipboard Text">
+                <StackPanel Orientation="Horizontal">
+                  <Path Data="{StaticResource IconClipboard}" Width="13" Height="13" Stretch="Uniform"
+                        Stroke="{StaticResource AccentAmberBrush}" StrokeThickness="1.8" Margin="0,0,6,0"/>
+                  <TextBlock Text="Clipboard"/>
+                </StackPanel>
+              </Button>
+              <Button x:Name="AttachFileButton" Style="{StaticResource SecondaryButtonStyle}"
+                      Click="AttachFile_Click" Margin="0,0,0,4"
+                      AutomationProperties.AutomationId="AttachFileButton"
+                      AutomationProperties.Name="Attach Local File">
+                <StackPanel Orientation="Horizontal">
+                  <Path Data="{StaticResource IconFile}" Width="13" Height="13" Stretch="Uniform"
+                        Stroke="{StaticResource AccentSuccessBrush}" StrokeThickness="1.8" Margin="0,0,6,0"/>
+                  <TextBlock Text="File"/>
+                </StackPanel>
+              </Button>
+            </WrapPanel>
+
+            <!-- Active Attachment Chips -->
+            <ItemsControl ItemsSource="{Binding ActiveAttachments}" Margin="0,10,0,0"
+                          Visibility="{Binding HasActiveContext, Converter={StaticResource BoolToVis}}">
+              <ItemsControl.ItemsPanel>
+                <ItemsPanelTemplate>
+                  <WrapPanel/>
+                </ItemsPanelTemplate>
+              </ItemsControl.ItemsPanel>
+              <ItemsControl.ItemTemplate>
+                <DataTemplate>
+                  <Border Background="{StaticResource PillPinkBgBrush}"
+                          BorderBrush="{StaticResource AccentPinkBrush}"
+                          BorderThickness="1" CornerRadius="12" Padding="10,4" Margin="0,0,8,6">
+                    <StackPanel Orientation="Horizontal">
+                      <TextBlock Text="{Binding CitationLabel}" FontSize="11.5"
+                                 Foreground="{StaticResource AccentPinkBrush}" VerticalAlignment="Center"/>
+                      <Button Content="Remove" Tag="{Binding Id}" Click="RemoveAttachment_Click"
+                              Background="Transparent" BorderThickness="0"
+                              Foreground="{StaticResource TextPrimaryBrush}"
+                              FontSize="11" FontWeight="Bold" Margin="8,0,0,0" Cursor="Hand"
+                              AutomationProperties.Name="Remove Context Attachment"/>
+                    </StackPanel>
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </StackPanel>
+        </Border>
+
+        <!-- Conversation Transcript -->
+        <ListBox Grid.Row="1" x:Name="ConversationListBox"
+                 ItemsSource="{Binding Conversation}"
+                 Background="Transparent" BorderThickness="0"
+                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                 ScrollViewer.VerticalScrollBarVisibility="Auto"
+                 AutomationProperties.AutomationId="ConversationListBox"
+                 AutomationProperties.Name="Assistant Conversation Transcript">
+          <ListBox.ItemContainerStyle>
+            <Style TargetType="ListBoxItem">
+              <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+              <Setter Property="Background" Value="Transparent"/>
+              <Setter Property="Focusable" Value="False"/>
+              <Setter Property="Padding" Value="0,4"/>
+              <Setter Property="Template">
+                <Setter.Value>
+                  <ControlTemplate TargetType="ListBoxItem">
+                    <ContentPresenter/>
+                  </ControlTemplate>
+                </Setter.Value>
+              </Setter>
+            </Style>
+          </ListBox.ItemContainerStyle>
+          <ListBox.ItemTemplate>
+            <DataTemplate>
+              <Border x:Name="MsgBubble" CornerRadius="10" Padding="14,10" MaxWidth="660"
+                      Background="{StaticResource SurfaceCardBrush}"
+                      BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1"
+                      HorizontalAlignment="Left">
+                <StackPanel>
+                  <TextBlock Text="{Binding Content}" FontSize="13.5" LineHeight="20"
+                             Foreground="{StaticResource TextPrimaryBrush}" TextWrapping="Wrap"/>
+                  <TextBlock Text="{Binding CitationsText}" FontSize="11.5" Margin="0,6,0,0"
+                             FontFamily="{StaticResource MonoFontFamily}"
+                             Foreground="{StaticResource AccentCyanBrush}" TextWrapping="Wrap"
+                             Visibility="{Binding HasCitations, Converter={StaticResource BoolToVis}}"/>
+                  <TextBlock Text="{Binding TimestampLabel}" FontSize="10.5" Margin="0,4,0,0"
+                             Foreground="{StaticResource TextMutedBrush}" HorizontalAlignment="Right"/>
+                </StackPanel>
+              </Border>
+              <DataTemplate.Triggers>
+                <DataTrigger Binding="{Binding IsUser}" Value="True">
+                  <Setter TargetName="MsgBubble" Property="HorizontalAlignment" Value="Right"/>
+                  <Setter TargetName="MsgBubble" Property="Background" Value="{StaticResource SurfaceSelectedBrush}"/>
+                  <Setter TargetName="MsgBubble" Property="BorderBrush" Value="{StaticResource AccentPinkBrush}"/>
+                </DataTrigger>
+              </DataTemplate.Triggers>
+            </DataTemplate>
+          </ListBox.ItemTemplate>
+        </ListBox>
+
+        <!-- Prompt Input Bar (with Voice Push-to-Talk + Barge-in Stop) -->
+        <Border Grid.Row="2" Background="{StaticResource SurfaceCardBrush}"
+                BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1"
+                CornerRadius="10" Padding="10" Margin="0,10,0,0">
+          <DockPanel>
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="10,0,0,0">
+              <Button x:Name="VoiceStopButton"
+                      Style="{StaticResource DangerButtonStyle}"
+                      Visibility="{Binding IsVoiceActive, Converter={StaticResource BoolToVis}}"
+                      Click="StopVoice_Click" Margin="0,0,8,0"
+                      AutomationProperties.AutomationId="VoiceStopButton"
+                      AutomationProperties.Name="Stop Voice Interaction">
+                <TextBlock Text="Stop"/>
+              </Button>
+              <Button x:Name="VoiceTalkButton"
+                      Style="{StaticResource SecondaryButtonStyle}"
+                      Click="ToggleVoice_Click" Margin="0,0,8,0"
+                      ToolTip="Push-to-talk real-time voice interaction (auto-interrupts TTS)"
+                      AutomationProperties.AutomationId="VoiceTalkButton"
+                      AutomationProperties.Name="Push to Talk Voice Input">
+                <StackPanel Orientation="Horizontal">
+                  <Path Data="{StaticResource IconMic}" Width="14" Height="14" Stretch="Uniform"
+                        Stroke="{StaticResource AccentCyanBrush}" StrokeThickness="1.8" Margin="0,0,6,0"/>
+                  <TextBlock Text="{Binding VoiceButtonLabel}"/>
+                </StackPanel>
+              </Button>
+              <Button x:Name="SendChatButton"
+                      Style="{StaticResource PrimaryButtonStyle}"
+                      IsEnabled="{Binding CanSendChat}"
+                      Click="SendChat_Click"
+                      AutomationProperties.AutomationId="SendChatButton"
+                      AutomationProperties.Name="Send Message">
+                <StackPanel Orientation="Horizontal">
+                  <Path Data="{StaticResource IconSend}" Width="14" Height="14" Stretch="Uniform"
+                        Fill="{StaticResource TextOnAccentBrush}" Margin="0,0,6,0"/>
+                  <TextBlock Text="Send"/>
+                </StackPanel>
+              </Button>
+            </StackPanel>
+            <Grid>
+              <TextBlock x:Name="ChatPlaceholderText"
+                         Text="Ask Aemeath, 'daily brief', 'search docs ...', 'check mail', or 'save note Title: body'"
+                         Foreground="{StaticResource TextMutedBrush}" FontSize="13"
+                         VerticalAlignment="Center" Margin="12,0,8,0"
+                         TextTrimming="CharacterEllipsis" IsHitTestVisible="False"/>
+              <TextBox x:Name="ChatInputBox"
+                       Style="{StaticResource ModernTextBoxStyle}"
+                       Background="Transparent" BorderThickness="0"
+                       Text="{Binding ChatInput, UpdateSourceTrigger=PropertyChanged}"
+                       KeyDown="ChatInputBox_KeyDown"
+                       AutomationProperties.AutomationId="ChatInputBox"
+                       AutomationProperties.Name="Assistant Message Input"/>
+            </Grid>
+          </DockPanel>
+        </Border>
+      </Grid>
+
+      <!-- SECTION 2B: KNOWLEDGE BASE (LOCAL FTS5 RAG) & READ-ONLY CALENDAR/MAIL FEEDS -->
+      <ScrollViewer Grid.Row="2" x:Name="KnowledgeSectionView"
+                    Visibility="{Binding IsKnowledgeSelected, Converter={StaticResource BoolToVis}}"
+                    VerticalScrollBarVisibility="Auto" Padding="24,20">
+        <StackPanel>
+          <!-- Local Document RAG Card -->
+          <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,16">
+            <StackPanel>
+              <DockPanel Margin="0,0,0,10">
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                  <Button x:Name="ReindexKnowledgeButton" Style="{StaticResource SecondaryButtonStyle}"
+                          Click="ReindexKnowledge_Click" Margin="0,0,8,0"
+                          AutomationProperties.AutomationId="ReindexKnowledgeButton"
+                          AutomationProperties.Name="Reindex All Knowledge Folders">
+                    <TextBlock Text="Re-index All"/>
+                  </Button>
+                  <TextBlock FontSize="12" Foreground="{StaticResource AccentCyanBrush}" VerticalAlignment="Center"><Run Text="Indexed docs: "/><Run Text="{Binding TotalKnowledgeDocs, Mode=OneWay}"/></TextBlock>
+                </StackPanel>
+                <TextBlock Text="Local Knowledge Base (Offline FTS5 RAG — Allowlisted Folders Only)"
+                           FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"
+                           Foreground="{StaticResource TextPrimaryBrush}"/>
+              </DockPanel>
+
+              <DockPanel Margin="0,0,0,10">
+                <Button DockPanel.Dock="Right" x:Name="AddKnowledgeFolderButton"
+                        Style="{StaticResource PrimaryButtonStyle}"
+                        Click="AddKnowledgeFolder_Click" Margin="10,0,0,0"
+                        AutomationProperties.AutomationId="AddKnowledgeFolderButton"
+                        AutomationProperties.Name="Index Local Folder">
+                  <TextBlock Text="Index Folder"/>
+                </Button>
+                <TextBox x:Name="KnowledgeFolderInputBox"
+                         Style="{StaticResource ModernTextBoxStyle}"
+                         Tag="Enter local folder path to index (secrets auto-redacted)..."
+                         Text="{Binding KnowledgeFolderInput, UpdateSourceTrigger=PropertyChanged}"
+                         AutomationProperties.AutomationId="KnowledgeFolderInputBox"
+                         AutomationProperties.Name="Knowledge Folder Path"/>
+              </DockPanel>
+
+              <ItemsControl ItemsSource="{Binding KnowledgeRoots}" Margin="0,0,0,10">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate>
+                    <Border Background="{StaticResource SurfaceElevatedBrush}"
+                            BorderBrush="{StaticResource BorderSubtleBrush}"
+                            BorderThickness="1" CornerRadius="8" Padding="10,8" Margin="0,0,0,6">
+                      <DockPanel>
+                        <Button DockPanel.Dock="Right" Style="{StaticResource DangerButtonStyle}"
+                                Content="Remove" Tag="{Binding Id}" Click="RemoveKnowledgeRoot_Click"
+                                AutomationProperties.Name="Remove Knowledge Folder"/>
+                        <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
+                          <TextBlock Text="{Binding DisplayName}" FontSize="13" FontWeight="SemiBold"
+                                     Foreground="{StaticResource TextPrimaryBrush}"/>
+                          <TextBlock FontSize="11.5" FontFamily="{StaticResource MonoFontFamily}"
+                                     Foreground="{StaticResource TextMutedBrush}" TextWrapping="Wrap"><Run Text="{Binding FolderPath, Mode=OneWay}"/><Run Text="  •  "/><Run Text="{Binding DocumentCount, Mode=OneWay}"/><Run Text=" file(s)"/></TextBlock>
+                        </StackPanel>
+                      </DockPanel>
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+
+              <DockPanel Margin="0,4,0,10">
+                <Button DockPanel.Dock="Right" x:Name="SearchKnowledgeButton"
+                        Style="{StaticResource SecondaryButtonStyle}"
+                        Click="SearchKnowledge_Click" Margin="10,0,0,0"
+                        AutomationProperties.AutomationId="SearchKnowledgeButton"
+                        AutomationProperties.Name="Search Indexed Documents">
+                  <TextBlock Text="Search Docs"/>
+                </Button>
+                <TextBox x:Name="KnowledgeSearchBox"
+                         Style="{StaticResource ModernTextBoxStyle}"
+                         Tag="Search indexed documents with line-range citations..."
+                         Text="{Binding KnowledgeQuery, UpdateSourceTrigger=PropertyChanged}"
+                         KeyDown="KnowledgeSearchBox_KeyDown"
+                         AutomationProperties.AutomationId="KnowledgeSearchBox"
+                         AutomationProperties.Name="Knowledge Search Query"/>
+              </DockPanel>
+
+              <ItemsControl x:Name="KnowledgeHitsList" ItemsSource="{Binding KnowledgeSearchResults}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate>
+                    <Border Background="{StaticResource SurfaceElevatedBrush}"
+                            BorderBrush="{StaticResource BorderSubtleBrush}"
+                            BorderThickness="1" CornerRadius="8" Padding="10,8" Margin="0,0,0,6">
+                      <StackPanel>
+                        <TextBlock Text="{Binding CitationLabel}" FontSize="11.5" FontWeight="SemiBold"
+                                   FontFamily="{StaticResource MonoFontFamily}"
+                                   Foreground="{StaticResource AccentCyanBrush}"/>
+                        <TextBlock Text="{Binding Snippet}" FontSize="12" Margin="0,4,0,0"
+                                   Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap"/>
+                      </StackPanel>
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </Border>
+
+          <!-- Read-Only Calendar & Mail Connectors Card -->
+          <Border Style="{StaticResource CardBorderStyle}">
+            <StackPanel>
+              <DockPanel Margin="0,0,0,10">
+                <Button DockPanel.Dock="Right" x:Name="SyncConnectorsButton"
+                        Style="{StaticResource SecondaryButtonStyle}"
+                        Click="SyncConnectors_Click"
+                        AutomationProperties.AutomationId="SyncConnectorsButton"
+                        AutomationProperties.Name="Sync All Connectors">
+                  <TextBlock Text="Sync Feeds"/>
+                </Button>
+                <TextBlock Text="Read-Only Calendar (.ics) &amp; Mail (.eml / .mbox) Connectors (R0)"
+                           FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"
+                           Foreground="{StaticResource TextPrimaryBrush}"/>
+              </DockPanel>
+
+              <DockPanel Margin="0,0,0,10">
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="10,0,0,0">
+                  <Button x:Name="AddCalendarSourceButton" Style="{StaticResource SecondaryButtonStyle}"
+                          Click="AddCalendarConnector_Click" Margin="0,0,8,0"
+                          AutomationProperties.AutomationId="AddCalendarSourceButton"
+                          AutomationProperties.Name="Add ICS Calendar Source">
+                    <TextBlock Text="+ Calendar"/>
+                  </Button>
+                  <Button x:Name="AddMailSourceButton" Style="{StaticResource PrimaryButtonStyle}"
+                          Click="AddMailConnector_Click"
+                          AutomationProperties.AutomationId="AddMailSourceButton"
+                          AutomationProperties.Name="Add Local Mail Source">
+                    <TextBlock Text="+ Mail Feed"/>
+                  </Button>
+                </StackPanel>
+                <TextBox x:Name="ConnectorPathInputBox"
+                         Style="{StaticResource ModernTextBoxStyle}"
+                         Tag="Enter local .ics file/folder or .eml/.mbox archive path..."
+                         Text="{Binding ConnectorPathInput, UpdateSourceTrigger=PropertyChanged}"
+                         AutomationProperties.AutomationId="ConnectorPathInputBox"
+                         AutomationProperties.Name="Connector Source Path"/>
+              </DockPanel>
+
+              <ItemsControl ItemsSource="{Binding ConnectorSources}" Margin="0,0,0,10">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate>
+                    <Border Background="{StaticResource SurfaceElevatedBrush}"
+                            BorderBrush="{StaticResource BorderSubtleBrush}"
+                            BorderThickness="1" CornerRadius="8" Padding="10,7" Margin="0,0,0,6">
+                      <DockPanel>
+                        <Button DockPanel.Dock="Right" Style="{StaticResource DangerButtonStyle}"
+                                Content="Remove" Tag="{Binding Id}" Click="RemoveConnectorSource_Click"
+                                AutomationProperties.Name="Remove Connector Source"/>
+                        <StackPanel VerticalAlignment="Center">
+                          <TextBlock FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}"><Run Text="{Binding KindBadge, Mode=OneWay}" Foreground="{StaticResource AccentPinkBrush}"/><Run Text="  "/><Run Text="{Binding DisplayName, Mode=OneWay}"/></TextBlock>
+                          <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}"><Run Text="{Binding ItemCount, Mode=OneWay}"/><Run Text=" synced item(s)  •  Last sync: "/><Run Text="{Binding LastSyncedDisplay, Mode=OneWay}"/></TextBlock>
+                        </StackPanel>
+                      </DockPanel>
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+
+              <!-- Synced Read-Only Mail Items (with Follow-Up & Reversible Reply Draft) -->
+              <ItemsControl x:Name="MailItemsList" ItemsSource="{Binding MailMessages}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate>
+                    <Border Background="{StaticResource SurfaceElevatedBrush}"
+                            BorderBrush="{StaticResource BorderSubtleBrush}"
+                            BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,0,0,8">
+                      <StackPanel>
+                        <DockPanel>
+                          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <Button Style="{StaticResource SecondaryButtonStyle}"
+                                    Content="Follow-Up" Tag="{Binding Id}"
+                                    Click="MailFollowUp_Click" Margin="0,0,6,0"
+                                    AutomationProperties.AutomationId="MailFollowUpButton"
+                                    AutomationProperties.Name="Create Follow-Up Reminder"/>
+                            <Button Style="{StaticResource PrimaryButtonStyle}"
+                                    Content="Draft Reply" Tag="{Binding Id}"
+                                    Click="MailDraftReply_Click"
+                                    AutomationProperties.AutomationId="MailDraftReplyButton"
+                                    AutomationProperties.Name="Propose Reversible Reply Draft"/>
+                          </StackPanel>
+                          <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
+                            <TextBlock Text="{Binding Title}" FontSize="13.5" FontWeight="SemiBold"
+                                       Foreground="{StaticResource TextPrimaryBrush}" TextWrapping="Wrap"/>
+                            <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}"><Run Text="{Binding Sender, Mode=OneWay}"/><Run Text="  •  "/><Run Text="{Binding TimestampDisplayLocal, Mode=OneWay}"/></TextBlock>
+                          </StackPanel>
+                        </DockPanel>
+                        <TextBlock Text="{Binding PreviewText}" FontSize="12" Margin="0,6,0,0"
+                                   Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap"/>
+                      </StackPanel>
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+      </ScrollViewer>
+
+      <!-- SECTION 3: TASKS & APPROVALS + EXECUTION RECEIPTS -->
+      <ScrollViewer Grid.Row="2" x:Name="ApprovalsSectionView"
+                    Visibility="{Binding IsApprovalsSelected, Converter={StaticResource BoolToVis}}"
+                    VerticalScrollBarVisibility="Auto" Padding="24,20">
+        <StackPanel>
+          <!-- Draft Reversible Scratch Note -->
+          <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,16">
+            <StackPanel>
+              <TextBlock Text="Propose Reversible Scratch Note (R1 — Preview &amp; Approval Required)"
+                         FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,0,10"/>
+              <TextBox x:Name="ScratchNoteTitleBox"
+                       Style="{StaticResource ModernTextBoxStyle}"
+                       Tag="Note title (e.g. Sprint Summary)"
+                       Text="{Binding ScratchNoteTitle, UpdateSourceTrigger=PropertyChanged}"
+                       Margin="0,0,0,8"
+                       AutomationProperties.AutomationId="ScratchNoteTitleBox"
+                       AutomationProperties.Name="Scratch Note Title"/>
+              <TextBox x:Name="ScratchNoteContentBox"
+                       Style="{StaticResource ModernTextBoxStyle}"
+                       Tag="Markdown note body (previewed before writing to local notes/ folder)..."
+                       Text="{Binding ScratchNoteContent, UpdateSourceTrigger=PropertyChanged}"
+                       AcceptsReturn="True" TextWrapping="Wrap" Height="74"
+                       VerticalContentAlignment="Top" Margin="0,0,0,10"
+                       AutomationProperties.AutomationId="ScratchNoteContentBox"
+                       AutomationProperties.Name="Scratch Note Content"/>
+              <Button x:Name="ProposeScratchNoteButton"
+                      Style="{StaticResource PrimaryButtonStyle}"
+                      HorizontalAlignment="Left" Click="ProposeScratchNote_Click"
+                      AutomationProperties.AutomationId="ProposeScratchNoteButton"
+                      AutomationProperties.Name="Queue Scratch Note for Approval">
+                <TextBlock Text="Queue for Approval"/>
+              </Button>
+            </StackPanel>
+          </Border>
+
+          <!-- Pending Approvals Queue -->
+          <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,16">
+            <StackPanel>
+              <TextBlock Text="Pending Approvals (Survives Restart)"
+                         FontSize="14" FontWeight="SemiBold"
+                         Foreground="{StaticResource AccentAmberBrush}" Margin="0,0,0,10"/>
+              <ItemsControl x:Name="PendingApprovalsList" ItemsSource="{Binding PendingApprovals}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate>
+                    <Border Background="{StaticResource SurfaceElevatedBrush}"
+                            BorderBrush="{StaticResource AccentAmberBrush}"
+                            BorderThickness="1" CornerRadius="8" Padding="14,12" Margin="0,0,0,10">
+                      <StackPanel>
+                        <TextBlock Text="{Binding Title}" FontSize="14" FontWeight="SemiBold"
+                                   Foreground="{StaticResource TextPrimaryBrush}"/>
+                        <TextBlock Text="{Binding PreviewText}" FontSize="12" Margin="0,8,0,10"
+                                   FontFamily="{StaticResource MonoFontFamily}"
+                                   Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap"/>
+                        <StackPanel Orientation="Horizontal">
+                          <Button Style="{StaticResource PrimaryButtonStyle}"
+                                  Content="Approve &amp; Run" Tag="{Binding Id}"
+                                  Click="ApproveTask_Click" Margin="0,0,8,0"
+                                  AutomationProperties.AutomationId="ApproveTaskButton"
+                                  AutomationProperties.Name="Approve and Run Task"/>
+                          <Button Style="{StaticResource DangerButtonStyle}"
+                                  Content="Reject" Tag="{Binding Id}"
+                                  Click="RejectTask_Click"
+                                  AutomationProperties.AutomationId="RejectTaskButton"
+                                  AutomationProperties.Name="Reject Task"/>
+                        </StackPanel>
+                      </StackPanel>
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </Border>
+
+          <!-- Execution Receipts & Undo -->
+          <Border Style="{StaticResource CardBorderStyle}">
+            <StackPanel>
+              <TextBlock Text="Execution Receipts"
+                         FontSize="14" FontWeight="SemiBold"
+                         Foreground="{StaticResource AccentSuccessBrush}" Margin="0,0,0,10"/>
+              <ItemsControl x:Name="ReceiptsList" ItemsSource="{Binding Receipts}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate>
+                    <Border Background="{StaticResource SurfaceElevatedBrush}"
+                            BorderBrush="{StaticResource BorderSubtleBrush}"
+                            BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,0,0,8">
+                      <DockPanel>
+                        <Button DockPanel.Dock="Right"
+                                Style="{StaticResource SecondaryButtonStyle}"
+                                Tag="{Binding Id}" Click="UndoReceipt_Click"
+                                Visibility="{Binding IsUndoAvailable, Converter={StaticResource BoolToVis}}"
+                                AutomationProperties.AutomationId="UndoReceiptButton"
+                                AutomationProperties.Name="Undo Executed Action">
+                          <StackPanel Orientation="Horizontal">
+                            <Path Data="{StaticResource IconUndo}" Width="13" Height="13" Stretch="Uniform"
+                                  Stroke="{StaticResource AccentAmberBrush}" StrokeThickness="1.8" Margin="0,0,6,0"/>
+                            <TextBlock Text="Undo"/>
+                          </StackPanel>
+                        </Button>
+                        <StackPanel VerticalAlignment="Center">
+                          <TextBlock Text="{Binding Summary}" FontSize="13" FontWeight="SemiBold"
+                                     Foreground="{StaticResource TextPrimaryBrush}" TextWrapping="Wrap"/>
+                          <TextBlock Text="{Binding AffectedResource}" FontSize="11.5"
+                                     FontFamily="{StaticResource MonoFontFamily}"
+                                     Foreground="{StaticResource TextMutedBrush}" TextWrapping="Wrap" Margin="0,2,0,0"/>
+                        </StackPanel>
+                      </DockPanel>
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+      </ScrollViewer>
+
+      <!-- SECTION 4: MEMORY CENTER -->
+      <ScrollViewer Grid.Row="2" x:Name="MemorySectionView"
+                    Visibility="{Binding IsMemorySelected, Converter={StaticResource BoolToVis}}"
+                    VerticalScrollBarVisibility="Auto" Padding="24,20">
+        <StackPanel>
+          <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,16">
+            <StackPanel>
+              <DockPanel Margin="0,0,0,10">
+                <TextBlock DockPanel.Dock="Right" FontSize="12" Foreground="{StaticResource AccentCyanBrush}" VerticalAlignment="Center">
+                  <Run Text="Host SQLite Revision: #"/><Run Text="{Binding MemoryRevision, Mode=OneWay}"/>
+                </TextBlock>
+                <TextBlock Text="Add Canonical Memory" FontSize="14" FontWeight="SemiBold"
+                           Foreground="{StaticResource TextPrimaryBrush}"/>
+              </DockPanel>
+              <DockPanel>
+                <Button DockPanel.Dock="Right" x:Name="AddMemoryButton"
+                        Style="{StaticResource PrimaryButtonStyle}"
+                        Click="AddMemory_Click" Margin="10,0,0,0"
+                        AutomationProperties.AutomationId="AddMemoryButton"
+                        AutomationProperties.Name="Save Memory Item">
+                  <TextBlock Text="Save Memory"/>
+                </Button>
+                <TextBox x:Name="NewMemoryInputBox"
+                         Style="{StaticResource ModernTextBoxStyle}"
+                         Tag="Add a durable preference or fact (stored in local SQLite)..."
+                         Text="{Binding NewMemoryInput, UpdateSourceTrigger=PropertyChanged}"
+                         KeyDown="NewMemoryBox_KeyDown"
+                         AutomationProperties.AutomationId="NewMemoryInputBox"
+                         AutomationProperties.Name="New Memory Fact"/>
+              </DockPanel>
+            </StackPanel>
+          </Border>
+
+          <Border Style="{StaticResource CardBorderStyle}">
+            <StackPanel>
+              <DockPanel Margin="0,0,0,12">
+                <TextBox DockPanel.Dock="Right" x:Name="MemorySearchBox" Width="240"
+                         Style="{StaticResource ModernTextBoxStyle}"
+                         Tag="Search memories..."
+                         Text="{Binding MemorySearchQuery, UpdateSourceTrigger=PropertyChanged}"
+                         AutomationProperties.AutomationId="MemorySearchBox"
+                         AutomationProperties.Name="Filter Memories"/>
+                <TextBlock Text="Inspect, Search &amp; Forget Stored Memories"
+                           FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"
+                           Foreground="{StaticResource TextPrimaryBrush}"/>
+              </DockPanel>
+              <ItemsControl x:Name="MemoryItemsControl" ItemsSource="{Binding Memories}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate>
+                    <Border Background="{StaticResource SurfaceElevatedBrush}"
+                            BorderBrush="{StaticResource BorderSubtleBrush}"
+                            BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,0,0,8">
+                      <DockPanel>
+                        <Button DockPanel.Dock="Right"
+                                Style="{StaticResource DangerButtonStyle}"
+                                Content="Forget &amp; Block Re-learn"
+                                Tag="{Binding Id}" Click="ForgetMemory_Click"
+                                AutomationProperties.AutomationId="ForgetMemoryButton"
+                                AutomationProperties.Name="Forget Memory and Prevent Relearning"/>
+                        <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
+                          <TextBlock Text="{Binding Content}" FontSize="13.5"
+                                     Foreground="{StaticResource TextPrimaryBrush}" TextWrapping="Wrap"/>
+                          <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Margin="0,3,0,0">
+                            <Run Text="Category: "/><Run Text="{Binding Category}"/>
+                            <Run Text="  •  Source: "/><Run Text="{Binding Provenance}"/>
+                            <Run Text="  •  Rev #"/><Run Text="{Binding Revision}"/>
+                          </TextBlock>
+                        </StackPanel>
+                      </DockPanel>
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+      </ScrollViewer>
+
+      <!-- SECTION 5: PRIVACY & DIAGNOSTICS -->
+      <ScrollViewer Grid.Row="2" x:Name="PrivacySectionView"
+                    Visibility="{Binding IsPrivacySelected, Converter={StaticResource BoolToVis}}"
+                    VerticalScrollBarVisibility="Auto" Padding="24,20">
+        <StackPanel>
+          <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,16">
+            <StackPanel>
+              <TextBlock Text="Execution Profile (Explicit Egress Control)"
+                         FontSize="14" FontWeight="SemiBold"
+                         Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,0,6"/>
+              <TextBlock Text="Local-Only enforces zero outbound cloud requests and never silently falls back to external APIs."
+                         FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,12" TextWrapping="Wrap"/>
+              <StackPanel Orientation="Horizontal">
+                <Button x:Name="ProfileLocalButton" Style="{StaticResource SecondaryButtonStyle}"
+                        Content="Local-Only" Click="SelectLocalProfile_Click" Margin="0,0,8,0"
+                        AutomationProperties.AutomationId="ProfileLocalButton"/>
+                <Button x:Name="ProfileHybridButton" Style="{StaticResource SecondaryButtonStyle}"
+                        Content="Hybrid" Click="SelectHybridProfile_Click" Margin="0,0,8,0"
+                        AutomationProperties.AutomationId="ProfileHybridButton"/>
+                <Button x:Name="ProfileCloudButton" Style="{StaticResource SecondaryButtonStyle}"
+                        Content="Cloud" Click="SelectCloudProfile_Click"
+                        AutomationProperties.AutomationId="ProfileCloudButton"/>
+              </StackPanel>
+            </StackPanel>
+          </Border>
+
+          <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,16">
+            <StackPanel>
+              <TextBlock Text="Secret Vault &amp; Sidecar Diagnostics"
+                         FontSize="14" FontWeight="SemiBold"
+                         Foreground="{StaticResource AccentCyanBrush}" Margin="0,0,0,8"/>
+              <TextBlock x:Name="VaultSummaryText" Text="{Binding VaultSummary}"
+                         FontSize="13" Foreground="{StaticResource AccentSuccessBrush}" TextWrapping="Wrap" Margin="0,0,0,6"
+                         AutomationProperties.AutomationId="VaultSummaryText"/>
+              <TextBlock x:Name="SidecarSummaryText" Text="{Binding SidecarSummary}"
+                         FontSize="13" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,0,0,12"
+                         AutomationProperties.AutomationId="SidecarSummaryText"/>
+              <WrapPanel Orientation="Horizontal">
+                <Button x:Name="StartSidecarButton" Style="{StaticResource PrimaryButtonStyle}"
+                        Click="StartSidecar_Click" Margin="0,0,8,4"
+                        AutomationProperties.AutomationId="StartSidecarButton"
+                        AutomationProperties.Name="Start or Reconnect Python Sidecar">
+                  <StackPanel Orientation="Horizontal">
+                    <Path Data="{StaticResource IconServer}" Width="13" Height="13" Stretch="Uniform"
+                          Stroke="{StaticResource TextOnAccentBrush}" StrokeThickness="1.8" Margin="0,0,6,0"/>
+                    <TextBlock Text="Start Sidecar"/>
+                  </StackPanel>
+                </Button>
+                <Button x:Name="ProbeSidecarButton" Style="{StaticResource SecondaryButtonStyle}"
+                        Click="ProbeSidecar_Click" Margin="0,0,8,4"
+                        AutomationProperties.AutomationId="ProbeSidecarButton"
+                        AutomationProperties.Name="Probe Sidecar Readiness">
+                  <TextBlock Text="Probe Readiness"/>
+                </Button>
+                <Button x:Name="StopSidecarButton" Style="{StaticResource DangerButtonStyle}"
+                        Click="StopSidecar_Click" Margin="0,0,0,4"
+                        AutomationProperties.AutomationId="StopSidecarButton"
+                        AutomationProperties.Name="Stop Python Sidecar">
+                  <TextBlock Text="Stop Sidecar"/>
+                </Button>
+              </WrapPanel>
+            </StackPanel>
+          </Border>
+
+          <Border Style="{StaticResource CardBorderStyle}">
+            <StackPanel>
+              <TextBlock Text="Recent Security &amp; Action Audit Log"
+                         FontSize="14" FontWeight="SemiBold"
+                         Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,0,10"/>
+              <ItemsControl ItemsSource="{Binding AuditEntries}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate>
+                    <Border Background="{StaticResource SurfaceElevatedBrush}"
+                            CornerRadius="6" Padding="10,6" Margin="0,0,0,6">
+                      <TextBlock FontFamily="{StaticResource MonoFontFamily}" FontSize="11.5"
+                                 Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap"><Run Text="["/><Run Text="{Binding TimestampLocal, Mode=OneWay}"/><Run Text="] "/><Run Text="{Binding Category}" Foreground="{StaticResource AccentCyanBrush}"/><Run Text="."/><Run Text="{Binding Action}" Foreground="{StaticResource TextPrimaryBrush}"/><Run Text=" -> "/><Run Text="{Binding Outcome}" Foreground="{StaticResource AccentPinkBrush}"/><Run Text="  "/><Run Text="{Binding Details}"/></TextBlock>
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+      </ScrollViewer>
+    </Grid>
+  </Grid>
+</Window>

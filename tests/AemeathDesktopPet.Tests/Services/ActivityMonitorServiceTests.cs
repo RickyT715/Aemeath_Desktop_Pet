@@ -246,9 +246,9 @@ public class ActivityMonitorServiceTests : IDisposable
         var result = service.GetActivitySummary(from, to);
 
         // Code (900s = 15 min) should appear before explorer (120s) and notepad (60s)
-        int codePos = result.IndexOf("Code");
-        int explorerPos = result.IndexOf("explorer");
-        int notepadPos = result.IndexOf("notepad");
+        int codePos = result.IndexOf("Code", StringComparison.Ordinal);
+        int explorerPos = result.IndexOf("explorer", StringComparison.Ordinal);
+        int notepadPos = result.IndexOf("notepad", StringComparison.Ordinal);
 
         Assert.True(codePos < explorerPos, "Code should appear before explorer");
         Assert.True(explorerPos < notepadPos, "explorer should appear before notepad");
@@ -271,8 +271,8 @@ public class ActivityMonitorServiceTests : IDisposable
         // Should show 10 min (300 + 300 = 600s), not two separate entries
         Assert.Contains("10 min", result);
         // Should only appear once
-        int firstIdx = result.IndexOf("Code - index.ts");
-        int lastIdx = result.LastIndexOf("Code - index.ts");
+        int firstIdx = result.IndexOf("Code - index.ts", StringComparison.Ordinal);
+        int lastIdx = result.LastIndexOf("Code - index.ts", StringComparison.Ordinal);
         Assert.Equal(firstIdx, lastIdx);
     }
 
@@ -471,7 +471,7 @@ public class ActivityMonitorServiceTests : IDisposable
 
         var result = service.GetActivitySummary(from, to);
 
-        Assert.True(result.EndsWith('.') || result.EndsWith("..."),
+        Assert.True(result.EndsWith('.') || result.EndsWith("...", StringComparison.Ordinal),
             $"Result should end with '.' or '...' but was: {result}");
     }
 

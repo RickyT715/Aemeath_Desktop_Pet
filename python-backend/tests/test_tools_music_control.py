@@ -22,7 +22,9 @@ class TestControlMusic:
         mock_resp.json.return_value = {"action": "play", "result": "ok"}
         mock_resp.raise_for_status = MagicMock()
 
-        with patch("aemeath_agent.tools.music_control.httpx.post", return_value=mock_resp) as mock_post:
+        with patch(
+            "aemeath_agent.tools.music_control.httpx.post", return_value=mock_resp
+        ) as mock_post:
             data = _invoke("play")
 
         assert data["status"] == "success"
@@ -36,7 +38,9 @@ class TestControlMusic:
         mock_resp.json.return_value = {"action": "volume", "result": "ok"}
         mock_resp.raise_for_status = MagicMock()
 
-        with patch("aemeath_agent.tools.music_control.httpx.post", return_value=mock_resp) as mock_post:
+        with patch(
+            "aemeath_agent.tools.music_control.httpx.post", return_value=mock_resp
+        ) as mock_post:
             data = _invoke("volume", "80")
 
         assert data["status"] == "success"

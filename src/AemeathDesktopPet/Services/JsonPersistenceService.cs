@@ -20,18 +20,12 @@ public class JsonPersistenceService
     private readonly string _messagesPath;
 
     public JsonPersistenceService()
+        : this(AppDataRoot.ResolveDataDirectory())
     {
-        _dataDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "AemeathDesktopPet");
-        Directory.CreateDirectory(_dataDir);
-
-        _statsPath = Path.Combine(_dataDir, "stats.json");
-        _messagesPath = Path.Combine(_dataDir, "messages.json");
     }
 
     /// <summary>
-    /// Constructor for testing — accepts a custom data directory.
+    /// Constructor for isolated data roots and testing.
     /// </summary>
     internal JsonPersistenceService(string dataDir)
     {
@@ -81,7 +75,7 @@ public class JsonPersistenceService
         try
         {
             var json = JsonSerializer.Serialize(data, JsonOpts);
-            File.WriteAllText(path, json);
+            AppDataRoot.WriteAllTextAtomic(path, json);
         }
         catch
         {

@@ -319,12 +319,17 @@
                                 <Button DockPanel.Dock="Right" x:Name="ToggleKeyBtn"
                                         Content="Show" Click="ToggleApiKey_Click"
                                         Padding="8,4" Margin="8,0,0,0"/>
-                                <PasswordBox x:Name="ApiKeyBox"
+                                <Grid>
+                                    <PasswordBox x:Name="ApiKeyBox"
+                                                 Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
+                                                 BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
+                                    <TextBox x:Name="ApiKeyPlainBox" Visibility="Collapsed"
                                              Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
                                              BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
+                                </Grid>
                             </DockPanel>
                             <TextBlock Text="Get your key at console.anthropic.com. Leave empty for offline mode."
-                                       Foreground="#888" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                                       Foreground="#9A9AB2" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap"/>
                         </StackPanel>
 
                         <!-- Gemini API Key -->
@@ -334,12 +339,17 @@
                                 <Button DockPanel.Dock="Right" x:Name="ToggleGeminiKeyBtn"
                                         Content="Show" Click="ToggleGeminiApiKey_Click"
                                         Padding="8,4" Margin="8,0,0,0"/>
-                                <PasswordBox x:Name="GeminiApiKeyBox"
+                                <Grid>
+                                    <PasswordBox x:Name="GeminiApiKeyBox"
+                                                 Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
+                                                 BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
+                                    <TextBox x:Name="GeminiApiKeyPlainBox" Visibility="Collapsed"
                                              Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
                                              BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
+                                </Grid>
                             </DockPanel>
                             <TextBlock Text="Get your key at aistudio.google.com. Leave empty for offline mode."
-                                       Foreground="#888" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                                       Foreground="#9A9AB2" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap"/>
                         </StackPanel>
 
                         <!-- Claude Code Proxy -->
@@ -707,9 +717,14 @@
                             <StackPanel x:Name="VisionApiKeyPanel">
                                 <TextBlock Text="Vision API key" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
                                 <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
-                                    <PasswordBox x:Name="VisionApiKeyBox" Width="240" Padding="4,3"
+                                    <Grid Width="240">
+                                        <PasswordBox x:Name="VisionApiKeyBox" Padding="4,3"
+                                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
+                                                     BorderBrush="{StaticResource SeparatorBrush}"/>
+                                        <TextBox x:Name="VisionApiKeyPlainBox" Visibility="Collapsed" Padding="4,3"
                                                  Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
                                                  BorderBrush="{StaticResource SeparatorBrush}"/>
+                                    </Grid>
                                     <Button x:Name="ToggleVisionKeyBtn" Content="Show" Width="50" Margin="4,0,0,0"
                                             Click="ToggleVisionApiKey_Click"/>
                                 </StackPanel>
@@ -844,8 +859,8 @@
                 </ScrollViewer>
             </TabItem>
 
-            <!-- MCP Tab -->
-            <TabItem Header="MCP">
+            <!-- MCP Tab (quarantined/hidden until host-governed MCP transport is wired) -->
+            <TabItem Header="MCP" Visibility="Collapsed">
                 <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="16">
                     <StackPanel>
                         <TextBlock Text="MCP (Model Context Protocol)" FontWeight="Bold" FontSize="16"

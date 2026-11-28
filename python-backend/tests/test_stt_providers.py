@@ -1,12 +1,12 @@
 """Tests for speech-to-text providers (Whisper and Gemini)."""
 
 import base64
-
-import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from aemeath_agent.stt.whisper_provider import transcribe_whisper
+import pytest
+
 from aemeath_agent.stt.gemini_provider import transcribe_gemini
+from aemeath_agent.stt.whisper_provider import transcribe_whisper
 
 # Minimal valid audio data for base64 encoding (doesn't need to be real audio)
 FAKE_AUDIO_B64 = base64.b64encode(b"fake audio data").decode()

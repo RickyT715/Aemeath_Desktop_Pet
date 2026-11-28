@@ -2,12 +2,13 @@
 
 import logging
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
+from aemeath_agent.api.auth import require_auth
 from aemeath_agent.api.models import VisionRequest
 from aemeath_agent.config import get_settings
 
-router = APIRouter(prefix="/vision", tags=["vision"])
+router = APIRouter(prefix="/vision", tags=["vision"], dependencies=[Depends(require_auth)])
 logger = logging.getLogger(__name__)
 
 

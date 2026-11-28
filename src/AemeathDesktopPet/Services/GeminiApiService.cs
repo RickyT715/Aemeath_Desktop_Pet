@@ -85,6 +85,16 @@ public class GeminiApiService : IChatService
         IReadOnlyList<ChatMessage> history,
         byte[]? screenshot)
     {
+        await foreach (var chunk in StreamMessageAsync(userMessage, history, screenshot, null))
+            yield return chunk;
+    }
+
+    public async IAsyncEnumerable<string> StreamMessageAsync(
+        string userMessage,
+        IReadOnlyList<ChatMessage> history,
+        byte[]? screenshot,
+        MemoryContext? memoryContext)
+    {
         if (!IsAvailable)
         {
             yield return OfflineResponses.GetContextual(_getStats(), DateTime.Now);
@@ -99,7 +109,7 @@ public class GeminiApiService : IChatService
             try
             {
                 var config = _getConfig();
-                string payload = BuildPayload(userMessage, history, screenshot);
+                string payload = BuildPayload(userMessage, history, screenshot, memoryContext);
                 var url = $"/v1beta/models/{Model}:streamGenerateContent?alt=sse&key={config.GeminiApiKey}";
                 var request = new HttpRequestMessage(HttpMethod.Post, url)
                 {
@@ -118,7 +128,7 @@ public class GeminiApiService : IChatService
                     if (line is null)
                         break;
 
-                    if (line.StartsWith("data: "))
+                    if (line.StartsWith("data: ", StringComparison.Ordinal))
                     {
                         var data = line["data: ".Length..];
                         if (data == "[DONE]")
@@ -164,11 +174,15 @@ public class GeminiApiService : IChatService
         }
     }
 
-    private string BuildPayload(string userMessage, IReadOnlyList<ChatMessage> history, byte[]? screenshot = null)
+    private string BuildPayload(
+        string userMessage,
+        IReadOnlyList<ChatMessage> history,
+        byte[]? screenshot = null,
+        MemoryContext? memoryContext = null)
     {
         var config = _getConfig();
         var stats = _getStats();
-        var systemPrompt = ChatPromptBuilder.BuildSystemPrompt(stats, config.CatName);
+        var systemPrompt = ChatPromptBuilder.BuildSystemPrompt(stats, config.CatName, memoryContext);
 
         // Build contents array (Gemini format: role "user" / "model")
         var contents = new List<object>();

@@ -6,6 +6,8 @@ namespace AemeathDesktopPet.Services;
 
 /// <summary>
 /// Loads, saves, and manages user configuration from config.json.
+/// All API keys are persisted exclusively in the Windows DPAPI vault (secrets.vault)
+/// and never written in plaintext to config.json.
 /// </summary>
 public class ConfigService
 {
@@ -16,25 +18,24 @@ public class ConfigService
     };
 
     private readonly string _configPath;
+    private readonly ISecretStore _secretStore;
 
     public AppConfig Config { get; private set; } = new();
+    public ISecretStore SecretStore => _secretStore;
 
     public ConfigService()
+        : this(AppDataRoot.ResolveDataDirectory(), null)
     {
-        var dataDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "AemeathDesktopPet");
-        Directory.CreateDirectory(dataDir);
-        _configPath = Path.Combine(dataDir, "config.json");
     }
 
     /// <summary>
-    /// Constructor for testing — accepts a custom config directory.
+    /// Constructor for isolated data roots and testing.
     /// </summary>
-    internal ConfigService(string configDir)
+    internal ConfigService(string configDir, ISecretStore? secretStore = null)
     {
         Directory.CreateDirectory(configDir);
         _configPath = Path.Combine(configDir, "config.json");
+        _secretStore = secretStore ?? new DpapiSecretStore(configDir);
     }
 
     public void Load()
@@ -50,10 +51,18 @@ public class ConfigService
             {
                 Config = new AppConfig();
             }
+
+            var migratedPlaintext = SecretMigrationHelper.MigrateAndHydrate(Config, _secretStore);
+            if (migratedPlaintext)
+            {
+                // Immediately scrub plaintext secrets from disk after DPAPI migration
+                SaveSanitizedConfigOnly();
+            }
         }
         else
         {
             Config = new AppConfig();
+            SecretMigrationHelper.MigrateAndHydrate(Config, _secretStore);
             Save();
         }
     }
@@ -62,13 +71,20 @@ public class ConfigService
     {
         try
         {
-            var json = JsonSerializer.Serialize(Config, JsonOptions);
-            File.WriteAllText(_configPath, json);
+            SecretMigrationHelper.PersistSecretsToVault(Config, _secretStore);
+            SaveSanitizedConfigOnly();
         }
         catch
         {
             // Silently fail — config save is non-critical
         }
+    }
+
+    private void SaveSanitizedConfigOnly()
+    {
+        var sanitized = SecretMigrationHelper.CreateSanitizedCopyForDisk(Config, JsonOptions);
+        var json = JsonSerializer.Serialize(sanitized, JsonOptions);
+        AppDataRoot.WriteAllTextAtomic(_configPath, json);
     }
 
     /// <summary>

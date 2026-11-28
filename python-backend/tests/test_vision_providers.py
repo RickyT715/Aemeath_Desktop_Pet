@@ -1,14 +1,15 @@
 """Tests for vision providers (Gemini, Claude, Ollama, Hybrid) and analyzer dispatcher."""
 
-import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 from aemeath_agent.config import Settings
-from aemeath_agent.vision.gemini_vision import analyze_gemini
-from aemeath_agent.vision.claude_vision import analyze_claude
-from aemeath_agent.vision.ollama_vision import analyze_ollama
-from aemeath_agent.vision.hybrid_vision import analyze_hybrid
 from aemeath_agent.vision.analyzer import analyze
+from aemeath_agent.vision.claude_vision import analyze_claude
+from aemeath_agent.vision.gemini_vision import analyze_gemini
+from aemeath_agent.vision.hybrid_vision import analyze_hybrid
+from aemeath_agent.vision.ollama_vision import analyze_ollama
 
 
 def _mock_async_client(mock_response):
@@ -24,14 +25,13 @@ def _mock_async_client(mock_response):
 
 # --- Gemini Vision ---
 
+
 class TestGeminiVision:
     @pytest.mark.asyncio
     async def test_success(self):
         mock_response = MagicMock()
         mock_response.json.return_value = {
-            "candidates": [
-                {"content": {"parts": [{"text": "A cat sitting on a desk"}]}}
-            ]
+            "candidates": [{"content": {"parts": [{"text": "A cat sitting on a desk"}]}}]
         }
         mock_response.raise_for_status = MagicMock()
         mock_cm, _ = _mock_async_client(mock_response)
@@ -56,9 +56,7 @@ class TestGeminiVision:
     @pytest.mark.asyncio
     async def test_missing_parts(self):
         mock_response = MagicMock()
-        mock_response.json.return_value = {
-            "candidates": [{"content": {"parts": []}}]
-        }
+        mock_response.json.return_value = {"candidates": [{"content": {"parts": []}}]}
         mock_response.raise_for_status = MagicMock()
         mock_cm, _ = _mock_async_client(mock_response)
 
@@ -69,6 +67,7 @@ class TestGeminiVision:
 
 
 # --- Claude Vision ---
+
 
 class TestClaudeVision:
     @pytest.mark.asyncio
@@ -100,18 +99,19 @@ class TestClaudeVision:
 
 # --- Ollama Vision ---
 
+
 class TestOllamaVision:
     @pytest.mark.asyncio
     async def test_success(self):
         mock_response = MagicMock()
-        mock_response.json.return_value = {
-            "message": {"content": "Desktop with file manager open"}
-        }
+        mock_response.json.return_value = {"message": {"content": "Desktop with file manager open"}}
         mock_response.raise_for_status = MagicMock()
         mock_cm, _ = _mock_async_client(mock_response)
 
         with patch("aemeath_agent.vision.ollama_vision.httpx.AsyncClient", return_value=mock_cm):
-            result = await analyze_ollama("base64data", "Describe", "http://localhost:11434", "llava")
+            result = await analyze_ollama(
+                "base64data", "Describe", "http://localhost:11434", "llava"
+            )
 
         assert result == "Desktop with file manager open"
 
@@ -130,6 +130,7 @@ class TestOllamaVision:
 
 # --- Hybrid Vision ---
 
+
 class TestHybridVision:
     @pytest.mark.asyncio
     async def test_hybrid_with_gemini_cloud(self):
@@ -142,15 +143,18 @@ class TestHybridVision:
             ollama_model_name="llava",
         )
 
-        with patch(
-            "aemeath_agent.vision.hybrid_vision.analyze_ollama",
-            new_callable=AsyncMock,
-            return_value="A desktop showing code editor",
-        ) as mock_ollama, patch(
-            "aemeath_agent.vision.hybrid_vision._cloud_gemini",
-            new_callable=AsyncMock,
-            return_value="The user is editing Python code in VS Code",
-        ) as mock_cloud:
+        with (
+            patch(
+                "aemeath_agent.vision.hybrid_vision.analyze_ollama",
+                new_callable=AsyncMock,
+                return_value="A desktop showing code editor",
+            ) as mock_ollama,
+            patch(
+                "aemeath_agent.vision.hybrid_vision._cloud_gemini",
+                new_callable=AsyncMock,
+                return_value="The user is editing Python code in VS Code",
+            ) as mock_cloud,
+        ):
             result = await analyze_hybrid("base64data", "What is the user doing?", settings)
 
         assert result == "The user is editing Python code in VS Code"
@@ -168,14 +172,17 @@ class TestHybridVision:
             ollama_model_name="llava",
         )
 
-        with patch(
-            "aemeath_agent.vision.hybrid_vision.analyze_ollama",
-            new_callable=AsyncMock,
-            return_value="A browser window",
-        ), patch(
-            "aemeath_agent.vision.hybrid_vision._cloud_claude",
-            new_callable=AsyncMock,
-            return_value="The user is browsing the web",
+        with (
+            patch(
+                "aemeath_agent.vision.hybrid_vision.analyze_ollama",
+                new_callable=AsyncMock,
+                return_value="A browser window",
+            ),
+            patch(
+                "aemeath_agent.vision.hybrid_vision._cloud_claude",
+                new_callable=AsyncMock,
+                return_value="The user is browsing the web",
+            ),
         ):
             result = await analyze_hybrid("base64data", "What is happening?", settings)
 
@@ -203,6 +210,7 @@ class TestHybridVision:
 
 
 # --- Analyzer Dispatcher ---
+
 
 class TestAnalyzerDispatch:
     @pytest.mark.asyncio

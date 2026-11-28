@@ -39,7 +39,9 @@ def control_music(action: str, value: str = "") -> str:
         data = response.json()
         return json.dumps({"status": "success", "data": data})
     except httpx.ConnectError:
-        return json.dumps({"status": "error", "message": "Cannot connect to WPF app. Is it running?"})
+        return json.dumps(
+            {"status": "error", "message": "Cannot connect to WPF app. Is it running?"}
+        )
     except httpx.TimeoutException:
         return json.dumps({"status": "error", "message": "Music control timed out."})
     except Exception as e:

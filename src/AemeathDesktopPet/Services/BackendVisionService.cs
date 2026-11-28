@@ -1,4 +1,5 @@
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 
@@ -45,8 +46,19 @@ public class BackendVisionService
             Encoding.UTF8,
             "application/json");
 
-        var response = await _http.PostAsync(
-            $"http://localhost:{_backend.Port}/vision/analyze", content);
+        using var request = new HttpRequestMessage(
+            HttpMethod.Post,
+            $"http://127.0.0.1:{_backend.Port}/vision/analyze")
+        {
+            Content = content
+        };
+        if (!string.IsNullOrEmpty(_backend.AuthToken))
+        {
+            request.Headers.Authorization =
+                new AuthenticationHeaderValue("Bearer", _backend.AuthToken);
+        }
+
+        var response = await _http.SendAsync(request);
         response.EnsureSuccessStatusCode();
 
         var json = await response.Content.ReadAsStringAsync();

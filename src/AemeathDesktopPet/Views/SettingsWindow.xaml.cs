@@ -10,18 +10,25 @@ public partial class SettingsWindow : Window
 {
     private readonly ConfigService _config;
     private readonly MusicService _music;
+    private readonly BackendProcessManager? _backend;
     private bool _apiKeyVisible;
     private bool _geminiApiKeyVisible;
     private List<GptSovitsProfile> _sovitsProfiles = new();
+    private string _activeSovitsProfileName = "";
     private bool _suppressProfileComboEvent;
     private List<McpServerDefinition> _mcpServers = new();
+    private int _activeMcpServerIndex = -1;
     private bool _suppressMcpEvent;
 
-    public SettingsWindow(ConfigService config, MusicService music)
+    public SettingsWindow(
+        ConfigService config,
+        MusicService music,
+        BackendProcessManager? backend = null)
     {
         InitializeComponent();
         _config = config;
         _music = music;
+        _backend = backend;
 
         LoadSettings();
     }
@@ -163,6 +170,7 @@ public partial class SettingsWindow : Window
         WeatherApiKeyBox.Password = c.Backend.OpenWeatherMapApiKey;
         MaxRetriesBox.Text = c.Backend.MaxRetries.ToString();
         UpdateBackendPanel();
+        UpdateBackendStatusLabel();
 
         // MCP
         EnableMcpClientCheck.IsChecked = c.Mcp.Enabled;
@@ -254,13 +262,36 @@ public partial class SettingsWindow : Window
     private void ToggleApiKey_Click(object sender, RoutedEventArgs e)
     {
         _apiKeyVisible = !_apiKeyVisible;
+        SyncSecretReveal(ApiKeyBox, ApiKeyPlainBox, _apiKeyVisible);
         ToggleKeyBtn.Content = _apiKeyVisible ? "Hide" : "Show";
     }
 
     private void ToggleGeminiApiKey_Click(object sender, RoutedEventArgs e)
     {
         _geminiApiKeyVisible = !_geminiApiKeyVisible;
+        SyncSecretReveal(GeminiApiKeyBox, GeminiApiKeyPlainBox, _geminiApiKeyVisible);
         ToggleGeminiKeyBtn.Content = _geminiApiKeyVisible ? "Hide" : "Show";
+    }
+
+    private static void SyncSecretReveal(PasswordBox passwordBox, TextBox plainBox, bool showPlain)
+    {
+        if (showPlain)
+        {
+            plainBox.Text = passwordBox.Password;
+            passwordBox.Visibility = Visibility.Collapsed;
+            plainBox.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            passwordBox.Password = plainBox.Text;
+            plainBox.Visibility = Visibility.Collapsed;
+            passwordBox.Visibility = Visibility.Visible;
+        }
+    }
+
+    private static string ReadSecret(PasswordBox passwordBox, TextBox plainBox, bool isPlainVisible)
+    {
+        return isPlainVisible ? plainBox.Text : passwordBox.Password;
     }
 
     private void AiProviderCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -440,8 +471,8 @@ public partial class SettingsWindow : Window
 
         // AI
         c.AiProvider = GetComboTag(AiProviderCombo, "claude");
-        c.ApiKey = ApiKeyBox.Password;
-        c.GeminiApiKey = GeminiApiKeyBox.Password;
+        c.ApiKey = ReadSecret(ApiKeyBox, ApiKeyPlainBox, _apiKeyVisible);
+        c.GeminiApiKey = ReadSecret(GeminiApiKeyBox, GeminiApiKeyPlainBox, _geminiApiKeyVisible);
         c.ProxyBaseUrl = ProxyBaseUrlBox.Text;
         c.ProxyModel = GetComboTag(ProxyModelCombo, "claude-sonnet-4-5-20250929");
         c.EnableSinging = EnableSingingBubblesCheck.IsChecked == true;
@@ -456,7 +487,7 @@ public partial class SettingsWindow : Window
             c.ScreenAwareness.PrivacyDownscaleMaxWidth = dsWidth;
         c.ScreenAwareness.EnableResponsePiiScan = EnableResponsePiiScanCheck.IsChecked == true;
         c.ScreenAwareness.VisionProvider = GetComboTag(VisionProviderCombo, "gemini");
-        c.ScreenAwareness.VisionApiKey = VisionApiKeyBox.Password;
+        c.ScreenAwareness.VisionApiKey = ReadSecret(VisionApiKeyBox, VisionApiKeyPlainBox, _visionApiKeyVisible);
         c.ScreenAwareness.OllamaBaseUrl = OllamaBaseUrlBox.Text;
         c.ScreenAwareness.OllamaModelName = OllamaModelNameBox.Text;
         c.ScreenAwareness.HybridCloudProvider = GetComboTag(HybridCloudProviderCombo, "gemini");
@@ -547,6 +578,7 @@ public partial class SettingsWindow : Window
         }
 
         SovitsProfileCombo.SelectedIndex = selectedIndex;
+        _activeSovitsProfileName = GetSelectedSovitsProfileName();
         _suppressProfileComboEvent = false;
         UpdateSovitsProfileEditor();
     }
@@ -555,7 +587,8 @@ public partial class SettingsWindow : Window
     {
         if (_suppressProfileComboEvent)
             return;
-        SaveCurrentProfileEdits();
+        SaveProfileEditsFor(_activeSovitsProfileName);
+        _activeSovitsProfileName = GetSelectedSovitsProfileName();
         UpdateSovitsProfileEditor();
     }
 
@@ -603,19 +636,34 @@ public partial class SettingsWindow : Window
 
     private void SaveCurrentProfileEdits()
     {
-        var profile = GetSelectedSovitsProfile();
+        SaveProfileEditsFor(GetSelectedSovitsProfileName());
+    }
+
+    private void SaveProfileEditsFor(string profileName)
+    {
+        if (string.IsNullOrEmpty(profileName))
+            return;
+
+        var profile = _sovitsProfiles.FirstOrDefault(p => p.Name == profileName);
         if (profile == null)
             return;
 
         var newName = SovitsProfileNameBox.Text.Trim();
         if (!string.IsNullOrEmpty(newName) && newName != profile.Name)
         {
+            var oldName = profile.Name;
             profile.Name = newName;
-            if (SovitsProfileCombo.SelectedItem is ComboBoxItem item)
+            foreach (var obj in SovitsProfileCombo.Items)
             {
-                item.Content = newName;
-                item.Tag = newName;
+                if (obj is ComboBoxItem item && item.Tag is string tag && tag == oldName)
+                {
+                    item.Content = newName;
+                    item.Tag = newName;
+                    break;
+                }
             }
+            if (_activeSovitsProfileName == oldName)
+                _activeSovitsProfileName = newName;
         }
 
         profile.GptWeightsPath = SovitsGptWeightsBox.Text;
@@ -786,6 +834,7 @@ public partial class SettingsWindow : Window
     private void ToggleVisionApiKey_Click(object sender, RoutedEventArgs e)
     {
         _visionApiKeyVisible = !_visionApiKeyVisible;
+        SyncSecretReveal(VisionApiKeyBox, VisionApiKeyPlainBox, _visionApiKeyVisible);
         ToggleVisionKeyBtn.Content = _visionApiKeyVisible ? "Hide" : "Show";
     }
 
@@ -866,6 +915,29 @@ public partial class SettingsWindow : Window
         BackendPanel.Opacity = enabled ? 1.0 : 0.5;
     }
 
+    private void UpdateBackendStatusLabel()
+    {
+        if (BackendStatusLabel == null)
+            return;
+
+        if (_backend == null)
+        {
+            BackendStatusLabel.Text = _config.Config.Backend.Enabled
+                ? "Not running (restart or save to start)"
+                : "Disabled (running local-first)";
+            return;
+        }
+
+        if (_backend.IsReady && !_backend.IsDegraded)
+            BackendStatusLabel.Text = $"Ready on 127.0.0.1:{_backend.Port}";
+        else if (_backend.IsReady && _backend.IsDegraded)
+            BackendStatusLabel.Text = $"Degraded on 127.0.0.1:{_backend.Port} ({_backend.LastError})";
+        else if (!string.IsNullOrWhiteSpace(_backend.LastError))
+            BackendStatusLabel.Text = $"Unavailable: {_backend.LastError}";
+        else
+            BackendStatusLabel.Text = "Starting...";
+    }
+
     private void BrowsePythonPath_Click(object sender, RoutedEventArgs e)
     {
         var dialog = new Microsoft.Win32.OpenFileDialog
@@ -891,6 +963,7 @@ public partial class SettingsWindow : Window
             McpServerListBox.Items.Add($"{prefix}{server.Name}");
         }
 
+        _activeMcpServerIndex = McpServerListBox.SelectedIndex;
         _suppressMcpEvent = false;
         UpdateMcpServerEditor();
     }
@@ -899,7 +972,8 @@ public partial class SettingsWindow : Window
     {
         if (_suppressMcpEvent)
             return;
-        SaveCurrentMcpServerEdits();
+        SaveMcpServerEditsAt(_activeMcpServerIndex);
+        _activeMcpServerIndex = McpServerListBox.SelectedIndex;
         UpdateMcpServerEditor();
     }
 
@@ -933,10 +1007,15 @@ public partial class SettingsWindow : Window
 
     private void SaveCurrentMcpServerEdits()
     {
-        var server = GetSelectedMcpServer();
-        if (server == null || McpServerNameBox == null)
+        SaveMcpServerEditsAt(McpServerListBox.SelectedIndex);
+    }
+
+    private void SaveMcpServerEditsAt(int idx)
+    {
+        if (idx < 0 || idx >= _mcpServers.Count || McpServerNameBox == null)
             return;
 
+        var server = _mcpServers[idx];
         var newName = McpServerNameBox.Text.Trim();
         if (!string.IsNullOrEmpty(newName))
             server.Name = newName;
@@ -946,12 +1025,12 @@ public partial class SettingsWindow : Window
         server.TransportType = GetComboTag(McpTransportCombo, "stdio");
         server.Enabled = McpServerEnabledCheck.IsChecked == true;
 
-        // Refresh display name
-        int idx = McpServerListBox.SelectedIndex;
         if (idx >= 0 && idx < McpServerListBox.Items.Count)
         {
+            _suppressMcpEvent = true;
             var prefix = server.Enabled ? "" : "[off] ";
             McpServerListBox.Items[idx] = $"{prefix}{server.Name}";
+            _suppressMcpEvent = false;
         }
     }
 

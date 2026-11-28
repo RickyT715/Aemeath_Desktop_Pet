@@ -1,14 +1,17 @@
 """FastAPI application entry point for Aemeath AI backend."""
 
 import argparse
+import asyncio
 import logging
-import sys
+import os
+import signal
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from typing import AsyncGenerator
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from aemeath_agent.api.auth import require_auth
 from aemeath_agent.config import get_settings
 
 logging.basicConfig(
@@ -29,9 +32,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         from aemeath_agent.api.routes_agent import set_agent
 
         agent = await create_aemeath_agent(settings)
-        set_agent(agent)
+        set_agent(agent, init_error="")
         logger.info("Agent initialized successfully")
-    except Exception:
+    except Exception as exc:
+        from aemeath_agent.api.routes_agent import set_agent
+
+        set_agent(None, init_error=str(exc))
         logger.exception("Failed to initialize agent — running in degraded mode")
 
     # Signal to the WPF parent process that the backend is ready
@@ -40,13 +46,19 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     yield
 
     logger.info("Shutting down Aemeath AI backend")
+    try:
+        from aemeath_agent.agent.checkpointer import close_checkpointer
+
+        await close_checkpointer()
+    except Exception:
+        logger.exception("Error while closing checkpointer")
 
 
 def create_app() -> FastAPI:
     """Create and configure the FastAPI application."""
     app = FastAPI(
         title="Aemeath AI Backend",
-        version="0.1.0",
+        version="0.2.0",
         lifespan=lifespan,
     )
 
@@ -55,17 +67,16 @@ def create_app() -> FastAPI:
         allow_origins=[
             "http://localhost",
             "http://127.0.0.1",
-            "http://localhost:18901",
-            "http://127.0.0.1:18901",
         ],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "DELETE"],
+        allow_headers=["Authorization", "Content-Type"],
     )
 
     from aemeath_agent.api.routes_agent import router as agent_router
     from aemeath_agent.api.routes_config import router as config_router
     from aemeath_agent.api.routes_health import router as health_router
+    from aemeath_agent.api.routes_memory import router as memory_router
     from aemeath_agent.api.routes_rag import router as rag_router
     from aemeath_agent.api.routes_stt import router as stt_router
     from aemeath_agent.api.routes_vision import router as vision_router
@@ -76,6 +87,14 @@ def create_app() -> FastAPI:
     app.include_router(stt_router)
     app.include_router(vision_router)
     app.include_router(rag_router)
+    app.include_router(memory_router)
+
+    @app.post("/v1/runtime/shutdown", dependencies=[Depends(require_auth)])
+    async def runtime_shutdown() -> dict[str, str]:
+        """Request graceful process shutdown from the WPF host."""
+        loop = asyncio.get_running_loop()
+        loop.call_later(0.05, lambda: os.kill(os.getpid(), signal.SIGTERM))
+        return {"status": "shutting_down"}
 
     return app
 
@@ -85,10 +104,15 @@ app = create_app()
 
 def cli() -> None:
     """CLI entry point: run uvicorn with configurable host/port."""
+    settings = get_settings()
     parser = argparse.ArgumentParser(description="Aemeath AI Backend")
-    parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
-    parser.add_argument("--port", type=int, default=18900, help="Bind port (default: 18900)")
+    parser.add_argument("--host", default=settings.host, help="Bind host (default: 127.0.0.1)")
+    parser.add_argument(
+        "--port", type=int, default=settings.port, help="Bind port (default: 18900)"
+    )
     args = parser.parse_args()
+    settings.host = args.host
+    settings.port = args.port
 
     import uvicorn
 
