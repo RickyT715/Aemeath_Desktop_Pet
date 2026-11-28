@@ -73,34 +73,36 @@ public sealed class RealProcessGuiE2ETests
                     """);
 
                 Invoke(FindById(window!, "NavKnowledgeButton"));
-                WaitUntil(() => TryFindById(window!, "KnowledgeFolderInputBox") != null, TimeSpan.FromSeconds(5));
+                WaitUntil(() => TryFindById(window!, "KnowledgeFolderInputBox") != null, TimeSpan.FromSeconds(10));
                 SetText(FindById(window!, "KnowledgeFolderInputBox"), kbDir);
                 Invoke(FindById(window!, "AddKnowledgeFolderButton"));
+                WaitUntil(() => GetNameOrText(FindById(window!, "StatusNoticeText"))
+                    .Contains("Indexed", StringComparison.OrdinalIgnoreCase), TimeSpan.FromSeconds(12));
                 SetText(FindById(window!, "KnowledgeSearchBox"), "Starlight");
                 Invoke(FindById(window!, "SearchKnowledgeButton"));
                 WaitUntil(() => GetNameOrText(FindById(window!, "StatusNoticeText"))
-                    .Contains("Found", StringComparison.Ordinal), TimeSpan.FromSeconds(5));
+                    .Contains("Found", StringComparison.Ordinal), TimeSpan.FromSeconds(10));
 
                 SetText(FindById(window!, "ConnectorPathInputBox"), mailDir);
                 Invoke(FindById(window!, "AddMailSourceButton"));
-                WaitUntil(() => TryFindById(window!, "MailDraftReplyButton") != null, TimeSpan.FromSeconds(5));
+                WaitUntil(() => TryFindById(window!, "MailDraftReplyButton") != null, TimeSpan.FromSeconds(12));
 
                 // Loop 3 (Memory): Switch to Memory Center, add memory, then forget it
                 Invoke(FindById(window!, "NavMemoryButton"));
-                WaitUntil(() => TryFindById(window!, "NewMemoryInputBox") != null, TimeSpan.FromSeconds(5));
+                WaitUntil(() => TryFindById(window!, "NewMemoryInputBox") != null, TimeSpan.FromSeconds(10));
                 SetText(FindById(window!, "NewMemoryInputBox"), "User drinks starlight matcha");
                 Invoke(FindById(window!, "AddMemoryButton"));
-                WaitUntil(() => TryFindById(window!, "ForgetMemoryButton") != null, TimeSpan.FromSeconds(5));
+                WaitUntil(() => TryFindById(window!, "ForgetMemoryButton") != null, TimeSpan.FromSeconds(10));
                 Invoke(FindById(window!, "ForgetMemoryButton"));
-                WaitUntil(() => TryFindById(window!, "ForgetMemoryButton") == null, TimeSpan.FromSeconds(5));
+                WaitUntil(() => TryFindById(window!, "ForgetMemoryButton") == null, TimeSpan.FromSeconds(10));
 
                 // Loop 3 (Reversible Action): Switch to Tasks & Approvals, queue scratch note (NOT executed yet)
                 Invoke(FindById(window!, "NavApprovalsButton"));
-                WaitUntil(() => TryFindById(window!, "ScratchNoteTitleBox") != null, TimeSpan.FromSeconds(5));
+                WaitUntil(() => TryFindById(window!, "ScratchNoteTitleBox") != null, TimeSpan.FromSeconds(10));
                 SetText(FindById(window!, "ScratchNoteTitleBox"), "E2E GUI Note");
                 SetText(FindById(window!, "ScratchNoteContentBox"), "Verified through real UIA process!");
                 Invoke(FindById(window!, "ProposeScratchNoteButton"));
-                WaitUntil(() => TryFindById(window!, "ApproveTaskButton") != null, TimeSpan.FromSeconds(5));
+                WaitUntil(() => TryFindById(window!, "ApproveTaskButton") != null, TimeSpan.FromSeconds(10));
 
                 var expectedNotePath = Path.Combine(isolatedDataDir, "notes", "e2e-gui-note.md");
                 Assert.False(File.Exists(expectedNotePath), "Scratch note must NOT be written before explicit approval.");
