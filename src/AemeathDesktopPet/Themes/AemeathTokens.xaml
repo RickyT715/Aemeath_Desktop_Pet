@@ -84,6 +84,10 @@
   <StreamGeometry x:Key="IconUndo">M9,7 L4,12 L9,17 M5,12 H15 C18,12 20,14 20,17 C20,18.5 19.3,19.8 18,20.5</StreamGeometry>
   <StreamGeometry x:Key="IconBolt">M13,2 L4,14 H11 L10,22 L20,10 H13 Z</StreamGeometry>
   <StreamGeometry x:Key="IconSettings">M12,8 A4,4 0 1 0 12,16 A4,4 0 1 0 12,8 Z M12,2 V5 M12,19 V22 M2,12 H5 M19,12 H22</StreamGeometry>
+  <StreamGeometry x:Key="IconBook">M4,5 C7,5 10,5.5 12,7 C14,5.5 17,5 20,5 V18.5 C17,18.5 14,19 12,20.5 C10,19 7,18.5 4,18.5 Z M12,7 V20.5</StreamGeometry>
+  <StreamGeometry x:Key="IconMic">M12,3 C10.3,3 9,4.3 9,6 V12 C9,13.7 10.3,15 12,15 C13.7,15 15,13.7 15,12 V6 C15,4.3 13.7,3 12,3 Z M6,11 C6,14.3 8.7,17 12,17 C15.3,17 18,14.3 18,11 M12,17 V21 M9,21 H15</StreamGeometry>
+  <StreamGeometry x:Key="IconMail">M3,6 H21 V18 H3 Z M3,7 L12,13 L21,7</StreamGeometry>
+  <StreamGeometry x:Key="IconServer">M4,5 H20 V10 H4 Z M4,14 H20 V19 H4 Z M7,7.5 H8 M7,16.5 H8</StreamGeometry>
 
   <!-- Accessible Keyboard Focus Visual -->
   <Style x:Key="AemeathFocusVisual">

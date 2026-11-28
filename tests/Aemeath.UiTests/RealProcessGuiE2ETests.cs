@@ -23,7 +23,9 @@ public sealed class RealProcessGuiE2ETests
         Assert.True(File.Exists(exePath), $"Compiled executable not found at {exePath}");
 
         var isolatedDataDir = Path.Combine(Path.GetTempPath(), $"aemeath_e2e_exe_{Guid.NewGuid():N}");
+        var isolatedInputDir = Path.Combine(Path.GetTempPath(), $"aemeath_e2e_inputs_{Guid.NewGuid():N}");
         Directory.CreateDirectory(isolatedDataDir);
+        Directory.CreateDirectory(isolatedInputDir);
 
         try
         {
@@ -53,6 +55,35 @@ public sealed class RealProcessGuiE2ETests
                 Invoke(FindById(window!, "AddReminderButton"));
                 WaitUntil(() => GetNameOrText(FindById(window!, "DailyBriefSummaryText"))
                     .Contains("verify real GUI", StringComparison.Ordinal), TimeSpan.FromSeconds(8));
+
+                // Knowledge Base & Read-Only Mail Connector: index external folder, search docs, connect mail
+                var kbDir = Path.Combine(isolatedInputDir, "e2e_kb");
+                Directory.CreateDirectory(kbDir);
+                File.WriteAllText(Path.Combine(kbDir, "guide.md"), $"Starlight GUI guide. api_key={CanaryKey} must redact.");
+
+                var mailDir = Path.Combine(isolatedInputDir, "e2e_mail");
+                Directory.CreateDirectory(mailDir);
+                File.WriteAllText(Path.Combine(mailDir, "ping.eml"), """
+                    Message-ID: <e2e-mail-1@example.com>
+                    From: Alice <alice@example.com>
+                    Subject: E2E Mail Triage
+                    Date: Sat, 28 Nov 2026 15:00:00 +0000
+
+                    Please reply with build status.
+                    """);
+
+                Invoke(FindById(window!, "NavKnowledgeButton"));
+                WaitUntil(() => TryFindById(window!, "KnowledgeFolderInputBox") != null, TimeSpan.FromSeconds(5));
+                SetText(FindById(window!, "KnowledgeFolderInputBox"), kbDir);
+                Invoke(FindById(window!, "AddKnowledgeFolderButton"));
+                SetText(FindById(window!, "KnowledgeSearchBox"), "Starlight");
+                Invoke(FindById(window!, "SearchKnowledgeButton"));
+                WaitUntil(() => GetNameOrText(FindById(window!, "StatusNoticeText"))
+                    .Contains("Found", StringComparison.Ordinal), TimeSpan.FromSeconds(5));
+
+                SetText(FindById(window!, "ConnectorPathInputBox"), mailDir);
+                Invoke(FindById(window!, "AddMailSourceButton"));
+                WaitUntil(() => TryFindById(window!, "MailDraftReplyButton") != null, TimeSpan.FromSeconds(5));
 
                 // Loop 3 (Memory): Switch to Memory Center, add memory, then forget it
                 Invoke(FindById(window!, "NavMemoryButton"));
@@ -117,15 +148,18 @@ public sealed class RealProcessGuiE2ETests
         }
         finally
         {
-            if (Directory.Exists(isolatedDataDir))
+            foreach (var dir in new[] { isolatedDataDir, isolatedInputDir })
             {
-                try
+                if (Directory.Exists(dir))
                 {
-                    Directory.Delete(isolatedDataDir, true);
-                }
-                catch
-                {
-                    // Best-effort temp cleanup
+                    try
+                    {
+                        Directory.Delete(dir, true);
+                    }
+                    catch
+                    {
+                        // Best-effort temp cleanup
+                    }
                 }
             }
         }

@@ -1,0 +1,366 @@
+using AemeathDesktopPet.Models;
+
+namespace AemeathDesktopPet.Services;
+
+/// <summary>
+/// Testable audio capture seam implemented by NAudio VoiceInputService in production.
+/// </summary>
+public interface IAudioCaptureSource : IDisposable
+{
+    bool IsRecording { get; }
+    event Action<float>? AudioLevelChanged;
+    void StartRecording();
+    byte[] StopRecording();
+}
+
+/// <summary>
+/// Production adapter wrapping NAudio VoiceInputService.
+/// </summary>
+public sealed class VoiceInputAudioCaptureSource : IAudioCaptureSource
+{
+    private readonly VoiceInputService _inner;
+
+    public bool IsRecording => _inner.IsRecording;
+
+    public event Action<float>? AudioLevelChanged
+    {
+        add => _inner.AudioLevelChanged += value;
+        remove => _inner.AudioLevelChanged -= value;
+    }
+
+    public VoiceInputAudioCaptureSource(VoiceInputService? inner = null)
+    {
+        _inner = inner ?? new VoiceInputService();
+    }
+
+    public void StartRecording() => _inner.StartRecording();
+
+    public byte[] StopRecording() => _inner.StopRecording();
+
+    public void Dispose() => _inner.Dispose();
+}
+
+/// <summary>
+/// Real-time Voice Interaction Pipeline:
+/// Push-to-Talk capture -> STT transcription -> Local-First AssistantCoordinator -> optional TTS playback,
+/// with instant barge-in interruption, explicit execution-profile enforcement, and audit logging.
+/// </summary>
+public sealed class VoiceAssistantSessionService : IDisposable
+{
+    private const int MinWavPayloadBytes = 64;
+
+    private readonly AssistantCoordinator _coordinator;
+    private readonly AssistantDatabase _db;
+    private readonly PolicyEngine _policy;
+    private readonly ConfigService _config;
+    private readonly IAudioCaptureSource _audioCapture;
+    private readonly Func<ISpeechToTextService?> _getStt;
+    private readonly Func<ITtsService?> _getTts;
+    private readonly Func<IChatService?> _getChat;
+    private readonly object _sync = new();
+
+    private CancellationTokenSource? _activeTurnCts;
+    private VoiceSessionState _state = VoiceSessionState.Idle;
+    private bool _disposed;
+
+    public VoiceSessionState State
+    {
+        get { lock (_sync) return _state; }
+    }
+
+    public bool AutoSpeakReplies { get; set; } = true;
+    public string LastTranscript { get; private set; } = "";
+    public string LastError { get; private set; } = "";
+    public float LatestAudioLevel { get; private set; }
+
+    public event Action<VoiceSessionState>? StateChanged;
+    public event Action<float>? AudioLevelChanged;
+    public event Action<VoiceTurnResult>? TurnCompleted;
+
+    public VoiceAssistantSessionService(
+        AssistantCoordinator coordinator,
+        AssistantDatabase db,
+        PolicyEngine policy,
+        ConfigService config,
+        IAudioCaptureSource? audioCapture = null,
+        Func<ISpeechToTextService?>? getStt = null,
+        Func<ITtsService?>? getTts = null,
+        Func<IChatService?>? getChat = null)
+    {
+        _coordinator = coordinator;
+        _db = db;
+        _policy = policy;
+        _config = config;
+        _audioCapture = audioCapture ?? new VoiceInputAudioCaptureSource();
+        _getStt = getStt ?? (() => null);
+        _getTts = getTts ?? (() => null);
+        _getChat = getChat ?? (() => null);
+
+        _audioCapture.AudioLevelChanged += level =>
+        {
+            LatestAudioLevel = level;
+            AudioLevelChanged?.Invoke(level);
+        };
+    }
+
+    /// <summary>
+    /// Starts push-to-talk listening. Immediately interrupts any active TTS output (barge-in).
+    /// </summary>
+    public bool StartListening()
+    {
+        // Barge-in: immediately stop any spoken reply or pending turn
+        Interrupt(logAudit: false);
+
+        try
+        {
+            _audioCapture.StartRecording();
+            LastError = "";
+            SetState(VoiceSessionState.Listening);
+            _db.AppendAudit("voice", "listen", "started", "Push-to-talk microphone capture started");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LastError = $"Microphone unavailable: {ex.Message}";
+            SetState(VoiceSessionState.Error);
+            _db.AppendAudit("voice", "listen", "error", LastError);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Stops recording, transcribes audio via STT, routes through AssistantCoordinator, and optionally speaks reply.
+    /// </summary>
+    public async Task<VoiceTurnResult> StopListeningAndProcessAsync(
+        IChatService? chatOverride = null,
+        IReadOnlyList<ChatMessage>? history = null,
+        CancellationToken ct = default)
+    {
+        byte[] wav;
+        try
+        {
+            wav = _audioCapture.IsRecording ? _audioCapture.StopRecording() : Array.Empty<byte>();
+        }
+        catch (Exception ex)
+        {
+            return FailTurn($"Failed to stop microphone recording: {ex.Message}");
+        }
+
+        if (wav.Length < MinWavPayloadBytes)
+        {
+            SetState(VoiceSessionState.Idle);
+            return new VoiceTurnResult(false, "", "", Array.Empty<string>(), false, "No voice audio captured (clip too short).");
+        }
+
+        using var linked = CreateLinkedTurnCts(ct);
+        var token = linked.Token;
+
+        var stt = _getStt();
+        if (stt == null || !stt.IsAvailable)
+        {
+            return FailTurn("Speech-to-Text provider is not configured. Configure local Backend STT or Whisper/Gemini STT in Settings.");
+        }
+
+        // Enforce LocalOnly egress policy for cloud STT providers
+        var profile = _config.Config.ResolveExecutionProfile();
+        var isLocalBackendStt = stt is BackendSttService;
+        if (!_policy.IsCloudEgressAllowed(profile) && !isLocalBackendStt)
+        {
+            _db.AppendAudit("policy", "voice_stt_cloud", "denied", "Blocked external STT call under Local-Only profile");
+            return FailTurn("[Local-Only Mode] Cloud STT is blocked by your execution profile. Switch to Hybrid/Cloud or type your request.");
+        }
+
+        SetState(VoiceSessionState.Transcribing);
+        string? transcript;
+        try
+        {
+            transcript = await stt.TranscribeAsync(wav);
+            token.ThrowIfCancellationRequested();
+        }
+        catch (OperationCanceledException)
+        {
+            SetState(VoiceSessionState.Idle);
+            return new VoiceTurnResult(false, "", "", Array.Empty<string>(), false, "Voice turn cancelled.");
+        }
+        catch (Exception ex)
+        {
+            return FailTurn($"Transcription failed: {ex.Message}");
+        }
+
+        if (string.IsNullOrWhiteSpace(transcript))
+        {
+            SetState(VoiceSessionState.Idle);
+            return new VoiceTurnResult(false, "", "", Array.Empty<string>(), false, "Could not recognize speech (empty transcript).");
+        }
+
+        return await ExecuteTranscriptPipelineAsync(transcript.Trim(), chatOverride, history, token);
+    }
+
+    /// <summary>
+    /// Runs a spoken-style turn from an already-transcribed string (useful for keyboard/voice-sim & local TTS playback).
+    /// </summary>
+    public async Task<VoiceTurnResult> ProcessTranscriptTurnAsync(
+        string transcript,
+        IChatService? chatOverride = null,
+        IReadOnlyList<ChatMessage>? history = null,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(transcript))
+            return new VoiceTurnResult(false, "", "", Array.Empty<string>(), false, "Empty transcript.");
+
+        Interrupt(logAudit: false);
+        using var linked = CreateLinkedTurnCts(ct);
+        return await ExecuteTranscriptPipelineAsync(transcript.Trim(), chatOverride, history, linked.Token);
+    }
+
+    /// <summary>
+    /// Instant barge-in / stop: cancels recording, in-flight reasoning, and active TTS playback immediately.
+    /// </summary>
+    public void Interrupt(bool logAudit = true)
+    {
+        CancellationTokenSource? oldCts;
+        lock (_sync)
+        {
+            oldCts = _activeTurnCts;
+            _activeTurnCts = null;
+        }
+
+        try
+        {
+            oldCts?.Cancel();
+            oldCts?.Dispose();
+        }
+        catch
+        {
+            // Ignore disposal races
+        }
+
+        if (_audioCapture.IsRecording)
+        {
+            try
+            {
+                _audioCapture.StopRecording();
+            }
+            catch
+            {
+                // Ignore stop errors
+            }
+        }
+
+        try
+        {
+            _getTts()?.Stop();
+        }
+        catch
+        {
+            // Ignore TTS stop errors
+        }
+
+        SetState(VoiceSessionState.Idle);
+        if (logAudit)
+            _db.AppendAudit("voice", "interrupt", "completed", "Voice session interrupted (barge-in/stop)");
+    }
+
+    private async Task<VoiceTurnResult> ExecuteTranscriptPipelineAsync(
+        string transcript,
+        IChatService? chatOverride,
+        IReadOnlyList<ChatMessage>? history,
+        CancellationToken token)
+    {
+        LastTranscript = transcript;
+        SetState(VoiceSessionState.Thinking);
+
+        AssistantTurnResponse response;
+        try
+        {
+            response = await _coordinator.HandleUserInputAsync(
+                transcript,
+                chatOverride ?? _getChat(),
+                history,
+                token);
+            token.ThrowIfCancellationRequested();
+        }
+        catch (OperationCanceledException)
+        {
+            SetState(VoiceSessionState.Idle);
+            return new VoiceTurnResult(false, transcript, "", Array.Empty<string>(), false, "Voice turn cancelled.");
+        }
+        catch (Exception ex)
+        {
+            return FailTurn($"Assistant error: {ex.Message}");
+        }
+
+        var spoken = false;
+        var tts = _getTts();
+        if (AutoSpeakReplies && tts is { IsAvailable: true } && !string.IsNullOrWhiteSpace(response.ReplyText))
+        {
+            SetState(VoiceSessionState.Speaking);
+            try
+            {
+                var speakText = response.ReplyText.Length > 360
+                    ? response.ReplyText[..360]
+                    : response.ReplyText;
+                await tts.SpeakAsync(speakText);
+                if (!token.IsCancellationRequested)
+                    spoken = true;
+            }
+            catch (OperationCanceledException)
+            {
+                tts.Stop();
+            }
+            catch
+            {
+                // Never fail the text reply just because TTS audio output errored
+            }
+        }
+
+        SetState(VoiceSessionState.Idle);
+        _db.AppendAudit("voice", "turn", "completed", $"spoken={spoken} chars={response.ReplyText.Length}");
+        var result = new VoiceTurnResult(true, transcript, response.ReplyText, response.Citations, spoken);
+        TurnCompleted?.Invoke(result);
+        return result;
+    }
+
+    private CancellationTokenSource CreateLinkedTurnCts(CancellationToken externalCt)
+    {
+        var linked = CancellationTokenSource.CreateLinkedTokenSource(externalCt);
+        lock (_sync)
+        {
+            _activeTurnCts?.Cancel();
+            _activeTurnCts?.Dispose();
+            _activeTurnCts = linked;
+        }
+        return linked;
+    }
+
+    private VoiceTurnResult FailTurn(string error)
+    {
+        LastError = error;
+        SetState(VoiceSessionState.Error);
+        _db.AppendAudit("voice", "turn", "error", error);
+        var res = new VoiceTurnResult(false, LastTranscript, "", Array.Empty<string>(), false, error);
+        TurnCompleted?.Invoke(res);
+        return res;
+    }
+
+    private void SetState(VoiceSessionState next)
+    {
+        bool changed;
+        lock (_sync)
+        {
+            changed = _state != next;
+            _state = next;
+        }
+        if (changed)
+            StateChanged?.Invoke(next);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+        Interrupt(logAudit: false);
+        _audioCapture.Dispose();
+    }
+}

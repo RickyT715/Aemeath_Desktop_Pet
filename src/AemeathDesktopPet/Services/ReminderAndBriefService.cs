@@ -16,7 +16,10 @@ public sealed record DailyBriefSnapshot(
     IReadOnlyList<ReminderItem> UpcomingReminders,
     int PendingApprovalsCount,
     int ActiveMemoriesCount,
-    IReadOnlyList<ExecutionReceiptRecord> RecentReceipts)
+    IReadOnlyList<ExecutionReceiptRecord> RecentReceipts,
+    IReadOnlyList<ConnectorItemRecord>? UpcomingCalendarEvents = null,
+    int ConnectedMailCount = 0,
+    int IndexedKnowledgeDocsCount = 0)
 {
     public string ToMarkdownSummary()
     {
@@ -53,7 +56,21 @@ public sealed record DailyBriefSnapshot(
             sb.AppendLine();
         }
 
-        sb.AppendLine($"Pending approvals: {PendingApprovalsCount} | Active memories: {ActiveMemoriesCount}");
+        if (UpcomingCalendarEvents is { Count: > 0 })
+        {
+            sb.AppendLine($"Calendar Feed ({UpcomingCalendarEvents.Count}):");
+            foreach (var ev in UpcomingCalendarEvents.Take(4))
+            {
+                var loc = string.IsNullOrWhiteSpace(ev.Location) ? "" : $" @ {ev.Location}";
+                sb.AppendLine($"- [Cal] {ev.Title} ({ev.TimestampDisplayLocal}{loc})");
+            }
+            sb.AppendLine();
+        }
+
+        sb.AppendLine(
+            $"Pending approvals: {PendingApprovalsCount} | Active memories: {ActiveMemoriesCount}" +
+            (IndexedKnowledgeDocsCount > 0 ? $" | KB docs: {IndexedKnowledgeDocsCount}" : "") +
+            (ConnectedMailCount > 0 ? $" | Synced mail: {ConnectedMailCount}" : ""));
         return sb.ToString().TrimEnd();
     }
 }
@@ -255,6 +272,12 @@ public sealed partial class ReminderAndBriefService
             _ => "Late night check-in — here's your Daily Brief"
         };
 
+        var upcomingCal = _db.ListConnectorItems("calendar_event", limit: 20)
+            .Where(e => e.TimestampUtc >= nowUtc.AddHours(-2) && e.TimestampUtc <= nowUtc.AddDays(7))
+            .ToList();
+        var mailCount = _db.ListConnectorItems("mail_message", limit: 200).Count;
+        var kbCount = _db.GetTotalKnowledgeDocumentCount();
+
         return new DailyBriefSnapshot(
             GeneratedAtLocal: nowLocal,
             Greeting: greeting,
@@ -263,7 +286,10 @@ public sealed partial class ReminderAndBriefService
             UpcomingReminders: upcoming,
             PendingApprovalsCount: _db.ListTasks(AssistantTaskState.WaitingApproval).Count,
             ActiveMemoriesCount: _db.ListMemoryItems("active").Count,
-            RecentReceipts: _db.ListReceipts(10));
+            RecentReceipts: _db.ListReceipts(10),
+            UpcomingCalendarEvents: upcomingCal,
+            ConnectedMailCount: mailCount,
+            IndexedKnowledgeDocsCount: kbCount);
     }
 
     /// <summary>

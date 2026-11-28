@@ -192,3 +192,99 @@ public sealed class ContextAttachment
 
     public string CitationLabel => $"[Source: {SourceLabel}, {CapturedAtUtc.ToLocalTime():HH:mm:ss}]";
 }
+
+// --- Local Knowledge Base (RAG) Models ---
+
+public sealed class KnowledgeRootRecord
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N")[..12];
+    public string FolderPath { get; set; } = "";
+    public string DisplayName { get; set; } = "";
+    public DateTime AddedAtUtc { get; set; } = DateTime.UtcNow;
+    public DateTime LastIndexedUtc { get; set; } = DateTime.UtcNow;
+    public int DocumentCount { get; set; }
+
+    public string LastIndexedDisplay => LastIndexedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
+}
+
+public sealed record KnowledgeSearchHit(
+    string DocumentId,
+    string RelativePath,
+    string FullPath,
+    int StartLine,
+    int EndLine,
+    string Snippet,
+    double Score)
+{
+    public string CitationLabel => $"[Doc: {RelativePath}#L{StartLine}-L{EndLine}]";
+}
+
+// --- Read-Only Calendar & Mail Connector Models ---
+
+public sealed class ConnectorSourceRecord
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N")[..12];
+    public string Kind { get; set; } = "ics_calendar"; // "ics_calendar" or "local_mail"
+    public string SourcePath { get; set; } = "";
+    public string DisplayName { get; set; } = "";
+    public bool Enabled { get; set; } = true;
+    public DateTime LastSyncedUtc { get; set; } = DateTime.UtcNow;
+    public int ItemCount { get; set; }
+
+    public string KindBadge => Kind == "local_mail" ? "Mail (Read-Only)" : "Calendar (.ics)";
+    public string LastSyncedDisplay => LastSyncedUtc.ToLocalTime().ToString("HH:mm:ss");
+}
+
+public sealed class ConnectorItemRecord
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N")[..12];
+    public string SourceId { get; set; } = "";
+    public string ExternalUid { get; set; } = "";
+    public string Kind { get; set; } = "calendar_event"; // "calendar_event" or "mail_message"
+    public string Title { get; set; } = "";
+    public string Sender { get; set; } = "";
+    public string Location { get; set; } = "";
+    public DateTime TimestampUtc { get; set; } = DateTime.UtcNow;
+    public string PreviewText { get; set; } = "";
+    public int RedactedCount { get; set; }
+    public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
+
+    public bool IsMail => Kind == "mail_message";
+    public bool IsCalendarEvent => Kind == "calendar_event";
+    public string TimestampDisplayLocal => TimestampUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
+    public string CitationLabel => IsMail
+        ? $"[Mail: {Title} from {Sender}, {TimestampDisplayLocal}]"
+        : $"[Calendar: {Title}, {TimestampDisplayLocal}]";
+}
+
+// --- Real-Time Voice Interaction Models ---
+
+public enum VoiceSessionState
+{
+    Idle,
+    Listening,
+    Transcribing,
+    Thinking,
+    Speaking,
+    Error
+}
+
+public sealed record VoiceTurnResult(
+    bool Succeeded,
+    string Transcript,
+    string ReplyText,
+    IReadOnlyList<string> Citations,
+    bool SpokenOutLoud,
+    string? ErrorMessage = null);
+
+// --- Live Sidecar Readiness Model ---
+
+public sealed record SidecarHealthSnapshot(
+    bool IsRunning,
+    bool IsLive,
+    bool IsReady,
+    bool IsDegraded,
+    bool AgentReady,
+    int Port,
+    bool AuthActive,
+    string StatusSummary);

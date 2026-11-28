@@ -80,8 +80,41 @@ public sealed class AestheticAndAccessibilityAuditTests
                 // Seed explicit opt-in context with sensitive token (verifies redaction chip + kill switch)
                 host.ContextCapture.AttachClipboardText($"Compile error CS1061 in AppHost.cs; token={CanarySecret}");
 
+                // Seed Local Knowledge Base (FTS5 RAG) + Read-Only Calendar/Mail Connectors
+                var kbDir = Path.Combine(tempDir, "kb_docs");
+                Directory.CreateDirectory(kbDir);
+                File.WriteAllText(
+                    Path.Combine(kbDir, "architecture.md"),
+                    $"# Aemeath Assistant v2\nLocal FTS5 knowledge indexing with DPAPI secret protection.\napi_key={CanarySecret}");
+                host.Knowledge.AddAndIndexFolder(kbDir, "Workspace Docs");
+
+                var feedDir = Path.Combine(tempDir, "feeds");
+                Directory.CreateDirectory(feedDir);
+                var calFile = Path.Combine(feedDir, "team.ics");
+                File.WriteAllText(calFile, $"""
+                    BEGIN:VCALENDAR
+                    BEGIN:VEVENT
+                    UID:ui-cal-001
+                    SUMMARY:Weekly Architecture Sync
+                    LOCATION:Starlight Room
+                    DTSTART:{DateTime.UtcNow.AddHours(2):yyyyMMdd'T'HHmmss'Z'}
+                    END:VEVENT
+                    END:VCALENDAR
+                    """);
+                File.WriteAllText(Path.Combine(feedDir, "release.eml"), $"""
+                    Message-ID: <ui-mail-001@example.com>
+                    From: Release Bot <release@example.com>
+                    Subject: v2 Release Readiness Checklist
+                    Date: Sat, 28 Nov 2026 11:00:00 +0000
+
+                    All CI checks passed. token={CanarySecret} must stay redacted.
+                    """);
+                host.Connectors.AddCalendarSource(calFile, "Team Calendar");
+                host.Connectors.AddMailSource(feedDir, "Local Inbox");
+
                 var vm = new CommandCenterViewModel(host);
                 await vm.SendChatAsync("What error is in AppHost.cs?");
+                vm.SearchKnowledge("DPAPI");
 
                 center = new CommandCenterWindow(vm);
                 center.Show();
@@ -91,10 +124,11 @@ public sealed class AestheticAndAccessibilityAuditTests
                 var sections = new[]
                 {
                     (CommandCenterSection.Today, "01_today", "Today & Daily Brief"),
-                    (CommandCenterSection.Conversation, "02_conversation", "Conversation & Context Tray"),
-                    (CommandCenterSection.Approvals, "03_approvals", "Tasks, Approvals & Receipts"),
-                    (CommandCenterSection.Memory, "04_memory", "Memory Center"),
-                    (CommandCenterSection.Privacy, "05_privacy", "Privacy & Diagnostics"),
+                    (CommandCenterSection.Conversation, "02_conversation", "Conversation, Context & Voice"),
+                    (CommandCenterSection.Knowledge, "03_knowledge", "Knowledge Base (RAG) & Read-Only Feeds"),
+                    (CommandCenterSection.Approvals, "04_approvals", "Tasks, Approvals & Receipts"),
+                    (CommandCenterSection.Memory, "05_memory", "Memory Center"),
+                    (CommandCenterSection.Privacy, "06_privacy", "Privacy, DPAPI Vault & Sidecar"),
                 };
 
                 foreach (var (section, fileKey, caption) in sections)
@@ -128,7 +162,7 @@ public sealed class AestheticAndAccessibilityAuditTests
                     }
                 }
 
-                // Multi-DPI (150% = 144 DPI) + Minimum-size responsive check (860x580)
+                // Multi-DPI (150% = 144 DPI) + Minimum-size responsive check (860x580) across Today & Knowledge
                 vm.SelectedSection = CommandCenterSection.Today;
                 center.Width = 860;
                 center.Height = 580;
@@ -141,6 +175,12 @@ public sealed class AestheticAndAccessibilityAuditTests
                 {
                     SavePng(highDpiFrame, Path.Combine(screenshotDir!, "01_today_860x580_150dpi.png"));
                 }
+
+                vm.SelectedSection = CommandCenterSection.Knowledge;
+                await DrainAsync(DispatcherPriority.Render);
+                center.UpdateLayout();
+                AssertNoInteractiveOverlapOrClipping(center, "Knowledge@860x580");
+                AssertWcagContrast(center, "Knowledge@860x580");
 
                 // Quick Input Window audit & capture
                 quick = new QuickInputWindow(host.Coordinator);
@@ -164,7 +204,7 @@ public sealed class AestheticAndAccessibilityAuditTests
                 renderedFrames.Add(("Quick Input Palette", quickFrame));
                 if (shouldExportShots)
                 {
-                    SavePng(quickFrame, Path.Combine(screenshotDir!, "06_quick_input_100dpi.png"));
+                    SavePng(quickFrame, Path.Combine(screenshotDir!, "07_quick_input_100dpi.png"));
                     var contactSheet = BuildContactSheet(renderedFrames);
                     SavePng(contactSheet, Path.Combine(screenshotDir!, "gui_contact_sheet.png"));
                 }
@@ -213,12 +253,32 @@ public sealed class AestheticAndAccessibilityAuditTests
                 var handle = System.Diagnostics.Process.GetCurrentProcess().Handle;
                 var gdiBefore = GetGuiResources(handle, 0);
                 var userBefore = GetGuiResources(handle, 1);
+                var memBefore = GC.GetTotalMemory(forceFullCollection: true);
+                var switchLatencies = new List<double>();
+                var allSections = new[]
+                {
+                    CommandCenterSection.Today,
+                    CommandCenterSection.Conversation,
+                    CommandCenterSection.Knowledge,
+                    CommandCenterSection.Approvals,
+                    CommandCenterSection.Memory,
+                    CommandCenterSection.Privacy
+                };
 
                 for (var i = 0; i < 20; i++)
                 {
-                    var w = new CommandCenterWindow(new CommandCenterViewModel(host));
+                    var vm = new CommandCenterViewModel(host);
+                    var w = new CommandCenterWindow(vm);
                     w.Show();
                     await DrainAsync(DispatcherPriority.Loaded);
+
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    vm.SelectedSection = allSections[i % allSections.Length];
+                    await DrainAsync(DispatcherPriority.Render);
+                    w.UpdateLayout();
+                    sw.Stop();
+                    switchLatencies.Add(sw.Elapsed.TotalMilliseconds);
+
                     w.Close();
                     await DrainAsync(DispatcherPriority.Background);
                 }
@@ -229,12 +289,18 @@ public sealed class AestheticAndAccessibilityAuditTests
 
                 var gdiAfter = GetGuiResources(handle, 0);
                 var userAfter = GetGuiResources(handle, 1);
+                var memAfter = GC.GetTotalMemory(forceFullCollection: true);
 
                 var gdiDelta = (int)gdiAfter - (int)gdiBefore;
                 var userDelta = (int)userAfter - (int)userBefore;
+                var memDeltaMb = (memAfter - memBefore) / (1024.0 * 1024.0);
+                switchLatencies.Sort();
+                var p95SwitchMs = switchLatencies[(int)Math.Ceiling(0.95 * switchLatencies.Count) - 1];
 
                 Assert.True(gdiDelta < 40, $"Excessive GDI handle growth after 20 UI cycles: +{gdiDelta}");
                 Assert.True(userDelta < 40, $"Excessive USER handle growth after 20 UI cycles: +{userDelta}");
+                Assert.True(memDeltaMb < 60.0, $"Excessive managed heap growth after 20 UI cycles: +{memDeltaMb:F1} MB");
+                Assert.True(p95SwitchMs < 350.0, $"UI section-switch render p95 latency too slow: {p95SwitchMs:F1} ms");
             }
             finally
             {

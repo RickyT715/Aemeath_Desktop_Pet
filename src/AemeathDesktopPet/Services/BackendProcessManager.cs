@@ -18,6 +18,8 @@ public class BackendProcessManager : IDisposable
     private readonly Func<Models.AppConfig?>? _getAppConfig;
     private readonly string _dataDir;
     private readonly HttpClient _http;
+    private readonly Queue<string> _recentStderr = new();
+    private readonly object _stderrLock = new();
     private Process? _process;
     private CancellationTokenSource? _cts;
     private int _crashCount;
@@ -26,9 +28,16 @@ public class BackendProcessManager : IDisposable
     public bool IsReady { get; private set; }
     public bool IsLive { get; private set; }
     public bool IsDegraded { get; private set; }
+    public bool IsRunning => _process is { HasExited: false };
+    public int? ProcessId => _process is { HasExited: false } p ? p.Id : null;
     public int Port => _config.Port;
     public string AuthToken { get; private set; } = "";
     public string? LastError { get; private set; }
+
+    public IReadOnlyList<string> RecentStderrLines
+    {
+        get { lock (_stderrLock) return _recentStderr.ToList(); }
+    }
 
     public event EventHandler? BackendReady;
     public event EventHandler<string>? BackendCrashed;
@@ -146,8 +155,9 @@ public class BackendProcessManager : IDisposable
             _process.EnableRaisingEvents = true;
             _process.Exited += OnProcessExited;
 
-            // Read stdout for READY signal
+            // Drain both stdout and stderr asynchronously so OS pipe buffers never deadlock
             _ = ReadOutputAsync(_process);
+            _ = ReadStderrAsync(_process);
 
             // Poll readiness endpoint
             await PollHealthAsync();
@@ -159,16 +169,116 @@ public class BackendProcessManager : IDisposable
         }
     }
 
-    private string ResolveWorkingDirectory(string fileName)
+    public async Task<Models.SidecarHealthSnapshot> ProbeReadinessAsync(CancellationToken ct = default)
     {
-        if (Path.IsPathRooted(fileName))
+        if (_process is not { HasExited: false })
         {
-            return Path.GetDirectoryName(fileName) ?? AppDomain.CurrentDomain.BaseDirectory;
+            return new Models.SidecarHealthSnapshot(
+                false, false, false, false, false, _config.Port, false,
+                "Sidecar stopped");
         }
 
-        var devBackendDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "python-backend");
-        if (Directory.Exists(devBackendDir))
-            return devBackendDir;
+        try
+        {
+            using var req = new HttpRequestMessage(
+                HttpMethod.Get,
+                $"http://127.0.0.1:{_config.Port}/v1/readiness");
+            if (!string.IsNullOrEmpty(AuthToken))
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", AuthToken);
+
+            var resp = await _http.SendAsync(req, ct);
+            if (!resp.IsSuccessStatusCode)
+            {
+                return new Models.SidecarHealthSnapshot(
+                    true, false, false, true, false, _config.Port, !string.IsNullOrEmpty(AuthToken),
+                    $"Sidecar HTTP {(int)resp.StatusCode}");
+            }
+
+            var body = await resp.Content.ReadAsStringAsync(ct);
+            using var doc = JsonDocument.Parse(body);
+            var agentReady = doc.RootElement.TryGetProperty("agent_ready", out var ar) && ar.GetBoolean();
+            IsLive = true;
+            IsReady = true;
+            IsDegraded = !agentReady;
+
+            var summary = agentReady
+                ? $"Ready on 127.0.0.1:{_config.Port} (Bearer auth active, agent ready)"
+                : $"Live (degraded: no cloud key) on 127.0.0.1:{_config.Port} (Bearer auth active)";
+
+            return new Models.SidecarHealthSnapshot(
+                true, true, true, !agentReady, agentReady, _config.Port, !string.IsNullOrEmpty(AuthToken), summary);
+        }
+        catch (Exception ex)
+        {
+            return new Models.SidecarHealthSnapshot(
+                true, false, false, true, false, _config.Port, !string.IsNullOrEmpty(AuthToken),
+                $"Probe failed: {ex.Message}");
+        }
+    }
+
+    public async Task<bool> SyncConfigAsync(Models.AppConfig cfg, CancellationToken ct = default)
+    {
+        if (!IsReady && !IsLive)
+            return false;
+
+        try
+        {
+            var payload = new
+            {
+                ai_provider = cfg.AiProvider,
+                anthropic_api_key = cfg.ApiKey,
+                google_api_key = cfg.GeminiApiKey,
+                tavily_api_key = cfg.Backend.TavilyApiKey,
+                openweather_api_key = cfg.Backend.OpenWeatherMapApiKey,
+                vision_provider = cfg.ScreenAwareness.VisionProvider,
+                ollama_base_url = cfg.ScreenAwareness.OllamaBaseUrl,
+                ollama_model_name = cfg.ScreenAwareness.OllamaModelName,
+                proxy_base_url = cfg.ProxyBaseUrl
+            };
+            var json = JsonSerializer.Serialize(payload);
+            using var req = new HttpRequestMessage(
+                HttpMethod.Post,
+                $"http://127.0.0.1:{_config.Port}/config/sync")
+            {
+                Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json")
+            };
+            if (!string.IsNullOrEmpty(AuthToken))
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", AuthToken);
+
+            var resp = await _http.SendAsync(req, ct);
+            return resp.IsSuccessStatusCode;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static string? LocatePythonBackendDirectory()
+    {
+        var roots = new[] { AppDomain.CurrentDomain.BaseDirectory, Environment.CurrentDirectory };
+        foreach (var start in roots)
+        {
+            var dir = start;
+            for (var depth = 0; depth < 7 && !string.IsNullOrEmpty(dir); depth++)
+            {
+                var candidate = Path.Combine(dir, "python-backend");
+                if (Directory.Exists(candidate) && File.Exists(Path.Combine(candidate, "pyproject.toml")))
+                    return candidate;
+                dir = Directory.GetParent(dir)?.FullName;
+            }
+        }
+        return null;
+    }
+
+    private string ResolveWorkingDirectory(string fileName)
+    {
+        var backendDir = LocatePythonBackendDirectory();
+        if (!string.IsNullOrEmpty(backendDir))
+            return backendDir;
+
+        if (Path.IsPathRooted(fileName))
+            return Path.GetDirectoryName(fileName) ?? AppDomain.CurrentDomain.BaseDirectory;
 
         return AppDomain.CurrentDomain.BaseDirectory;
     }
@@ -177,28 +287,54 @@ public class BackendProcessManager : IDisposable
     {
         var mode = _config.Mode;
         var portArgs = $"--host 127.0.0.1 --port {_config.Port}";
+        var backendDir = LocatePythonBackendDirectory();
 
-        if (mode == "auto")
+        if (mode == "auto" || mode == "bundled")
         {
             var bundledPath = Path.Combine(
-                AppDomain.CurrentDomain.BaseDirectory,
-                "python-backend", "dist", "aemeath-agent", "aemeath-agent.exe");
+                backendDir ?? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "python-backend"),
+                "dist", "aemeath-agent", "aemeath-agent.exe");
 
-            if (File.Exists(bundledPath))
+            if (File.Exists(bundledPath) || mode == "bundled")
                 return (bundledPath, portArgs);
-
-            return (_config.PythonPath, $"-m aemeath_agent.main {portArgs}");
         }
 
-        if (mode == "bundled")
+        // Prefer project-local clean virtualenv python if configured PythonPath is default "python"
+        var pythonExe = _config.PythonPath;
+        if (!string.IsNullOrEmpty(backendDir) &&
+            (string.IsNullOrWhiteSpace(pythonExe) ||
+             string.Equals(pythonExe, "python", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(pythonExe, "python3", StringComparison.OrdinalIgnoreCase)))
         {
-            var bundledPath = Path.Combine(
-                AppDomain.CurrentDomain.BaseDirectory,
-                "python-backend", "dist", "aemeath-agent", "aemeath-agent.exe");
-            return (bundledPath, portArgs);
+            var venvPython = Path.Combine(backendDir, ".venv", "Scripts", "python.exe");
+            if (File.Exists(venvPython))
+                pythonExe = venvPython;
         }
 
-        return (_config.PythonPath, $"-m aemeath_agent.main {portArgs}");
+        return (pythonExe, $"-m aemeath_agent.main {portArgs}");
+    }
+
+    private async Task ReadStderrAsync(Process process)
+    {
+        try
+        {
+            while (!process.HasExited && _cts is { IsCancellationRequested: false })
+            {
+                var line = await process.StandardError.ReadLineAsync();
+                if (line == null)
+                    break;
+                lock (_stderrLock)
+                {
+                    if (_recentStderr.Count >= 40)
+                        _recentStderr.Dequeue();
+                    _recentStderr.Enqueue(line);
+                }
+            }
+        }
+        catch
+        {
+            // Process exited
+        }
     }
 
     private async Task ReadOutputAsync(Process process)

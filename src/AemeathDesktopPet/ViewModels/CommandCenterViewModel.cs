@@ -13,6 +13,7 @@ public enum CommandCenterSection
 {
     Today,
     Conversation,
+    Knowledge,
     Approvals,
     Memory,
     Privacy
@@ -57,6 +58,10 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged
     private string _selectedProfileTag = "local";
     private string _vaultSummary = "";
     private string _sidecarSummary = "";
+    private string _knowledgeFolderInput = "";
+    private string _knowledgeQuery = "";
+    private string _connectorPathInput = "";
+    private VoiceSessionState _voiceState = VoiceSessionState.Idle;
 
     public ObservableCollection<ReminderItem> Reminders { get; } = new();
     public ObservableCollection<ConversationMessageVm> Conversation { get; } = new();
@@ -65,6 +70,11 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged
     public ObservableCollection<ExecutionReceiptRecord> Receipts { get; } = new();
     public ObservableCollection<CanonicalMemoryItem> Memories { get; } = new();
     public ObservableCollection<AuditLogEntry> AuditEntries { get; } = new();
+    public ObservableCollection<KnowledgeRootRecord> KnowledgeRoots { get; } = new();
+    public ObservableCollection<KnowledgeSearchHit> KnowledgeSearchResults { get; } = new();
+    public ObservableCollection<ConnectorSourceRecord> ConnectorSources { get; } = new();
+    public ObservableCollection<ConnectorItemRecord> CalendarEvents { get; } = new();
+    public ObservableCollection<ConnectorItemRecord> MailMessages { get; } = new();
 
     public CommandCenterSection SelectedSection
     {
@@ -79,6 +89,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged
             OnPropertyChanged(nameof(SectionSubtitle));
             OnPropertyChanged(nameof(IsTodaySelected));
             OnPropertyChanged(nameof(IsConversationSelected));
+            OnPropertyChanged(nameof(IsKnowledgeSelected));
             OnPropertyChanged(nameof(IsApprovalsSelected));
             OnPropertyChanged(nameof(IsMemorySelected));
             OnPropertyChanged(nameof(IsPrivacySelected));
@@ -87,6 +98,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged
 
     public bool IsTodaySelected => _selectedSection == CommandCenterSection.Today;
     public bool IsConversationSelected => _selectedSection == CommandCenterSection.Conversation;
+    public bool IsKnowledgeSelected => _selectedSection == CommandCenterSection.Knowledge;
     public bool IsApprovalsSelected => _selectedSection == CommandCenterSection.Approvals;
     public bool IsMemorySelected => _selectedSection == CommandCenterSection.Memory;
     public bool IsPrivacySelected => _selectedSection == CommandCenterSection.Privacy;
@@ -95,6 +107,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged
     {
         CommandCenterSection.Today => "Today",
         CommandCenterSection.Conversation => "Conversation",
+        CommandCenterSection.Knowledge => "Knowledge & Feeds",
         CommandCenterSection.Approvals => "Tasks & Approvals",
         CommandCenterSection.Memory => "Memory Center",
         CommandCenterSection.Privacy => "Privacy & Diagnostics",
@@ -104,10 +117,11 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged
     public string SectionSubtitle => _selectedSection switch
     {
         CommandCenterSection.Today => "Offline daily brief and local reminders",
-        CommandCenterSection.Conversation => "Grounded assistant with opt-in context",
+        CommandCenterSection.Conversation => "Grounded assistant with opt-in context and voice",
+        CommandCenterSection.Knowledge => "Local FTS5 document RAG and read-only calendar/mail feeds",
         CommandCenterSection.Approvals => "Preview, approve, and undo actions",
         CommandCenterSection.Memory => "Inspect, edit, or forget stored memories",
-        CommandCenterSection.Privacy => "Egress profile, DPAPI vault, and audit log",
+        CommandCenterSection.Privacy => "Egress profile, DPAPI vault, sidecar, and audit log",
         _ => ""
     };
 
@@ -217,12 +231,63 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged
             _host.Config.Config.ExecutionProfile = value;
             _host.Config.Save();
             _host.Database.AppendAudit("privacy", "execution_profile", "updated", $"Profile set to {value}");
+            _ = _host.Sidecar.EnforceExecutionProfileAsync(_host.Config.Config.ResolveExecutionProfile());
             OnPropertyChanged();
             OnPropertyChanged(nameof(ExecutionProfileDisplay));
+            RefreshDiagnostics();
             RefreshStatus();
             RefreshAudit();
         }
     }
+
+    public string KnowledgeFolderInput
+    {
+        get => _knowledgeFolderInput;
+        set { _knowledgeFolderInput = value; OnPropertyChanged(); }
+    }
+
+    public string KnowledgeQuery
+    {
+        get => _knowledgeQuery;
+        set { _knowledgeQuery = value; OnPropertyChanged(); }
+    }
+
+    public string ConnectorPathInput
+    {
+        get => _connectorPathInput;
+        set { _connectorPathInput = value; OnPropertyChanged(); }
+    }
+
+    public int TotalKnowledgeDocs => _host.Knowledge.GetTotalDocumentCount();
+
+    public VoiceSessionState VoiceState
+    {
+        get => _voiceState;
+        private set
+        {
+            if (_voiceState == value)
+                return;
+            _voiceState = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(VoiceButtonLabel));
+            OnPropertyChanged(nameof(VoiceStatusLabel));
+            OnPropertyChanged(nameof(IsVoiceActive));
+        }
+    }
+
+    public bool IsVoiceActive => _voiceState is VoiceSessionState.Listening or VoiceSessionState.Transcribing or VoiceSessionState.Thinking or VoiceSessionState.Speaking;
+
+    public string VoiceButtonLabel => _voiceState == VoiceSessionState.Listening ? "Stop & Send" : "Voice";
+
+    public string VoiceStatusLabel => _voiceState switch
+    {
+        VoiceSessionState.Listening => "Voice: Listening...",
+        VoiceSessionState.Transcribing => "Voice: Transcribing...",
+        VoiceSessionState.Thinking => "Voice: Thinking...",
+        VoiceSessionState.Speaking => "Voice: Speaking...",
+        VoiceSessionState.Error => "Voice: Attention",
+        _ => "Voice Ready"
+    };
 
     public string ExecutionProfileDisplay => _host.Config.Config.ResolveExecutionProfile() switch
     {
@@ -264,7 +329,15 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged
         _host.Reminders.RemindersChanged += RefreshAll;
         _host.Broker.StateChanged += RefreshAll;
         _host.CanonicalMemory.MemoriesChanged += RefreshAll;
+        _host.Knowledge.KnowledgeChanged += RefreshKnowledgeAndToday;
+        _host.Connectors.ConnectorsChanged += RefreshConnectorsAndToday;
         _host.ContextCapture.AttachmentsChanged += RefreshContextAndStatus;
+        _host.VoiceSession.StateChanged += st => VoiceState = st;
+        _host.Sidecar.HealthChanged += _ =>
+        {
+            RefreshDiagnostics();
+            RefreshStatus();
+        };
 
         LoadInitialConversation();
         RefreshAll();
@@ -274,6 +347,8 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged
     {
         RefreshToday();
         RefreshContext();
+        RefreshKnowledge();
+        RefreshConnectors();
         RefreshApprovalsAndReceipts();
         RefreshMemories();
         RefreshDiagnostics();
@@ -373,9 +448,10 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged
         RefreshStatus(isThinking: true);
         try
         {
+            var effectiveChat = _host.Sidecar.CreateLiveChatService() ?? _getChatService();
             var resp = await _host.Coordinator.HandleUserInputAsync(
                 text,
-                _getChatService(),
+                effectiveChat,
                 _legacyChatMemory?.GetContextWindow());
 
             var citationsText = resp.Citations.Count > 0 ? string.Join("  ", resp.Citations) : "";
@@ -522,6 +598,234 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged
         RefreshAll();
     }
 
+    // --- Local Knowledge Base (RAG) Commands ---
+
+    public void AddKnowledgeFolder(string? explicitPath = null)
+    {
+        var path = (explicitPath ?? KnowledgeFolderInput).Trim();
+        if (string.IsNullOrEmpty(path))
+            return;
+
+        var report = _host.Knowledge.AddAndIndexFolder(path);
+        StatusNotice = report.Message;
+        if (report.Succeeded && explicitPath == null)
+            KnowledgeFolderInput = "";
+        RefreshKnowledgeAndToday();
+    }
+
+    public void ReindexKnowledge()
+    {
+        var report = _host.Knowledge.ReindexAll();
+        StatusNotice = report.Message;
+        RefreshKnowledgeAndToday();
+    }
+
+    public void RemoveKnowledgeRoot(string rootId)
+    {
+        if (_host.Knowledge.RemoveFolder(rootId))
+            StatusNotice = "Knowledge folder removed from index.";
+        RefreshKnowledgeAndToday();
+    }
+
+    public void SearchKnowledge(string? explicitQuery = null)
+    {
+        var q = (explicitQuery ?? KnowledgeQuery).Trim();
+        KnowledgeSearchResults.Clear();
+        if (string.IsNullOrEmpty(q))
+            return;
+
+        foreach (var hit in _host.Knowledge.Search(q, limit: 8))
+            KnowledgeSearchResults.Add(hit);
+
+        StatusNotice = KnowledgeSearchResults.Count > 0
+            ? $"Found {KnowledgeSearchResults.Count} local document match(es) for \"{q}\"."
+            : $"No indexed documents matched \"{q}\".";
+        RefreshAudit();
+    }
+
+    // --- Read-Only Calendar & Mail Connector Commands ---
+
+    public void AddCalendarConnector(string? explicitPath = null)
+    {
+        var path = (explicitPath ?? ConnectorPathInput).Trim();
+        if (string.IsNullOrEmpty(path))
+            return;
+
+        var report = _host.Connectors.AddCalendarSource(path);
+        StatusNotice = report.Message;
+        if (report.Succeeded && explicitPath == null)
+            ConnectorPathInput = "";
+        RefreshConnectorsAndToday();
+    }
+
+    public void AddMailConnector(string? explicitPath = null)
+    {
+        var path = (explicitPath ?? ConnectorPathInput).Trim();
+        if (string.IsNullOrEmpty(path))
+            return;
+
+        var report = _host.Connectors.AddMailSource(path);
+        StatusNotice = report.Message;
+        if (report.Succeeded && explicitPath == null)
+            ConnectorPathInput = "";
+        RefreshConnectorsAndToday();
+    }
+
+    public void SyncConnectors()
+    {
+        var report = _host.Connectors.SyncAllSources();
+        StatusNotice = report.Message;
+        RefreshConnectorsAndToday();
+    }
+
+    public void RemoveConnectorSource(string sourceId)
+    {
+        if (_host.Connectors.RemoveSource(sourceId))
+            StatusNotice = "Read-only connector source removed.";
+        RefreshConnectorsAndToday();
+    }
+
+    public void CreateFollowUpFromMail(string mailItemId)
+    {
+        var created = _host.Connectors.CreateFollowUpReminderFromMail(mailItemId);
+        StatusNotice = created != null
+            ? $"Created local follow-up reminder: \"{created.Title}\"."
+            : "Unable to create reminder for selected mail.";
+        RefreshAll();
+    }
+
+    public async Task ProposeReplyDraftFromMailAsync(string mailItemId)
+    {
+        var sub = await _host.Connectors.ProposeReplyDraftFromMailAsync(mailItemId);
+        StatusNotice = sub != null
+            ? $"Queued reversible reply draft ({sub.Task.Id}) in Tasks & Approvals (read-only connector never auto-sends)."
+            : "Unable to draft reply for selected mail.";
+        RefreshAll();
+    }
+
+    // --- Real-Time Voice Commands ---
+
+    public async Task ToggleVoiceListeningAsync()
+    {
+        if (_host.VoiceSession.State == VoiceSessionState.Listening)
+        {
+            var result = await _host.VoiceSession.StopListeningAndProcessAsync(
+                _host.Sidecar.CreateLiveChatService() ?? _getChatService(),
+                _legacyChatMemory?.GetContextWindow());
+            ApplyVoiceResultToConversation(result);
+            return;
+        }
+
+        if (_host.VoiceSession.StartListening())
+            StatusNotice = "Listening via microphone... Click 'Stop & Send' when finished.";
+        else
+            StatusNotice = _host.VoiceSession.LastError;
+        RefreshAudit();
+    }
+
+    public void StopVoice()
+    {
+        _host.VoiceSession.Interrupt();
+        StatusNotice = "Voice interaction interrupted.";
+        RefreshAudit();
+    }
+
+    private void ApplyVoiceResultToConversation(VoiceTurnResult result)
+    {
+        if (!string.IsNullOrWhiteSpace(result.Transcript))
+        {
+            Conversation.Add(new ConversationMessageVm
+            {
+                Role = "user",
+                Content = $"[Voice] {result.Transcript}"
+            });
+        }
+
+        if (result.Succeeded && !string.IsNullOrWhiteSpace(result.ReplyText))
+        {
+            Conversation.Add(new ConversationMessageVm
+            {
+                Role = "assistant",
+                Content = result.ReplyText,
+                CitationsText = result.Citations.Count > 0 ? string.Join("  ", result.Citations) : ""
+            });
+            StatusNotice = result.SpokenOutLoud
+                ? "Voice turn completed and spoken aloud."
+                : "Voice turn completed.";
+        }
+        else if (!string.IsNullOrWhiteSpace(result.ErrorMessage))
+        {
+            StatusNotice = result.ErrorMessage;
+        }
+
+        RefreshAll();
+    }
+
+    // --- Live Python Sidecar Controls ---
+
+    public async Task StartSidecarAsync()
+    {
+        var snap = await _host.Sidecar.StartOrReconnectAsync();
+        StatusNotice = snap.StatusSummary;
+        RefreshDiagnostics();
+        RefreshStatus();
+        RefreshAudit();
+    }
+
+    public async Task StopSidecarAsync()
+    {
+        var snap = await _host.Sidecar.StopAsync();
+        StatusNotice = snap.StatusSummary;
+        RefreshDiagnostics();
+        RefreshStatus();
+        RefreshAudit();
+    }
+
+    public async Task ProbeSidecarAsync()
+    {
+        var snap = await _host.Sidecar.ProbeAsync();
+        StatusNotice = snap.StatusSummary;
+        RefreshDiagnostics();
+        RefreshStatus();
+    }
+
+    private void RefreshKnowledge()
+    {
+        KnowledgeRoots.Clear();
+        foreach (var r in _host.Knowledge.ListRoots())
+            KnowledgeRoots.Add(r);
+        OnPropertyChanged(nameof(TotalKnowledgeDocs));
+    }
+
+    private void RefreshKnowledgeAndToday()
+    {
+        RefreshKnowledge();
+        RefreshToday();
+        RefreshAudit();
+    }
+
+    private void RefreshConnectors()
+    {
+        ConnectorSources.Clear();
+        foreach (var s in _host.Connectors.ListSources())
+            ConnectorSources.Add(s);
+
+        CalendarEvents.Clear();
+        foreach (var ev in _host.Connectors.ListCalendarEvents(15))
+            CalendarEvents.Add(ev);
+
+        MailMessages.Clear();
+        foreach (var m in _host.Connectors.ListMailMessages(limit: 15))
+            MailMessages.Add(m);
+    }
+
+    private void RefreshConnectorsAndToday()
+    {
+        RefreshConnectors();
+        RefreshToday();
+        RefreshAudit();
+    }
+
     private void RefreshToday()
     {
         var brief = _host.Reminders.BuildDailyBrief();
@@ -579,11 +883,13 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged
             ? $"Windows DPAPI Vault Healthy — {health.StoredKeyCount} encrypted key(s) stored (zero plaintext in config.json)"
             : $"Vault warning: {health.LastError}";
 
-        var backend = _getBackend();
+        var backend = _host.Sidecar.Manager ?? _getBackend();
         if (_host.Config.Config.ResolveExecutionProfile() == ExecutionProfile.LocalOnly)
             SidecarSummary = "Python Sidecar: Not started (Local-Only profile guarantees zero external egress)";
+        else if (_host.Sidecar.Manager != null)
+            SidecarSummary = $"Python Sidecar: {_host.Sidecar.Health.StatusSummary}";
         else if (backend == null)
-            SidecarSummary = "Python Sidecar: Inactive";
+            SidecarSummary = "Python Sidecar: Inactive — click Start Sidecar to connect";
         else if (backend.IsReady && !backend.IsDegraded)
             SidecarSummary = $"Python Sidecar: Ready on 127.0.0.1:{backend.Port} (Bearer auth active)";
         else if (backend.IsReady && backend.IsDegraded)
@@ -601,7 +907,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged
 
     private void RefreshStatus(bool isThinking = false)
     {
-        var backend = _getBackend();
+        var backend = _host.Sidecar.Manager ?? _getBackend();
         StatusSnapshot = AssistantPresentationReducer.Reduce(
             profile: _host.Config.Config.ResolveExecutionProfile(),
             isBackendReady: backend is { IsReady: true },

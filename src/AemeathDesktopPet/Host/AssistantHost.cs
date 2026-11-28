@@ -73,6 +73,10 @@ public sealed class AssistantHost : IDisposable
     public ReminderAndBriefService Reminders => Services.GetRequiredService<ReminderAndBriefService>();
     public ContextCaptureService ContextCapture => Services.GetRequiredService<ContextCaptureService>();
     public CanonicalMemoryManager CanonicalMemory => Services.GetRequiredService<CanonicalMemoryManager>();
+    public LocalKnowledgeService Knowledge => Services.GetRequiredService<LocalKnowledgeService>();
+    public LocalConnectorService Connectors => Services.GetRequiredService<LocalConnectorService>();
+    public SidecarIntegrationService Sidecar => Services.GetRequiredService<SidecarIntegrationService>();
+    public VoiceAssistantSessionService VoiceSession => Services.GetRequiredService<VoiceAssistantSessionService>();
     public AssistantCoordinator Coordinator => Services.GetRequiredService<AssistantCoordinator>();
     public ReminderSchedulerService Scheduler => Services.GetRequiredService<ReminderSchedulerService>();
 
@@ -114,7 +118,28 @@ public sealed class AssistantHost : IDisposable
                 sp.GetRequiredService<AssistantDatabase>()));
         builder.Services.AddSingleton<CanonicalMemoryManager>(sp =>
             new CanonicalMemoryManager(sp.GetRequiredService<AssistantDatabase>()));
-        builder.Services.AddSingleton<AssistantCoordinator>();
+        builder.Services.AddSingleton<LocalKnowledgeService>();
+        builder.Services.AddSingleton<LocalConnectorService>();
+        builder.Services.AddSingleton<SidecarIntegrationService>();
+        builder.Services.AddSingleton<AssistantCoordinator>(sp =>
+            new AssistantCoordinator(
+                sp.GetRequiredService<ConfigService>(),
+                sp.GetRequiredService<AssistantDatabase>(),
+                sp.GetRequiredService<PolicyEngine>(),
+                sp.GetRequiredService<CapabilityBroker>(),
+                sp.GetRequiredService<ReminderAndBriefService>(),
+                sp.GetRequiredService<ContextCaptureService>(),
+                sp.GetRequiredService<CanonicalMemoryManager>(),
+                sp.GetRequiredService<LocalKnowledgeService>(),
+                sp.GetRequiredService<LocalConnectorService>()));
+        builder.Services.AddSingleton<VoiceAssistantSessionService>(sp =>
+            new VoiceAssistantSessionService(
+                sp.GetRequiredService<AssistantCoordinator>(),
+                sp.GetRequiredService<AssistantDatabase>(),
+                sp.GetRequiredService<PolicyEngine>(),
+                sp.GetRequiredService<ConfigService>(),
+                getStt: () => sp.GetRequiredService<SidecarIntegrationService>().CreateLiveSttService(),
+                getChat: () => sp.GetRequiredService<SidecarIntegrationService>().CreateLiveChatService()));
         builder.Services.AddSingleton<ReminderSchedulerService>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<ReminderSchedulerService>());
 

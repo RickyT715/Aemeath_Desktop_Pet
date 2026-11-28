@@ -155,6 +155,73 @@ public sealed class AssistantDatabase
 
                 INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc)
                 VALUES (1, @now);
+
+                CREATE TABLE IF NOT EXISTS knowledge_roots (
+                    id TEXT PRIMARY KEY,
+                    folder_path TEXT NOT NULL UNIQUE,
+                    display_name TEXT NOT NULL,
+                    added_at_utc TEXT NOT NULL,
+                    last_indexed_utc TEXT NOT NULL,
+                    doc_count INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS knowledge_documents (
+                    id TEXT PRIMARY KEY,
+                    root_id TEXT NOT NULL,
+                    relative_path TEXT NOT NULL,
+                    full_path TEXT NOT NULL UNIQUE,
+                    content_hash TEXT NOT NULL,
+                    line_count INTEGER NOT NULL DEFAULT 0,
+                    indexed_at_utc TEXT NOT NULL,
+                    FOREIGN KEY(root_id) REFERENCES knowledge_roots(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_kb_docs_root ON knowledge_documents(root_id);
+
+                CREATE TABLE IF NOT EXISTS knowledge_chunks (
+                    id TEXT PRIMARY KEY,
+                    doc_id TEXT NOT NULL,
+                    start_line INTEGER NOT NULL,
+                    end_line INTEGER NOT NULL,
+                    content TEXT NOT NULL,
+                    redacted_count INTEGER NOT NULL DEFAULT 0,
+                    FOREIGN KEY(doc_id) REFERENCES knowledge_documents(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_kb_chunks_doc ON knowledge_chunks(doc_id);
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_chunks_fts USING fts5(
+                    chunk_id UNINDEXED,
+                    content
+                );
+
+                CREATE TABLE IF NOT EXISTS connector_sources (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    source_path TEXT NOT NULL UNIQUE,
+                    display_name TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    last_synced_utc TEXT NOT NULL,
+                    item_count INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS connector_items (
+                    id TEXT PRIMARY KEY,
+                    source_id TEXT NOT NULL,
+                    external_uid TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    sender TEXT NOT NULL DEFAULT '',
+                    location TEXT NOT NULL DEFAULT '',
+                    timestamp_utc TEXT NOT NULL,
+                    preview_text TEXT NOT NULL DEFAULT '',
+                    redacted_count INTEGER NOT NULL DEFAULT 0,
+                    updated_at_utc TEXT NOT NULL,
+                    UNIQUE(source_id, external_uid),
+                    FOREIGN KEY(source_id) REFERENCES connector_sources(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_connector_items_kind_time ON connector_items(kind, timestamp_utc);
+
+                INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc)
+                VALUES (2, @now);
                 """;
             cmd.Parameters.AddWithValue("@now", FormatIso(DateTime.UtcNow));
             cmd.ExecuteNonQuery();
@@ -714,4 +781,476 @@ public sealed class AssistantDatabase
         DateTime.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsed)
             ? parsed.ToUniversalTime()
             : DateTime.UtcNow;
+
+    // --- Local Knowledge Base (FTS5 + Incremental Indexing) ---
+
+    public void UpsertKnowledgeRoot(KnowledgeRootRecord root)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO knowledge_roots(id, folder_path, display_name, added_at_utc, last_indexed_utc, doc_count)
+                VALUES(@id, @path, @name, @added, @indexed, @cnt)
+                ON CONFLICT(folder_path) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    last_indexed_utc = excluded.last_indexed_utc,
+                    doc_count = excluded.doc_count;
+                """;
+            cmd.Parameters.AddWithValue("@id", root.Id);
+            cmd.Parameters.AddWithValue("@path", root.FolderPath);
+            cmd.Parameters.AddWithValue("@name", root.DisplayName);
+            cmd.Parameters.AddWithValue("@added", FormatIso(root.AddedAtUtc));
+            cmd.Parameters.AddWithValue("@indexed", FormatIso(root.LastIndexedUtc));
+            cmd.Parameters.AddWithValue("@cnt", root.DocumentCount);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public List<KnowledgeRootRecord> ListKnowledgeRoots()
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT id, folder_path, display_name, added_at_utc, last_indexed_utc, doc_count FROM knowledge_roots ORDER BY display_name ASC;";
+        var list = new List<KnowledgeRootRecord>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(new KnowledgeRootRecord
+            {
+                Id = reader.GetString(0),
+                FolderPath = reader.GetString(1),
+                DisplayName = reader.GetString(2),
+                AddedAtUtc = ParseIso(reader.GetString(3)),
+                LastIndexedUtc = ParseIso(reader.GetString(4)),
+                DocumentCount = reader.GetInt32(5)
+            });
+        }
+        return list;
+    }
+
+    public bool RemoveKnowledgeRoot(string rootId)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+
+            using (var delFts = conn.CreateCommand())
+            {
+                delFts.Transaction = tx;
+                delFts.CommandText = """
+                    DELETE FROM knowledge_chunks_fts
+                    WHERE chunk_id IN (
+                        SELECT c.id FROM knowledge_chunks c
+                        INNER JOIN knowledge_documents d ON d.id = c.doc_id
+                        WHERE d.root_id = @rid
+                    );
+                    """;
+                delFts.Parameters.AddWithValue("@rid", rootId);
+                delFts.ExecuteNonQuery();
+            }
+
+            int affected;
+            using (var delRoot = conn.CreateCommand())
+            {
+                delRoot.Transaction = tx;
+                delRoot.CommandText = "DELETE FROM knowledge_roots WHERE id = @rid;";
+                delRoot.Parameters.AddWithValue("@rid", rootId);
+                affected = delRoot.ExecuteNonQuery();
+            }
+
+            tx.Commit();
+            return affected > 0;
+        }
+    }
+
+    public Dictionary<string, (string DocId, string ContentHash)> GetDocumentHashesForRoot(string rootId)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT id, full_path, content_hash FROM knowledge_documents WHERE root_id = @rid;";
+        cmd.Parameters.AddWithValue("@rid", rootId);
+        var map = new Dictionary<string, (string, string)>(StringComparer.OrdinalIgnoreCase);
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            map[reader.GetString(1)] = (reader.GetString(0), reader.GetString(2));
+        return map;
+    }
+
+    public void DeleteKnowledgeDocument(string docId)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+
+            using (var delFts = conn.CreateCommand())
+            {
+                delFts.Transaction = tx;
+                delFts.CommandText = "DELETE FROM knowledge_chunks_fts WHERE chunk_id IN (SELECT id FROM knowledge_chunks WHERE doc_id = @did);";
+                delFts.Parameters.AddWithValue("@did", docId);
+                delFts.ExecuteNonQuery();
+            }
+
+            using (var delDoc = conn.CreateCommand())
+            {
+                delDoc.Transaction = tx;
+                delDoc.CommandText = "DELETE FROM knowledge_documents WHERE id = @did;";
+                delDoc.Parameters.AddWithValue("@did", docId);
+                delDoc.ExecuteNonQuery();
+            }
+
+            tx.Commit();
+        }
+    }
+
+    public void ReplaceKnowledgeDocument(
+        string docId,
+        string rootId,
+        string relativePath,
+        string fullPath,
+        string contentHash,
+        int lineCount,
+        IReadOnlyList<(string ChunkId, int StartLine, int EndLine, string Content, int RedactedCount)> chunks)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+
+            using (var delFts = conn.CreateCommand())
+            {
+                delFts.Transaction = tx;
+                delFts.CommandText = "DELETE FROM knowledge_chunks_fts WHERE chunk_id IN (SELECT id FROM knowledge_chunks WHERE doc_id = @did);";
+                delFts.Parameters.AddWithValue("@did", docId);
+                delFts.ExecuteNonQuery();
+            }
+
+            using (var delChunks = conn.CreateCommand())
+            {
+                delChunks.Transaction = tx;
+                delChunks.CommandText = "DELETE FROM knowledge_chunks WHERE doc_id = @did;";
+                delChunks.Parameters.AddWithValue("@did", docId);
+                delChunks.ExecuteNonQuery();
+            }
+
+            using (var upsertDoc = conn.CreateCommand())
+            {
+                upsertDoc.Transaction = tx;
+                upsertDoc.CommandText = """
+                    INSERT INTO knowledge_documents(id, root_id, relative_path, full_path, content_hash, line_count, indexed_at_utc)
+                    VALUES(@id, @rid, @rel, @full, @hash, @lines, @at)
+                    ON CONFLICT(full_path) DO UPDATE SET
+                        relative_path = excluded.relative_path,
+                        content_hash = excluded.content_hash,
+                        line_count = excluded.line_count,
+                        indexed_at_utc = excluded.indexed_at_utc;
+                    """;
+                upsertDoc.Parameters.AddWithValue("@id", docId);
+                upsertDoc.Parameters.AddWithValue("@rid", rootId);
+                upsertDoc.Parameters.AddWithValue("@rel", relativePath);
+                upsertDoc.Parameters.AddWithValue("@full", fullPath);
+                upsertDoc.Parameters.AddWithValue("@hash", contentHash);
+                upsertDoc.Parameters.AddWithValue("@lines", lineCount);
+                upsertDoc.Parameters.AddWithValue("@at", FormatIso(DateTime.UtcNow));
+                upsertDoc.ExecuteNonQuery();
+            }
+
+            foreach (var (chunkId, startLine, endLine, content, redactedCount) in chunks)
+            {
+                using (var insChunk = conn.CreateCommand())
+                {
+                    insChunk.Transaction = tx;
+                    insChunk.CommandText = """
+                        INSERT INTO knowledge_chunks(id, doc_id, start_line, end_line, content, redacted_count)
+                        VALUES(@cid, @did, @sl, @el, @content, @red);
+                        """;
+                    insChunk.Parameters.AddWithValue("@cid", chunkId);
+                    insChunk.Parameters.AddWithValue("@did", docId);
+                    insChunk.Parameters.AddWithValue("@sl", startLine);
+                    insChunk.Parameters.AddWithValue("@el", endLine);
+                    insChunk.Parameters.AddWithValue("@content", content);
+                    insChunk.Parameters.AddWithValue("@red", redactedCount);
+                    insChunk.ExecuteNonQuery();
+                }
+
+                using (var insFts = conn.CreateCommand())
+                {
+                    insFts.Transaction = tx;
+                    insFts.CommandText = "INSERT INTO knowledge_chunks_fts(chunk_id, content) VALUES(@cid, @content);";
+                    insFts.Parameters.AddWithValue("@cid", chunkId);
+                    insFts.Parameters.AddWithValue("@content", content);
+                    insFts.ExecuteNonQuery();
+                }
+            }
+
+            tx.Commit();
+        }
+    }
+
+    public List<KnowledgeSearchHit> SearchKnowledgeChunks(string query, int limit = 6)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+            return new List<KnowledgeSearchHit>();
+
+        var hits = new List<KnowledgeSearchHit>();
+        var tokens = query
+            .Split(new[] { ' ', '\t', '\r', '\n', ',', '.', '?', '!', ':', ';', '"', '\'', '(', ')', '[', ']', '/', '\\', '-', '_' },
+                StringSplitOptions.RemoveEmptyEntries)
+            .Where(t => t.Length >= 2)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(8)
+            .ToArray();
+
+        using var conn = OpenConnection();
+
+        // 1. Try fast FTS5 BM25 search first when ASCII/alphanumeric terms exist
+        if (tokens.Length > 0)
+        {
+            var ftsExpr = string.Join(" OR ", tokens.Select(t => $"\"{t.Replace("\"", "", StringComparison.Ordinal)}\"*"));
+            try
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    SELECT d.id, d.relative_path, d.full_path, c.start_line, c.end_line, c.content, -bm25(knowledge_chunks_fts) AS rank_score
+                    FROM knowledge_chunks_fts
+                    INNER JOIN knowledge_chunks c ON c.id = knowledge_chunks_fts.chunk_id
+                    INNER JOIN knowledge_documents d ON d.id = c.doc_id
+                    WHERE knowledge_chunks_fts MATCH @expr
+                    ORDER BY bm25(knowledge_chunks_fts) ASC
+                    LIMIT @lim;
+                    """;
+                cmd.Parameters.AddWithValue("@expr", ftsExpr);
+                cmd.Parameters.AddWithValue("@lim", limit);
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    hits.Add(new KnowledgeSearchHit(
+                        reader.GetString(0),
+                        reader.GetString(1),
+                        reader.GetString(2),
+                        reader.GetInt32(3),
+                        reader.GetInt32(4),
+                        reader.GetString(5),
+                        Math.Max(0.1, reader.GetDouble(6))));
+                }
+            }
+            catch
+            {
+                // Fallback to LIKE search below for exotic syntax / CJK substrings
+            }
+        }
+
+        // 2. Fallback / CJK substring scan if FTS5 returned nothing
+        if (hits.Count == 0)
+        {
+            var likeTerm = tokens.Length > 0 ? tokens[0] : query.Trim();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT d.id, d.relative_path, d.full_path, c.start_line, c.end_line, c.content
+                FROM knowledge_chunks c
+                INNER JOIN knowledge_documents d ON d.id = c.doc_id
+                WHERE LOWER(c.content) LIKE @q OR LOWER(d.relative_path) LIKE @q
+                LIMIT @lim;
+                """;
+            cmd.Parameters.AddWithValue("@q", $"%{likeTerm.ToLowerInvariant()}%");
+            cmd.Parameters.AddWithValue("@lim", limit);
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                hits.Add(new KnowledgeSearchHit(
+                    reader.GetString(0),
+                    reader.GetString(1),
+                    reader.GetString(2),
+                    reader.GetInt32(3),
+                    reader.GetInt32(4),
+                    reader.GetString(5),
+                    1.0));
+            }
+        }
+
+        return hits;
+    }
+
+    public int GetTotalKnowledgeDocumentCount()
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(1) FROM knowledge_documents;";
+        return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+    }
+
+    // --- Read-Only Calendar & Mail Connectors ---
+
+    public void UpsertConnectorSource(ConnectorSourceRecord source)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO connector_sources(id, kind, source_path, display_name, enabled, last_synced_utc, item_count)
+                VALUES(@id, @kind, @path, @name, @enabled, @synced, @cnt)
+                ON CONFLICT(source_path) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    enabled = excluded.enabled,
+                    last_synced_utc = excluded.last_synced_utc,
+                    item_count = excluded.item_count;
+                """;
+            cmd.Parameters.AddWithValue("@id", source.Id);
+            cmd.Parameters.AddWithValue("@kind", source.Kind);
+            cmd.Parameters.AddWithValue("@path", source.SourcePath);
+            cmd.Parameters.AddWithValue("@name", source.DisplayName);
+            cmd.Parameters.AddWithValue("@enabled", source.Enabled ? 1 : 0);
+            cmd.Parameters.AddWithValue("@synced", FormatIso(source.LastSyncedUtc));
+            cmd.Parameters.AddWithValue("@cnt", source.ItemCount);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public List<ConnectorSourceRecord> ListConnectorSources()
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT id, kind, source_path, display_name, enabled, last_synced_utc, item_count FROM connector_sources ORDER BY kind ASC, display_name ASC;";
+        var list = new List<ConnectorSourceRecord>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(new ConnectorSourceRecord
+            {
+                Id = reader.GetString(0),
+                Kind = reader.GetString(1),
+                SourcePath = reader.GetString(2),
+                DisplayName = reader.GetString(3),
+                Enabled = reader.GetInt32(4) == 1,
+                LastSyncedUtc = ParseIso(reader.GetString(5)),
+                ItemCount = reader.GetInt32(6)
+            });
+        }
+        return list;
+    }
+
+    public bool RemoveConnectorSource(string sourceId)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM connector_sources WHERE id = @id;";
+            cmd.Parameters.AddWithValue("@id", sourceId);
+            return cmd.ExecuteNonQuery() > 0;
+        }
+    }
+
+    public void UpsertConnectorItem(ConnectorItemRecord item)
+    {
+        lock (_writeLock)
+        {
+            item.UpdatedAtUtc = DateTime.UtcNow;
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO connector_items(id, source_id, external_uid, kind, title, sender, location, timestamp_utc, preview_text, redacted_count, updated_at_utc)
+                VALUES(@id, @sid, @uid, @kind, @title, @sender, @loc, @ts, @preview, @red, @upd)
+                ON CONFLICT(source_id, external_uid) DO UPDATE SET
+                    title = excluded.title,
+                    sender = excluded.sender,
+                    location = excluded.location,
+                    timestamp_utc = excluded.timestamp_utc,
+                    preview_text = excluded.preview_text,
+                    redacted_count = excluded.redacted_count,
+                    updated_at_utc = excluded.updated_at_utc;
+                """;
+            cmd.Parameters.AddWithValue("@id", item.Id);
+            cmd.Parameters.AddWithValue("@sid", item.SourceId);
+            cmd.Parameters.AddWithValue("@uid", item.ExternalUid);
+            cmd.Parameters.AddWithValue("@kind", item.Kind);
+            cmd.Parameters.AddWithValue("@title", item.Title);
+            cmd.Parameters.AddWithValue("@sender", item.Sender);
+            cmd.Parameters.AddWithValue("@loc", item.Location);
+            cmd.Parameters.AddWithValue("@ts", FormatIso(item.TimestampUtc));
+            cmd.Parameters.AddWithValue("@preview", item.PreviewText);
+            cmd.Parameters.AddWithValue("@red", item.RedactedCount);
+            cmd.Parameters.AddWithValue("@upd", FormatIso(item.UpdatedAtUtc));
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public List<ConnectorItemRecord> ListConnectorItems(string? kindFilter = null, string? query = null, int limit = 50)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        var sql = """
+            SELECT id, source_id, external_uid, kind, title, sender, location, timestamp_utc, preview_text, redacted_count, updated_at_utc
+            FROM connector_items
+            WHERE 1=1
+            """;
+        if (!string.IsNullOrWhiteSpace(kindFilter))
+        {
+            sql += " AND kind = @kind";
+            cmd.Parameters.AddWithValue("@kind", kindFilter);
+        }
+        if (!string.IsNullOrWhiteSpace(query))
+        {
+            sql += " AND (LOWER(title) LIKE @q OR LOWER(sender) LIKE @q OR LOWER(preview_text) LIKE @q)";
+            cmd.Parameters.AddWithValue("@q", $"%{query.Trim().ToLowerInvariant()}%");
+        }
+        sql += kindFilter == "calendar_event"
+            ? " ORDER BY timestamp_utc ASC LIMIT @lim;"
+            : " ORDER BY timestamp_utc DESC LIMIT @lim;";
+        cmd.CommandText = sql;
+        cmd.Parameters.AddWithValue("@lim", limit);
+
+        var list = new List<ConnectorItemRecord>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(new ConnectorItemRecord
+            {
+                Id = reader.GetString(0),
+                SourceId = reader.GetString(1),
+                ExternalUid = reader.GetString(2),
+                Kind = reader.GetString(3),
+                Title = reader.GetString(4),
+                Sender = reader.GetString(5),
+                Location = reader.GetString(6),
+                TimestampUtc = ParseIso(reader.GetString(7)),
+                PreviewText = reader.GetString(8),
+                RedactedCount = reader.GetInt32(9),
+                UpdatedAtUtc = ParseIso(reader.GetString(10))
+            });
+        }
+        return list;
+    }
+
+    public ConnectorItemRecord? GetConnectorItem(string id)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, source_id, external_uid, kind, title, sender, location, timestamp_utc, preview_text, redacted_count, updated_at_utc
+            FROM connector_items WHERE id = @id LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("@id", id);
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read())
+            return null;
+        return new ConnectorItemRecord
+        {
+            Id = reader.GetString(0),
+            SourceId = reader.GetString(1),
+            ExternalUid = reader.GetString(2),
+            Kind = reader.GetString(3),
+            Title = reader.GetString(4),
+            Sender = reader.GetString(5),
+            Location = reader.GetString(6),
+            TimestampUtc = ParseIso(reader.GetString(7)),
+            PreviewText = reader.GetString(8),
+            RedactedCount = reader.GetInt32(9),
+            UpdatedAtUtc = ParseIso(reader.GetString(10))
+        };
+    }
 }

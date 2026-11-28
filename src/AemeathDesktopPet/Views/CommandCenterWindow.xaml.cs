@@ -50,6 +50,7 @@ public partial class CommandCenterWindow : Window
     {
         NavTodayButton.Tag = _vm.IsTodaySelected ? "Selected" : null;
         NavConversationButton.Tag = _vm.IsConversationSelected ? "Selected" : null;
+        NavKnowledgeButton.Tag = _vm.IsKnowledgeSelected ? "Selected" : null;
         NavApprovalsButton.Tag = _vm.IsApprovalsSelected ? "Selected" : null;
         NavMemoryButton.Tag = _vm.IsMemorySelected ? "Selected" : null;
         NavPrivacyButton.Tag = _vm.IsPrivacySelected ? "Selected" : null;
@@ -69,6 +70,7 @@ public partial class CommandCenterWindow : Window
 
     private void NavToday_Click(object sender, RoutedEventArgs e) => _vm.SelectedSection = CommandCenterSection.Today;
     private void NavConversation_Click(object sender, RoutedEventArgs e) => _vm.SelectedSection = CommandCenterSection.Conversation;
+    private void NavKnowledge_Click(object sender, RoutedEventArgs e) => _vm.SelectedSection = CommandCenterSection.Knowledge;
     private void NavApprovals_Click(object sender, RoutedEventArgs e) => _vm.SelectedSection = CommandCenterSection.Approvals;
     private void NavMemory_Click(object sender, RoutedEventArgs e) => _vm.SelectedSection = CommandCenterSection.Memory;
     private void NavPrivacy_Click(object sender, RoutedEventArgs e) => _vm.SelectedSection = CommandCenterSection.Privacy;
@@ -198,4 +200,53 @@ public partial class CommandCenterWindow : Window
     private void SelectLocalProfile_Click(object sender, RoutedEventArgs e) => _vm.SelectedProfileTag = "local";
     private void SelectHybridProfile_Click(object sender, RoutedEventArgs e) => _vm.SelectedProfileTag = "hybrid";
     private void SelectCloudProfile_Click(object sender, RoutedEventArgs e) => _vm.SelectedProfileTag = "cloud";
+
+    private async void ToggleVoice_Click(object sender, RoutedEventArgs e) => await _vm.ToggleVoiceListeningAsync();
+    private void StopVoice_Click(object sender, RoutedEventArgs e) => _vm.StopVoice();
+
+    private void AddKnowledgeFolder_Click(object sender, RoutedEventArgs e) => _vm.AddKnowledgeFolder();
+    private void ReindexKnowledge_Click(object sender, RoutedEventArgs e) => _vm.ReindexKnowledge();
+
+    private void RemoveKnowledgeRoot_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string id })
+            _vm.RemoveKnowledgeRoot(id);
+    }
+
+    private void SearchKnowledge_Click(object sender, RoutedEventArgs e) => _vm.SearchKnowledge();
+
+    private void KnowledgeSearchBox_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter)
+        {
+            e.Handled = true;
+            _vm.SearchKnowledge();
+        }
+    }
+
+    private void AddCalendarConnector_Click(object sender, RoutedEventArgs e) => _vm.AddCalendarConnector();
+    private void AddMailConnector_Click(object sender, RoutedEventArgs e) => _vm.AddMailConnector();
+    private void SyncConnectors_Click(object sender, RoutedEventArgs e) => _vm.SyncConnectors();
+
+    private void RemoveConnectorSource_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string id })
+            _vm.RemoveConnectorSource(id);
+    }
+
+    private void MailFollowUp_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string id })
+            _vm.CreateFollowUpFromMail(id);
+    }
+
+    private async void MailDraftReply_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string id })
+            await _vm.ProposeReplyDraftFromMailAsync(id);
+    }
+
+    private async void StartSidecar_Click(object sender, RoutedEventArgs e) => await _vm.StartSidecarAsync();
+    private async void ProbeSidecar_Click(object sender, RoutedEventArgs e) => await _vm.ProbeSidecarAsync();
+    private async void StopSidecar_Click(object sender, RoutedEventArgs e) => await _vm.StopSidecarAsync();
 }
