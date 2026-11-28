@@ -1,6 +1,6 @@
 """Tests for the tools init module (tools/__init__.py)."""
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from aemeath_agent.config import Settings
 
@@ -69,7 +69,7 @@ def test_configure_functions_called():
 
         mock_search.assert_called_once_with(api_key="tavily-key")
         mock_weather.assert_called_once_with(api_key="weather-key")
-        mock_todo.assert_called_once_with(db_path="data/todos.db")
+        mock_todo.assert_called_once_with(db_path=settings.todos_db_path)
         mock_screen.assert_called_once_with(wpf_port=19000)
         mock_music.assert_called_once_with(wpf_port=19000)
         mock_stats.assert_called_once_with(wpf_port=19000)

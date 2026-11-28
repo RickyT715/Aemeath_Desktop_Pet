@@ -1,4 +1,5 @@
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using AemeathDesktopPet.Models;
@@ -48,6 +49,11 @@ public class MemoryBridgeService
             ? new HttpClient(_httpHandler, disposeHandler: false)
             : new HttpClient();
         client.Timeout = timeout;
+        if (!string.IsNullOrEmpty(_backend?.AuthToken))
+        {
+            client.DefaultRequestHeaders.Authorization =
+                new AuthenticationHeaderValue("Bearer", _backend.AuthToken);
+        }
         return client;
     }
 

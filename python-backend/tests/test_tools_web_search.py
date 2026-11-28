@@ -1,10 +1,9 @@
 """Tests for the web search tool."""
 
+import importlib
 import json
 import sys
 from unittest.mock import MagicMock, patch
-
-import importlib
 
 # The module is importable, but 'tavily' (a dependency) may not be installed in test env.
 _mod = importlib.import_module("aemeath_agent.tools.web_search")

@@ -20,8 +20,8 @@ class TestCoreUpdateEndpoint:
         ms._blocks = None
 
     async def test_update_with_facts(self):
-        from aemeath_agent.api.routes_memory import update_core_memory
         from aemeath_agent.api.models import MemoryCoreUpdateRequest
+        from aemeath_agent.api.routes_memory import update_core_memory
 
         mock_store = MagicMock()
         with patch.dict("sys.modules", {
@@ -42,8 +42,8 @@ class TestCoreUpdateEndpoint:
         assert mock_store.put.called
 
     async def test_update_with_preferences(self):
-        from aemeath_agent.api.routes_memory import update_core_memory
         from aemeath_agent.api.models import MemoryCoreUpdateRequest
+        from aemeath_agent.api.routes_memory import update_core_memory
 
         mock_store = MagicMock()
         with patch.dict("sys.modules", {
@@ -63,8 +63,8 @@ class TestCoreUpdateEndpoint:
         assert "Likes dark mode" in resp.updated
 
     async def test_empty_lists_noop(self):
-        from aemeath_agent.api.routes_memory import update_core_memory
         from aemeath_agent.api.models import MemoryCoreUpdateRequest
+        from aemeath_agent.api.routes_memory import update_core_memory
 
         mock_store = MagicMock()
         with patch.dict("sys.modules", {
@@ -82,8 +82,8 @@ class TestCoreUpdateEndpoint:
         mock_store.put.assert_not_called()
 
     async def test_skips_empty_fact_text(self):
-        from aemeath_agent.api.routes_memory import update_core_memory
         from aemeath_agent.api.models import MemoryCoreUpdateRequest
+        from aemeath_agent.api.routes_memory import update_core_memory
 
         mock_store = MagicMock()
         with patch.dict("sys.modules", {
@@ -107,8 +107,8 @@ class TestCoreUpdateEndpoint:
         assert "Real fact" in resp.updated
 
     async def test_skips_empty_preference(self):
-        from aemeath_agent.api.routes_memory import update_core_memory
         from aemeath_agent.api.models import MemoryCoreUpdateRequest
+        from aemeath_agent.api.routes_memory import update_core_memory
 
         mock_store = MagicMock()
         with patch.dict("sys.modules", {
@@ -128,8 +128,8 @@ class TestCoreUpdateEndpoint:
         assert len(resp.updated) == 1
 
     async def test_store_error_returns_gracefully(self):
-        from aemeath_agent.api.routes_memory import update_core_memory
         from aemeath_agent.api.models import MemoryCoreUpdateRequest
+        from aemeath_agent.api.routes_memory import update_core_memory
 
         with patch.dict("sys.modules", {
             "aemeath_agent.agent.memory_store": MagicMock(

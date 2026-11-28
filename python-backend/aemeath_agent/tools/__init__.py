@@ -34,7 +34,7 @@ def get_all_tools(settings: Settings) -> list[Any]:
     # Configure tools that need API keys or ports
     configure_search(api_key=settings.tavily_api_key)
     configure_weather(api_key=settings.openweather_api_key)
-    configure_todo(db_path="data/todos.db")
+    configure_todo(db_path=settings.todos_db_path)
     configure_screen(wpf_port=settings.wpf_internal_port)
     configure_music(wpf_port=settings.wpf_internal_port)
     configure_stats(wpf_port=settings.wpf_internal_port)

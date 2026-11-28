@@ -1,17 +1,22 @@
 using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace AemeathDesktopPet.Services;
 
 /// <summary>
 /// Manages the Python FastAPI backend process lifecycle.
-/// Auto-detects bundled exe vs dev mode, monitors health, handles crash recovery.
+/// Auto-detects bundled exe vs dev mode, issues per-launch ephemeral auth tokens,
+/// monitors readiness, and handles crash recovery.
 /// </summary>
 public class BackendProcessManager : IDisposable
 {
     private readonly Models.BackendConfig _config;
+    private readonly Func<Models.AppConfig?>? _getAppConfig;
+    private readonly string _dataDir;
     private readonly HttpClient _http;
     private Process? _process;
     private CancellationTokenSource? _cts;
@@ -19,15 +24,23 @@ public class BackendProcessManager : IDisposable
     private bool _disposed;
 
     public bool IsReady { get; private set; }
+    public bool IsLive { get; private set; }
+    public bool IsDegraded { get; private set; }
     public int Port => _config.Port;
+    public string AuthToken { get; private set; } = "";
     public string? LastError { get; private set; }
 
     public event EventHandler? BackendReady;
     public event EventHandler<string>? BackendCrashed;
 
-    public BackendProcessManager(Models.BackendConfig config)
+    public BackendProcessManager(
+        Models.BackendConfig config,
+        Func<Models.AppConfig?>? getAppConfig = null,
+        string? dataDir = null)
     {
         _config = config;
+        _getAppConfig = getAppConfig;
+        _dataDir = AppDataRoot.ResolveDataDirectory(dataDir);
         _http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
     }
 
@@ -35,6 +48,7 @@ public class BackendProcessManager : IDisposable
     {
         _cts = new CancellationTokenSource();
         _crashCount = 0;
+        AuthToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
         await LaunchProcessAsync();
     }
 
@@ -42,13 +56,23 @@ public class BackendProcessManager : IDisposable
     {
         _cts?.Cancel();
         IsReady = false;
+        IsLive = false;
+        IsDegraded = false;
 
         if (_process is { HasExited: false })
         {
-            // Try graceful shutdown
+            // Try graceful authenticated shutdown first
             try
             {
-                await _http.PostAsync($"http://localhost:{_config.Port}/shutdown", null);
+                using var req = new HttpRequestMessage(
+                    HttpMethod.Post,
+                    $"http://127.0.0.1:{_config.Port}/v1/runtime/shutdown");
+                if (!string.IsNullOrEmpty(AuthToken))
+                {
+                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", AuthToken);
+                }
+
+                await _http.SendAsync(req);
                 var exited = _process.WaitForExit(5000);
                 if (!exited)
                     _process.Kill(entireProcessTree: true);
@@ -56,8 +80,13 @@ public class BackendProcessManager : IDisposable
             catch
             {
                 try
-                { _process.Kill(entireProcessTree: true); }
-                catch { }
+                {
+                    _process.Kill(entireProcessTree: true);
+                }
+                catch
+                {
+                    // Process already exited
+                }
             }
         }
 
@@ -77,16 +106,32 @@ public class BackendProcessManager : IDisposable
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             CreateNoWindow = true,
-            WorkingDirectory = Path.GetDirectoryName(fileName) ?? ""
+            WorkingDirectory = ResolveWorkingDirectory(fileName)
         };
 
         psi.EnvironmentVariables["AEMEATH_PORT"] = _config.Port.ToString();
-        psi.EnvironmentVariables["AEMEATH_INTERNAL_PORT"] = _config.InternalPort.ToString();
+        psi.EnvironmentVariables["AEMEATH_WPF_INTERNAL_PORT"] = _config.InternalPort.ToString();
+        psi.EnvironmentVariables["AEMEATH_AUTH_TOKEN"] = AuthToken;
+        psi.EnvironmentVariables["AEMEATH_DATA_DIR"] = _dataDir;
+
+        var appConfig = _getAppConfig?.Invoke();
+        if (appConfig != null)
+        {
+            psi.EnvironmentVariables["AEMEATH_AI_PROVIDER"] = appConfig.AiProvider;
+            if (!string.IsNullOrEmpty(appConfig.ApiKey))
+                psi.EnvironmentVariables["AEMEATH_ANTHROPIC_API_KEY"] = appConfig.ApiKey;
+            if (!string.IsNullOrEmpty(appConfig.GeminiApiKey))
+                psi.EnvironmentVariables["AEMEATH_GOOGLE_API_KEY"] = appConfig.GeminiApiKey;
+            if (!string.IsNullOrEmpty(appConfig.ProxyBaseUrl))
+                psi.EnvironmentVariables["AEMEATH_PROXY_BASE_URL"] = appConfig.ProxyBaseUrl;
+            if (!string.IsNullOrEmpty(appConfig.VoiceInput.SttApiKey))
+                psi.EnvironmentVariables["AEMEATH_OPENAI_API_KEY"] = appConfig.VoiceInput.SttApiKey;
+        }
 
         if (!string.IsNullOrEmpty(_config.TavilyApiKey))
-            psi.EnvironmentVariables["TAVILY_API_KEY"] = _config.TavilyApiKey;
+            psi.EnvironmentVariables["AEMEATH_TAVILY_API_KEY"] = _config.TavilyApiKey;
         if (!string.IsNullOrEmpty(_config.OpenWeatherMapApiKey))
-            psi.EnvironmentVariables["OPENWEATHERMAP_API_KEY"] = _config.OpenWeatherMapApiKey;
+            psi.EnvironmentVariables["AEMEATH_OPENWEATHER_API_KEY"] = _config.OpenWeatherMapApiKey;
 
         try
         {
@@ -104,7 +149,7 @@ public class BackendProcessManager : IDisposable
             // Read stdout for READY signal
             _ = ReadOutputAsync(_process);
 
-            // Poll health endpoint
+            // Poll readiness endpoint
             await PollHealthAsync();
         }
         catch (Exception ex)
@@ -114,22 +159,35 @@ public class BackendProcessManager : IDisposable
         }
     }
 
+    private string ResolveWorkingDirectory(string fileName)
+    {
+        if (Path.IsPathRooted(fileName))
+        {
+            return Path.GetDirectoryName(fileName) ?? AppDomain.CurrentDomain.BaseDirectory;
+        }
+
+        var devBackendDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "python-backend");
+        if (Directory.Exists(devBackendDir))
+            return devBackendDir;
+
+        return AppDomain.CurrentDomain.BaseDirectory;
+    }
+
     private (string fileName, string arguments) ResolveStartInfo()
     {
         var mode = _config.Mode;
+        var portArgs = $"--host 127.0.0.1 --port {_config.Port}";
 
         if (mode == "auto")
         {
-            // Check for bundled exe first
             var bundledPath = Path.Combine(
                 AppDomain.CurrentDomain.BaseDirectory,
                 "python-backend", "dist", "aemeath-agent", "aemeath-agent.exe");
 
             if (File.Exists(bundledPath))
-                return (bundledPath, "");
+                return (bundledPath, portArgs);
 
-            // Fall back to dev mode
-            return (_config.PythonPath, "-m aemeath_agent.main");
+            return (_config.PythonPath, $"-m aemeath_agent.main {portArgs}");
         }
 
         if (mode == "bundled")
@@ -137,11 +195,10 @@ public class BackendProcessManager : IDisposable
             var bundledPath = Path.Combine(
                 AppDomain.CurrentDomain.BaseDirectory,
                 "python-backend", "dist", "aemeath-agent", "aemeath-agent.exe");
-            return (bundledPath, "");
+            return (bundledPath, portArgs);
         }
 
-        // Dev mode
-        return (_config.PythonPath, "-m aemeath_agent.main");
+        return (_config.PythonPath, $"-m aemeath_agent.main {portArgs}");
     }
 
     private async Task ReadOutputAsync(Process process)
@@ -154,14 +211,16 @@ public class BackendProcessManager : IDisposable
                 if (line == null)
                     break;
 
-                if (line.StartsWith("READY:"))
+                if (line.StartsWith("READY:", StringComparison.Ordinal))
                 {
-                    // Backend signaled ready
                     break;
                 }
             }
         }
-        catch { /* Process exited */ }
+        catch
+        {
+            // Process exited
+        }
     }
 
     private async Task PollHealthAsync()
@@ -176,11 +235,24 @@ public class BackendProcessManager : IDisposable
             try
             {
                 await Task.Delay(delay, _cts?.Token ?? CancellationToken.None);
-                var response = await _http.GetAsync($"http://localhost:{_config.Port}/health");
+                using var req = new HttpRequestMessage(
+                    HttpMethod.Get,
+                    $"http://127.0.0.1:{_config.Port}/v1/readiness");
+                if (!string.IsNullOrEmpty(AuthToken))
+                {
+                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", AuthToken);
+                }
+
+                var response = await _http.SendAsync(req);
                 if (response.IsSuccessStatusCode)
                 {
+                    var body = await response.Content.ReadAsStringAsync();
+                    using var doc = JsonDocument.Parse(body);
+                    var agentReady = doc.RootElement.TryGetProperty("agent_ready", out var ar) && ar.GetBoolean();
+                    IsLive = true;
+                    IsDegraded = !agentReady;
                     IsReady = true;
-                    LastError = null;
+                    LastError = agentReady ? null : "Backend live in degraded mode";
                     BackendReady?.Invoke(this, EventArgs.Empty);
                     return;
                 }
@@ -195,7 +267,7 @@ public class BackendProcessManager : IDisposable
             }
         }
 
-        LastError = "Backend failed health check after all retries";
+        LastError = "Backend failed readiness check after all retries";
         BackendCrashed?.Invoke(this, LastError);
     }
 

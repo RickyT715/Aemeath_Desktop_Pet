@@ -1,18 +1,14 @@
 """Tests for the JSON-persistent memory store and memory blocks."""
 
 import json
-import tempfile
-from pathlib import Path
-
-import pytest
 
 from aemeath_agent.agent.memory_store import (
+    _DEFAULT_USER_BLOCK,
+    NAMESPACE_EPISODES,
+    NAMESPACE_FACTS,
+    NAMESPACE_PREFERENCES,
     JsonPersistentStore,
     MemoryBlocks,
-    NAMESPACE_FACTS,
-    NAMESPACE_EPISODES,
-    NAMESPACE_PREFERENCES,
-    _DEFAULT_USER_BLOCK,
 )
 
 
@@ -175,7 +171,7 @@ class TestMemoryBlocks:
         json_path = tmp_path / "blocks.json"
         assert not json_path.exists()
 
-        mb = MemoryBlocks(json_path)
+        MemoryBlocks(json_path)
         assert json_path.exists()
 
     def test_handles_corrupt_json(self, tmp_path):

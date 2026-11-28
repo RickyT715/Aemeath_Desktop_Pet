@@ -3,14 +3,30 @@
 import os
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-def _default_agent_db_path() -> str:
-    local_app_data = os.environ.get("LOCALAPPDATA", "")
+def _resolve_data_dir() -> Path:
+    explicit = os.environ.get("AEMEATH_DATA_DIR", "").strip()
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
     if local_app_data:
-        return str(Path(local_app_data) / "AemeathDesktopPet" / "agent_state.db")
-    return str(Path.home() / ".aemeath" / "agent_state.db")
+        return Path(local_app_data) / "AemeathDesktopPet"
+    return Path.home() / ".aemeath"
+
+
+def _default_agent_db_path() -> str:
+    return str(_resolve_data_dir() / "agent_state.db")
+
+
+def _default_chromadb_path() -> str:
+    return str(_resolve_data_dir() / "chromadb")
+
+
+def _default_todos_db_path() -> str:
+    return str(_resolve_data_dir() / "todos.db")
 
 
 class Settings(BaseSettings):
@@ -29,17 +45,24 @@ class Settings(BaseSettings):
     # API keys
     anthropic_api_key: str = ""
     google_api_key: str = ""
+    openai_api_key: str = ""
     tavily_api_key: str = ""
     openweather_api_key: str = ""
 
-    # WPF internal API
+    # Per-launch shared secret issued by the WPF host (empty disables auth in isolated unit tests)
+    auth_token: str = ""
+
+    # WPF internal API (legacy compatibility port)
     wpf_internal_port: int = 18901
 
-    # Agent persistence
-    agent_db_path: str = _default_agent_db_path()
+    # Isolated data root and persistence paths
+    data_dir: str = Field(default_factory=lambda: str(_resolve_data_dir()))
+    agent_db_path: str = Field(default_factory=_default_agent_db_path)
+    chromadb_path: str = Field(default_factory=_default_chromadb_path)
+    todos_db_path: str = Field(default_factory=_default_todos_db_path)
 
-    # RAG / ChromaDB
-    chromadb_path: str = "data/chromadb"
+    # Comma-separated directories allowed for RAG ingestion (defaults to data_dir)
+    allowed_rag_roots: str = ""
 
     # Embedding model: "gemini" or "local"
     embedding_model: str = "gemini"
@@ -59,6 +82,19 @@ class Settings(BaseSettings):
     port: int = 18900
 
 
+_cached_settings: Settings | None = None
+
+
 def get_settings() -> Settings:
-    """Create and return a Settings instance."""
-    return Settings()
+    """Return the runtime singleton Settings instance."""
+    global _cached_settings
+    if _cached_settings is None:
+        _cached_settings = Settings()
+    return _cached_settings
+
+
+def reset_settings() -> Settings:
+    """Reload Settings from the current environment (primarily for tests)."""
+    global _cached_settings
+    _cached_settings = Settings()
+    return _cached_settings

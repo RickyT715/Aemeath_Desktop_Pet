@@ -2,10 +2,8 @@
 
 import importlib
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
-
-import pytest
 
 # Import actual tool functions via importlib (not the StructuredTool wrappers)
 _update_mod = importlib.import_module("aemeath_agent.tools.update_user_block")
@@ -51,7 +49,9 @@ class TestUpdateUserBlock:
     def test_success(self):
         mock_blocks = MagicMock()
         with patch(self._PATCH_TARGET, return_value=mock_blocks):
-            result = json.loads(update_user_block.invoke({"new_content": "Name: Ricky. CS student."}))
+            result = json.loads(
+                update_user_block.invoke({"new_content": "Name: Ricky. CS student."})
+            )
 
         assert result["status"] == "success"
         assert "updated" in result["message"].lower()
@@ -107,17 +107,20 @@ class TestRetrieveMemory:
         mock_store._data = {}
 
         with (
-            patch.dict("sys.modules", {
-                "aemeath_agent.rag.memory_vectorstore": MagicMock(
-                    get_memory_vectorstore=MagicMock(return_value=mock_vs),
-                ),
-                "aemeath_agent.agent.memory_store": MagicMock(
-                    get_memory_store=MagicMock(return_value=mock_store),
-                    NAMESPACE_FACTS=("memory", "facts"),
-                    NAMESPACE_EPISODES=("memory", "episodes"),
-                    NAMESPACE_PREFERENCES=("memory", "preferences"),
-                ),
-            }),
+            patch.dict(
+                "sys.modules",
+                {
+                    "aemeath_agent.rag.memory_vectorstore": MagicMock(
+                        get_memory_vectorstore=MagicMock(return_value=mock_vs),
+                    ),
+                    "aemeath_agent.agent.memory_store": MagicMock(
+                        get_memory_store=MagicMock(return_value=mock_store),
+                        NAMESPACE_FACTS=("memory", "facts"),
+                        NAMESPACE_EPISODES=("memory", "episodes"),
+                        NAMESPACE_PREFERENCES=("memory", "preferences"),
+                    ),
+                },
+            ),
         ):
             result = json.loads(retrieve_memory.invoke({"query": "nonexistent"}))
 
@@ -137,17 +140,20 @@ class TestRetrieveMemory:
         mock_store._data = {}
 
         with (
-            patch.dict("sys.modules", {
-                "aemeath_agent.rag.memory_vectorstore": MagicMock(
-                    get_memory_vectorstore=MagicMock(return_value=mock_vs),
-                ),
-                "aemeath_agent.agent.memory_store": MagicMock(
-                    get_memory_store=MagicMock(return_value=mock_store),
-                    NAMESPACE_FACTS=("memory", "facts"),
-                    NAMESPACE_EPISODES=("memory", "episodes"),
-                    NAMESPACE_PREFERENCES=("memory", "preferences"),
-                ),
-            }),
+            patch.dict(
+                "sys.modules",
+                {
+                    "aemeath_agent.rag.memory_vectorstore": MagicMock(
+                        get_memory_vectorstore=MagicMock(return_value=mock_vs),
+                    ),
+                    "aemeath_agent.agent.memory_store": MagicMock(
+                        get_memory_store=MagicMock(return_value=mock_store),
+                        NAMESPACE_FACTS=("memory", "facts"),
+                        NAMESPACE_EPISODES=("memory", "episodes"),
+                        NAMESPACE_PREFERENCES=("memory", "preferences"),
+                    ),
+                },
+            ),
         ):
             result = json.loads(retrieve_memory.invoke({"query": "exam"}))
 
@@ -176,17 +182,20 @@ class TestRetrieveMemory:
         mock_store._data = {}
 
         with (
-            patch.dict("sys.modules", {
-                "aemeath_agent.rag.memory_vectorstore": MagicMock(
-                    get_memory_vectorstore=MagicMock(return_value=mock_vs),
-                ),
-                "aemeath_agent.agent.memory_store": MagicMock(
-                    get_memory_store=MagicMock(return_value=mock_store),
-                    NAMESPACE_FACTS=("memory", "facts"),
-                    NAMESPACE_EPISODES=("memory", "episodes"),
-                    NAMESPACE_PREFERENCES=("memory", "preferences"),
-                ),
-            }),
+            patch.dict(
+                "sys.modules",
+                {
+                    "aemeath_agent.rag.memory_vectorstore": MagicMock(
+                        get_memory_vectorstore=MagicMock(return_value=mock_vs),
+                    ),
+                    "aemeath_agent.agent.memory_store": MagicMock(
+                        get_memory_store=MagicMock(return_value=mock_store),
+                        NAMESPACE_FACTS=("memory", "facts"),
+                        NAMESPACE_EPISODES=("memory", "episodes"),
+                        NAMESPACE_PREFERENCES=("memory", "preferences"),
+                    ),
+                },
+            ),
         ):
             # Filter for "facts" only — should exclude the "event" type
             result = json.loads(retrieve_memory.invoke({"query": "test", "category": "facts"}))
@@ -203,25 +212,26 @@ class TestRetrieveMemory:
         # Create a mock Item
         mock_item = MagicMock()
         mock_item.value = {"content": "User likes Python"}
-        mock_item.updated_at = datetime(2026, 3, 1, tzinfo=timezone.utc)
+        mock_item.updated_at = datetime(2026, 3, 1, tzinfo=UTC)
 
         mock_store = MagicMock()
-        mock_store._data = {
-            ("memory", "facts"): {"fact1": mock_item}
-        }
+        mock_store._data = {("memory", "facts"): {"fact1": mock_item}}
 
         with (
-            patch.dict("sys.modules", {
-                "aemeath_agent.rag.memory_vectorstore": MagicMock(
-                    get_memory_vectorstore=MagicMock(return_value=mock_vs),
-                ),
-                "aemeath_agent.agent.memory_store": MagicMock(
-                    get_memory_store=MagicMock(return_value=mock_store),
-                    NAMESPACE_FACTS=("memory", "facts"),
-                    NAMESPACE_EPISODES=("memory", "episodes"),
-                    NAMESPACE_PREFERENCES=("memory", "preferences"),
-                ),
-            }),
+            patch.dict(
+                "sys.modules",
+                {
+                    "aemeath_agent.rag.memory_vectorstore": MagicMock(
+                        get_memory_vectorstore=MagicMock(return_value=mock_vs),
+                    ),
+                    "aemeath_agent.agent.memory_store": MagicMock(
+                        get_memory_store=MagicMock(return_value=mock_store),
+                        NAMESPACE_FACTS=("memory", "facts"),
+                        NAMESPACE_EPISODES=("memory", "episodes"),
+                        NAMESPACE_PREFERENCES=("memory", "preferences"),
+                    ),
+                },
+            ),
         ):
             result = json.loads(retrieve_memory.invoke({"query": "Python"}))
 
@@ -246,17 +256,20 @@ class TestRetrieveMemory:
         mock_store._data = {}
 
         with (
-            patch.dict("sys.modules", {
-                "aemeath_agent.rag.memory_vectorstore": MagicMock(
-                    get_memory_vectorstore=MagicMock(return_value=mock_vs),
-                ),
-                "aemeath_agent.agent.memory_store": MagicMock(
-                    get_memory_store=MagicMock(return_value=mock_store),
-                    NAMESPACE_FACTS=("memory", "facts"),
-                    NAMESPACE_EPISODES=("memory", "episodes"),
-                    NAMESPACE_PREFERENCES=("memory", "preferences"),
-                ),
-            }),
+            patch.dict(
+                "sys.modules",
+                {
+                    "aemeath_agent.rag.memory_vectorstore": MagicMock(
+                        get_memory_vectorstore=MagicMock(return_value=mock_vs),
+                    ),
+                    "aemeath_agent.agent.memory_store": MagicMock(
+                        get_memory_store=MagicMock(return_value=mock_store),
+                        NAMESPACE_FACTS=("memory", "facts"),
+                        NAMESPACE_EPISODES=("memory", "episodes"),
+                        NAMESPACE_PREFERENCES=("memory", "preferences"),
+                    ),
+                },
+            ),
         ):
             result = json.loads(retrieve_memory.invoke({"query": "Memory"}))
 
@@ -265,25 +278,26 @@ class TestRetrieveMemory:
     def test_chromadb_failure_falls_back_to_store(self):
         mock_item = MagicMock()
         mock_item.value = {"content": "Fallback result"}
-        mock_item.updated_at = datetime(2026, 3, 1, tzinfo=timezone.utc)
+        mock_item.updated_at = datetime(2026, 3, 1, tzinfo=UTC)
 
         mock_store = MagicMock()
-        mock_store._data = {
-            ("memory", "facts"): {"f1": mock_item}
-        }
+        mock_store._data = {("memory", "facts"): {"f1": mock_item}}
 
         with (
-            patch.dict("sys.modules", {
-                "aemeath_agent.rag.memory_vectorstore": MagicMock(
-                    get_memory_vectorstore=MagicMock(side_effect=RuntimeError("ChromaDB down")),
-                ),
-                "aemeath_agent.agent.memory_store": MagicMock(
-                    get_memory_store=MagicMock(return_value=mock_store),
-                    NAMESPACE_FACTS=("memory", "facts"),
-                    NAMESPACE_EPISODES=("memory", "episodes"),
-                    NAMESPACE_PREFERENCES=("memory", "preferences"),
-                ),
-            }),
+            patch.dict(
+                "sys.modules",
+                {
+                    "aemeath_agent.rag.memory_vectorstore": MagicMock(
+                        get_memory_vectorstore=MagicMock(side_effect=RuntimeError("ChromaDB down")),
+                    ),
+                    "aemeath_agent.agent.memory_store": MagicMock(
+                        get_memory_store=MagicMock(return_value=mock_store),
+                        NAMESPACE_FACTS=("memory", "facts"),
+                        NAMESPACE_EPISODES=("memory", "episodes"),
+                        NAMESPACE_PREFERENCES=("memory", "preferences"),
+                    ),
+                },
+            ),
         ):
             result = json.loads(retrieve_memory.invoke({"query": "Fallback"}))
 

@@ -92,7 +92,7 @@ public class ProxyApiService : IChatService
                     if (line is null)
                         break;
 
-                    if (line.StartsWith("data: "))
+                    if (line.StartsWith("data: ", StringComparison.Ordinal))
                     {
                         var data = line["data: ".Length..];
                         if (data == "[DONE]")
@@ -156,6 +156,16 @@ public class ProxyApiService : IChatService
         IReadOnlyList<ChatMessage> history,
         byte[]? screenshot)
     {
+        await foreach (var chunk in StreamMessageAsync(userMessage, history, screenshot, null))
+            yield return chunk;
+    }
+
+    public async IAsyncEnumerable<string> StreamMessageAsync(
+        string userMessage,
+        IReadOnlyList<ChatMessage> history,
+        byte[]? screenshot,
+        MemoryContext? memoryContext)
+    {
         if (!IsAvailable)
         {
             yield return OfflineResponses.GetContextual(_getStats(), DateTime.Now);
@@ -169,7 +179,7 @@ public class ProxyApiService : IChatService
             HttpResponseMessage? httpResponse = null;
             try
             {
-                string payload = BuildPayload(userMessage, history, stream: true, screenshot);
+                string payload = BuildPayload(userMessage, history, stream: true, screenshot, memoryContext);
                 var request = new HttpRequestMessage(HttpMethod.Post, "/v1/messages")
                 {
                     Content = new StringContent(payload, Encoding.UTF8, "application/json")
@@ -188,7 +198,7 @@ public class ProxyApiService : IChatService
                     if (line is null)
                         break;
 
-                    if (line.StartsWith("data: "))
+                    if (line.StartsWith("data: ", StringComparison.Ordinal))
                     {
                         var data = line["data: ".Length..];
                         if (data == "[DONE]")
@@ -230,11 +240,16 @@ public class ProxyApiService : IChatService
         }
     }
 
-    private string BuildPayload(string userMessage, IReadOnlyList<ChatMessage> history, bool stream, byte[]? screenshot = null)
+    private string BuildPayload(
+        string userMessage,
+        IReadOnlyList<ChatMessage> history,
+        bool stream,
+        byte[]? screenshot = null,
+        MemoryContext? memoryContext = null)
     {
         var config = _getConfig();
         var stats = _getStats();
-        var systemPrompt = ChatPromptBuilder.BuildSystemPrompt(stats, config.CatName);
+        var systemPrompt = ChatPromptBuilder.BuildSystemPrompt(stats, config.CatName, memoryContext);
 
         var messages = new List<object>();
         foreach (var msg in history)

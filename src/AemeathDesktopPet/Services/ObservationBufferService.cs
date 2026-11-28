@@ -22,17 +22,12 @@ public class ObservationBufferService
     private ObservationBuffer _buffer;
 
     public ObservationBufferService()
+        : this(AppDataRoot.ResolveDataDirectory())
     {
-        var dataDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "AemeathDesktopPet");
-        Directory.CreateDirectory(dataDir);
-        _filePath = Path.Combine(dataDir, "observation_buffer.json");
-        _buffer = new ObservationBuffer();
     }
 
     /// <summary>
-    /// Constructor for testing — accepts a custom data directory.
+    /// Constructor for isolated data roots and testing.
     /// </summary>
     internal ObservationBufferService(string dataDir)
     {
@@ -118,7 +113,7 @@ public class ObservationBufferService
         try
         {
             var json = JsonSerializer.Serialize(_buffer, JsonOpts);
-            File.WriteAllText(_filePath, json);
+            AppDataRoot.WriteAllTextAtomic(_filePath, json);
         }
         catch
         {

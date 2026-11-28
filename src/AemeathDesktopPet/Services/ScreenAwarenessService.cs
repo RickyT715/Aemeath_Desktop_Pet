@@ -269,14 +269,14 @@ public class ScreenAwarenessService : IScreenAwarenessService
                 return false;
 
             // First segment must match at start (unless pattern starts with *)
-            if (i == 0 && !pattern.StartsWith("*") && idx != 0)
+            if (i == 0 && !pattern.StartsWith('*') && idx != 0)
                 return false;
 
             pos = idx + part.Length;
         }
 
         // Last segment must match at end (unless pattern ends with *)
-        if (parts.Length > 0 && !pattern.EndsWith("*"))
+        if (parts.Length > 0 && !pattern.EndsWith('*'))
         {
             var lastPart = parts[^1];
             if (!string.IsNullOrEmpty(lastPart))

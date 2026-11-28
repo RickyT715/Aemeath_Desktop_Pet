@@ -2,12 +2,13 @@
 
 import logging
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
+from aemeath_agent.api.auth import require_auth
 from aemeath_agent.api.models import SttRequest, SttResponse
 from aemeath_agent.config import get_settings
 
-router = APIRouter(prefix="/stt", tags=["stt"])
+router = APIRouter(prefix="/stt", tags=["stt"], dependencies=[Depends(require_auth)])
 logger = logging.getLogger(__name__)
 
 
@@ -22,7 +23,7 @@ async def transcribe(request: SttRequest) -> SttResponse:
 
             text = await transcribe_whisper(
                 request.audio_base64,
-                api_key=settings.anthropic_api_key,
+                api_key=settings.openai_api_key,
                 language=request.language,
             )
         elif request.provider == "gemini":

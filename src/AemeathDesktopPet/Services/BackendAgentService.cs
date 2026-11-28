@@ -1,5 +1,6 @@
 using System.IO;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
@@ -23,12 +24,18 @@ public class BackendAgentService : IChatService
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
     };
 
-    public BackendAgentService(BackendProcessManager backend, Func<AemeathStats> getStats, string threadId)
+    public BackendAgentService(
+        BackendProcessManager backend,
+        Func<AemeathStats> getStats,
+        string threadId,
+        HttpMessageHandler? httpHandler = null)
     {
         _backend = backend;
         _getStats = getStats;
         _threadId = threadId;
-        _http = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+        _http = httpHandler != null
+            ? new HttpClient(httpHandler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(60) }
+            : new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
     }
 
     public bool IsAvailable => _backend.IsReady;
@@ -45,19 +52,28 @@ public class BackendAgentService : IChatService
 
         try
         {
-            var payload = BuildPayload(userMessage, screenshot);
-            var content = new StringContent(
-                JsonSerializer.Serialize(payload, JsonOpts),
-                Encoding.UTF8,
-                "application/json");
+            var payload = BuildPayload(userMessage, screenshot, null);
+            using var request = new HttpRequestMessage(
+                HttpMethod.Post,
+                $"http://127.0.0.1:{_backend.Port}/agent/invoke")
+            {
+                Content = new StringContent(
+                    JsonSerializer.Serialize(payload, JsonOpts),
+                    Encoding.UTF8,
+                    "application/json")
+            };
+            AttachAuthHeader(request);
 
-            var response = await _http.PostAsync(
-                $"http://localhost:{_backend.Port}/agent/invoke", content);
+            var response = await _http.SendAsync(request);
             response.EnsureSuccessStatusCode();
 
             var json = await response.Content.ReadAsStringAsync();
             using var doc = JsonDocument.Parse(json);
-            return doc.RootElement.GetProperty("response").GetString() ?? "";
+            if (doc.RootElement.TryGetProperty("reply", out var replyProp))
+                return replyProp.GetString() ?? "";
+            if (doc.RootElement.TryGetProperty("response", out var responseProp))
+                return responseProp.GetString() ?? "";
+            return "";
         }
         catch
         {
@@ -67,13 +83,22 @@ public class BackendAgentService : IChatService
 
     public IAsyncEnumerable<string> StreamMessageAsync(string userMessage, IReadOnlyList<ChatMessage> history)
     {
-        return StreamMessageAsync(userMessage, history, null);
+        return StreamMessageAsync(userMessage, history, null, null);
+    }
+
+    public IAsyncEnumerable<string> StreamMessageAsync(
+        string userMessage,
+        IReadOnlyList<ChatMessage> history,
+        byte[]? screenshot)
+    {
+        return StreamMessageAsync(userMessage, history, screenshot, null);
     }
 
     public async IAsyncEnumerable<string> StreamMessageAsync(
         string userMessage,
         IReadOnlyList<ChatMessage> history,
-        byte[]? screenshot)
+        byte[]? screenshot,
+        MemoryContext? memoryContext)
     {
         if (!IsAvailable)
         {
@@ -88,15 +113,16 @@ public class BackendAgentService : IChatService
             HttpResponseMessage? httpResponse = null;
             try
             {
-                var payload = BuildPayload(userMessage, screenshot);
-                var request = new HttpRequestMessage(HttpMethod.Post,
-                    $"http://localhost:{_backend.Port}/agent/stream")
+                var payload = BuildPayload(userMessage, screenshot, memoryContext);
+                using var request = new HttpRequestMessage(HttpMethod.Post,
+                    $"http://127.0.0.1:{_backend.Port}/agent/stream")
                 {
                     Content = new StringContent(
                         JsonSerializer.Serialize(payload, JsonOpts),
                         Encoding.UTF8,
                         "application/json")
                 };
+                AttachAuthHeader(request);
 
                 httpResponse = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
                 httpResponse.EnsureSuccessStatusCode();
@@ -110,10 +136,13 @@ public class BackendAgentService : IChatService
                     if (line is null)
                         break;
 
-                    if (!line.StartsWith("data: "))
+                    if (!line.StartsWith("data:", StringComparison.Ordinal))
                         continue;
 
-                    var data = line["data: ".Length..];
+                    var data = line["data:".Length..].Trim();
+                    if (data.StartsWith("data:", StringComparison.Ordinal))
+                        data = data["data:".Length..].Trim();
+
                     if (data == "[DONE]")
                         break;
 
@@ -121,24 +150,38 @@ public class BackendAgentService : IChatService
                     {
                         using var doc = JsonDocument.Parse(data);
                         var root = doc.RootElement;
-                        var type = root.GetProperty("type").GetString();
+                        var type = root.TryGetProperty("type", out var typeProp)
+                            ? typeProp.GetString()
+                            : null;
 
                         switch (type)
                         {
                             case "token":
-                                var tokenContent = root.GetProperty("content").GetString() ?? "";
-                                await channel.Writer.WriteAsync(tokenContent);
+                                if (root.TryGetProperty("content", out var contentProp))
+                                {
+                                    var tokenContent = contentProp.GetString() ?? "";
+                                    if (tokenContent.Length > 0)
+                                        await channel.Writer.WriteAsync(tokenContent);
+                                }
                                 break;
                             case "tool_call":
-                                var toolName = root.GetProperty("data").GetProperty("name").GetString() ?? "unknown";
+                                var toolName = "unknown";
+                                if (root.TryGetProperty("content", out var tcContent) && !string.IsNullOrEmpty(tcContent.GetString()))
+                                    toolName = tcContent.GetString()!;
+                                else if (root.TryGetProperty("data", out var tcData) &&
+                                         tcData.TryGetProperty("name", out var tcName) &&
+                                         !string.IsNullOrEmpty(tcName.GetString()))
+                                    toolName = tcName.GetString()!;
                                 await channel.Writer.WriteAsync($"\n[Using tool: {toolName}...]\n");
                                 break;
                             case "done":
                                 goto done;
-                                // "tool_result" — skip
                         }
                     }
-                    catch { /* skip malformed SSE events */ }
+                    catch
+                    {
+                        // Skip malformed SSE events
+                    }
                 }
             done:
                 ;
@@ -161,16 +204,36 @@ public class BackendAgentService : IChatService
         }
     }
 
-    private object BuildPayload(string message, byte[]? screenshot)
+    private void AttachAuthHeader(HttpRequestMessage request)
+    {
+        if (!string.IsNullOrEmpty(_backend.AuthToken))
+        {
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _backend.AuthToken);
+        }
+    }
+
+    private object BuildPayload(string message, byte[]? screenshot, MemoryContext? memoryContext)
     {
         var stats = _getStats();
-        var context = new
+        var context = new Dictionary<string, object?>
         {
-            mood = stats.Mood,
-            energy = stats.Energy,
-            affection = stats.Affection,
-            days_together = stats.DaysTogether
+            ["mood"] = stats.Mood,
+            ["energy"] = stats.Energy,
+            ["affection"] = stats.Affection,
+            ["days_together"] = stats.DaysTogether
         };
+
+        if (memoryContext != null)
+        {
+            if (!string.IsNullOrEmpty(memoryContext.UserName))
+                context["user_name"] = memoryContext.UserName;
+            if (memoryContext.UserFacts.Count > 0)
+                context["user_facts"] = memoryContext.UserFacts;
+            if (memoryContext.UpcomingEvents.Count > 0)
+                context["upcoming_events"] = memoryContext.UpcomingEvents;
+            if (memoryContext.RecentTopics.Count > 0)
+                context["recent_topics"] = memoryContext.RecentTopics;
+        }
 
         if (screenshot is { Length: > 0 })
         {

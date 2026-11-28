@@ -188,18 +188,25 @@
 
                 <Border CornerRadius="8" Background="#2A2A3A" BorderBrush="#3D3D5D" BorderThickness="1"
                         Padding="2">
-                    <TextBox x:Name="InputBox"
-                             Text="{Binding InputText, UpdateSourceTrigger=PropertyChanged}"
-                             Background="Transparent"
-                             Foreground="{StaticResource TextBrush}"
-                             CaretBrush="{StaticResource DigitalBlueBrush}"
-                             BorderThickness="0"
-                             FontSize="12.5"
-                             VerticalContentAlignment="Center"
-                             Padding="8,6"
-                             KeyDown="InputBox_KeyDown"
-                             GotFocus="InputBox_GotFocus"
-                             LostFocus="InputBox_LostFocus"/>
+                    <Grid>
+                        <TextBlock x:Name="PlaceholderOverlay"
+                                   Text="Write something... the cat is watching~"
+                                   Foreground="#8A8AA8"
+                                   FontSize="12.5"
+                                   VerticalAlignment="Center"
+                                   Margin="10,0,8,0"
+                                   IsHitTestVisible="False"/>
+                        <TextBox x:Name="InputBox"
+                                 Text="{Binding InputText, UpdateSourceTrigger=PropertyChanged}"
+                                 Background="Transparent"
+                                 Foreground="{StaticResource TextBrush}"
+                                 CaretBrush="{StaticResource DigitalBlueBrush}"
+                                 BorderThickness="0"
+                                 FontSize="12.5"
+                                 VerticalContentAlignment="Center"
+                                 Padding="8,6"
+                                 KeyDown="InputBox_KeyDown"/>
+                    </Grid>
                 </Border>
             </DockPanel>
         </Border>

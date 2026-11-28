@@ -22,17 +22,12 @@ public class ProceduralMemoryService
     private ProceduralMemory _cache;
 
     public ProceduralMemoryService()
+        : this(AppDataRoot.ResolveDataDirectory())
     {
-        var dataDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "AemeathDesktopPet");
-        Directory.CreateDirectory(dataDir);
-        _filePath = Path.Combine(dataDir, "procedural_memory.json");
-        _cache = new ProceduralMemory();
     }
 
     /// <summary>
-    /// Constructor for testing — accepts a custom data directory.
+    /// Constructor for isolated data roots and testing.
     /// </summary>
     internal ProceduralMemoryService(string dataDir)
     {
@@ -73,7 +68,7 @@ public class ProceduralMemoryService
         try
         {
             var json = JsonSerializer.Serialize(_cache, JsonOpts);
-            File.WriteAllText(_filePath, json);
+            AppDataRoot.WriteAllTextAtomic(_filePath, json);
         }
         catch
         {

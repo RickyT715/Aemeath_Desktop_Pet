@@ -3,7 +3,7 @@
 import json
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from langchain_core.tools import tool
 
@@ -70,12 +70,14 @@ def _upsert_to_chromadb(content: str, category: str, tags: list[str]) -> None:
             if existing:
                 _doc, score = existing[0]
                 if score > 0.85:
-                    logger.info("Skipping ChromaDB upsert — similar memory exists (score=%.2f)", score)
+                    logger.info(
+                        "Skipping ChromaDB upsert — similar memory exists (score=%.2f)", score
+                    )
                     return
         except Exception:
             pass  # If dedup check fails, just insert anyway
 
-        now_iso = datetime.now(timezone.utc).isoformat()
+        now_iso = datetime.now(UTC).isoformat()
         metadata = {
             "type": category,
             "importance": 0.6,

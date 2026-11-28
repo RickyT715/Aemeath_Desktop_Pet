@@ -26,4 +26,15 @@ public interface IChatService
     /// </summary>
     IAsyncEnumerable<string> StreamMessageAsync(string userMessage, IReadOnlyList<ChatMessage> history, byte[]? screenshot)
         => StreamMessageAsync(userMessage, history);
+
+    /// <summary>
+    /// Streams a message with optional screenshot and layered memory context.
+    /// Default implementation delegates to the screenshot overload.
+    /// </summary>
+    IAsyncEnumerable<string> StreamMessageAsync(
+        string userMessage,
+        IReadOnlyList<ChatMessage> history,
+        byte[]? screenshot,
+        MemoryContext? memoryContext)
+        => StreamMessageAsync(userMessage, history, screenshot);
 }

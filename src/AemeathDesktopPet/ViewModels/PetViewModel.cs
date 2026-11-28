@@ -49,7 +49,9 @@ public class PetViewModel : INotifyPropertyChanged
 
     // Backend integration
     private BackendProcessManager? _backendManager;
-    private InternalApiServer? _internalApi;
+    private readonly Host.AssistantHost? _assistantHost;
+    private AssistantStatusSnapshot _assistantStatus = AssistantPresentationReducer.Reduce(
+        ExecutionProfile.LocalOnly, false, false, false, 0, 0);
 
     // Memory services
     private readonly CoreMemoryService _coreMemory;
@@ -95,6 +97,14 @@ public class PetViewModel : INotifyPropertyChanged
         set { _opacity = value; OnPropertyChanged(); }
     }
 
+    public AssistantStatusSnapshot AssistantStatus
+    {
+        get => _assistantStatus;
+        private set { _assistantStatus = value; OnPropertyChanged(); }
+    }
+
+    public Host.AssistantHost? AssistantHost => _assistantHost;
+
     // Public accessors for View layer
     public PetState CurrentState => _behavior.CurrentState;
     public ConfigService Config => _config;
@@ -124,8 +134,16 @@ public class PetViewModel : INotifyPropertyChanged
 
     public PetViewModel()
     {
-        _config = new ConfigService();
-        _config.Load();
+        if (App.AssistantHost != null)
+        {
+            _assistantHost = App.AssistantHost;
+            _config = _assistantHost.Config;
+        }
+        else
+        {
+            _config = new ConfigService();
+            _config.Load();
+        }
 
         _animation = new AnimationEngine();
         _behavior = new BehaviorEngine();
@@ -237,34 +255,54 @@ public class PetViewModel : INotifyPropertyChanged
         if (_screenAwareness.IsEnabled)
             _screenAwareness.Start();
 
-        // Start backend if enabled
-        if (_config.Config.Backend.Enabled)
+        // Start backend only when explicitly enabled AND execution profile permits it
+        var allowBackend = _config.Config.Backend.Enabled &&
+                           _config.Config.ResolveExecutionProfile() != ExecutionProfile.LocalOnly;
+        if (allowBackend)
         {
-            _internalApi = new InternalApiServer(
-                _config.Config.Backend.InternalPort,
-                _stats,
-                _music,
-                _behavior,
-                _pomodoroIntegration);
-            _internalApi.StartAsync();
-
-            _backendManager = new BackendProcessManager(_config.Config.Backend);
+            // Unauthenticated InternalApiServer (18901) is retired for security;
+            // all host capabilities are mediated via the authenticated host CapabilityBroker.
+            _backendManager = new BackendProcessManager(_config.Config.Backend, () => _config.Config);
             _memoryBridge = new MemoryBridgeService(
                 _coreMemory, _proceduralMemory, _observationBuffer, _backendManager);
             _backendManager.BackendReady += (_, _) =>
             {
-                // Recreate chat service to use backend agent
                 _chat = CreateChatService();
                 _stt = CreateSttService();
+                RefreshAssistantStatus();
             };
             _ = _backendManager.StartAsync();
         }
         else
         {
-            // No backend — still create bridge for local-only memory
+            // Local-first mode: zero sidecar process and zero unauthenticated listening sockets
             _memoryBridge = new MemoryBridgeService(
                 _coreMemory, _proceduralMemory, _observationBuffer, null);
         }
+
+        if (_assistantHost != null)
+        {
+            _assistantHost.Broker.StateChanged += () => RefreshAssistantStatus();
+            _assistantHost.Reminders.RemindersChanged += () => RefreshAssistantStatus();
+            _assistantHost.ContextCapture.AttachmentsChanged += () => RefreshAssistantStatus();
+        }
+        RefreshAssistantStatus();
+    }
+
+    public void RefreshAssistantStatus(bool isThinking = false)
+    {
+        var profile = _config.Config.ResolveExecutionProfile();
+        var pendingApprovals = _assistantHost?.Database.ListTasks(AssistantTaskState.WaitingApproval).Count ?? 0;
+        var dueReminders = _assistantHost?.Reminders.GetDueReminders(DateTime.UtcNow).Count ?? 0;
+        var capturing = _assistantHost?.ContextCapture.HasActiveContext ?? false;
+
+        AssistantStatus = AssistantPresentationReducer.Reduce(
+            profile: profile,
+            isBackendReady: _backendManager is { IsReady: true },
+            isThinking: isThinking,
+            isCapturingContext: capturing,
+            pendingApprovalsCount: pendingApprovals,
+            dueRemindersCount: dueReminders);
     }
 
     public void Shutdown()
@@ -295,7 +333,6 @@ public class PetViewModel : INotifyPropertyChanged
             _backendManager.StopAsync().GetAwaiter().GetResult();
             _backendManager.Dispose();
         }
-        _internalApi?.Dispose();
     }
 
     /// <summary>
@@ -339,17 +376,46 @@ public class PetViewModel : INotifyPropertyChanged
         // Sync config to backend if running
         if (_backendManager is { IsReady: true })
         {
+            var c = _config.Config;
+            var token = _backendManager.AuthToken;
+            var port = _backendManager.Port;
             _ = Task.Run(async () =>
             {
                 try
                 {
                     using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(5) };
-                    var json = System.Text.Json.JsonSerializer.Serialize(new { status = "sync" });
-                    await http.PostAsync(
-                        $"http://localhost:{_backendManager.Port}/config/sync",
-                        new System.Net.Http.StringContent(json, System.Text.Encoding.UTF8, "application/json"));
+                    var payload = new
+                    {
+                        ai_provider = c.AiProvider,
+                        anthropic_api_key = c.ApiKey,
+                        google_api_key = c.GeminiApiKey,
+                        tavily_api_key = c.Backend.TavilyApiKey,
+                        openweather_api_key = c.Backend.OpenWeatherMapApiKey,
+                        vision_provider = c.ScreenAwareness.VisionProvider,
+                        ollama_base_url = c.ScreenAwareness.OllamaBaseUrl,
+                        ollama_model_name = c.ScreenAwareness.OllamaModelName,
+                        proxy_base_url = c.ProxyBaseUrl
+                    };
+                    var json = System.Text.Json.JsonSerializer.Serialize(payload);
+                    using var req = new System.Net.Http.HttpRequestMessage(
+                        System.Net.Http.HttpMethod.Post,
+                        $"http://127.0.0.1:{port}/config/sync")
+                    {
+                        Content = new System.Net.Http.StringContent(
+                            json, System.Text.Encoding.UTF8, "application/json")
+                    };
+                    if (!string.IsNullOrEmpty(token))
+                    {
+                        req.Headers.Authorization =
+                            new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+                    }
+
+                    await http.SendAsync(req);
                 }
-                catch { /* Backend may not be ready */ }
+                catch
+                {
+                    // Backend may not be ready
+                }
             });
         }
     }

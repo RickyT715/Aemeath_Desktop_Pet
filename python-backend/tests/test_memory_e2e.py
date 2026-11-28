@@ -4,9 +4,7 @@ import json
 import shutil
 import tempfile
 from pathlib import Path
-from unittest.mock import patch, MagicMock, AsyncMock
-
-import pytest
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import aemeath_agent.agent.memory_store as ms
 
@@ -24,8 +22,8 @@ class TestMemoryE2E:
 
     async def test_extract_then_retrieve_via_api(self):
         """POST /memory/extract (mock LLM) -> verify extracted fact stored."""
-        from aemeath_agent.api.routes_memory import extract_memories
         from aemeath_agent.api.models import MemoryExtractRequest
+        from aemeath_agent.api.routes_memory import extract_memories
 
         store_path = Path(self._temp_dir) / "e2e_store.json"
         store = ms.JsonPersistentStore(store_path)
@@ -84,8 +82,8 @@ class TestMemoryE2E:
 
     async def test_distill_observations_then_check_response(self):
         """POST /memory/distill (mock LLM) -> verify distilled result."""
-        from aemeath_agent.api.routes_memory import distill_observations
         from aemeath_agent.api.models import MemoryDistillRequest, ObservationItem
+        from aemeath_agent.api.routes_memory import distill_observations
 
         mock_llm = AsyncMock()
         mock_llm.ainvoke.return_value = MagicMock(

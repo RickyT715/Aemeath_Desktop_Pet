@@ -29,7 +29,7 @@ def test_settings_chromadb_path():
     settings = Settings(
         _env_file=None,  # type: ignore[call-arg]
     )
-    assert settings.chromadb_path == "data/chromadb"
+    assert settings.chromadb_path.endswith("chromadb")
 
 
 def test_get_settings_returns_settings():

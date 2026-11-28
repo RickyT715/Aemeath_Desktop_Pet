@@ -14,6 +14,7 @@ public class TtsVoiceService : ITtsService, IDisposable
 {
     private readonly Func<TtsConfig> _getConfig;
     private readonly EnvironmentDetector _environment;
+    private readonly Func<TtsConfig, ITtsProvider>? _providerFactory;
     private ITtsProvider? _provider;
 
     private WaveOutEvent? _waveOut;
@@ -28,9 +29,18 @@ public class TtsVoiceService : ITtsService, IDisposable
     public bool IsAvailable => _provider?.IsAvailable ?? false;
 
     public TtsVoiceService(Func<TtsConfig> getConfig, EnvironmentDetector environment)
+        : this(getConfig, environment, null)
+    {
+    }
+
+    internal TtsVoiceService(
+        Func<TtsConfig> getConfig,
+        EnvironmentDetector environment,
+        Func<TtsConfig, ITtsProvider>? providerFactory)
     {
         _getConfig = getConfig;
         _environment = environment;
+        _providerFactory = providerFactory;
         _volume = getConfig().Volume;
         RecreateProvider();
     }
@@ -38,7 +48,8 @@ public class TtsVoiceService : ITtsService, IDisposable
     public void RecreateProvider()
     {
         _provider?.Dispose();
-        _provider = CreateProvider(_getConfig());
+        var config = _getConfig();
+        _provider = _providerFactory != null ? _providerFactory(config) : CreateProvider(config);
     }
 
     private ITtsProvider CreateProvider(TtsConfig config)

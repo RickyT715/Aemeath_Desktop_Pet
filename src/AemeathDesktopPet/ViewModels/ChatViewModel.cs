@@ -214,8 +214,20 @@ public class ChatViewModel : INotifyPropertyChanged
         try
         {
             var history = _memory.GetContextWindow();
+            MemoryContext? memoryContext = null;
+            if (_memoryBridge != null)
+            {
+                try
+                {
+                    memoryContext = await _memoryBridge.GetMemoryContextAsync(userText);
+                }
+                catch
+                {
+                    // Memory enrichment is best-effort
+                }
+            }
 
-            await foreach (var chunk in _chat.StreamMessageAsync(userText, history, screenshot))
+            await foreach (var chunk in _chat.StreamMessageAsync(userText, history, screenshot, memoryContext))
             {
                 assistantMsg.Content += chunk;
                 int idx = Messages.IndexOf(assistantMsg);

@@ -27,22 +27,28 @@ def rag_retrieve(query: str) -> str:
         query: The search query to find relevant documents.
     """
     if _retriever is None:
-        return json.dumps({
-            "status": "error",
-            "message": "RAG not initialized. No documents have been ingested yet.",
-        })
+        return json.dumps(
+            {
+                "status": "error",
+                "message": "RAG not initialized. No documents have been ingested yet.",
+            }
+        )
 
     try:
         docs = _retriever.invoke(query)
         results = []
         for doc in docs:
-            results.append({
-                "source": doc.metadata.get("source", "unknown"),
-                "content": doc.page_content[:500],
-            })
+            results.append(
+                {
+                    "source": doc.metadata.get("source", "unknown"),
+                    "content": doc.page_content[:500],
+                }
+            )
 
         if not results:
-            return json.dumps({"status": "success", "message": "No relevant documents found.", "results": []})
+            return json.dumps(
+                {"status": "success", "message": "No relevant documents found.", "results": []}
+            )
 
         return json.dumps({"status": "success", "results": results})
     except Exception as e:

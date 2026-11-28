@@ -3,11 +3,10 @@
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from aemeath_agent.api.routes_memory import router, _parse_llm_json
+from aemeath_agent.api.routes_memory import _parse_llm_json, router
 
 
 def _make_app():
@@ -52,7 +51,10 @@ class TestExtractEndpoint:
             client = _make_client()
             resp = client.post(
                 "/memory/extract",
-                json={"user_message": "My name is Ricky", "assistant_response": "Nice to meet you!"},
+                json={
+                    "user_message": "My name is Ricky",
+                    "assistant_response": "Nice to meet you!",
+                },
             )
         assert resp.status_code == 200
         data = resp.json()
@@ -62,11 +64,13 @@ class TestExtractEndpoint:
 
     def test_extract_with_llm_returns_facts(self):
         llm_response = MagicMock()
-        llm_response.content = json.dumps({
-            "facts": [{"fact": "User's name is Ricky", "confidence": 0.95, "category": "name"}],
-            "events": [],
-            "preferences": [{"preference": "Likes Python", "confidence": 0.7}]
-        })
+        llm_response.content = json.dumps(
+            {
+                "facts": [{"fact": "User's name is Ricky", "confidence": 0.95, "category": "name"}],
+                "events": [],
+                "preferences": [{"preference": "Likes Python", "confidence": 0.7}],
+            }
+        )
 
         mock_llm = AsyncMock()
         mock_llm.ainvoke.return_value = llm_response
@@ -75,17 +79,20 @@ class TestExtractEndpoint:
 
         with (
             patch("aemeath_agent.api.routes_memory._get_extraction_llm", return_value=mock_llm),
-            patch.dict("sys.modules", {
-                "aemeath_agent.agent.memory_store": MagicMock(
-                    get_memory_store=MagicMock(return_value=mock_store),
-                    NAMESPACE_FACTS=("memory", "facts"),
-                    NAMESPACE_EPISODES=("memory", "episodes"),
-                    NAMESPACE_PREFERENCES=("memory", "preferences"),
-                ),
-                "aemeath_agent.rag.memory_vectorstore": MagicMock(
-                    get_memory_vectorstore=MagicMock(return_value=None),
-                ),
-            }),
+            patch.dict(
+                "sys.modules",
+                {
+                    "aemeath_agent.agent.memory_store": MagicMock(
+                        get_memory_store=MagicMock(return_value=mock_store),
+                        NAMESPACE_FACTS=("memory", "facts"),
+                        NAMESPACE_EPISODES=("memory", "episodes"),
+                        NAMESPACE_PREFERENCES=("memory", "preferences"),
+                    ),
+                    "aemeath_agent.rag.memory_vectorstore": MagicMock(
+                        get_memory_vectorstore=MagicMock(return_value=None),
+                    ),
+                },
+            ),
         ):
             client = _make_client()
             resp = client.post(
@@ -130,11 +137,14 @@ class TestRetrieveEndpoint:
         assert data["memories"] == []
 
     def test_retrieve_no_vectorstore_returns_empty(self):
-        with patch.dict("sys.modules", {
-            "aemeath_agent.rag.memory_vectorstore": MagicMock(
-                get_memory_vectorstore=MagicMock(return_value=None),
-            ),
-        }):
+        with patch.dict(
+            "sys.modules",
+            {
+                "aemeath_agent.rag.memory_vectorstore": MagicMock(
+                    get_memory_vectorstore=MagicMock(return_value=None),
+                ),
+            },
+        ):
             client = _make_client()
             resp = client.get("/memory/retrieve?q=exam&top_k=3")
 
@@ -150,11 +160,14 @@ class TestRetrieveEndpoint:
         mock_vs = MagicMock()
         mock_vs.similarity_search_with_relevance_scores.return_value = [(mock_doc, 0.85)]
 
-        with patch.dict("sys.modules", {
-            "aemeath_agent.rag.memory_vectorstore": MagicMock(
-                get_memory_vectorstore=MagicMock(return_value=mock_vs),
-            ),
-        }):
+        with patch.dict(
+            "sys.modules",
+            {
+                "aemeath_agent.rag.memory_vectorstore": MagicMock(
+                    get_memory_vectorstore=MagicMock(return_value=mock_vs),
+                ),
+            },
+        ):
             client = _make_client()
             resp = client.get("/memory/retrieve?q=exam&top_k=3")
 
@@ -187,7 +200,11 @@ class TestDistillEndpoint:
                 "/memory/distill",
                 json={
                     "observations": [
-                        {"timestamp": "2026-03-03T14:30:00Z", "source": "screen", "content": "VS Code open"}
+                        {
+                            "timestamp": "2026-03-03T14:30:00Z",
+                            "source": "screen",
+                            "content": "VS Code open",
+                        }
                     ]
                 },
             )
@@ -198,30 +215,43 @@ class TestDistillEndpoint:
 
     def test_distill_with_llm_returns_results(self):
         llm_response = MagicMock()
-        llm_response.content = json.dumps({
-            "distilled": [
-                {"content": "User coding in VS Code", "type": "activity_pattern", "importance": 0.6}
-            ],
-            "patterns": ["afternoon coding sessions"]
-        })
+        llm_response.content = json.dumps(
+            {
+                "distilled": [
+                    {
+                        "content": "User coding in VS Code",
+                        "type": "activity_pattern",
+                        "importance": 0.6,
+                    }
+                ],
+                "patterns": ["afternoon coding sessions"],
+            }
+        )
 
         mock_llm = AsyncMock()
         mock_llm.ainvoke.return_value = llm_response
 
         with (
             patch("aemeath_agent.api.routes_memory._get_extraction_llm", return_value=mock_llm),
-            patch.dict("sys.modules", {
-                "aemeath_agent.rag.memory_vectorstore": MagicMock(
-                    get_memory_vectorstore=MagicMock(return_value=None),
-                ),
-            }),
+            patch.dict(
+                "sys.modules",
+                {
+                    "aemeath_agent.rag.memory_vectorstore": MagicMock(
+                        get_memory_vectorstore=MagicMock(return_value=None),
+                    ),
+                },
+            ),
         ):
             client = _make_client()
             resp = client.post(
                 "/memory/distill",
                 json={
                     "observations": [
-                        {"timestamp": "2026-03-03T14:30:00Z", "source": "screen", "content": "VS Code open"}
+                        {
+                            "timestamp": "2026-03-03T14:30:00Z",
+                            "source": "screen",
+                            "content": "VS Code open",
+                        }
                     ]
                 },
             )
@@ -258,14 +288,17 @@ class TestForgetEndpoint:
         mock_store = MagicMock()
         mock_store._data = {}  # No items in persistent store
 
-        with patch.dict("sys.modules", {
-            "aemeath_agent.rag.memory_vectorstore": MagicMock(
-                get_memory_vectorstore=MagicMock(return_value=mock_vs),
-            ),
-            "aemeath_agent.agent.memory_store": MagicMock(
-                get_memory_store=MagicMock(return_value=mock_store),
-            ),
-        }):
+        with patch.dict(
+            "sys.modules",
+            {
+                "aemeath_agent.rag.memory_vectorstore": MagicMock(
+                    get_memory_vectorstore=MagicMock(return_value=mock_vs),
+                ),
+                "aemeath_agent.agent.memory_store": MagicMock(
+                    get_memory_store=MagicMock(return_value=mock_store),
+                ),
+            },
+        ):
             client = _make_client()
             resp = client.request("DELETE", "/memory/forget", json={"query": "calculus exam"})
 
@@ -294,15 +327,18 @@ class TestStatusEndpoint:
         mock_blocks = MagicMock()
         mock_blocks.get_all.return_value = {"user": "test block"}
 
-        with patch.dict("sys.modules", {
-            "aemeath_agent.rag.memory_vectorstore": MagicMock(
-                get_memory_vectorstore=MagicMock(return_value=mock_vs),
-            ),
-            "aemeath_agent.agent.memory_store": MagicMock(
-                get_memory_store=MagicMock(return_value=mock_store),
-                get_memory_blocks=MagicMock(return_value=mock_blocks),
-            ),
-        }):
+        with patch.dict(
+            "sys.modules",
+            {
+                "aemeath_agent.rag.memory_vectorstore": MagicMock(
+                    get_memory_vectorstore=MagicMock(return_value=mock_vs),
+                ),
+                "aemeath_agent.agent.memory_store": MagicMock(
+                    get_memory_store=MagicMock(return_value=mock_store),
+                    get_memory_blocks=MagicMock(return_value=mock_blocks),
+                ),
+            },
+        ):
             client = _make_client()
             resp = client.get("/memory/status")
 
@@ -312,15 +348,18 @@ class TestStatusEndpoint:
         assert "user" in data["blocks"]
 
     def test_status_handles_errors_gracefully(self):
-        with patch.dict("sys.modules", {
-            "aemeath_agent.rag.memory_vectorstore": MagicMock(
-                get_memory_vectorstore=MagicMock(side_effect=RuntimeError("boom")),
-            ),
-            "aemeath_agent.agent.memory_store": MagicMock(
-                get_memory_store=MagicMock(side_effect=RuntimeError("boom")),
-                get_memory_blocks=MagicMock(side_effect=RuntimeError("boom")),
-            ),
-        }):
+        with patch.dict(
+            "sys.modules",
+            {
+                "aemeath_agent.rag.memory_vectorstore": MagicMock(
+                    get_memory_vectorstore=MagicMock(side_effect=RuntimeError("boom")),
+                ),
+                "aemeath_agent.agent.memory_store": MagicMock(
+                    get_memory_store=MagicMock(side_effect=RuntimeError("boom")),
+                    get_memory_blocks=MagicMock(side_effect=RuntimeError("boom")),
+                ),
+            },
+        ):
             client = _make_client()
             resp = client.get("/memory/status")
 

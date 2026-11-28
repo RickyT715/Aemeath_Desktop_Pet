@@ -1,12 +1,11 @@
 """Tests for the system prompt builder."""
 
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock, patch
+
 from aemeath_agent.agent.prompts import (
-    build_system_prompt,
     _get_time_of_day,
     _get_user_block,
-    CHARACTER_PROMPT,
-    TOOL_INSTRUCTIONS,
+    build_system_prompt,
 )
 
 

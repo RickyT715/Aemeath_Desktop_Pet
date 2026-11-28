@@ -1,11 +1,13 @@
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
 
 namespace AemeathDesktopPet.Services;
 
 /// <summary>
 /// Speech-to-text service that delegates to the Python FastAPI backend's /stt/transcribe endpoint.
-/// Sends audio as multipart form data and returns the transcription text.
+/// Sends JSON payload matching the backend SttRequest contract with Bearer authentication.
 /// </summary>
 public class BackendSttService : ISpeechToTextService
 {
@@ -25,19 +27,30 @@ public class BackendSttService : ISpeechToTextService
         if (!IsAvailable)
             return "";
 
-        using var form = new MultipartFormDataContent();
+        var payload = JsonSerializer.Serialize(new
+        {
+            audio_base64 = Convert.ToBase64String(audioWav),
+            provider = "whisper",
+            language
+        });
 
-        var audioContent = new ByteArrayContent(audioWav);
-        audioContent.Headers.ContentType = new MediaTypeHeaderValue("audio/wav");
-        form.Add(audioContent, "file", "recording.wav");
-        form.Add(new StringContent(language), "language");
+        using var request = new HttpRequestMessage(
+            HttpMethod.Post,
+            $"http://127.0.0.1:{_backend.Port}/stt/transcribe")
+        {
+            Content = new StringContent(payload, Encoding.UTF8, "application/json")
+        };
+        if (!string.IsNullOrEmpty(_backend.AuthToken))
+        {
+            request.Headers.Authorization =
+                new AuthenticationHeaderValue("Bearer", _backend.AuthToken);
+        }
 
-        var response = await _http.PostAsync(
-            $"http://localhost:{_backend.Port}/stt/transcribe", form);
+        var response = await _http.SendAsync(request);
         response.EnsureSuccessStatusCode();
 
         var json = await response.Content.ReadAsStringAsync();
-        using var doc = System.Text.Json.JsonDocument.Parse(json);
+        using var doc = JsonDocument.Parse(json);
         return doc.RootElement.GetProperty("text").GetString() ?? "";
     }
 }

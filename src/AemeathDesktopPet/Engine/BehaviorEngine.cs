@@ -102,7 +102,6 @@ public class BehaviorEngine
         PetState.Fall,
         PetState.Chat,
         PetState.Sleep,
-        PetState.PlayGame,
         PetState.Speaking,
         PetState.ScreenComment,
     };

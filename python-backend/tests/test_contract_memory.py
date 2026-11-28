@@ -6,12 +6,11 @@ import pytest
 from pydantic import ValidationError
 
 from aemeath_agent.api.models import (
-    MemoryExtractRequest,
+    MemoryCoreUpdateRequest,
     MemoryDistillRequest,
+    MemoryExtractRequest,
     MemoryRetrieveResponse,
     MemoryRetrieveResult,
-    MemoryCoreUpdateRequest,
-    ObservationItem,
 )
 
 

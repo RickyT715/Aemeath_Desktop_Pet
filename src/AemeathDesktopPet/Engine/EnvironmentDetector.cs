@@ -48,12 +48,31 @@ public class EnvironmentDetector
         if (!Win32Api.GetWindowRect(foreground, out var rect))
             return false;
 
-        var screenW = SystemParameters.PrimaryScreenWidth;
-        var screenH = SystemParameters.PrimaryScreenHeight;
+        // Win32Api.GetWindowRect returns physical pixels; compare against physical primary monitor dimensions.
+        var (scaleX, scaleY) = GetPrimaryDpiScale();
+        var screenW = SystemParameters.PrimaryScreenWidth * scaleX;
+        var screenH = SystemParameters.PrimaryScreenHeight * scaleY;
 
         // A window is "fullscreen" if it covers the entire screen
         return rect.Left <= 0 && rect.Top <= 0
-            && rect.Width >= screenW && rect.Height >= screenH;
+            && rect.Width >= screenW - 2 && rect.Height >= screenH - 2;
+    }
+
+    private static (double ScaleX, double ScaleY) GetPrimaryDpiScale()
+    {
+        var mainWindow = Application.Current?.MainWindow;
+        if (mainWindow != null)
+        {
+            var source = PresentationSource.FromVisual(mainWindow);
+            if (source?.CompositionTarget != null)
+            {
+                var matrix = source.CompositionTarget.TransformToDevice;
+                if (matrix.M11 > 0 && matrix.M22 > 0)
+                    return (matrix.M11, matrix.M22);
+            }
+        }
+
+        return (1.0, 1.0);
     }
 
     /// <summary>

@@ -4,10 +4,11 @@ import json
 import logging
 import os
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
+from aemeath_agent.api.auth import require_auth
 from aemeath_agent.api.models import (
     DistilledMemory,
     ExtractedFact,
@@ -25,7 +26,7 @@ from aemeath_agent.api.models import (
 )
 from aemeath_agent.config import get_settings
 
-router = APIRouter(prefix="/memory", tags=["memory"])
+router = APIRouter(prefix="/memory", tags=["memory"], dependencies=[Depends(require_auth)])
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -125,7 +126,7 @@ def _parse_llm_json(text: str) -> dict:
     if text.startswith("```"):
         # Remove markdown code fences
         lines = text.split("\n")
-        lines = [l for l in lines if not l.strip().startswith("```")]
+        lines = [line for line in lines if not line.strip().startswith("```")]
         text = "\n".join(lines)
     return json.loads(text)
 
@@ -176,7 +177,6 @@ async def extract_memories(request: MemoryExtractRequest) -> MemoryExtractRespon
     # Persist to the memory store
     try:
         from aemeath_agent.agent.memory_store import (
-            NAMESPACE_EPISODES,
             NAMESPACE_FACTS,
             NAMESPACE_PREFERENCES,
             get_memory_store,
@@ -184,40 +184,78 @@ async def extract_memories(request: MemoryExtractRequest) -> MemoryExtractRespon
 
         store = get_memory_store()
         for f in facts:
-            store.put(NAMESPACE_FACTS, str(uuid.uuid4()), {"content": f.fact, "confidence": f.confidence, "category": f.category})
+            store.put(
+                NAMESPACE_FACTS,
+                str(uuid.uuid4()),
+                {"content": f.fact, "confidence": f.confidence, "category": f.category},
+            )
         for p in preferences:
             if p.get("preference"):
-                store.put(NAMESPACE_PREFERENCES, str(uuid.uuid4()), {"content": p["preference"], "confidence": p.get("confidence", 0.5)})
+                store.put(
+                    NAMESPACE_PREFERENCES,
+                    str(uuid.uuid4()),
+                    {"content": p["preference"], "confidence": p.get("confidence", 0.5)},
+                )
     except Exception:
         logger.exception("Failed to persist extracted memories to store")
 
-    # Also store in ChromaDB for semantic search
+    # Also store in ChromaDB for semantic search (always persist doc "id" in metadata for forget)
     try:
         from aemeath_agent.rag.memory_vectorstore import get_memory_vectorstore
 
         vs = get_memory_vectorstore()
         if vs is not None:
-            now_iso = datetime.now(timezone.utc).isoformat()
+            now_iso = datetime.now(UTC).isoformat()
             texts = []
             metadatas = []
             ids = []
 
             for f in facts:
+                doc_id = str(uuid.uuid4())
                 texts.append(f.fact)
-                metadatas.append({"type": "fact", "category": f.category, "importance": f.confidence, "created_at": now_iso, "source": "conversation"})
-                ids.append(str(uuid.uuid4()))
+                metadatas.append(
+                    {
+                        "id": doc_id,
+                        "type": "fact",
+                        "category": f.category,
+                        "importance": f.confidence,
+                        "created_at": now_iso,
+                        "source": "conversation",
+                    }
+                )
+                ids.append(doc_id)
 
             for e in events:
                 if e.get("event"):
+                    doc_id = str(uuid.uuid4())
                     texts.append(e["event"])
-                    metadatas.append({"type": "event", "date": e.get("date", ""), "sentiment": e.get("sentiment", ""), "importance": 0.7, "created_at": now_iso, "source": "conversation"})
-                    ids.append(str(uuid.uuid4()))
+                    metadatas.append(
+                        {
+                            "id": doc_id,
+                            "type": "event",
+                            "date": e.get("date", ""),
+                            "sentiment": e.get("sentiment", ""),
+                            "importance": 0.7,
+                            "created_at": now_iso,
+                            "source": "conversation",
+                        }
+                    )
+                    ids.append(doc_id)
 
             for p in preferences:
                 if p.get("preference"):
+                    doc_id = str(uuid.uuid4())
                     texts.append(p["preference"])
-                    metadatas.append({"type": "preference", "importance": p.get("confidence", 0.5), "created_at": now_iso, "source": "conversation"})
-                    ids.append(str(uuid.uuid4()))
+                    metadatas.append(
+                        {
+                            "id": doc_id,
+                            "type": "preference",
+                            "importance": p.get("confidence", 0.5),
+                            "created_at": now_iso,
+                            "source": "conversation",
+                        }
+                    )
+                    ids.append(doc_id)
 
             if texts:
                 vs.add_texts(texts=texts, metadatas=metadatas, ids=ids)
@@ -316,13 +354,19 @@ async def distill_observations(request: MemoryDistillRequest) -> MemoryDistillRe
 
         vs = get_memory_vectorstore()
         if vs is not None and distilled:
-            now_iso = datetime.now(timezone.utc).isoformat()
+            now_iso = datetime.now(UTC).isoformat()
             texts = [d.content for d in distilled]
-            metadatas = [
-                {"type": d.type, "importance": d.importance, "created_at": now_iso, "source": "observation"}
-                for d in distilled
-            ]
             ids = [str(uuid.uuid4()) for _ in distilled]
+            metadatas = [
+                {
+                    "id": doc_id,
+                    "type": d.type,
+                    "importance": d.importance,
+                    "created_at": now_iso,
+                    "source": "observation",
+                }
+                for doc_id, d in zip(ids, distilled)
+            ]
             vs.add_texts(texts=texts, metadatas=metadatas, ids=ids)
     except Exception:
         logger.exception("Failed to store distilled memories in ChromaDB")
@@ -360,7 +404,11 @@ async def update_core_memory(request: MemoryCoreUpdateRequest) -> MemoryCoreUpda
             if not fact_text:
                 continue
             category = fact_dict.get("category", "general")
-            store.put(NAMESPACE_FACTS, str(uuid.uuid4()), {"content": fact_text, "category": category})
+            store.put(
+                NAMESPACE_FACTS,
+                str(uuid.uuid4()),
+                {"content": fact_text, "category": category},
+            )
             updated.append(fact_text)
 
         for pref_dict in request.preferences:

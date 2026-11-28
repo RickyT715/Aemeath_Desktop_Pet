@@ -45,6 +45,20 @@ public class AppConfig
 
     // Stable thread ID for Python backend agent (persisted across sessions)
     public string AgentThreadId { get; set; } = "";
+
+    // V2 Personal AI Assistant settings
+    public string ExecutionProfile { get; set; } = "local"; // "local", "hybrid", "cloud"
+    public string QuickInputHotkey { get; set; } = "Alt+Space";
+    public bool ReduceMotion { get; set; } = false;
+    public bool SecretsStoredInVault { get; set; } = false;
+    public List<string> VaultSecretKeys { get; set; } = new();
+
+    public ExecutionProfile ResolveExecutionProfile() => ExecutionProfile.ToLowerInvariant() switch
+    {
+        "cloud" => Models.ExecutionProfile.Cloud,
+        "hybrid" => Models.ExecutionProfile.Hybrid,
+        _ => Models.ExecutionProfile.LocalOnly
+    };
 }
 
 public class TtsConfig

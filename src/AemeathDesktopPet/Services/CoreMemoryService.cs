@@ -21,17 +21,12 @@ public class CoreMemoryService
     private CoreMemory _cache;
 
     public CoreMemoryService()
+        : this(AppDataRoot.ResolveDataDirectory())
     {
-        var dataDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "AemeathDesktopPet");
-        Directory.CreateDirectory(dataDir);
-        _filePath = Path.Combine(dataDir, "core_memory.json");
-        _cache = new CoreMemory();
     }
 
     /// <summary>
-    /// Constructor for testing — accepts a custom data directory.
+    /// Constructor for isolated data roots and testing.
     /// </summary>
     internal CoreMemoryService(string dataDir)
     {
@@ -73,7 +68,7 @@ public class CoreMemoryService
         try
         {
             var json = JsonSerializer.Serialize(_cache, JsonOpts);
-            File.WriteAllText(_filePath, json);
+            AppDataRoot.WriteAllTextAtomic(_filePath, json);
         }
         catch
         {
@@ -176,10 +171,18 @@ public class CoreMemoryService
         var p = _cache.UserProfile;
         switch (key.ToLowerInvariant())
         {
-            case "name": p.Name = value; break;
-            case "nickname": p.Nickname = value; break;
-            case "age_range": p.AgeRange = value; break;
-            case "occupation": p.Occupation = value; break;
+            case "name":
+                p.Name = value;
+                break;
+            case "nickname":
+                p.Nickname = value;
+                break;
+            case "age_range":
+                p.AgeRange = value;
+                break;
+            case "occupation":
+                p.Occupation = value;
+                break;
             case "language":
                 if (!p.Languages.Contains(value))
                     p.Languages.Add(value);
@@ -196,8 +199,12 @@ public class CoreMemoryService
         var pers = _cache.Personality;
         switch (key.ToLowerInvariant())
         {
-            case "communication_style": pers.CommunicationStyle = value; break;
-            case "mood_patterns": pers.MoodPatterns = value; break;
+            case "communication_style":
+                pers.CommunicationStyle = value;
+                break;
+            case "mood_patterns":
+                pers.MoodPatterns = value;
+                break;
             case "interest":
                 if (!pers.Interests.Contains(value))
                     pers.Interests.Add(value);
@@ -214,8 +221,12 @@ public class CoreMemoryService
         var r = _cache.Relationship;
         switch (key.ToLowerInvariant())
         {
-            case "stage": r.Stage = value; break;
-            case "trust_level": r.TrustLevel = value; break;
+            case "stage":
+                r.Stage = value;
+                break;
+            case "trust_level":
+                r.TrustLevel = value;
+                break;
             case "inside_joke":
                 if (!r.InsideJokes.Contains(value))
                     r.InsideJokes.Add(value);
@@ -236,10 +247,18 @@ public class CoreMemoryService
         var p = _cache.UserProfile;
         switch (key.ToLowerInvariant())
         {
-            case "name": p.Name = null; break;
-            case "nickname": p.Nickname = null; break;
-            case "age_range": p.AgeRange = null; break;
-            case "occupation": p.Occupation = null; break;
+            case "name":
+                p.Name = null;
+                break;
+            case "nickname":
+                p.Nickname = null;
+                break;
+            case "age_range":
+                p.AgeRange = null;
+                break;
+            case "occupation":
+                p.Occupation = null;
+                break;
         }
     }
 
@@ -248,8 +267,12 @@ public class CoreMemoryService
         var pers = _cache.Personality;
         switch (key.ToLowerInvariant())
         {
-            case "communication_style": pers.CommunicationStyle = null; break;
-            case "mood_patterns": pers.MoodPatterns = null; break;
+            case "communication_style":
+                pers.CommunicationStyle = null;
+                break;
+            case "mood_patterns":
+                pers.MoodPatterns = null;
+                break;
         }
     }
 
@@ -258,8 +281,12 @@ public class CoreMemoryService
         var r = _cache.Relationship;
         switch (key.ToLowerInvariant())
         {
-            case "stage": r.Stage = "new"; break;
-            case "trust_level": r.TrustLevel = "initial"; break;
+            case "stage":
+                r.Stage = "new";
+                break;
+            case "trust_level":
+                r.TrustLevel = "initial";
+                break;
         }
     }
 }
