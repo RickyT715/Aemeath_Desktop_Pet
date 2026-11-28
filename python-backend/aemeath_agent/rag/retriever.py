@@ -41,7 +41,9 @@ def _build_retriever() -> BaseRetriever | None:
                     page_content=text,
                     metadata=meta if meta else {},
                 )
-                for text, meta in zip(docs["documents"], docs.get("metadatas", [{}] * len(docs["documents"])))
+                for text, meta in zip(
+                    docs["documents"], docs.get("metadatas", [{}] * len(docs["documents"]))
+                )
             ]
             bm25_retriever = BM25Retriever.from_documents(bm25_docs)
             bm25_retriever.k = 20

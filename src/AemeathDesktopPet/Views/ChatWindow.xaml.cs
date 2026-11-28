@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Windows;
 using System.Windows.Input;
+using System.Windows.Threading;
 using AemeathDesktopPet.ViewModels;
 
 namespace AemeathDesktopPet.Views;
@@ -8,7 +9,6 @@ namespace AemeathDesktopPet.Views;
 public partial class ChatWindow : Window
 {
     private readonly ChatViewModel _vm;
-    private const string Placeholder = "Write something... the cat is watching~";
 
     public ChatWindow(ChatViewModel viewModel)
     {
@@ -18,10 +18,16 @@ public partial class ChatWindow : Window
 
         _vm.Messages.CollectionChanged += (_, _) =>
         {
-            UpdateEmptyState();
-            // Auto-scroll to bottom
-            if (MessageList.Items.Count > 0)
-                MessageList.ScrollIntoView(MessageList.Items[^1]);
+            // Let collection notifications finish before scrolling can trigger WPF layout.
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+            {
+                if (!IsLoaded)
+                    return;
+
+                UpdateEmptyState();
+                if (MessageList.Items.Count > 0)
+                    MessageList.ScrollIntoView(MessageList.Items[^1]);
+            }));
         };
 
         _vm.PropertyChanged += OnVmPropertyChanged;
@@ -29,13 +35,17 @@ public partial class ChatWindow : Window
         Loaded += (_, _) =>
         {
             UpdateEmptyState();
-            ShowPlaceholder();
+            UpdatePlaceholderVisibility();
         };
     }
 
     private void OnVmPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName == nameof(ChatViewModel.StatusText))
+        if (e.PropertyName == nameof(ChatViewModel.InputText))
+        {
+            Dispatcher.Invoke(UpdatePlaceholderVisibility);
+        }
+        else if (e.PropertyName == nameof(ChatViewModel.StatusText))
         {
             Dispatcher.Invoke(() =>
             {
@@ -55,8 +65,6 @@ public partial class ChatWindow : Window
         {
             Dispatcher.Invoke(() =>
             {
-                // Visual feedback: change mic button background when recording
-                // The button template doesn't use dynamic binding, so we just update StatusBar
                 if (_vm.IsRecording)
                 {
                     StatusBar.Visibility = Visibility.Visible;
@@ -71,6 +79,16 @@ public partial class ChatWindow : Window
         EmptyState.Visibility = _vm.Messages.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
+    private void UpdatePlaceholderVisibility()
+    {
+        if (PlaceholderOverlay != null)
+        {
+            PlaceholderOverlay.Visibility = string.IsNullOrEmpty(_vm.InputText)
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+        }
+    }
+
     private async void SendButton_Click(object sender, RoutedEventArgs e)
     {
         await _vm.SendMessageAsync();
@@ -82,30 +100,6 @@ public partial class ChatWindow : Window
         {
             e.Handled = true;
             await _vm.SendMessageAsync();
-        }
-    }
-
-    private void InputBox_GotFocus(object sender, RoutedEventArgs e)
-    {
-        if (InputBox.Text == Placeholder)
-        {
-            InputBox.Text = "";
-            InputBox.Foreground = (System.Windows.Media.Brush)FindResource("TextBrush");
-        }
-    }
-
-    private void InputBox_LostFocus(object sender, RoutedEventArgs e)
-    {
-        ShowPlaceholder();
-    }
-
-    private void ShowPlaceholder()
-    {
-        if (string.IsNullOrWhiteSpace(InputBox.Text))
-        {
-            InputBox.Text = Placeholder;
-            InputBox.Foreground = new System.Windows.Media.SolidColorBrush(
-                System.Windows.Media.Color.FromRgb(0x66, 0x66, 0x66));
         }
     }
 

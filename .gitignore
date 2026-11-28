@@ -41,3 +41,13 @@ dist/
 nul
 *.tmp
 *.log
+*.dmp
+
+# Local virtualenvs, test results, and CI/GUI artifacts
+.venv/
+python-backend/.venv/
+.coverage
+python-backend/.coverage
+artifacts/
+TestResults/
+.claude/

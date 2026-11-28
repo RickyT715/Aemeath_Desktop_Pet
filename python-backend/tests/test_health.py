@@ -26,7 +26,7 @@ def test_health_has_version():
     resp = client.get("/health")
     data = resp.json()
     assert "version" in data
-    assert data["version"] == "0.1.0"
+    assert data["version"] == "0.2.0"
 
 
 def test_health_has_uptime():

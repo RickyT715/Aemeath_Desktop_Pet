@@ -20,13 +20,14 @@ async def analyze_gemini(image_base64: str, prompt: str, api_key: str) -> str:
     Returns:
         Text analysis of the image.
     """
+    mime_type = "image/png" if image_base64.startswith("iVBORw0K") else "image/jpeg"
     payload = {
         "contents": [
             {
                 "parts": [
                     {
                         "inline_data": {
-                            "mime_type": "image/jpeg",
+                            "mime_type": mime_type,
                             "data": image_base64,
                         }
                     },
@@ -43,7 +44,7 @@ async def analyze_gemini(image_base64: str, prompt: str, api_key: str) -> str:
     async with httpx.AsyncClient(timeout=30.0) as client:
         response = await client.post(
             GEMINI_API_URL,
-            params={"key": api_key},
+            headers={"x-goog-api-key": api_key},
             json=payload,
         )
         response.raise_for_status()

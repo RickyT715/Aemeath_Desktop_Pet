@@ -1,6 +1,5 @@
 """Gemini STT transcription provider."""
 
-import base64
 import logging
 
 import httpx
@@ -53,7 +52,7 @@ async def transcribe_gemini(
     async with httpx.AsyncClient(timeout=30.0) as client:
         response = await client.post(
             GEMINI_API_URL,
-            params={"key": api_key},
+            headers={"x-goog-api-key": api_key},
             json=payload,
         )
         response.raise_for_status()

@@ -34,7 +34,9 @@ def get_pet_stats() -> str:
         data = response.json()
         return json.dumps({"status": "success", "data": data})
     except httpx.ConnectError:
-        return json.dumps({"status": "error", "message": "Cannot connect to WPF app. Is it running?"})
+        return json.dumps(
+            {"status": "error", "message": "Cannot connect to WPF app. Is it running?"}
+        )
     except httpx.TimeoutException:
         return json.dumps({"status": "error", "message": "Stats request timed out."})
     except Exception as e:

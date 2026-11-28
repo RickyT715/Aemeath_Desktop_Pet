@@ -1,33 +1,10 @@
 """Tests for RAG ingestion and chunking."""
 
-import sys
-from types import ModuleType
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-# The source uses `from langchain.text_splitter import RecursiveCharacterTextSplitter`
-# but the installed package exposes it via `langchain_text_splitters`.
-# Shim the old import path if it doesn't exist.
-if "langchain.text_splitter" not in sys.modules:
-    try:
-        from langchain_text_splitters import RecursiveCharacterTextSplitter as _RTS
-        fake_mod = ModuleType("langchain.text_splitter")
-        fake_mod.RecursiveCharacterTextSplitter = _RTS  # type: ignore[attr-defined]
-        sys.modules["langchain.text_splitter"] = fake_mod
-    except ImportError:
-        pass
-
-# Also shim langgraph.checkpoint.sqlite if missing (ingestion imports vectorstore chain)
-if "langgraph.checkpoint.sqlite" not in sys.modules:
-    _fake_sqlite = ModuleType("langgraph.checkpoint.sqlite")
-    _fake_aio = ModuleType("langgraph.checkpoint.sqlite.aio")
-    _fake_aio.AsyncSqliteSaver = MagicMock(name="AsyncSqliteSaver")  # type: ignore[attr-defined]
-    _fake_sqlite.aio = _fake_aio  # type: ignore[attr-defined]
-    sys.modules["langgraph.checkpoint.sqlite"] = _fake_sqlite
-    sys.modules["langgraph.checkpoint.sqlite.aio"] = _fake_aio
-
-from aemeath_agent.rag.ingestion import _splitter, _LOADER_MAP
+from aemeath_agent.rag.ingestion import _LOADER_MAP, _splitter
 
 
 def test_splitter_has_correct_chunk_size():

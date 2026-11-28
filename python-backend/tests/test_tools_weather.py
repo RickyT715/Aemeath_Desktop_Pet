@@ -69,7 +69,9 @@ class TestGetWeather:
 
         with patch(
             "aemeath_agent.tools.weather.httpx.get",
-            side_effect=httpx.HTTPStatusError("Not Found", request=MagicMock(), response=mock_response),
+            side_effect=httpx.HTTPStatusError(
+                "Not Found", request=MagicMock(), response=mock_response
+            ),
         ):
             data = _invoke("Nowhere")
 

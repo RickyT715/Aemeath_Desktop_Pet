@@ -1,13 +1,11 @@
 """Tests for agent invoke and stream endpoints (api/routes_agent.py)."""
 
-import json
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
-import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from aemeath_agent.api.routes_agent import router, set_agent, _build_config
+from aemeath_agent.api.routes_agent import _build_config, router, set_agent
 
 
 def _make_app():

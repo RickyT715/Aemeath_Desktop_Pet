@@ -243,18 +243,33 @@ public class TtsVoiceServiceTests : IDisposable
     [Fact]
     public async Task SpeakAsync_AutoMuteEnabled_DoesNotThrow()
     {
-        _config.Enabled = true;
-        _config.AutoMuteFullscreen = true;
-        // No fullscreen app running in test environment, so TTS should proceed
-        // It will fail at synthesis (no network), but that's caught internally
-        await _tts.SpeakAsync("Hello with auto-mute");
+        var config = new TtsConfig { Enabled = true, AutoMuteFullscreen = true };
+        using var tts = new TtsVoiceService(
+            () => config,
+            new EnvironmentDetector(),
+            _ => new StubTtsProvider());
+        await tts.SpeakAsync("Hello with auto-mute");
     }
 
     [Fact]
     public async Task SpeakAsync_AutoMuteDisabled_DoesNotThrow()
     {
-        _config.Enabled = true;
-        _config.AutoMuteFullscreen = false;
-        await _tts.SpeakAsync("Hello without auto-mute");
+        var config = new TtsConfig { Enabled = true, AutoMuteFullscreen = false };
+        using var tts = new TtsVoiceService(
+            () => config,
+            new EnvironmentDetector(),
+            _ => new StubTtsProvider());
+        await tts.SpeakAsync("Hello without auto-mute");
+    }
+
+    private sealed class StubTtsProvider : ITtsProvider
+    {
+        public string Name => "Stub";
+        public bool IsAvailable => true;
+
+        public Task<byte[]?> SynthesizeAsync(string text, CancellationToken ct)
+            => Task.FromResult<byte[]?>(null);
+
+        public void Dispose() { }
     }
 }

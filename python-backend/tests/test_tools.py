@@ -1,7 +1,6 @@
 """Tests for agent tools."""
 
 import json
-from unittest.mock import patch
 
 
 def test_system_info_returns_json():

@@ -65,14 +65,16 @@ internal class EdgeTtsProvider : ITtsProvider
                 done.Set();
             });
 
-            // Wait for callback or cancellation
+            // Wait for callback, bounded timeout, or cancellation
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(10));
             try
             {
-                done.Wait(ct);
+                done.Wait(timeoutCts.Token);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
-                throw;
+                return null;
             }
 
             return result;

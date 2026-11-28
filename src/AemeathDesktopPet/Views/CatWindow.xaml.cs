@@ -16,15 +16,23 @@ public partial class CatWindow : Window
         InitializeComponent();
         _catEngine = catEngine;
 
-        _catEngine.PositionChanged += () =>
-        {
-            Left = _catEngine.CatX;
-            Top = _catEngine.CatY;
-        };
-
+        _catEngine.PositionChanged += OnCatPositionChanged;
         _catEngine.StateChanged += OnCatStateChanged;
 
         Loaded += OnLoaded;
+        Closed += OnClosed;
+    }
+
+    private void OnCatPositionChanged()
+    {
+        Left = _catEngine.CatX;
+        Top = _catEngine.CatY;
+    }
+
+    private void OnClosed(object? sender, EventArgs e)
+    {
+        _catEngine.PositionChanged -= OnCatPositionChanged;
+        _catEngine.StateChanged -= OnCatStateChanged;
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)

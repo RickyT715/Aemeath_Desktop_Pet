@@ -86,7 +86,7 @@ public class ScreenAwarenessService : IScreenAwarenessService
     {
         _cts?.Cancel();
         try
-        { _timerTask?.Wait(); }
+        { _timerTask?.Wait(TimeSpan.FromSeconds(2)); }
         catch { }
         _cts?.Dispose();
         _cts = null;
@@ -97,6 +97,7 @@ public class ScreenAwarenessService : IScreenAwarenessService
     {
         Stop();
         _http.Dispose();
+        GC.SuppressFinalize(this);
     }
 
     public async Task<string?> CaptureAndCommentAsync()
@@ -138,7 +139,7 @@ public class ScreenAwarenessService : IScreenAwarenessService
             var config = _getConfig();
             try
             {
-                await Task.Delay(config.IntervalSeconds * 1000, ct);
+                await Task.Delay(config.IntervalSeconds * 1000, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) { break; }
 
@@ -269,14 +270,14 @@ public class ScreenAwarenessService : IScreenAwarenessService
                 return false;
 
             // First segment must match at start (unless pattern starts with *)
-            if (i == 0 && !pattern.StartsWith("*") && idx != 0)
+            if (i == 0 && !pattern.StartsWith('*') && idx != 0)
                 return false;
 
             pos = idx + part.Length;
         }
 
         // Last segment must match at end (unless pattern ends with *)
-        if (parts.Length > 0 && !pattern.EndsWith("*"))
+        if (parts.Length > 0 && !pattern.EndsWith('*'))
         {
             var lastPart = parts[^1];
             if (!string.IsNullOrEmpty(lastPart))

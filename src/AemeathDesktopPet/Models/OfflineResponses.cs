@@ -182,7 +182,7 @@ public static class OfflineResponses
         var hour = now.Hour;
 
         // Return after long absence (>4 hours)
-        if ((now - stats.LastSeen).TotalHours > 4)
+        if (GetElapsedSinceLastSeen(stats.LastSeen, now).TotalHours > 4)
             return Pick(ReturnAfterAbsence);
 
         // Low energy → sleepy
@@ -206,10 +206,24 @@ public static class OfflineResponses
     /// </summary>
     public static string GetGreeting(AemeathStats stats, DateTime now)
     {
-        if ((now - stats.LastSeen).TotalHours > 4)
+        if (GetElapsedSinceLastSeen(stats.LastSeen, now).TotalHours > 4)
             return Pick(ReturnAfterAbsence);
 
         return Pick(Greetings);
+    }
+
+    private static TimeSpan GetElapsedSinceLastSeen(DateTime lastSeen, DateTime now)
+    {
+        if (lastSeen.Kind == now.Kind)
+            return now - lastSeen;
+
+        if (lastSeen.Kind == DateTimeKind.Utc && now.Kind == DateTimeKind.Local)
+            return now.ToUniversalTime() - lastSeen;
+
+        if (lastSeen.Kind == DateTimeKind.Local && now.Kind == DateTimeKind.Utc)
+            return now - lastSeen.ToUniversalTime();
+
+        return now.ToUniversalTime() - lastSeen.ToUniversalTime();
     }
 
     public static string Pick(string[] pool)

@@ -20,6 +20,7 @@ async def analyze_claude(image_base64: str, prompt: str, api_key: str) -> str:
     Returns:
         Text analysis of the image.
     """
+    media_type = "image/png" if image_base64.startswith("iVBORw0K") else "image/jpeg"
     payload = {
         "model": "claude-sonnet-4-20250514",
         "max_tokens": 1024,
@@ -31,7 +32,7 @@ async def analyze_claude(image_base64: str, prompt: str, api_key: str) -> str:
                         "type": "image",
                         "source": {
                             "type": "base64",
-                            "media_type": "image/jpeg",
+                            "media_type": media_type,
                             "data": image_base64,
                         },
                     },

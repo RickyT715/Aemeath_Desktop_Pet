@@ -48,13 +48,38 @@ public class EnvironmentDetector
         if (!Win32Api.GetWindowRect(foreground, out var rect))
             return false;
 
-        var screenW = SystemParameters.PrimaryScreenWidth;
-        var screenH = SystemParameters.PrimaryScreenHeight;
+        // Win32Api.GetWindowRect returns physical pixels; compare against physical primary monitor dimensions.
+        var (scaleX, scaleY) = GetPrimaryDpiScale();
+        var screenW = SystemParameters.PrimaryScreenWidth * scaleX;
+        var screenH = SystemParameters.PrimaryScreenHeight * scaleY;
 
         // A window is "fullscreen" if it covers the entire screen
         return rect.Left <= 0 && rect.Top <= 0
-            && rect.Width >= screenW && rect.Height >= screenH;
+            && rect.Width >= screenW - 2 && rect.Height >= screenH - 2;
     }
+
+    private static (double ScaleX, double ScaleY) GetPrimaryDpiScale()
+    {
+        // Thread-safe Win32 DPI query (safe to call from background threads without touching WPF MainWindow)
+        try
+        {
+            var dpi = GetDpiForSystem();
+            if (dpi >= 96)
+            {
+                var scale = dpi / 96.0;
+                return (scale, scale);
+            }
+        }
+        catch
+        {
+            // Fall back to 1.0 on older OSes
+        }
+
+        return (1.0, 1.0);
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint GetDpiForSystem();
 
     /// <summary>
     /// Gets the foreground window's process name and title (for app blacklist checks).

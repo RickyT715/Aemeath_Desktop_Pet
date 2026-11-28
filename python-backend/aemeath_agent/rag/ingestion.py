@@ -3,7 +3,10 @@
 import logging
 from pathlib import Path
 
-from langchain.text_splitter import RecursiveCharacterTextSplitter
+try:
+    from langchain_text_splitters import RecursiveCharacterTextSplitter
+except ImportError:
+    from langchain.text_splitter import RecursiveCharacterTextSplitter  # type: ignore[no-redef]
 from langchain_core.documents import Document
 
 logger = logging.getLogger(__name__)
@@ -96,27 +99,35 @@ async def ingest_documents(file_paths: list[str]) -> int:
     return len(chunks)
 
 
+_MAX_FILE_BYTES = 2 * 1024 * 1024  # 2 MB cap per ingested document
+
+
 async def ingest_directory(directory: str, glob_pattern: str = "**/*.*") -> int:
-    """Ingest all supported files from a directory.
-
-    Args:
-        directory: Path to the directory.
-        glob_pattern: Glob pattern for file matching.
-
-    Returns:
-        Number of chunks stored.
-    """
-    dir_path = Path(directory)
+    """Ingest all supported files from a directory within its resolved root boundary."""
+    dir_path = Path(directory).resolve()
     if not dir_path.is_dir():
         logger.error("Not a directory: %s", directory)
         return 0
 
+    if ".." in Path(glob_pattern).parts or glob_pattern.startswith(("/", "\\")):
+        logger.warning("Rejected unsafe glob pattern: %s", glob_pattern)
+        return 0
+
     supported_extensions = set(_LOADER_MAP.keys())
-    file_paths = [
-        str(p)
-        for p in dir_path.glob(glob_pattern)
-        if p.is_file() and p.suffix.lower() in supported_extensions
-    ]
+    file_paths: list[str] = []
+    for p in dir_path.glob(glob_pattern):
+        try:
+            resolved = p.resolve()
+            if not resolved.is_relative_to(dir_path):
+                continue  # Block symlink/junction escapes outside directory root
+            if (
+                resolved.is_file()
+                and resolved.suffix.lower() in supported_extensions
+                and resolved.stat().st_size <= _MAX_FILE_BYTES
+            ):
+                file_paths.append(str(resolved))
+        except OSError:
+            continue
 
     if not file_paths:
         logger.info("No supported files found in %s", directory)

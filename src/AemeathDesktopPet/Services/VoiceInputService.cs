@@ -9,6 +9,7 @@ namespace AemeathDesktopPet.Services;
 /// </summary>
 public class VoiceInputService : IDisposable
 {
+    private readonly object _audioLock = new();
     private WaveInEvent? _waveIn;
     private MemoryStream? _buffer;
     private WaveFileWriter? _writer;
@@ -16,30 +17,36 @@ public class VoiceInputService : IDisposable
 
     private static readonly WaveFormat RecordFormat = new(16000, 16, 1); // 16kHz, 16-bit, mono
 
-    public bool IsRecording => _isRecording;
+    public bool IsRecording
+    {
+        get { lock (_audioLock) return _isRecording; }
+    }
 
     public event Action<bool>? RecordingStateChanged;
     public event Action<float>? AudioLevelChanged;
 
     public void StartRecording()
     {
-        if (_isRecording)
-            return;
-
-        _buffer = new MemoryStream();
-        _waveIn = new WaveInEvent
+        lock (_audioLock)
         {
-            WaveFormat = RecordFormat,
-            BufferMilliseconds = 100
-        };
+            if (_isRecording)
+                return;
 
-        _writer = new WaveFileWriter(_buffer, RecordFormat);
+            _buffer = new MemoryStream();
+            _waveIn = new WaveInEvent
+            {
+                WaveFormat = RecordFormat,
+                BufferMilliseconds = 100
+            };
 
-        _waveIn.DataAvailable += OnDataAvailable;
-        _waveIn.RecordingStopped += OnRecordingStopped;
+            _writer = new WaveFileWriter(_buffer, RecordFormat);
 
-        _waveIn.StartRecording();
-        _isRecording = true;
+            _waveIn.DataAvailable += OnDataAvailable;
+            _waveIn.RecordingStopped += OnRecordingStopped;
+
+            _waveIn.StartRecording();
+            _isRecording = true;
+        }
         RecordingStateChanged?.Invoke(true);
     }
 
@@ -48,31 +55,51 @@ public class VoiceInputService : IDisposable
     /// </summary>
     public byte[] StopRecording()
     {
-        if (!_isRecording || _waveIn == null)
-            return [];
+        byte[] result;
+        WaveInEvent? waveIn;
+        lock (_audioLock)
+        {
+            if (!_isRecording || _waveIn == null)
+                return [];
 
-        _waveIn.StopRecording();
-        _isRecording = false;
+            waveIn = _waveIn;
+            _waveIn = null;
+            _isRecording = false;
+        }
+
+        try
+        {
+            waveIn.StopRecording();
+        }
+        catch
+        {
+            // Ignore device stop errors
+        }
+        waveIn.Dispose();
+
+        lock (_audioLock)
+        {
+            _writer?.Flush();
+            result = _buffer?.ToArray() ?? [];
+
+            _writer?.Dispose();
+            _writer = null;
+            _buffer?.Dispose();
+            _buffer = null;
+        }
+
         RecordingStateChanged?.Invoke(false);
-
-        // Flush and return buffer
-        _writer?.Flush();
-
-        var result = _buffer?.ToArray() ?? [];
-
-        _writer?.Dispose();
-        _writer = null;
-        _buffer?.Dispose();
-        _buffer = null;
-        _waveIn.Dispose();
-        _waveIn = null;
-
         return result;
     }
 
     private void OnDataAvailable(object? sender, WaveInEventArgs e)
     {
-        _writer?.Write(e.Buffer, 0, e.BytesRecorded);
+        lock (_audioLock)
+        {
+            if (!_isRecording || _writer == null)
+                return;
+            _writer.Write(e.Buffer, 0, e.BytesRecorded);
+        }
 
         // Calculate audio level (RMS of 16-bit samples)
         float max = 0;
@@ -93,10 +120,17 @@ public class VoiceInputService : IDisposable
 
     public void Dispose()
     {
-        if (_isRecording)
+        if (IsRecording)
             StopRecording();
-        _waveIn?.Dispose();
-        _writer?.Dispose();
-        _buffer?.Dispose();
+        lock (_audioLock)
+        {
+            _waveIn?.Dispose();
+            _waveIn = null;
+            _writer?.Dispose();
+            _writer = null;
+            _buffer?.Dispose();
+            _buffer = null;
+        }
+        GC.SuppressFinalize(this);
     }
 }

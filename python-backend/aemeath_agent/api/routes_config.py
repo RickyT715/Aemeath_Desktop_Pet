@@ -1,23 +1,21 @@
 """Configuration sync endpoint — accepts runtime config updates from WPF app."""
 
 import logging
+import os
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
+from aemeath_agent.api.auth import require_auth
 from aemeath_agent.api.models import ConfigSyncRequest
 from aemeath_agent.config import get_settings
 
-router = APIRouter(prefix="/config", tags=["config"])
+router = APIRouter(prefix="/config", tags=["config"], dependencies=[Depends(require_auth)])
 logger = logging.getLogger(__name__)
 
 
 @router.post("/sync")
 async def sync_config(request: ConfigSyncRequest) -> dict[str, str]:
-    """Update backend configuration at runtime.
-
-    The WPF app calls this after startup or when the user changes settings
-    to push API keys and provider preferences to the Python backend.
-    """
+    """Update backend configuration at runtime in the singleton Settings object."""
     settings = get_settings()
     updated_fields: list[str] = []
 
@@ -25,6 +23,23 @@ async def sync_config(request: ConfigSyncRequest) -> dict[str, str]:
         if hasattr(settings, field_name):
             setattr(settings, field_name, value)
             updated_fields.append(field_name)
+
+    if isinstance(settings.anthropic_api_key, str) and settings.anthropic_api_key:
+        os.environ["ANTHROPIC_API_KEY"] = settings.anthropic_api_key
+    if isinstance(settings.google_api_key, str) and settings.google_api_key:
+        os.environ["GOOGLE_API_KEY"] = settings.google_api_key
+    if isinstance(settings.openai_api_key, str) and settings.openai_api_key:
+        os.environ["OPENAI_API_KEY"] = settings.openai_api_key
+
+    # Re-configure dependent API tools dynamically when keys sync
+    if isinstance(settings.tavily_api_key, str) and settings.tavily_api_key:
+        from aemeath_agent.tools.web_search import configure as configure_search
+
+        configure_search(settings.tavily_api_key)
+    if isinstance(settings.openweather_api_key, str) and settings.openweather_api_key:
+        from aemeath_agent.tools.weather import configure as configure_weather
+
+        configure_weather(settings.openweather_api_key)
 
     logger.info("Config sync: updated fields %s", updated_fields)
     return {"status": "ok", "updated": ", ".join(updated_fields) if updated_fields else "none"}
