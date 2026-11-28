@@ -14,6 +14,8 @@ public sealed class SidecarIntegrationService : IDisposable
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
 
     private BackendProcessManager? _manager;
+    private BackendAgentService? _cachedChatService;
+    private BackendSttService? _cachedSttService;
     private SidecarHealthSnapshot _health = new(false, false, false, false, false, 0, false,
         "Not started (Local-Only profile guarantees zero external egress)");
     private bool _disposed;
@@ -35,13 +37,13 @@ public sealed class SidecarIntegrationService : IDisposable
 
     public async Task<SidecarHealthSnapshot> StartOrReconnectAsync(CancellationToken ct = default)
     {
-        await _lifecycleLock.WaitAsync(ct);
+        await _lifecycleLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             var profile = _config.Config.ResolveExecutionProfile();
             if (profile == ExecutionProfile.LocalOnly)
             {
-                await StopCoreAsync();
+                await StopCoreAsync().ConfigureAwait(false);
                 UpdateHealth(new SidecarHealthSnapshot(
                     false, false, false, false, false, 0, false,
                     "Blocked by Local-Only profile — switch to Hybrid or Cloud to start Python sidecar"));
@@ -51,39 +53,44 @@ public sealed class SidecarIntegrationService : IDisposable
 
             if (_manager is { IsRunning: true, IsReady: true })
             {
-                await _manager.SyncConfigAsync(_config.Config, ct);
-                var snap = await _manager.ProbeReadinessAsync(ct);
+                await _manager.SyncConfigAsync(_config.Config, ct).ConfigureAwait(false);
+                var snap = await _manager.ProbeReadinessAsync(ct).ConfigureAwait(false);
                 UpdateHealth(snap);
                 return snap;
             }
 
-            await StopCoreAsync();
+            await StopCoreAsync().ConfigureAwait(false);
 
             var cfgCopy = _config.Config.Backend;
-            _manager = new BackendProcessManager(cfgCopy, () => _config.Config, _dataRoot.DirectoryPath);
-            _manager.BackendReady += (_, _) =>
+            var mgr = new BackendProcessManager(cfgCopy, () => _config.Config, _dataRoot.DirectoryPath);
+            _manager = mgr;
+            mgr.BackendReady += (_, _) =>
             {
                 _ = Task.Run(async () =>
                 {
-                    if (_manager != null)
+                    if (ReferenceEquals(_manager, mgr) && mgr.IsRunning)
                     {
-                        await _manager.SyncConfigAsync(_config.Config);
-                        var snap = await _manager.ProbeReadinessAsync();
-                        UpdateHealth(snap);
+                        await mgr.SyncConfigAsync(_config.Config).ConfigureAwait(false);
+                        var snap = await mgr.ProbeReadinessAsync().ConfigureAwait(false);
+                        if (ReferenceEquals(_manager, mgr))
+                            UpdateHealth(snap);
                     }
                 });
             };
-            _manager.BackendCrashed += (_, err) =>
+            mgr.BackendCrashed += (_, err) =>
             {
-                UpdateHealth(new SidecarHealthSnapshot(
-                    false, false, false, true, false, cfgCopy.Port, false,
-                    $"Sidecar error: {err}"));
+                if (ReferenceEquals(_manager, mgr))
+                {
+                    UpdateHealth(new SidecarHealthSnapshot(
+                        false, false, false, true, false, cfgCopy.Port, false,
+                        $"Sidecar error: {err}"));
+                }
             };
 
-            await _manager.StartAsync();
-            var probed = await _manager.ProbeReadinessAsync(ct);
+            await mgr.StartAsync().ConfigureAwait(false);
+            var probed = await mgr.ProbeReadinessAsync(ct).ConfigureAwait(false);
             if (probed.IsLive)
-                await _manager.SyncConfigAsync(_config.Config, ct);
+                await mgr.SyncConfigAsync(_config.Config, ct).ConfigureAwait(false);
 
             UpdateHealth(probed);
             _db.AppendAudit("sidecar", "start", probed.IsLive ? "completed" : "failed", probed.StatusSummary);
@@ -97,10 +104,10 @@ public sealed class SidecarIntegrationService : IDisposable
 
     public async Task<SidecarHealthSnapshot> StopAsync()
     {
-        await _lifecycleLock.WaitAsync();
+        await _lifecycleLock.WaitAsync().ConfigureAwait(false);
         try
         {
-            await StopCoreAsync();
+            await StopCoreAsync().ConfigureAwait(false);
             var profile = _config.Config.ResolveExecutionProfile();
             var summary = profile == ExecutionProfile.LocalOnly
                 ? "Stopped (Local-Only profile guarantees zero external egress)"
@@ -119,7 +126,7 @@ public sealed class SidecarIntegrationService : IDisposable
     {
         if (profile == ExecutionProfile.LocalOnly && _manager != null)
         {
-            await StopAsync();
+            await StopAsync().ConfigureAwait(false);
         }
         else if (profile == ExecutionProfile.LocalOnly)
         {
@@ -131,7 +138,8 @@ public sealed class SidecarIntegrationService : IDisposable
 
     public async Task<SidecarHealthSnapshot> ProbeAsync(CancellationToken ct = default)
     {
-        if (_manager == null)
+        var mgr = _manager;
+        if (mgr == null)
         {
             var profile = _config.Config.ResolveExecutionProfile();
             var summary = profile == ExecutionProfile.LocalOnly
@@ -141,17 +149,21 @@ public sealed class SidecarIntegrationService : IDisposable
             return _health;
         }
 
-        var snap = await _manager.ProbeReadinessAsync(ct);
+        var snap = await mgr.ProbeReadinessAsync(ct).ConfigureAwait(false);
         UpdateHealth(snap);
         return snap;
     }
 
     public IChatService? CreateLiveChatService(Func<AemeathStats>? statsProvider = null)
     {
-        if (_manager is not { IsReady: true })
+        var mgr = _manager;
+        if (mgr is not { IsReady: true })
             return null;
         if (_config.Config.ResolveExecutionProfile() == ExecutionProfile.LocalOnly)
             return null;
+
+        if (_cachedChatService != null)
+            return _cachedChatService;
 
         if (string.IsNullOrEmpty(_config.Config.AgentThreadId))
         {
@@ -159,26 +171,33 @@ public sealed class SidecarIntegrationService : IDisposable
             _config.Save();
         }
 
-        return new BackendAgentService(
-            _manager,
+        _cachedChatService = new BackendAgentService(
+            mgr,
             statsProvider ?? (() => new AemeathStats()),
             _config.Config.AgentThreadId);
+        return _cachedChatService;
     }
 
     public ISpeechToTextService? CreateLiveSttService()
     {
-        if (_manager is not { IsReady: true })
+        var mgr = _manager;
+        if (mgr is not { IsReady: true })
             return null;
-        return new BackendSttService(_manager);
+
+        _cachedSttService ??= new BackendSttService(mgr);
+        return _cachedSttService;
     }
 
     private async Task StopCoreAsync()
     {
-        if (_manager != null)
+        _cachedChatService = null;
+        _cachedSttService = null;
+        var mgr = _manager;
+        _manager = null;
+        if (mgr != null)
         {
-            await _manager.StopAsync();
-            _manager.Dispose();
-            _manager = null;
+            await mgr.StopAsync().ConfigureAwait(false);
+            mgr.Dispose();
         }
     }
 
@@ -195,7 +214,10 @@ public sealed class SidecarIntegrationService : IDisposable
         _disposed = true;
         try
         {
-            StopCoreAsync().GetAwaiter().GetResult();
+            // Execute off WPF SynchronizationContext to prevent UI-thread deadlock on exit
+            Task.Run(async () => await StopCoreAsync().ConfigureAwait(false))
+                .GetAwaiter()
+                .GetResult();
         }
         catch
         {

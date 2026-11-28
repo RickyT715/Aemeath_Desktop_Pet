@@ -35,12 +35,31 @@ public sealed class ConversationMessageVm
 /// Today (Daily Brief + Reminders), Conversation (+ Explicit Context Tray),
 /// Tasks & Approvals (durable approvals + receipts + Undo), Memory Center, and Privacy/Diagnostics.
 /// </summary>
-public sealed class CommandCenterViewModel : INotifyPropertyChanged
+public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
 {
     private readonly AssistantHost _host;
     private readonly Func<IChatService?> _getChatService;
     private readonly Func<BackendProcessManager?> _getBackend;
     private readonly MemoryService? _legacyChatMemory;
+    private readonly System.Windows.Threading.Dispatcher? _uiDispatcher;
+    private readonly ReminderAndBriefService _reminders;
+    private readonly CapabilityBroker _broker;
+    private readonly CanonicalMemoryManager _canonicalMemory;
+    private readonly LocalKnowledgeService _knowledge;
+    private readonly LocalConnectorService _connectors;
+    private readonly ContextCaptureService _contextCapture;
+    private readonly VoiceAssistantSessionService _voiceSession;
+    private readonly SidecarIntegrationService _sidecar;
+    private readonly object _refreshSync = new();
+    private readonly List<System.Windows.Threading.DispatcherOperation> _pendingOps = new();
+    private int _refreshAllQueued;
+
+    private volatile bool _disposed;
+    private bool _suppressHostRefresh;
+    private string? _editingMemoryId;
+    private string _editingMemoryText = "";
+    private string? _editingTaskId;
+    private string _editingTaskPayload = "";
 
     private CommandCenterSection _selectedSection = CommandCenterSection.Today;
     private AssistantStatusSnapshot _statusSnapshot;
@@ -309,6 +328,24 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged
         private set { _sidecarSummary = value; OnPropertyChanged(); }
     }
 
+    public IReadOnlyList<string> MemoryCategories { get; } = new[] { "fact", "preference", "profile", "event" };
+
+    public bool IsEditingMemory => !string.IsNullOrEmpty(_editingMemoryId);
+
+    public string EditingMemoryText
+    {
+        get => _editingMemoryText;
+        set { _editingMemoryText = value; OnPropertyChanged(); }
+    }
+
+    public bool IsEditingApproval => !string.IsNullOrEmpty(_editingTaskId);
+
+    public string EditingTaskPayload
+    {
+        get => _editingTaskPayload;
+        set { _editingTaskPayload = value; OnPropertyChanged(); }
+    }
+
     public AssistantHost Host => _host;
 
     public CommandCenterViewModel(
@@ -321,30 +358,173 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged
         _getChatService = getChatService ?? (() => null);
         _getBackend = getBackend ?? (() => null);
         _legacyChatMemory = legacyChatMemory;
+        // Bind ONLY to a genuine STA WPF UI thread dispatcher (never a stray MTA ThreadPool dispatcher).
+        _uiDispatcher = Thread.CurrentThread.GetApartmentState() == ApartmentState.STA
+            ? System.Windows.Threading.Dispatcher.FromThread(Thread.CurrentThread)
+            : null;
+
+        _reminders = _host.Reminders;
+        _broker = _host.Broker;
+        _canonicalMemory = _host.CanonicalMemory;
+        _knowledge = _host.Knowledge;
+        _connectors = _host.Connectors;
+        _contextCapture = _host.ContextCapture;
+        _voiceSession = _host.VoiceSession;
+        _sidecar = _host.Sidecar;
 
         _selectedProfileTag = _host.Config.Config.ExecutionProfile;
         _statusSnapshot = AssistantPresentationReducer.Reduce(
             _host.Config.Config.ResolveExecutionProfile(), false, false, false, 0, 0);
 
-        _host.Reminders.RemindersChanged += RefreshAll;
-        _host.Broker.StateChanged += RefreshAll;
-        _host.CanonicalMemory.MemoriesChanged += RefreshAll;
-        _host.Knowledge.KnowledgeChanged += RefreshKnowledgeAndToday;
-        _host.Connectors.ConnectorsChanged += RefreshConnectorsAndToday;
-        _host.ContextCapture.AttachmentsChanged += RefreshContextAndStatus;
-        _host.VoiceSession.StateChanged += st => VoiceState = st;
-        _host.Sidecar.HealthChanged += _ =>
-        {
-            RefreshDiagnostics();
-            RefreshStatus();
-        };
+        _reminders.RemindersChanged += OnHostRefreshAll;
+        _broker.StateChanged += OnHostRefreshAll;
+        _canonicalMemory.MemoriesChanged += OnHostRefreshAll;
+        _knowledge.KnowledgeChanged += OnHostRefreshKnowledge;
+        _connectors.ConnectorsChanged += OnHostRefreshConnectors;
+        _contextCapture.AttachmentsChanged += OnHostRefreshContext;
+        _voiceSession.StateChanged += OnVoiceStateChanged;
+        _sidecar.HealthChanged += OnSidecarHealthChanged;
 
         LoadInitialConversation();
         RefreshAll();
     }
 
+    private void DispatchUi(Action action)
+    {
+        if (_disposed || _host.IsDisposed)
+            return;
+
+        void ExecuteSafely()
+        {
+            if (_disposed || _host.IsDisposed)
+                return;
+            try
+            {
+                if (_uiDispatcher == null)
+                {
+                    lock (_refreshSync)
+                    {
+                        if (_disposed || _host.IsDisposed)
+                            return;
+                        action();
+                    }
+                }
+                else
+                {
+                    action();
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+                // Host shut down concurrently while a UI refresh was queued.
+            }
+        }
+
+        if (_uiDispatcher == null || _uiDispatcher.CheckAccess())
+        {
+            ExecuteSafely();
+            return;
+        }
+
+        if (_uiDispatcher.HasShutdownStarted || _uiDispatcher.HasShutdownFinished)
+            return;
+
+        System.Windows.Threading.DispatcherOperation? op = null;
+        op = _uiDispatcher.BeginInvoke(() =>
+        {
+            if (op != null)
+            {
+                lock (_pendingOps)
+                {
+                    _pendingOps.Remove(op);
+                }
+            }
+            ExecuteSafely();
+        });
+
+        lock (_pendingOps)
+        {
+            if (_disposed)
+            {
+                op.Abort();
+            }
+            else if (op.Status == System.Windows.Threading.DispatcherOperationStatus.Pending)
+            {
+                _pendingOps.Add(op);
+            }
+        }
+    }
+
+    private void OnHostRefreshAll()
+    {
+        if (_suppressHostRefresh || _disposed || _host.IsDisposed)
+            return;
+        if (Interlocked.Exchange(ref _refreshAllQueued, 1) != 0)
+            return;
+        DispatchUi(() =>
+        {
+            Interlocked.Exchange(ref _refreshAllQueued, 0);
+            RefreshAll();
+        });
+    }
+
+    private void OnHostRefreshKnowledge()
+    {
+        if (_suppressHostRefresh || _disposed || _host.IsDisposed)
+            return;
+        DispatchUi(RefreshKnowledgeAndToday);
+    }
+
+    private void OnHostRefreshConnectors()
+    {
+        if (_suppressHostRefresh || _disposed || _host.IsDisposed)
+            return;
+        DispatchUi(RefreshConnectorsAndToday);
+    }
+
+    private void OnHostRefreshContext()
+    {
+        if (_suppressHostRefresh || _disposed || _host.IsDisposed)
+            return;
+        DispatchUi(RefreshContextAndStatus);
+    }
+
+    private void OnVoiceStateChanged(VoiceSessionState st) => DispatchUi(() => VoiceState = st);
+
+    private void OnSidecarHealthChanged(SidecarHealthSnapshot _) => DispatchUi(() =>
+    {
+        RefreshDiagnostics();
+        RefreshStatus();
+    });
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+        _reminders.RemindersChanged -= OnHostRefreshAll;
+        _broker.StateChanged -= OnHostRefreshAll;
+        _canonicalMemory.MemoriesChanged -= OnHostRefreshAll;
+        _knowledge.KnowledgeChanged -= OnHostRefreshKnowledge;
+        _connectors.ConnectorsChanged -= OnHostRefreshConnectors;
+        _contextCapture.AttachmentsChanged -= OnHostRefreshContext;
+        _voiceSession.StateChanged -= OnVoiceStateChanged;
+        _sidecar.HealthChanged -= OnSidecarHealthChanged;
+
+        lock (_pendingOps)
+        {
+            foreach (var op in _pendingOps)
+            {
+                op.Abort();
+            }
+            _pendingOps.Clear();
+        }
+    }
+
     public void RefreshAll()
     {
+        if (_disposed || _host.IsDisposed)
+            return;
         RefreshToday();
         RefreshContext();
         RefreshKnowledge();
@@ -441,18 +621,21 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged
         if (overrideMessage == null)
             ChatInput = "";
 
+        // Capture prior history BEFORE adding current turn so cloud APIs never receive duplicate user turns
+        var priorHistory = _legacyChatMemory?.GetContextWindow();
         Conversation.Add(new ConversationMessageVm { Role = "user", Content = text });
         _legacyChatMemory?.AddMessage(new ChatMessage("user", text));
 
         IsBusy = true;
         RefreshStatus(isThinking: true);
+        _suppressHostRefresh = true;
         try
         {
             var effectiveChat = _host.Sidecar.CreateLiveChatService() ?? _getChatService();
             var resp = await _host.Coordinator.HandleUserInputAsync(
                 text,
                 effectiveChat,
-                _legacyChatMemory?.GetContextWindow());
+                priorHistory);
 
             var citationsText = resp.Citations.Count > 0 ? string.Join("  ", resp.Citations) : "";
             Conversation.Add(new ConversationMessageVm
@@ -476,6 +659,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged
         }
         finally
         {
+            _suppressHostRefresh = false;
             IsBusy = false;
             RefreshAll();
         }
@@ -596,6 +780,145 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged
                 : "Memory deleted.";
         }
         RefreshAll();
+    }
+
+    public void BeginEditMemory(string id)
+    {
+        var item = Memories.FirstOrDefault(m => m.Id == id);
+        if (item == null)
+            return;
+        _editingMemoryId = item.Id;
+        _editingMemoryText = item.Content;
+        OnPropertyChanged(nameof(IsEditingMemory));
+        OnPropertyChanged(nameof(EditingMemoryText));
+    }
+
+    public void SaveEditMemory()
+    {
+        if (string.IsNullOrEmpty(_editingMemoryId) || string.IsNullOrWhiteSpace(_editingMemoryText))
+            return;
+
+        var ok = _host.CanonicalMemory.UpdateMemory(_editingMemoryId, _editingMemoryText);
+        StatusNotice = ok
+            ? "Canonical memory updated."
+            : "Update blocked by a 'Prevent re-learning' tombstone.";
+        CancelEditMemory();
+        RefreshAll();
+    }
+
+    public void CancelEditMemory()
+    {
+        _editingMemoryId = null;
+        _editingMemoryText = "";
+        OnPropertyChanged(nameof(IsEditingMemory));
+        OnPropertyChanged(nameof(EditingMemoryText));
+    }
+
+    public void BeginEditApproval(string taskId)
+    {
+        var task = PendingApprovals.FirstOrDefault(t => t.Id == taskId);
+        if (task == null)
+            return;
+        _editingTaskId = task.Id;
+        _editingTaskPayload = task.PayloadJson;
+        OnPropertyChanged(nameof(IsEditingApproval));
+        OnPropertyChanged(nameof(EditingTaskPayload));
+    }
+
+    public async Task ApproveEditedTaskAsync()
+    {
+        if (string.IsNullOrEmpty(_editingTaskId))
+            return;
+        var id = _editingTaskId;
+        var edited = _editingTaskPayload;
+        CancelEditApproval();
+        await ApproveTaskAsync(id, edited);
+    }
+
+    public void CancelEditApproval()
+    {
+        _editingTaskId = null;
+        _editingTaskPayload = "";
+        OnPropertyChanged(nameof(IsEditingApproval));
+        OnPropertyChanged(nameof(EditingTaskPayload));
+    }
+
+    // --- Workflow Recipes (Multi-Step Local Macros) ---
+
+    public async Task RunRecipeAsync(string recipeId)
+    {
+        var res = await _host.Recipes.RunRecipeAsync(recipeId);
+        StatusNotice = res.Summary;
+        RefreshAll();
+    }
+
+    // --- Portable Backup Export & Restore (.zip) ---
+
+    public void ExportBackupZip(string destinationZipPath)
+    {
+        var res = _host.Backup.ExportBackupZip(destinationZipPath);
+        StatusNotice = res.Message;
+        RefreshAudit();
+    }
+
+    public void RestoreBackupZip(string sourceZipPath)
+    {
+        var res = _host.Backup.VerifyAndRestoreBackupZip(sourceZipPath);
+        StatusNotice = res.Message;
+        RefreshAll();
+    }
+
+    // --- Async Off-UI-Thread Indexing & Connector Sync ---
+
+    public async Task AddKnowledgeFolderAsync(string? explicitPath = null)
+    {
+        var path = (explicitPath ?? KnowledgeFolderInput).Trim();
+        if (string.IsNullOrEmpty(path))
+            return;
+
+        _suppressHostRefresh = true;
+        try
+        {
+            var report = await Task.Run(() => _host.Knowledge.AddAndIndexFolder(path));
+            StatusNotice = report.Message;
+            if (report.Succeeded && explicitPath == null)
+                KnowledgeFolderInput = "";
+        }
+        finally
+        {
+            _suppressHostRefresh = false;
+            RefreshKnowledgeAndToday();
+        }
+    }
+
+    public async Task ReindexKnowledgeAsync()
+    {
+        _suppressHostRefresh = true;
+        try
+        {
+            var report = await Task.Run(() => _host.Knowledge.ReindexAll());
+            StatusNotice = report.Message;
+        }
+        finally
+        {
+            _suppressHostRefresh = false;
+            RefreshKnowledgeAndToday();
+        }
+    }
+
+    public async Task SyncConnectorsAsync()
+    {
+        _suppressHostRefresh = true;
+        try
+        {
+            var report = await Task.Run(() => _host.Connectors.SyncAllSources());
+            StatusNotice = report.Message;
+        }
+        finally
+        {
+            _suppressHostRefresh = false;
+            RefreshConnectorsAndToday();
+        }
     }
 
     // --- Local Knowledge Base (RAG) Commands ---

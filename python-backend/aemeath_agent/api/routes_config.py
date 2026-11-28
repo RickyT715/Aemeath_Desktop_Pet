@@ -31,5 +31,15 @@ async def sync_config(request: ConfigSyncRequest) -> dict[str, str]:
     if isinstance(settings.openai_api_key, str) and settings.openai_api_key:
         os.environ["OPENAI_API_KEY"] = settings.openai_api_key
 
+    # Re-configure dependent API tools dynamically when keys sync
+    if isinstance(settings.tavily_api_key, str) and settings.tavily_api_key:
+        from aemeath_agent.tools.web_search import configure as configure_search
+
+        configure_search(settings.tavily_api_key)
+    if isinstance(settings.openweather_api_key, str) and settings.openweather_api_key:
+        from aemeath_agent.tools.weather import configure as configure_weather
+
+        configure_weather(settings.openweather_api_key)
+
     logger.info("Config sync: updated fields %s", updated_fields)
     return {"status": "ok", "updated": ", ".join(updated_fields) if updated_fields else "none"}

@@ -42,6 +42,22 @@ def _build_config(thread_id: str) -> dict[str, Any]:
     return {"configurable": {"thread_id": thread_id, "user_id": "owner"}}
 
 
+def _extract_text_content(raw_content: Any) -> str:
+    """Flatten string or Anthropic/OpenAI structured content-block lists into clean text."""
+    if isinstance(raw_content, str):
+        return raw_content
+    if isinstance(raw_content, list):
+        parts: list[str] = []
+        for item in raw_content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") == "text":
+                parts.append(str(item.get("text", "")))
+        if parts:
+            return "".join(parts)
+    return json.dumps(raw_content)
+
+
 def _is_assistant_token(token: Any) -> bool:
     """Exclude tool outputs from assistant text token streaming."""
     msg_type = getattr(token, "type", None)
@@ -80,11 +96,7 @@ async def stream_agent(request: AgentRequest) -> EventSourceResponse:
                 if mode == "messages":
                     token, _metadata = chunk
                     if _is_assistant_token(token):
-                        content = (
-                            token.content
-                            if isinstance(token.content, str)
-                            else json.dumps(token.content)
-                        )
+                        content = _extract_text_content(token.content)
                         yield build_sse_payload("token", content=content)
                     if hasattr(token, "tool_calls") and token.tool_calls:
                         for tc in token.tool_calls:
@@ -132,8 +144,14 @@ async def invoke_agent(request: AgentRequest) -> AgentResponse:
         tool_calls: list[dict[str, Any]] = []
 
         for msg in reversed(messages):
-            if hasattr(msg, "content") and msg.content and not reply:
-                reply = msg.content if isinstance(msg.content, str) else json.dumps(msg.content)
+            msg_type = getattr(msg, "type", None)
+            if (
+                msg_type not in {"tool", "human", "system"}
+                and hasattr(msg, "content")
+                and msg.content
+                and not reply
+            ):
+                reply = _extract_text_content(msg.content)
             if hasattr(msg, "tool_calls") and msg.tool_calls:
                 tool_calls.extend(
                     {"name": tc.get("name", ""), "args": tc.get("args", {})}

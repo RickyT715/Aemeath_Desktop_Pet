@@ -14,6 +14,7 @@ namespace AemeathDesktopPet.Tests.Services;
 /// 3. Crash-resilience & atomic persistence durability across repeated restarts
 /// 4. Adversarial Security & Privacy invariants (path traversal, prompt injection, zero-canary disk sweep)
 /// </summary>
+[Collection("PerformanceBenchmark")]
 public sealed class NonFunctionalVerificationTests : IDisposable
 {
     private readonly string _tempDir;
@@ -104,7 +105,8 @@ public sealed class NonFunctionalVerificationTests : IDisposable
         var briefP95 = Percentile(briefLatencies, 0.95);
         Assert.True(briefP95 < 100.0, $"Daily Brief p95={briefP95:F1} ms exceeded 100 ms SLO.");
 
-        // Measure 25 local intent routing turns -> p95 < 100 ms
+        // Warm up JIT/regex path once, then measure 25 local intent routing turns -> p95 < 100 ms
+        _ = await host.Coordinator.HandleUserInputAsync("search docs TOPIC_0");
         var routeLatencies = new List<double>();
         for (var i = 0; i < 25; i++)
         {

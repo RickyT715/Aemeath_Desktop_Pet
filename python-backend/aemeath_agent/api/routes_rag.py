@@ -33,6 +33,18 @@ def _allowed_roots() -> list[Path]:
     return roots
 
 
+def _validate_glob_pattern(glob_pattern: str) -> str:
+    if not glob_pattern or not glob_pattern.strip():
+        return "**/*.*"
+    cleaned = glob_pattern.strip()
+    if ".." in Path(cleaned).parts or cleaned.startswith(("/", "\\")) or ":" in cleaned:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Glob pattern traversal is not permitted.",
+        )
+    return cleaned
+
+
 def _validate_ingest_path(raw_path: str) -> Path:
     if not raw_path or not raw_path.strip():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Path is required.")
@@ -47,7 +59,7 @@ def _validate_ingest_path(raw_path: str) -> Path:
 
     resolved = Path(raw_path).expanduser().resolve()
     roots = _allowed_roots()
-    if roots and not any(resolved == root or root in resolved.parents for root in roots):
+    if not roots or not any(resolved == root or root in resolved.parents for root in roots):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Target path is outside allowed RAG directories.",
@@ -59,6 +71,7 @@ def _validate_ingest_path(raw_path: str) -> Path:
 async def ingest_documents(request: RagIngestRequest) -> dict[str, str]:
     """Ingest documents into the RAG vector store within allowed roots."""
     safe_path = _validate_ingest_path(request.path)
+    safe_glob = _validate_glob_pattern(request.glob_pattern)
 
     try:
         from aemeath_agent.rag.ingestion import (
@@ -69,7 +82,7 @@ async def ingest_documents(request: RagIngestRequest) -> dict[str, str]:
         )
 
         if request.is_directory:
-            count = await ingest_directory(str(safe_path), glob_pattern=request.glob_pattern)
+            count = await ingest_directory(str(safe_path), glob_pattern=safe_glob)
         else:
             count = await _ingest([str(safe_path)])
 
@@ -78,6 +91,8 @@ async def ingest_documents(request: RagIngestRequest) -> dict[str, str]:
         reset_retriever()
 
         return {"status": "ok", "documents_ingested": str(count)}
+    except HTTPException:
+        raise
     except Exception:
         logger.exception("RAG ingestion error")
         return {"status": "error", "message": "Ingestion failed."}

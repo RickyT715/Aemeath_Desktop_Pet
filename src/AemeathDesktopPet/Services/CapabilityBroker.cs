@@ -351,7 +351,7 @@ public sealed partial class ScratchNoteCapabilityHandler : ICapabilityHandler
             ?? throw new InvalidOperationException("Invalid undo payload.");
 
         var normalizedFull = Path.GetFullPath(state.FullPath);
-        var normalizedRoot = Path.GetFullPath(_notesRoot);
+        var normalizedRoot = Path.GetFullPath(_notesRoot).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
         if (!normalizedFull.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase))
             throw new UnauthorizedAccessException("Undo path outside notes root.");
 
@@ -371,7 +371,7 @@ public sealed partial class ScratchNoteCapabilityHandler : ICapabilityHandler
     {
         var fileName = $"{slug}.md";
         var combined = Path.GetFullPath(Path.Combine(_notesRoot, fileName));
-        var normalizedRoot = Path.GetFullPath(_notesRoot);
+        var normalizedRoot = Path.GetFullPath(_notesRoot).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
         if (!combined.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase))
             throw new UnauthorizedAccessException("Invalid note path.");
         return combined;

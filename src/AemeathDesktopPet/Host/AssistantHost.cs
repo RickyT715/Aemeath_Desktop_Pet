@@ -26,10 +26,18 @@ public sealed class ReminderSchedulerService : BackgroundService
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(15));
         while (!stoppingToken.IsCancellationRequested)
         {
-            CheckDueReminders(DateTime.UtcNow);
             try
             {
-                if (!await timer.WaitForNextTickAsync(stoppingToken))
+                CheckDueReminders(DateTime.UtcNow);
+            }
+            catch
+            {
+                // Transient DB/notification errors must never crash the hosted scheduler
+            }
+
+            try
+            {
+                if (!await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false))
                     break;
             }
             catch (OperationCanceledException)
@@ -62,8 +70,9 @@ public sealed class ReminderSchedulerService : BackgroundService
 public sealed class AssistantHost : IDisposable
 {
     private readonly IHost _host;
-    private bool _disposed;
+    private volatile bool _disposed;
 
+    public bool IsDisposed => _disposed;
     public IServiceProvider Services => _host.Services;
     public IDataRoot DataRoot => Services.GetRequiredService<IDataRoot>();
     public ConfigService Config => Services.GetRequiredService<ConfigService>();
@@ -77,6 +86,8 @@ public sealed class AssistantHost : IDisposable
     public LocalConnectorService Connectors => Services.GetRequiredService<LocalConnectorService>();
     public SidecarIntegrationService Sidecar => Services.GetRequiredService<SidecarIntegrationService>();
     public VoiceAssistantSessionService VoiceSession => Services.GetRequiredService<VoiceAssistantSessionService>();
+    public WorkflowRecipeService Recipes => Services.GetRequiredService<WorkflowRecipeService>();
+    public DataBackupService Backup => Services.GetRequiredService<DataBackupService>();
     public AssistantCoordinator Coordinator => Services.GetRequiredService<AssistantCoordinator>();
     public ReminderSchedulerService Scheduler => Services.GetRequiredService<ReminderSchedulerService>();
 
@@ -116,11 +127,15 @@ public sealed class AssistantHost : IDisposable
                 () => sp.GetRequiredService<ConfigService>().Config.ScreenAwareness,
                 sp.GetRequiredService<EnvironmentDetector>(),
                 sp.GetRequiredService<AssistantDatabase>()));
+        builder.Services.AddSingleton<SidecarIntegrationService>();
         builder.Services.AddSingleton<CanonicalMemoryManager>(sp =>
-            new CanonicalMemoryManager(sp.GetRequiredService<AssistantDatabase>()));
+            new CanonicalMemoryManager(
+                sp.GetRequiredService<AssistantDatabase>(),
+                () => sp.GetRequiredService<SidecarIntegrationService>().Manager));
         builder.Services.AddSingleton<LocalKnowledgeService>();
         builder.Services.AddSingleton<LocalConnectorService>();
-        builder.Services.AddSingleton<SidecarIntegrationService>();
+        builder.Services.AddSingleton<WorkflowRecipeService>();
+        builder.Services.AddSingleton<DataBackupService>();
         builder.Services.AddSingleton<AssistantCoordinator>(sp =>
             new AssistantCoordinator(
                 sp.GetRequiredService<ConfigService>(),
@@ -131,15 +146,31 @@ public sealed class AssistantHost : IDisposable
                 sp.GetRequiredService<ContextCaptureService>(),
                 sp.GetRequiredService<CanonicalMemoryManager>(),
                 sp.GetRequiredService<LocalKnowledgeService>(),
-                sp.GetRequiredService<LocalConnectorService>()));
+                sp.GetRequiredService<LocalConnectorService>(),
+                sp.GetRequiredService<WorkflowRecipeService>()));
         builder.Services.AddSingleton<VoiceAssistantSessionService>(sp =>
-            new VoiceAssistantSessionService(
+        {
+            var cfg = sp.GetRequiredService<ConfigService>();
+            var sidecar = sp.GetRequiredService<SidecarIntegrationService>();
+            return new VoiceAssistantSessionService(
                 sp.GetRequiredService<AssistantCoordinator>(),
                 sp.GetRequiredService<AssistantDatabase>(),
                 sp.GetRequiredService<PolicyEngine>(),
-                sp.GetRequiredService<ConfigService>(),
-                getStt: () => sp.GetRequiredService<SidecarIntegrationService>().CreateLiveSttService(),
-                getChat: () => sp.GetRequiredService<SidecarIntegrationService>().CreateLiveChatService()));
+                cfg,
+                getStt: () =>
+                {
+                    var liveStt = sidecar.CreateLiveSttService();
+                    if (liveStt != null)
+                        return liveStt;
+                    var vi = cfg.Config.VoiceInput;
+                    if (!vi.Enabled)
+                        return null;
+                    return vi.SttProvider == "gemini"
+                        ? new GeminiSttService(() => cfg.Config.GeminiApiKey)
+                        : new WhisperSttService(() => vi.SttApiKey);
+                },
+                getChat: () => sidecar.CreateLiveChatService());
+        });
         builder.Services.AddSingleton<ReminderSchedulerService>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<ReminderSchedulerService>());
 
@@ -155,7 +186,10 @@ public sealed class AssistantHost : IDisposable
         _disposed = true;
         try
         {
-            _host.StopAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
+            // Run StopAsync on ThreadPool so WPF DispatcherSynchronizationContext never deadlocks
+            Task.Run(async () => await _host.StopAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false))
+                .GetAwaiter()
+                .GetResult();
         }
         catch
         {

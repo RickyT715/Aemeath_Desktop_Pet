@@ -48,12 +48,17 @@ async def analyze_hybrid(
         f"Image description:\n{local_description}"
     )
 
-    if settings.ai_provider == "gemini" and settings.google_api_key:
-        return await _cloud_gemini(cloud_prompt, settings.google_api_key)
-    elif settings.anthropic_api_key:
-        return await _cloud_claude(cloud_prompt, settings.anthropic_api_key)
+    try:
+        if settings.ai_provider == "gemini" and settings.google_api_key:
+            return await _cloud_gemini(cloud_prompt, settings.google_api_key)
+        if settings.anthropic_api_key:
+            return await _cloud_claude(cloud_prompt, settings.anthropic_api_key)
+        if settings.google_api_key:
+            return await _cloud_gemini(cloud_prompt, settings.google_api_key)
+    except Exception:
+        logger.exception("Hybrid vision cloud failed — falling back to local Ollama text")
 
-    # Fallback: return local description if no cloud keys
+    # Fallback: return local description if no cloud keys or cloud failed
     return local_description
 
 
@@ -64,7 +69,7 @@ async def _cloud_gemini(prompt: str, api_key: str) -> str:
         "generationConfig": {"temperature": 0.4, "maxOutputTokens": 1024},
     }
     async with httpx.AsyncClient(timeout=30.0) as client:
-        response = await client.post(url, params={"key": api_key}, json=payload)
+        response = await client.post(url, headers={"x-goog-api-key": api_key}, json=payload)
         response.raise_for_status()
         data = response.json()
 

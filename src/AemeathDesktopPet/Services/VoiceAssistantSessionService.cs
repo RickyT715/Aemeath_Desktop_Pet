@@ -152,48 +152,58 @@ public sealed class VoiceAssistantSessionService : IDisposable
             return new VoiceTurnResult(false, "", "", Array.Empty<string>(), false, "No voice audio captured (clip too short).");
         }
 
-        using var linked = CreateLinkedTurnCts(ct);
+        var linked = CreateLinkedTurnCts(ct);
         var token = linked.Token;
 
-        var stt = _getStt();
-        if (stt == null || !stt.IsAvailable)
-        {
-            return FailTurn("Speech-to-Text provider is not configured. Configure local Backend STT or Whisper/Gemini STT in Settings.");
-        }
-
-        // Enforce LocalOnly egress policy for cloud STT providers
-        var profile = _config.Config.ResolveExecutionProfile();
-        var isLocalBackendStt = stt is BackendSttService;
-        if (!_policy.IsCloudEgressAllowed(profile) && !isLocalBackendStt)
-        {
-            _db.AppendAudit("policy", "voice_stt_cloud", "denied", "Blocked external STT call under Local-Only profile");
-            return FailTurn("[Local-Only Mode] Cloud STT is blocked by your execution profile. Switch to Hybrid/Cloud or type your request.");
-        }
-
-        SetState(VoiceSessionState.Transcribing);
-        string? transcript;
         try
         {
-            transcript = await stt.TranscribeAsync(wav);
-            token.ThrowIfCancellationRequested();
-        }
-        catch (OperationCanceledException)
-        {
-            SetState(VoiceSessionState.Idle);
-            return new VoiceTurnResult(false, "", "", Array.Empty<string>(), false, "Voice turn cancelled.");
-        }
-        catch (Exception ex)
-        {
-            return FailTurn($"Transcription failed: {ex.Message}");
-        }
+            var stt = _getStt();
+            if (stt == null || !stt.IsAvailable)
+            {
+                return FailTurn("Speech-to-Text provider is not configured. Configure local Backend STT or Whisper/Gemini STT in Settings.");
+            }
 
-        if (string.IsNullOrWhiteSpace(transcript))
-        {
-            SetState(VoiceSessionState.Idle);
-            return new VoiceTurnResult(false, "", "", Array.Empty<string>(), false, "Could not recognize speech (empty transcript).");
-        }
+            // Enforce LocalOnly egress policy for cloud STT providers
+            var profile = _config.Config.ResolveExecutionProfile();
+            var isLocalBackendStt = stt is BackendSttService;
+            if (!_policy.IsCloudEgressAllowed(profile) && !isLocalBackendStt)
+            {
+                _db.AppendAudit("policy", "voice_stt_cloud", "denied", "Blocked external STT call under Local-Only profile");
+                return FailTurn("[Local-Only Mode] Cloud STT is blocked by your execution profile. Switch to Hybrid/Cloud or type your request.");
+            }
 
-        return await ExecuteTranscriptPipelineAsync(transcript.Trim(), chatOverride, history, token);
+            SetState(VoiceSessionState.Transcribing);
+            string? transcript;
+            try
+            {
+                var lang = string.IsNullOrWhiteSpace(_config.Config.VoiceInput.Language)
+                    ? "auto"
+                    : _config.Config.VoiceInput.Language;
+                transcript = await stt.TranscribeAsync(wav, lang).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+            }
+            catch (OperationCanceledException)
+            {
+                SetState(VoiceSessionState.Idle);
+                return new VoiceTurnResult(false, "", "", Array.Empty<string>(), false, "Voice turn cancelled.");
+            }
+            catch (Exception ex)
+            {
+                return FailTurn($"Transcription failed: {ex.Message}");
+            }
+
+            if (string.IsNullOrWhiteSpace(transcript))
+            {
+                SetState(VoiceSessionState.Idle);
+                return new VoiceTurnResult(false, "", "", Array.Empty<string>(), false, "Could not recognize speech (empty transcript).");
+            }
+
+            return await ExecuteTranscriptPipelineAsync(transcript.Trim(), chatOverride, history, token).ConfigureAwait(false);
+        }
+        finally
+        {
+            ReleaseTurnCts(linked);
+        }
     }
 
     /// <summary>
@@ -209,8 +219,15 @@ public sealed class VoiceAssistantSessionService : IDisposable
             return new VoiceTurnResult(false, "", "", Array.Empty<string>(), false, "Empty transcript.");
 
         Interrupt(logAudit: false);
-        using var linked = CreateLinkedTurnCts(ct);
-        return await ExecuteTranscriptPipelineAsync(transcript.Trim(), chatOverride, history, linked.Token);
+        var linked = CreateLinkedTurnCts(ct);
+        try
+        {
+            return await ExecuteTranscriptPipelineAsync(transcript.Trim(), chatOverride, history, linked.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            ReleaseTurnCts(linked);
+        }
     }
 
     /// <summary>
@@ -228,11 +245,10 @@ public sealed class VoiceAssistantSessionService : IDisposable
         try
         {
             oldCts?.Cancel();
-            oldCts?.Dispose();
         }
         catch
         {
-            // Ignore disposal races
+            // Ignore cancel races
         }
 
         if (_audioCapture.IsRecording)
@@ -324,13 +340,38 @@ public sealed class VoiceAssistantSessionService : IDisposable
     private CancellationTokenSource CreateLinkedTurnCts(CancellationToken externalCt)
     {
         var linked = CancellationTokenSource.CreateLinkedTokenSource(externalCt);
+        CancellationTokenSource? previous;
         lock (_sync)
         {
-            _activeTurnCts?.Cancel();
-            _activeTurnCts?.Dispose();
+            previous = _activeTurnCts;
             _activeTurnCts = linked;
         }
+        try
+        {
+            previous?.Cancel();
+        }
+        catch
+        {
+            // Ignore cancel races
+        }
         return linked;
+    }
+
+    private void ReleaseTurnCts(CancellationTokenSource cts)
+    {
+        lock (_sync)
+        {
+            if (ReferenceEquals(_activeTurnCts, cts))
+                _activeTurnCts = null;
+        }
+        try
+        {
+            cts.Dispose();
+        }
+        catch
+        {
+            // Ignore disposal races
+        }
     }
 
     private VoiceTurnResult FailTurn(string error)

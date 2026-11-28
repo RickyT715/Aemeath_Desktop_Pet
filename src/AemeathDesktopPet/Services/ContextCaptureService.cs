@@ -97,7 +97,13 @@ public sealed partial class ContextCaptureService
         var hwnd = Win32Api.GetForegroundWindow();
         if (hwnd == IntPtr.Zero || (excludeWindowHwnd != IntPtr.Zero && hwnd == excludeWindowHwnd))
         {
-            return new ContextCaptureResult(false, null, "No external foreground window selected. Focus another window first.");
+            // When user clicks 'Window Text' inside CommandCenterWindow, fall back to the most recent external visible window in Z-order
+            hwnd = FindMostRecentExternalWindow(excludeWindowHwnd);
+        }
+
+        if (hwnd == IntPtr.Zero)
+        {
+            return new ContextCaptureResult(false, null, "No external desktop window found to capture.");
         }
 
         var (processName, title) = GetWindowMetadata(hwnd);
@@ -197,9 +203,16 @@ public sealed partial class ContextCaptureService
         }
         else
         {
-            if (!Clipboard.ContainsText())
-                return new ContextCaptureResult(false, null, "Clipboard does not contain text.");
-            raw = Clipboard.GetText();
+            try
+            {
+                if (!Clipboard.ContainsText())
+                    return new ContextCaptureResult(false, null, "Clipboard does not contain text.");
+                raw = Clipboard.GetText();
+            }
+            catch (Exception ex)
+            {
+                return new ContextCaptureResult(false, null, $"Clipboard temporarily unavailable: {ex.Message}");
+            }
         }
 
         if (string.IsNullOrWhiteSpace(raw))
@@ -233,14 +246,27 @@ public sealed partial class ContextCaptureService
         if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
             return new ContextCaptureResult(false, null, "Selected file does not exist.");
 
-        var info = new FileInfo(filePath);
+        FileInfo info;
         string raw;
-        using (var fs = File.OpenRead(filePath))
+        try
         {
+            info = new FileInfo(filePath);
+            using var fs = File.OpenRead(filePath);
             var len = (int)Math.Min(info.Length, MaxFileBytes);
             var buffer = new byte[len];
-            var read = fs.Read(buffer, 0, len);
-            raw = Encoding.UTF8.GetString(buffer, 0, read);
+            var offset = 0;
+            while (offset < len)
+            {
+                var read = fs.Read(buffer, offset, len - offset);
+                if (read == 0)
+                    break;
+                offset += read;
+            }
+            raw = Encoding.UTF8.GetString(buffer, 0, offset);
+        }
+        catch (Exception ex)
+        {
+            return new ContextCaptureResult(false, null, $"Unable to read file: {ex.Message}");
         }
 
         var bounded = Truncate(raw, MaxExtractedChars);
@@ -333,6 +359,35 @@ public sealed partial class ContextCaptureService
             // Ignore inaccessible process metadata
         }
         return (processName, title);
+    }
+
+    private static IntPtr FindMostRecentExternalWindow(IntPtr excludeWindowHwnd)
+    {
+        var ownPid = (uint)Environment.ProcessId;
+        var shellWnd = Win32Api.GetShellWindow();
+        var desktopWnd = Win32Api.GetDesktopWindow();
+        var found = IntPtr.Zero;
+
+        Win32Api.EnumWindows((hwnd, _) =>
+        {
+            if (hwnd == excludeWindowHwnd || hwnd == shellWnd || hwnd == desktopWnd)
+                return true;
+            if (!Win32Api.IsWindowVisible(hwnd) || Win32Api.IsWindowCloaked(hwnd))
+                return true;
+
+            Win32Api.GetWindowThreadProcessId(hwnd, out var pid);
+            if (pid == ownPid || pid == 0)
+                return true;
+
+            var title = Win32Api.GetWindowTitle(hwnd);
+            if (string.IsNullOrWhiteSpace(title))
+                return true;
+
+            found = hwnd;
+            return false; // Z-order first external visible titled window
+        }, IntPtr.Zero);
+
+        return found;
     }
 
     private static string ExtractWindowTextViaUia(IntPtr hwnd, string processName, string title)

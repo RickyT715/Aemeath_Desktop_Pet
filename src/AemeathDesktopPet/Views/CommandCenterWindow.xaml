@@ -2,8 +2,8 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Aemeath Assistant"
-        Width="1060" Height="700"
-        MinWidth="860" MinHeight="580"
+        Width="980" Height="660"
+        MinWidth="840" MinHeight="560"
         WindowStartupLocation="CenterScreen"
         Background="{StaticResource SurfaceCanvasBrush}"
         Foreground="{StaticResource TextPrimaryBrush}"
@@ -278,6 +278,38 @@
                          Foreground="{StaticResource TextPrimaryBrush}"
                          TextWrapping="Wrap"
                          AutomationProperties.AutomationId="DailyBriefSummaryText"/>
+            </StackPanel>
+          </Border>
+
+          <!-- Workflow Recipes (Multi-Step Local Macros with Single Preview & Approval) -->
+          <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,16">
+            <StackPanel>
+              <TextBlock Text="One-Click Assistant Recipes (R1 Preview &amp; Undoable)"
+                         FontSize="14" FontWeight="SemiBold" Margin="0,0,0,4"
+                         Foreground="{StaticResource TextPrimaryBrush}"/>
+              <TextBlock Text="Synthesize reminders, calendar, mail, and memories into a reviewable local draft."
+                         FontSize="12" Margin="0,0,0,10"
+                         Foreground="{StaticResource TextMutedBrush}" TextWrapping="Wrap"/>
+              <WrapPanel Orientation="Horizontal">
+                <Button x:Name="RecipeStandupButton" Style="{StaticResource SecondaryButtonStyle}"
+                        Click="RunStandupRecipe_Click" Margin="0,0,8,4"
+                        AutomationProperties.AutomationId="RecipeStandupButton"
+                        AutomationProperties.Name="Run Morning Standup Brief Recipe">
+                  <TextBlock Text="Morning Standup Brief"/>
+                </Button>
+                <Button x:Name="RecipeTriageButton" Style="{StaticResource SecondaryButtonStyle}"
+                        Click="RunTriageRecipe_Click" Margin="0,0,8,4"
+                        AutomationProperties.AutomationId="RecipeTriageButton"
+                        AutomationProperties.Name="Run Inbox Triage Report Recipe">
+                  <TextBlock Text="Inbox Triage Report"/>
+                </Button>
+                <Button x:Name="RecipeRetroButton" Style="{StaticResource SecondaryButtonStyle}"
+                        Click="RunRetroRecipe_Click" Margin="0,0,0,4"
+                        AutomationProperties.AutomationId="RecipeRetroButton"
+                        AutomationProperties.Name="Run Evening Retrospective Recipe">
+                  <TextBlock Text="Evening Retrospective"/>
+                </Button>
+              </WrapPanel>
             </StackPanel>
           </Border>
 
@@ -578,13 +610,22 @@
               </DockPanel>
 
               <DockPanel Margin="0,0,0,10">
-                <Button DockPanel.Dock="Right" x:Name="AddKnowledgeFolderButton"
-                        Style="{StaticResource PrimaryButtonStyle}"
-                        Click="AddKnowledgeFolder_Click" Margin="10,0,0,0"
-                        AutomationProperties.AutomationId="AddKnowledgeFolderButton"
-                        AutomationProperties.Name="Index Local Folder">
-                  <TextBlock Text="Index Folder"/>
-                </Button>
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="10,0,0,0">
+                  <Button x:Name="BrowseKnowledgeFolderButton"
+                          Style="{StaticResource SecondaryButtonStyle}"
+                          Click="BrowseKnowledgeFolder_Click" Margin="0,0,8,0"
+                          AutomationProperties.AutomationId="BrowseKnowledgeFolderButton"
+                          AutomationProperties.Name="Browse Local Folder to Index">
+                    <TextBlock Text="Browse..."/>
+                  </Button>
+                  <Button x:Name="AddKnowledgeFolderButton"
+                          Style="{StaticResource PrimaryButtonStyle}"
+                          Click="AddKnowledgeFolder_Click"
+                          AutomationProperties.AutomationId="AddKnowledgeFolderButton"
+                          AutomationProperties.Name="Index Local Folder">
+                    <TextBlock Text="Index Folder"/>
+                  </Button>
+                </StackPanel>
                 <TextBox x:Name="KnowledgeFolderInputBox"
                          Style="{StaticResource ModernTextBoxStyle}"
                          Tag="Enter local folder path to index (secrets auto-redacted)..."
@@ -670,6 +711,12 @@
 
               <DockPanel Margin="0,0,0,10">
                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="10,0,0,0">
+                  <Button x:Name="BrowseConnectorFileButton" Style="{StaticResource SecondaryButtonStyle}"
+                          Click="BrowseConnectorFile_Click" Margin="0,0,8,0"
+                          AutomationProperties.AutomationId="BrowseConnectorFileButton"
+                          AutomationProperties.Name="Browse Calendar or Mail File">
+                    <TextBlock Text="Browse..."/>
+                  </Button>
                   <Button x:Name="AddCalendarSourceButton" Style="{StaticResource SecondaryButtonStyle}"
                           Click="AddCalendarConnector_Click" Margin="0,0,8,0"
                           AutomationProperties.AutomationId="AddCalendarSourceButton"
@@ -706,6 +753,22 @@
                           <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}"><Run Text="{Binding ItemCount, Mode=OneWay}"/><Run Text=" synced item(s)  •  Last sync: "/><Run Text="{Binding LastSyncedDisplay, Mode=OneWay}"/></TextBlock>
                         </StackPanel>
                       </DockPanel>
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+
+              <!-- Synced Read-Only Calendar Events -->
+              <ItemsControl x:Name="CalendarEventsList" ItemsSource="{Binding CalendarEvents}" Margin="0,0,0,8">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate>
+                    <Border Background="{StaticResource SurfaceElevatedBrush}"
+                            BorderBrush="{StaticResource BorderSubtleBrush}"
+                            BorderThickness="1" CornerRadius="8" Padding="10,8" Margin="0,0,0,6">
+                      <StackPanel>
+                        <TextBlock FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" TextWrapping="Wrap"><Run Text="[Cal] " Foreground="{StaticResource AccentCyanBrush}"/><Run Text="{Binding Title, Mode=OneWay}"/></TextBlock>
+                        <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" TextWrapping="Wrap"><Run Text="{Binding TimestampDisplayLocal, Mode=OneWay}"/><Run Text="  "/><Run Text="{Binding Location, Mode=OneWay}"/></TextBlock>
+                      </StackPanel>
                     </Border>
                   </DataTemplate>
                 </ItemsControl.ItemTemplate>
@@ -809,6 +872,10 @@
                                   Click="ApproveTask_Click" Margin="0,0,8,0"
                                   AutomationProperties.AutomationId="ApproveTaskButton"
                                   AutomationProperties.Name="Approve and Run Task"/>
+                          <Button Style="{StaticResource SecondaryButtonStyle}"
+                                  Content="Edit Payload" Tag="{Binding Id}"
+                                  Click="EditApprovalTask_Click" Margin="0,0,8,0"
+                                  AutomationProperties.Name="Edit Task Payload Before Approval"/>
                           <Button Style="{StaticResource DangerButtonStyle}"
                                   Content="Reject" Tag="{Binding Id}"
                                   Click="RejectTask_Click"
@@ -820,6 +887,33 @@
                   </DataTemplate>
                 </ItemsControl.ItemTemplate>
               </ItemsControl>
+
+              <!-- Inline Editable Approval Payload Box (shown when Edit Payload clicked) -->
+              <Border Visibility="{Binding IsEditingApproval, Converter={StaticResource BoolToVis}}"
+                      Background="{StaticResource SurfaceElevatedBrush}"
+                      BorderBrush="{StaticResource AccentCyanBrush}"
+                      BorderThickness="1" CornerRadius="8" Padding="12" Margin="0,6,0,0">
+                <StackPanel>
+                  <TextBlock Text="Edit Action Payload (JSON) Before Approval"
+                             FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource AccentCyanBrush}" Margin="0,0,0,6"/>
+                  <TextBox x:Name="EditApprovalPayloadBox"
+                           Style="{StaticResource ModernTextBoxStyle}"
+                           FontFamily="{StaticResource MonoFontFamily}" FontSize="12"
+                           Text="{Binding EditingTaskPayload, UpdateSourceTrigger=PropertyChanged}"
+                           AcceptsReturn="True" TextWrapping="Wrap" Height="80"
+                           VerticalContentAlignment="Top" Margin="0,0,0,8"
+                           AutomationProperties.AutomationId="EditApprovalPayloadBox"
+                           AutomationProperties.Name="Edited Task Payload JSON"/>
+                  <StackPanel Orientation="Horizontal">
+                    <Button Style="{StaticResource PrimaryButtonStyle}" Content="Approve Edited"
+                            Click="ApproveEditedTask_Click" Margin="0,0,8,0"
+                            AutomationProperties.Name="Approve Edited Payload"/>
+                    <Button Style="{StaticResource SecondaryButtonStyle}" Content="Cancel"
+                            Click="CancelEditApproval_Click"
+                            AutomationProperties.Name="Cancel Payload Edit"/>
+                  </StackPanel>
+                </StackPanel>
+              </Border>
             </StackPanel>
           </Border>
 
@@ -911,6 +1005,28 @@
                            FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"
                            Foreground="{StaticResource TextPrimaryBrush}"/>
               </DockPanel>
+              <!-- Inline Memory Edit Panel (visible when Edit clicked) -->
+              <Border Visibility="{Binding IsEditingMemory, Converter={StaticResource BoolToVis}}"
+                      Background="{StaticResource SurfaceElevatedBrush}"
+                      BorderBrush="{StaticResource AccentCyanBrush}"
+                      BorderThickness="1" CornerRadius="8" Padding="10" Margin="0,0,0,10">
+                <DockPanel>
+                  <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="8,0,0,0">
+                    <Button Style="{StaticResource PrimaryButtonStyle}" Content="Save Edit"
+                            Click="SaveEditMemory_Click" Margin="0,0,6,0"
+                            AutomationProperties.Name="Save Edited Memory"/>
+                    <Button Style="{StaticResource SecondaryButtonStyle}" Content="Cancel"
+                            Click="CancelEditMemory_Click"
+                            AutomationProperties.Name="Cancel Memory Edit"/>
+                  </StackPanel>
+                  <TextBox x:Name="EditMemoryInputBox"
+                           Style="{StaticResource ModernTextBoxStyle}"
+                           Text="{Binding EditingMemoryText, UpdateSourceTrigger=PropertyChanged}"
+                           AutomationProperties.AutomationId="EditMemoryInputBox"
+                           AutomationProperties.Name="Edit Memory Fact"/>
+                </DockPanel>
+              </Border>
+
               <ItemsControl x:Name="MemoryItemsControl" ItemsSource="{Binding Memories}">
                 <ItemsControl.ItemTemplate>
                   <DataTemplate>
@@ -918,12 +1034,17 @@
                             BorderBrush="{StaticResource BorderSubtleBrush}"
                             BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,0,0,8">
                       <DockPanel>
-                        <Button DockPanel.Dock="Right"
-                                Style="{StaticResource DangerButtonStyle}"
-                                Content="Forget &amp; Block Re-learn"
-                                Tag="{Binding Id}" Click="ForgetMemory_Click"
-                                AutomationProperties.AutomationId="ForgetMemoryButton"
-                                AutomationProperties.Name="Forget Memory and Prevent Relearning"/>
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                          <Button Style="{StaticResource SecondaryButtonStyle}"
+                                  Content="Edit" Tag="{Binding Id}" Click="BeginEditMemory_Click"
+                                  Margin="0,0,6,0"
+                                  AutomationProperties.Name="Edit Memory Item"/>
+                          <Button Style="{StaticResource DangerButtonStyle}"
+                                  Content="Forget &amp; Block Re-learn"
+                                  Tag="{Binding Id}" Click="ForgetMemory_Click"
+                                  AutomationProperties.AutomationId="ForgetMemoryButton"
+                                  AutomationProperties.Name="Forget Memory and Prevent Relearning"/>
+                        </StackPanel>
                         <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
                           <TextBlock Text="{Binding Content}" FontSize="13.5"
                                      Foreground="{StaticResource TextPrimaryBrush}" TextWrapping="Wrap"/>
@@ -998,10 +1119,22 @@
                   <TextBlock Text="Probe Readiness"/>
                 </Button>
                 <Button x:Name="StopSidecarButton" Style="{StaticResource DangerButtonStyle}"
-                        Click="StopSidecar_Click" Margin="0,0,0,4"
+                        Click="StopSidecar_Click" Margin="0,0,8,4"
                         AutomationProperties.AutomationId="StopSidecarButton"
                         AutomationProperties.Name="Stop Python Sidecar">
                   <TextBlock Text="Stop Sidecar"/>
+                </Button>
+                <Button x:Name="ExportBackupButton" Style="{StaticResource SecondaryButtonStyle}"
+                        Click="ExportBackup_Click" Margin="0,0,8,4"
+                        AutomationProperties.AutomationId="ExportBackupButton"
+                        AutomationProperties.Name="Export Portable Assistant Backup">
+                  <TextBlock Text="Export Backup (.zip)"/>
+                </Button>
+                <Button x:Name="RestoreBackupButton" Style="{StaticResource SecondaryButtonStyle}"
+                        Click="RestoreBackup_Click" Margin="0,0,0,4"
+                        AutomationProperties.AutomationId="RestoreBackupButton"
+                        AutomationProperties.Name="Restore Portable Assistant Backup">
+                  <TextBlock Text="Restore Backup"/>
                 </Button>
               </WrapPanel>
             </StackPanel>

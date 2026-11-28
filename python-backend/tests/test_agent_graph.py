@@ -24,7 +24,7 @@ def test_model_string_gemini():
     from aemeath_agent.agent.graph import _get_model_string
 
     settings = _make_settings(ai_provider="gemini")
-    assert _get_model_string(settings) == "google-genai:gemini-2.0-flash"
+    assert _get_model_string(settings) == "google_genai:gemini-2.0-flash"
 
 
 def test_model_string_proxy_sets_base_url_and_returns_anthropic():

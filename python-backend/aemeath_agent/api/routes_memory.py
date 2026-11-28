@@ -233,8 +233,8 @@ async def extract_memories(request: MemoryExtractRequest) -> MemoryExtractRespon
                         {
                             "id": doc_id,
                             "type": "event",
-                            "date": e.get("date", ""),
-                            "sentiment": e.get("sentiment", ""),
+                            "date": e.get("date") or "",
+                            "sentiment": e.get("sentiment") or "",
                             "importance": 0.7,
                             "created_at": now_iso,
                             "source": "conversation",

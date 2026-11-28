@@ -11,7 +11,7 @@ namespace AemeathDesktopPet.Services;
 /// Assembles MemoryContext for AI calls, submits data for extraction and distillation.
 /// Falls back to local-only mode when Python backend is unavailable.
 /// </summary>
-public class MemoryBridgeService
+public class MemoryBridgeService : IDisposable
 {
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -21,9 +21,10 @@ public class MemoryBridgeService
     private readonly CoreMemoryService _coreMemory;
     private readonly ProceduralMemoryService _proceduralMemory;
     private readonly ObservationBufferService _observationBuffer;
-    private readonly BackendProcessManager? _backend;
+    private readonly Func<BackendProcessManager?> _getBackend;
     private readonly HttpMessageHandler? _httpHandler;
     private readonly HttpClient _http;
+    private bool _disposed;
 
     // Cached episodic memories from last Python retrieval
     private List<string> _cachedEpisodicMemories = new();
@@ -34,11 +35,29 @@ public class MemoryBridgeService
         ObservationBufferService observationBuffer,
         BackendProcessManager? backend,
         HttpMessageHandler? httpHandler = null)
+        : this(coreMemory, proceduralMemory, observationBuffer, () => backend, httpHandler)
+    {
+    }
+
+    public static MemoryBridgeService CreateDynamic(
+        CoreMemoryService coreMemory,
+        ProceduralMemoryService proceduralMemory,
+        ObservationBufferService observationBuffer,
+        Func<BackendProcessManager?> getBackend,
+        HttpMessageHandler? httpHandler = null)
+        => new(coreMemory, proceduralMemory, observationBuffer, getBackend, httpHandler);
+
+    private MemoryBridgeService(
+        CoreMemoryService coreMemory,
+        ProceduralMemoryService proceduralMemory,
+        ObservationBufferService observationBuffer,
+        Func<BackendProcessManager?> getBackend,
+        HttpMessageHandler? httpHandler = null)
     {
         _coreMemory = coreMemory;
         _proceduralMemory = proceduralMemory;
         _observationBuffer = observationBuffer;
-        _backend = backend;
+        _getBackend = getBackend;
         _httpHandler = httpHandler;
         _http = CreateHttpClient(TimeSpan.FromMilliseconds(500));
     }
@@ -49,12 +68,16 @@ public class MemoryBridgeService
             ? new HttpClient(_httpHandler, disposeHandler: false)
             : new HttpClient();
         client.Timeout = timeout;
-        if (!string.IsNullOrEmpty(_backend?.AuthToken))
-        {
-            client.DefaultRequestHeaders.Authorization =
-                new AuthenticationHeaderValue("Bearer", _backend.AuthToken);
-        }
         return client;
+    }
+
+    private static void AttachAuth(HttpRequestMessage req, BackendProcessManager backend)
+    {
+        if (!string.IsNullOrEmpty(backend.AuthToken))
+        {
+            req.Headers.Authorization =
+                new AuthenticationHeaderValue("Bearer", backend.AuthToken);
+        }
     }
 
     /// <summary>
@@ -104,17 +127,20 @@ public class MemoryBridgeService
                 .ToList();
         }
 
-        // 4. If Python available: semantic retrieval of relevant episodic memories
-        if (_backend is { IsReady: true } && !string.IsNullOrWhiteSpace(userMessage))
+        // 4. If Python available: semantic retrieval of relevant episodic memories (dynamic Bearer auth)
+        var backend = _getBackend();
+        if (backend is { IsReady: true } && !string.IsNullOrWhiteSpace(userMessage))
         {
             try
             {
-                var url = $"http://localhost:{_backend.Port}/memory/retrieve?q={Uri.EscapeDataString(userMessage)}&top_k=3";
-                var response = await _http.GetAsync(url);
+                var url = $"http://127.0.0.1:{backend.Port}/memory/retrieve?q={Uri.EscapeDataString(userMessage)}&top_k=3";
+                using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                AttachAuth(req, backend);
+                using var response = await _http.SendAsync(req).ConfigureAwait(false);
                 if (response.IsSuccessStatusCode)
                 {
-                    var json = await response.Content.ReadAsStringAsync();
-                    var doc = JsonDocument.Parse(json);
+                    var json = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                    using var doc = JsonDocument.Parse(json);
                     if (doc.RootElement.TryGetProperty("memories", out var memories))
                     {
                         var retrieved = new List<string>();
@@ -145,7 +171,8 @@ public class MemoryBridgeService
     /// </summary>
     public async Task SubmitForExtraction(string userMessage, string assistantResponse)
     {
-        if (_backend is not { IsReady: true })
+        var backend = _getBackend();
+        if (backend is not { IsReady: true })
             return;
 
         try
@@ -155,15 +182,20 @@ public class MemoryBridgeService
                 user_message = userMessage,
                 assistant_response = assistantResponse
             };
-            var content = new StringContent(
+            using var content = new StringContent(
                 JsonSerializer.Serialize(payload, JsonOpts),
                 Encoding.UTF8,
                 "application/json");
+            using var req = new HttpRequestMessage(
+                HttpMethod.Post,
+                $"http://127.0.0.1:{backend.Port}/memory/extract")
+            {
+                Content = content
+            };
+            AttachAuth(req, backend);
 
-            // Use a longer timeout for extraction (background work)
             using var extractHttp = CreateHttpClient(TimeSpan.FromSeconds(10));
-            await extractHttp.PostAsync(
-                $"http://localhost:{_backend.Port}/memory/extract", content);
+            using var _ = await extractHttp.SendAsync(req).ConfigureAwait(false);
         }
         catch
         {
@@ -177,7 +209,8 @@ public class MemoryBridgeService
     /// </summary>
     public async Task SubmitObservationsAsync()
     {
-        if (_backend is not { IsReady: true })
+        var backend = _getBackend();
+        if (backend is not { IsReady: true })
             return;
 
         var pending = _observationBuffer.GetPending();
@@ -198,18 +231,23 @@ public class MemoryBridgeService
                 }).ToList()
             };
 
-            var content = new StringContent(
+            using var content = new StringContent(
                 JsonSerializer.Serialize(payload, JsonOpts),
                 Encoding.UTF8,
                 "application/json");
+            using var req = new HttpRequestMessage(
+                HttpMethod.Post,
+                $"http://127.0.0.1:{backend.Port}/memory/distill")
+            {
+                Content = content
+            };
+            AttachAuth(req, backend);
 
             using var distillHttp = CreateHttpClient(TimeSpan.FromSeconds(15));
-            var response = await distillHttp.PostAsync(
-                $"http://localhost:{_backend.Port}/memory/distill", content);
+            using var response = await distillHttp.SendAsync(req).ConfigureAwait(false);
 
             if (response.IsSuccessStatusCode)
             {
-                // Clear the processed observations
                 var processedIds = pending.Select(o => o.Id).ToList();
                 _observationBuffer.ClearProcessed(processedIds);
             }
@@ -218,6 +256,15 @@ public class MemoryBridgeService
         {
             // Non-critical — will retry next cycle
         }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+        _http.Dispose();
+        GC.SuppressFinalize(this);
     }
 
     /// <summary>

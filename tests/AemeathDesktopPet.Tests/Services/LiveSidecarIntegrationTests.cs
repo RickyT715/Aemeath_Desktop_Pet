@@ -42,6 +42,7 @@ public sealed class LiveSidecarIntegrationTests : IDisposable
     }
 
     [Fact]
+    [Trait("Category", "LiveSidecar")]
     public async Task SidecarBridge_EnforcesLocalOnly_AuthenticatesLiveEndpoints_AndShutsDownWithZeroOrphans()
     {
         var backendDir = BackendProcessManager.LocatePythonBackendDirectory();

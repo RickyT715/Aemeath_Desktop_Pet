@@ -11,6 +11,7 @@ class AgentRequest(BaseModel):
     message: str
     thread_id: str = "default"
     context: dict[str, Any] = Field(default_factory=dict)
+    screenshot: str | None = Field(default=None, max_length=20_000_000)
 
 
 class AgentResponse(BaseModel):
@@ -46,6 +47,7 @@ class ConfigSyncRequest(BaseModel):
     ai_provider: str | None = None
     anthropic_api_key: str | None = None
     google_api_key: str | None = None
+    openai_api_key: str | None = None
     tavily_api_key: str | None = None
     openweather_api_key: str | None = None
     vision_provider: str | None = None
@@ -89,7 +91,7 @@ class RagStatusResponse(BaseModel):
 class SttRequest(BaseModel):
     """Request for speech-to-text transcription."""
 
-    audio_base64: str
+    audio_base64: str = Field(..., max_length=35_000_000)
     provider: str = "whisper"
     language: str = "en"
 
@@ -105,7 +107,7 @@ class SttResponse(BaseModel):
 class VisionRequest(BaseModel):
     """Request for vision/image analysis."""
 
-    image_base64: str
+    image_base64: str = Field(..., max_length=20_000_000)
     prompt: str = "Describe what you see in this image."
     provider: str | None = None
 

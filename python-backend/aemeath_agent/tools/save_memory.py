@@ -77,8 +77,10 @@ def _upsert_to_chromadb(content: str, category: str, tags: list[str]) -> None:
         except Exception:
             pass  # If dedup check fails, just insert anyway
 
+        doc_id = str(uuid.uuid4())
         now_iso = datetime.now(UTC).isoformat()
         metadata = {
+            "id": doc_id,
             "type": category,
             "importance": 0.6,
             "created_at": now_iso,
@@ -88,7 +90,7 @@ def _upsert_to_chromadb(content: str, category: str, tags: list[str]) -> None:
         vs.add_texts(
             texts=[content],
             metadatas=[metadata],
-            ids=[str(uuid.uuid4())],
+            ids=[doc_id],
         )
     except Exception:
         logger.exception("ChromaDB upsert failed (non-fatal)")

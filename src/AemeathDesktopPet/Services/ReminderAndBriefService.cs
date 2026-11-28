@@ -132,19 +132,22 @@ public sealed partial class ReminderAndBriefService
 
     public bool CompleteReminder(string id)
     {
-        var item = _db.ListReminders(includeCompleted: true).FirstOrDefault(r => r.Id == id);
+        var item = _db.GetReminder(id);
         if (item == null)
             return false;
 
+        var nowUtc = DateTime.UtcNow;
         if (item.Recurrence == "daily")
         {
-            item.DueAtUtc = item.DueAtUtc.AddDays(1);
+            do
+            { item.DueAtUtc = item.DueAtUtc.AddDays(1); } while (item.DueAtUtc <= nowUtc);
             item.Status = "pending";
             item.SnoozedUntilUtc = null;
         }
         else if (item.Recurrence == "weekly")
         {
-            item.DueAtUtc = item.DueAtUtc.AddDays(7);
+            do
+            { item.DueAtUtc = item.DueAtUtc.AddDays(7); } while (item.DueAtUtc <= nowUtc);
             item.Status = "pending";
             item.SnoozedUntilUtc = null;
         }
@@ -161,8 +164,8 @@ public sealed partial class ReminderAndBriefService
 
     public bool SnoozeReminder(string id, TimeSpan duration)
     {
-        var item = _db.ListReminders(includeCompleted: false).FirstOrDefault(r => r.Id == id);
-        if (item == null)
+        var item = _db.GetReminder(id);
+        if (item == null || item.Status is "completed" or "dismissed")
             return false;
 
         item.Status = "snoozed";
@@ -209,6 +212,7 @@ public sealed partial class ReminderAndBriefService
         string? summary = null;
         DateTime? startUtc = null;
 
+        var toInsert = new List<ReminderItem>();
         foreach (var rawLine in lines)
         {
             var line = rawLine.Trim();
@@ -222,26 +226,38 @@ public sealed partial class ReminderAndBriefService
             {
                 if (inEvent && !string.IsNullOrWhiteSpace(summary) && startUtc.HasValue)
                 {
-                    CreateReminder(summary, startUtc.Value, source: "ics_import");
-                    imported++;
+                    toInsert.Add(new ReminderItem
+                    {
+                        Title = summary.Trim(),
+                        DueAtUtc = startUtc.Value.ToUniversalTime(),
+                        Status = "pending",
+                        Source = "ics_import"
+                    });
                 }
                 inEvent = false;
             }
             else if (inEvent)
             {
-                if (line.StartsWith("SUMMARY:", StringComparison.OrdinalIgnoreCase))
-                {
-                    summary = line["SUMMARY:".Length..].Trim();
-                }
-                else if (line.StartsWith("DTSTART", StringComparison.OrdinalIgnoreCase))
-                {
-                    var colon = line.IndexOf(':');
-                    if (colon >= 0)
-                    {
-                        startUtc = ParseIcsDateTime(line[(colon + 1)..].Trim());
-                    }
-                }
+                var colon = line.IndexOf(':');
+                if (colon <= 0)
+                    continue;
+                var prop = line[..colon];
+                var semi = prop.IndexOf(';');
+                var name = (semi >= 0 ? prop[..semi] : prop).Trim();
+                var val = line[(colon + 1)..].Trim();
+
+                if (name.Equals("SUMMARY", StringComparison.OrdinalIgnoreCase))
+                    summary = val;
+                else if (name.Equals("DTSTART", StringComparison.OrdinalIgnoreCase))
+                    startUtc = ParseIcsDateTime(val);
             }
+        }
+
+        if (toInsert.Count > 0)
+        {
+            _db.UpsertRemindersBatch(toInsert);
+            imported = toInsert.Count;
+            RemindersChanged?.Invoke();
         }
 
         _db.AppendAudit("reminder", "ics_import", "completed", $"Imported {imported} events");
@@ -272,10 +288,9 @@ public sealed partial class ReminderAndBriefService
             _ => "Late night check-in — here's your Daily Brief"
         };
 
-        var upcomingCal = _db.ListConnectorItems("calendar_event", limit: 20)
-            .Where(e => e.TimestampUtc >= nowUtc.AddHours(-2) && e.TimestampUtc <= nowUtc.AddDays(7))
-            .ToList();
-        var mailCount = _db.ListConnectorItems("mail_message", limit: 200).Count;
+        // Use direct range & COUNT queries (fixes >20 past events hiding upcoming events and eliminates N+1 table loads)
+        var upcomingCal = _db.ListUpcomingCalendarEvents(nowUtc.AddHours(-2), nowUtc.AddDays(7), limit: 20);
+        var mailCount = _db.CountConnectorItems("mail_message");
         var kbCount = _db.GetTotalKnowledgeDocumentCount();
 
         return new DailyBriefSnapshot(
@@ -284,8 +299,8 @@ public sealed partial class ReminderAndBriefService
             OverdueReminders: overdue,
             TodayReminders: today,
             UpcomingReminders: upcoming,
-            PendingApprovalsCount: _db.ListTasks(AssistantTaskState.WaitingApproval).Count,
-            ActiveMemoriesCount: _db.ListMemoryItems("active").Count,
+            PendingApprovalsCount: _db.CountPendingTasks(),
+            ActiveMemoriesCount: _db.CountActiveMemories(),
             RecentReceipts: _db.ListReceipts(10),
             UpcomingCalendarEvents: upcomingCal,
             ConnectedMailCount: mailCount,
@@ -304,32 +319,34 @@ public sealed partial class ReminderAndBriefService
 
         // English relative: "remind me in 20m to stretch" / "remind me in 2 hours to review PR"
         var relEn = EnRelativeRegex().Match(trimmed);
-        if (relEn.Success)
+        if (relEn.Success && int.TryParse(relEn.Groups["num"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var amountEn))
         {
-            var amount = int.Parse(relEn.Groups["num"].Value, CultureInfo.InvariantCulture);
             var unit = relEn.Groups["unit"].Value.ToLowerInvariant();
-            var dueLocal = unit.StartsWith('h') ? nowLocal.AddHours(amount) : nowLocal.AddMinutes(amount);
+            var isHours = unit.StartsWith('h');
+            amountEn = Math.Clamp(amountEn, 1, isHours ? 8760 : 525600);
+            var dueLocal = isHours ? nowLocal.AddHours(amountEn) : nowLocal.AddMinutes(amountEn);
             return new ParsedReminder(relEn.Groups["title"].Value.Trim(), dueLocal.ToUniversalTime(), "");
         }
 
         // Chinese relative: "20分钟后提醒我喝水" / "2小时后提醒我开会"
         var relZh = ZhRelativeRegex().Match(trimmed);
-        if (relZh.Success)
+        if (relZh.Success && int.TryParse(relZh.Groups["num"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var amountZh))
         {
-            var amount = int.Parse(relZh.Groups["num"].Value, CultureInfo.InvariantCulture);
             var unit = relZh.Groups["unit"].Value;
-            var dueLocal = unit.Contains("小时") ? nowLocal.AddHours(amount) : nowLocal.AddMinutes(amount);
+            var isHours = unit.Contains("小时", StringComparison.Ordinal);
+            amountZh = Math.Clamp(amountZh, 1, isHours ? 8760 : 525600);
+            var dueLocal = isHours ? nowLocal.AddHours(amountZh) : nowLocal.AddMinutes(amountZh);
             return new ParsedReminder(relZh.Groups["title"].Value.Trim(), dueLocal.ToUniversalTime(), "");
         }
 
         // English tomorrow/today/daily at HH(:mm)(am/pm)
         var clockEn = EnClockRegex().Match(trimmed);
-        if (clockEn.Success)
+        if (clockEn.Success && int.TryParse(clockEn.Groups["hour"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var hour))
         {
             var scope = clockEn.Groups["scope"].Value.ToLowerInvariant();
-            var hour = int.Parse(clockEn.Groups["hour"].Value, CultureInfo.InvariantCulture);
-            var min = clockEn.Groups["min"].Success
-                ? int.Parse(clockEn.Groups["min"].Value, CultureInfo.InvariantCulture)
+            var min = clockEn.Groups["min"].Success &&
+                      int.TryParse(clockEn.Groups["min"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedMin)
+                ? parsedMin
                 : 0;
             var ampm = clockEn.Groups["ampm"].Value.ToLowerInvariant();
             if (ampm == "pm" && hour < 12)
@@ -339,13 +356,13 @@ public sealed partial class ReminderAndBriefService
 
             var targetDate = nowLocal.Date;
             var recurrence = "";
-            if (scope.Contains("tomorrow"))
+            if (scope.Contains("tomorrow", StringComparison.Ordinal))
                 targetDate = targetDate.AddDays(1);
-            else if (scope.Contains("every day") || scope.Contains("daily"))
+            else if (scope.Contains("every day", StringComparison.Ordinal) || scope.Contains("daily", StringComparison.Ordinal))
                 recurrence = "daily";
 
             var dueLocal = targetDate.AddHours(Math.Clamp(hour, 0, 23)).AddMinutes(Math.Clamp(min, 0, 59));
-            if (dueLocal <= nowLocal && !scope.Contains("tomorrow"))
+            if (dueLocal <= nowLocal && !scope.Contains("tomorrow", StringComparison.Ordinal))
                 dueLocal = dueLocal.AddDays(1);
 
             return new ParsedReminder(clockEn.Groups["title"].Value.Trim(), dueLocal.ToUniversalTime(), recurrence);
@@ -353,17 +370,17 @@ public sealed partial class ReminderAndBriefService
 
         // Chinese daily/tomorrow/today clock: "每天 21:00 复盘" / "明天 9:30 提醒我发周报"
         var clockZh = ZhClockRegex().Match(trimmed);
-        if (clockZh.Success)
+        if (clockZh.Success && int.TryParse(clockZh.Groups["hour"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var zhHour))
         {
             var scope = clockZh.Groups["scope"].Value;
-            var hour = int.Parse(clockZh.Groups["hour"].Value, CultureInfo.InvariantCulture);
-            var min = clockZh.Groups["min"].Success
-                ? int.Parse(clockZh.Groups["min"].Value, CultureInfo.InvariantCulture)
+            var min = clockZh.Groups["min"].Success &&
+                      int.TryParse(clockZh.Groups["min"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var zhMin)
+                ? zhMin
                 : 0;
-            var recurrence = scope.Contains("每天") ? "daily" : "";
-            var targetDate = scope.Contains("明天") ? nowLocal.Date.AddDays(1) : nowLocal.Date;
-            var dueLocal = targetDate.AddHours(Math.Clamp(hour, 0, 23)).AddMinutes(Math.Clamp(min, 0, 59));
-            if (dueLocal <= nowLocal && !scope.Contains("明天"))
+            var recurrence = scope.Contains("每天", StringComparison.Ordinal) ? "daily" : "";
+            var targetDate = scope.Contains("明天", StringComparison.Ordinal) ? nowLocal.Date.AddDays(1) : nowLocal.Date;
+            var dueLocal = targetDate.AddHours(Math.Clamp(zhHour, 0, 23)).AddMinutes(Math.Clamp(min, 0, 59));
+            if (dueLocal <= nowLocal && !scope.Contains("明天", StringComparison.Ordinal))
                 dueLocal = dueLocal.AddDays(1);
             return new ParsedReminder(clockZh.Groups["title"].Value.Trim(), dueLocal.ToUniversalTime(), recurrence);
         }

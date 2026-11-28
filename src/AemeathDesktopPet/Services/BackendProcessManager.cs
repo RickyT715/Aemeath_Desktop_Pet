@@ -81,7 +81,7 @@ public class BackendProcessManager : IDisposable
                     req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", AuthToken);
                 }
 
-                await _http.SendAsync(req);
+                using var resp = await _http.SendAsync(req).ConfigureAwait(false);
                 var exited = _process.WaitForExit(5000);
                 if (!exited)
                     _process.Kill(entireProcessTree: true);
@@ -186,7 +186,7 @@ public class BackendProcessManager : IDisposable
             if (!string.IsNullOrEmpty(AuthToken))
                 req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", AuthToken);
 
-            var resp = await _http.SendAsync(req, ct);
+            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
             {
                 return new Models.SidecarHealthSnapshot(
@@ -194,7 +194,7 @@ public class BackendProcessManager : IDisposable
                     $"Sidecar HTTP {(int)resp.StatusCode}");
             }
 
-            var body = await resp.Content.ReadAsStringAsync(ct);
+            var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(body);
             var agentReady = doc.RootElement.TryGetProperty("agent_ready", out var ar) && ar.GetBoolean();
             IsLive = true;
@@ -228,6 +228,7 @@ public class BackendProcessManager : IDisposable
                 ai_provider = cfg.AiProvider,
                 anthropic_api_key = cfg.ApiKey,
                 google_api_key = cfg.GeminiApiKey,
+                openai_api_key = cfg.VoiceInput.SttApiKey,
                 tavily_api_key = cfg.Backend.TavilyApiKey,
                 openweather_api_key = cfg.Backend.OpenWeatherMapApiKey,
                 vision_provider = cfg.ScreenAwareness.VisionProvider,
@@ -245,7 +246,7 @@ public class BackendProcessManager : IDisposable
             if (!string.IsNullOrEmpty(AuthToken))
                 req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", AuthToken);
 
-            var resp = await _http.SendAsync(req, ct);
+            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
             return resp.IsSuccessStatusCode;
         }
         catch
@@ -341,21 +342,17 @@ public class BackendProcessManager : IDisposable
     {
         try
         {
-            while (!process.HasExited && _cts is { IsCancellationRequested: false })
+            // Keep draining stdout continuously until process exit so Windows 4 KB pipe buffer never deadlocks
+            while (_cts is { IsCancellationRequested: false })
             {
-                var line = await process.StandardOutput.ReadLineAsync();
+                var line = await process.StandardOutput.ReadLineAsync().ConfigureAwait(false);
                 if (line == null)
                     break;
-
-                if (line.StartsWith("READY:", StringComparison.Ordinal))
-                {
-                    break;
-                }
             }
         }
         catch
         {
-            // Process exited
+            // Process exited or stream closed
         }
     }
 
@@ -365,12 +362,15 @@ public class BackendProcessManager : IDisposable
 
         foreach (var delay in delays)
         {
-            if (_cts is { IsCancellationRequested: true })
+            if (_cts is { IsCancellationRequested: true } || _process is not { HasExited: false })
                 return;
 
             try
             {
-                await Task.Delay(delay, _cts?.Token ?? CancellationToken.None);
+                await Task.Delay(delay, _cts?.Token ?? CancellationToken.None).ConfigureAwait(false);
+                if (_process is not { HasExited: false })
+                    return;
+
                 using var req = new HttpRequestMessage(
                     HttpMethod.Get,
                     $"http://127.0.0.1:{_config.Port}/v1/readiness");
@@ -379,10 +379,10 @@ public class BackendProcessManager : IDisposable
                     req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", AuthToken);
                 }
 
-                var response = await _http.SendAsync(req);
+                using var response = await _http.SendAsync(req, _cts?.Token ?? CancellationToken.None).ConfigureAwait(false);
                 if (response.IsSuccessStatusCode)
                 {
-                    var body = await response.Content.ReadAsStringAsync();
+                    var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
                     using var doc = JsonDocument.Parse(body);
                     var agentReady = doc.RootElement.TryGetProperty("agent_ready", out var ar) && ar.GetBoolean();
                     IsLive = true;
@@ -409,31 +409,45 @@ public class BackendProcessManager : IDisposable
 
     private async void OnProcessExited(object? sender, EventArgs e)
     {
-        IsReady = false;
-        _crashCount++;
-
-        var exitCode = _process?.ExitCode ?? -1;
-        LastError = $"Backend process exited with code {exitCode}";
-
-        if (_cts is { IsCancellationRequested: true })
-            return;
-
-        if (_crashCount <= _config.MaxRetries)
+        try
         {
-            BackendCrashed?.Invoke(this, $"{LastError} (retry {_crashCount}/{_config.MaxRetries})");
+            IsReady = false;
+            IsLive = false;
+            _crashCount++;
 
+            var exitCode = -1;
             try
             {
-                await Task.Delay(5000, _cts?.Token ?? CancellationToken.None);
+                if (sender is Process proc && proc.HasExited)
+                    exitCode = proc.ExitCode;
+            }
+            catch
+            {
+                // Process already disposed
+            }
+
+            LastError = $"Backend process exited with code {exitCode}";
+
+            if (_cts is { IsCancellationRequested: true } || _disposed)
+                return;
+
+            if (_crashCount <= _config.MaxRetries)
+            {
+                BackendCrashed?.Invoke(this, $"{LastError} (retry {_crashCount}/{_config.MaxRetries})");
+
+                await Task.Delay(5000, _cts?.Token ?? CancellationToken.None).ConfigureAwait(false);
                 _process?.Dispose();
                 _process = null;
-                await LaunchProcessAsync();
+                await LaunchProcessAsync().ConfigureAwait(false);
             }
-            catch (OperationCanceledException) { }
+            else
+            {
+                BackendCrashed?.Invoke(this, $"{LastError} (max retries exceeded)");
+            }
         }
-        else
+        catch
         {
-            BackendCrashed?.Invoke(this, $"{LastError} (max retries exceeded)");
+            // Never allow unhandled exception out of async void process exit handler
         }
     }
 
@@ -453,5 +467,6 @@ public class BackendProcessManager : IDisposable
         }
         _process?.Dispose();
         _http.Dispose();
+        GC.SuppressFinalize(this);
     }
 }

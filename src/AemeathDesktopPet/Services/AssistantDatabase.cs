@@ -102,7 +102,7 @@ public sealed class AssistantDatabase
                     created_at_utc TEXT NOT NULL,
                     updated_at_utc TEXT NOT NULL
                 );
-                CREATE INDEX IF NOT EXISTS idx_tasks_state ON assistant_tasks(state, created_at_utc);
+                CREATE INDEX IF NOT EXISTS idx_tasks_state ON assistant_tasks(state, updated_at_utc);
 
                 CREATE TABLE IF NOT EXISTS approval_decisions (
                     id TEXT PRIMARY KEY,
@@ -293,6 +293,70 @@ public sealed class AssistantDatabase
         return results;
     }
 
+    public ReminderItem? GetReminder(string id)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT id, title, notes, due_at_utc, recurrence, status, snoozed_until_utc, source, created_at_utc, updated_at_utc FROM reminders WHERE id = @id LIMIT 1;";
+        cmd.Parameters.AddWithValue("@id", id);
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read())
+            return null;
+        return new ReminderItem
+        {
+            Id = reader.GetString(0),
+            Title = reader.GetString(1),
+            Notes = reader.GetString(2),
+            DueAtUtc = ParseIso(reader.GetString(3)),
+            Recurrence = reader.GetString(4),
+            Status = reader.GetString(5),
+            SnoozedUntilUtc = reader.IsDBNull(6) ? null : ParseIso(reader.GetString(6)),
+            Source = reader.GetString(7),
+            CreatedAtUtc = ParseIso(reader.GetString(8)),
+            UpdatedAtUtc = ParseIso(reader.GetString(9))
+        };
+    }
+
+    public void UpsertRemindersBatch(IEnumerable<ReminderItem> items)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+            foreach (var item in items)
+            {
+                item.UpdatedAtUtc = DateTime.UtcNow;
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT INTO reminders(id, title, notes, due_at_utc, recurrence, status, snoozed_until_utc, source, created_at_utc, updated_at_utc)
+                    VALUES(@id, @title, @notes, @due, @rec, @status, @snooze, @source, @created, @updated)
+                    ON CONFLICT(id) DO UPDATE SET
+                        title = excluded.title,
+                        notes = excluded.notes,
+                        due_at_utc = excluded.due_at_utc,
+                        recurrence = excluded.recurrence,
+                        status = excluded.status,
+                        snoozed_until_utc = excluded.snoozed_until_utc,
+                        source = excluded.source,
+                        updated_at_utc = excluded.updated_at_utc;
+                    """;
+                cmd.Parameters.AddWithValue("@id", item.Id);
+                cmd.Parameters.AddWithValue("@title", item.Title);
+                cmd.Parameters.AddWithValue("@notes", item.Notes);
+                cmd.Parameters.AddWithValue("@due", FormatIso(item.DueAtUtc));
+                cmd.Parameters.AddWithValue("@rec", item.Recurrence);
+                cmd.Parameters.AddWithValue("@status", item.Status);
+                cmd.Parameters.AddWithValue("@snooze", item.SnoozedUntilUtc.HasValue ? FormatIso(item.SnoozedUntilUtc.Value) : DBNull.Value);
+                cmd.Parameters.AddWithValue("@source", item.Source);
+                cmd.Parameters.AddWithValue("@created", FormatIso(item.CreatedAtUtc));
+                cmd.Parameters.AddWithValue("@updated", FormatIso(item.UpdatedAtUtc));
+                cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
+        }
+    }
+
     public bool DeleteReminder(string id)
     {
         lock (_writeLock)
@@ -459,6 +523,51 @@ public sealed class AssistantDatabase
             tx.Commit();
             return nextRev;
         }
+    }
+
+    public CanonicalMemoryItem? GetMemoryItem(string id)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, category, memory_key, content, confidence, provenance, revision, status, prevent_relearn, expires_at_utc, created_at_utc, updated_at_utc
+            FROM memory_items WHERE id = @id LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("@id", id);
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read())
+            return null;
+        return new CanonicalMemoryItem
+        {
+            Id = reader.GetString(0),
+            Category = reader.GetString(1),
+            MemoryKey = reader.GetString(2),
+            Content = reader.GetString(3),
+            Confidence = reader.GetDouble(4),
+            Provenance = reader.GetString(5),
+            Revision = reader.GetInt64(6),
+            Status = reader.GetString(7),
+            PreventRelearn = reader.GetInt32(8) == 1,
+            ExpiresAtUtc = reader.IsDBNull(9) ? null : ParseIso(reader.GetString(9)),
+            CreatedAtUtc = ParseIso(reader.GetString(10)),
+            UpdatedAtUtc = ParseIso(reader.GetString(11))
+        };
+    }
+
+    public int CountActiveMemories()
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(1) FROM memory_items WHERE status = 'active';";
+        return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+    }
+
+    public int CountPendingTasks()
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(1) FROM assistant_tasks WHERE state = 'WaitingApproval';";
+        return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
     }
 
     public long GetLatestMemoryRevision()
@@ -915,74 +1024,102 @@ public sealed class AssistantDatabase
         int lineCount,
         IReadOnlyList<(string ChunkId, int StartLine, int EndLine, string Content, int RedactedCount)> chunks)
     {
+        ReplaceKnowledgeDocumentsBatch(new[]
+        {
+            (docId, rootId, relativePath, fullPath, contentHash, lineCount, chunks)
+        });
+    }
+
+    /// <summary>
+    /// Atomically replaces multiple knowledge documents and their FTS5 chunks in a single WAL transaction,
+    /// resolving overlapping full_path IDs cleanly so foreign key constraints never fail.
+    /// </summary>
+    public void ReplaceKnowledgeDocumentsBatch(
+        IEnumerable<(string DocId, string RootId, string RelativePath, string FullPath, string ContentHash, int LineCount, IReadOnlyList<(string ChunkId, int StartLine, int EndLine, string Content, int RedactedCount)> Chunks)> docs)
+    {
         lock (_writeLock)
         {
             using var conn = OpenConnection();
             using var tx = conn.BeginTransaction();
+            var nowIso = FormatIso(DateTime.UtcNow);
 
-            using (var delFts = conn.CreateCommand())
+            foreach (var (requestedDocId, rootId, relativePath, fullPath, contentHash, lineCount, chunks) in docs)
             {
-                delFts.Transaction = tx;
-                delFts.CommandText = "DELETE FROM knowledge_chunks_fts WHERE chunk_id IN (SELECT id FROM knowledge_chunks WHERE doc_id = @did);";
-                delFts.Parameters.AddWithValue("@did", docId);
-                delFts.ExecuteNonQuery();
-            }
-
-            using (var delChunks = conn.CreateCommand())
-            {
-                delChunks.Transaction = tx;
-                delChunks.CommandText = "DELETE FROM knowledge_chunks WHERE doc_id = @did;";
-                delChunks.Parameters.AddWithValue("@did", docId);
-                delChunks.ExecuteNonQuery();
-            }
-
-            using (var upsertDoc = conn.CreateCommand())
-            {
-                upsertDoc.Transaction = tx;
-                upsertDoc.CommandText = """
-                    INSERT INTO knowledge_documents(id, root_id, relative_path, full_path, content_hash, line_count, indexed_at_utc)
-                    VALUES(@id, @rid, @rel, @full, @hash, @lines, @at)
-                    ON CONFLICT(full_path) DO UPDATE SET
-                        relative_path = excluded.relative_path,
-                        content_hash = excluded.content_hash,
-                        line_count = excluded.line_count,
-                        indexed_at_utc = excluded.indexed_at_utc;
-                    """;
-                upsertDoc.Parameters.AddWithValue("@id", docId);
-                upsertDoc.Parameters.AddWithValue("@rid", rootId);
-                upsertDoc.Parameters.AddWithValue("@rel", relativePath);
-                upsertDoc.Parameters.AddWithValue("@full", fullPath);
-                upsertDoc.Parameters.AddWithValue("@hash", contentHash);
-                upsertDoc.Parameters.AddWithValue("@lines", lineCount);
-                upsertDoc.Parameters.AddWithValue("@at", FormatIso(DateTime.UtcNow));
-                upsertDoc.ExecuteNonQuery();
-            }
-
-            foreach (var (chunkId, startLine, endLine, content, redactedCount) in chunks)
-            {
-                using (var insChunk = conn.CreateCommand())
+                // Resolve canonical doc id by full_path so overlapping roots never violate FK constraints
+                string effectiveDocId;
+                using (var findCmd = conn.CreateCommand())
                 {
-                    insChunk.Transaction = tx;
-                    insChunk.CommandText = """
-                        INSERT INTO knowledge_chunks(id, doc_id, start_line, end_line, content, redacted_count)
-                        VALUES(@cid, @did, @sl, @el, @content, @red);
-                        """;
-                    insChunk.Parameters.AddWithValue("@cid", chunkId);
-                    insChunk.Parameters.AddWithValue("@did", docId);
-                    insChunk.Parameters.AddWithValue("@sl", startLine);
-                    insChunk.Parameters.AddWithValue("@el", endLine);
-                    insChunk.Parameters.AddWithValue("@content", content);
-                    insChunk.Parameters.AddWithValue("@red", redactedCount);
-                    insChunk.ExecuteNonQuery();
+                    findCmd.Transaction = tx;
+                    findCmd.CommandText = "SELECT id FROM knowledge_documents WHERE full_path = @full LIMIT 1;";
+                    findCmd.Parameters.AddWithValue("@full", fullPath);
+                    effectiveDocId = findCmd.ExecuteScalar() as string ?? requestedDocId;
                 }
 
-                using (var insFts = conn.CreateCommand())
+                using (var delFts = conn.CreateCommand())
                 {
-                    insFts.Transaction = tx;
-                    insFts.CommandText = "INSERT INTO knowledge_chunks_fts(chunk_id, content) VALUES(@cid, @content);";
-                    insFts.Parameters.AddWithValue("@cid", chunkId);
-                    insFts.Parameters.AddWithValue("@content", content);
-                    insFts.ExecuteNonQuery();
+                    delFts.Transaction = tx;
+                    delFts.CommandText = "DELETE FROM knowledge_chunks_fts WHERE chunk_id IN (SELECT id FROM knowledge_chunks WHERE doc_id = @did);";
+                    delFts.Parameters.AddWithValue("@did", effectiveDocId);
+                    delFts.ExecuteNonQuery();
+                }
+
+                using (var delChunks = conn.CreateCommand())
+                {
+                    delChunks.Transaction = tx;
+                    delChunks.CommandText = "DELETE FROM knowledge_chunks WHERE doc_id = @did;";
+                    delChunks.Parameters.AddWithValue("@did", effectiveDocId);
+                    delChunks.ExecuteNonQuery();
+                }
+
+                using (var upsertDoc = conn.CreateCommand())
+                {
+                    upsertDoc.Transaction = tx;
+                    upsertDoc.CommandText = """
+                        INSERT INTO knowledge_documents(id, root_id, relative_path, full_path, content_hash, line_count, indexed_at_utc)
+                        VALUES(@id, @rid, @rel, @full, @hash, @lines, @at)
+                        ON CONFLICT(full_path) DO UPDATE SET
+                            root_id = excluded.root_id,
+                            relative_path = excluded.relative_path,
+                            content_hash = excluded.content_hash,
+                            line_count = excluded.line_count,
+                            indexed_at_utc = excluded.indexed_at_utc;
+                        """;
+                    upsertDoc.Parameters.AddWithValue("@id", effectiveDocId);
+                    upsertDoc.Parameters.AddWithValue("@rid", rootId);
+                    upsertDoc.Parameters.AddWithValue("@rel", relativePath);
+                    upsertDoc.Parameters.AddWithValue("@full", fullPath);
+                    upsertDoc.Parameters.AddWithValue("@hash", contentHash);
+                    upsertDoc.Parameters.AddWithValue("@lines", lineCount);
+                    upsertDoc.Parameters.AddWithValue("@at", nowIso);
+                    upsertDoc.ExecuteNonQuery();
+                }
+
+                foreach (var (chunkId, startLine, endLine, content, redactedCount) in chunks)
+                {
+                    using (var insChunk = conn.CreateCommand())
+                    {
+                        insChunk.Transaction = tx;
+                        insChunk.CommandText = """
+                            INSERT INTO knowledge_chunks(id, doc_id, start_line, end_line, content, redacted_count)
+                            VALUES(@cid, @did, @sl, @el, @content, @red);
+                            """;
+                        insChunk.Parameters.AddWithValue("@cid", chunkId);
+                        insChunk.Parameters.AddWithValue("@did", effectiveDocId);
+                        insChunk.Parameters.AddWithValue("@sl", startLine);
+                        insChunk.Parameters.AddWithValue("@el", endLine);
+                        insChunk.Parameters.AddWithValue("@content", content);
+                        insChunk.Parameters.AddWithValue("@red", redactedCount);
+                        insChunk.ExecuteNonQuery();
+                    }
+
+                    using (var insFts = conn.CreateCommand())
+                    {
+                        insFts.Transaction = tx;
+                        insFts.CommandText = "INSERT INTO knowledge_chunks_fts(chunk_id, content) VALUES(@cid, @content);";
+                        insFts.Parameters.AddWithValue("@cid", chunkId);
+                        insFts.Parameters.AddWithValue("@content", content);
+                        insFts.ExecuteNonQuery();
+                    }
                 }
             }
 
@@ -1224,6 +1361,152 @@ public sealed class AssistantDatabase
             });
         }
         return list;
+    }
+
+    public void UpsertConnectorItemsBatch(IEnumerable<ConnectorItemRecord> items)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+            foreach (var item in items)
+            {
+                item.UpdatedAtUtc = DateTime.UtcNow;
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT INTO connector_items(id, source_id, external_uid, kind, title, sender, location, timestamp_utc, preview_text, redacted_count, updated_at_utc)
+                    VALUES(@id, @sid, @uid, @kind, @title, @sender, @loc, @ts, @preview, @red, @upd)
+                    ON CONFLICT(source_id, external_uid) DO UPDATE SET
+                        title = excluded.title,
+                        sender = excluded.sender,
+                        location = excluded.location,
+                        timestamp_utc = excluded.timestamp_utc,
+                        preview_text = excluded.preview_text,
+                        redacted_count = excluded.redacted_count,
+                        updated_at_utc = excluded.updated_at_utc;
+                    """;
+                cmd.Parameters.AddWithValue("@id", item.Id);
+                cmd.Parameters.AddWithValue("@sid", item.SourceId);
+                cmd.Parameters.AddWithValue("@uid", item.ExternalUid);
+                cmd.Parameters.AddWithValue("@kind", item.Kind);
+                cmd.Parameters.AddWithValue("@title", item.Title);
+                cmd.Parameters.AddWithValue("@sender", item.Sender);
+                cmd.Parameters.AddWithValue("@loc", item.Location);
+                cmd.Parameters.AddWithValue("@ts", FormatIso(item.TimestampUtc));
+                cmd.Parameters.AddWithValue("@preview", item.PreviewText);
+                cmd.Parameters.AddWithValue("@red", item.RedactedCount);
+                cmd.Parameters.AddWithValue("@upd", FormatIso(item.UpdatedAtUtc));
+                cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
+        }
+    }
+
+    public int PruneStaleConnectorItems(string sourceId, IReadOnlySet<string> retainedExternalUids)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+            var existing = new List<(string Id, string Uid)>();
+            using (var sel = conn.CreateCommand())
+            {
+                sel.Transaction = tx;
+                sel.CommandText = "SELECT id, external_uid FROM connector_items WHERE source_id = @sid;";
+                sel.Parameters.AddWithValue("@sid", sourceId);
+                using var reader = sel.ExecuteReader();
+                while (reader.Read())
+                    existing.Add((reader.GetString(0), reader.GetString(1)));
+            }
+
+            var removed = 0;
+            foreach (var (id, uid) in existing)
+            {
+                if (!retainedExternalUids.Contains(uid))
+                {
+                    using var del = conn.CreateCommand();
+                    del.Transaction = tx;
+                    del.CommandText = "DELETE FROM connector_items WHERE id = @id;";
+                    del.Parameters.AddWithValue("@id", id);
+                    removed += del.ExecuteNonQuery();
+                }
+            }
+            tx.Commit();
+            return removed;
+        }
+    }
+
+    public int CountConnectorItems(string kind)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(1) FROM connector_items WHERE kind = @kind;";
+        cmd.Parameters.AddWithValue("@kind", kind);
+        return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+    }
+
+    public List<ConnectorItemRecord> ListUpcomingCalendarEvents(DateTime fromUtc, DateTime toUtc, int limit = 20)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, source_id, external_uid, kind, title, sender, location, timestamp_utc, preview_text, redacted_count, updated_at_utc
+            FROM connector_items
+            WHERE kind = 'calendar_event' AND timestamp_utc >= @from AND timestamp_utc <= @to
+            ORDER BY timestamp_utc ASC
+            LIMIT @lim;
+            """;
+        cmd.Parameters.AddWithValue("@from", FormatIso(fromUtc));
+        cmd.Parameters.AddWithValue("@to", FormatIso(toUtc));
+        cmd.Parameters.AddWithValue("@lim", limit);
+        var list = new List<ConnectorItemRecord>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(new ConnectorItemRecord
+            {
+                Id = reader.GetString(0),
+                SourceId = reader.GetString(1),
+                ExternalUid = reader.GetString(2),
+                Kind = reader.GetString(3),
+                Title = reader.GetString(4),
+                Sender = reader.GetString(5),
+                Location = reader.GetString(6),
+                TimestampUtc = ParseIso(reader.GetString(7)),
+                PreviewText = reader.GetString(8),
+                RedactedCount = reader.GetInt32(9),
+                UpdatedAtUtc = ParseIso(reader.GetString(10))
+            });
+        }
+        return list;
+    }
+
+    /// <summary>
+    /// Creates a consistent hot backup snapshot of assistant.db using SQLite's native Backup API.
+    /// </summary>
+    public void BackupToFile(string destinationPath)
+    {
+        lock (_writeLock)
+        {
+            var destDir = Path.GetDirectoryName(destinationPath);
+            if (!string.IsNullOrEmpty(destDir))
+                Directory.CreateDirectory(destDir);
+            if (File.Exists(destinationPath))
+                File.Delete(destinationPath);
+
+            var destConnStr = new SqliteConnectionStringBuilder
+            {
+                DataSource = destinationPath,
+                Mode = SqliteOpenMode.ReadWriteCreate,
+                Pooling = false
+            }.ToString();
+
+            using var src = OpenConnection();
+            using var dst = new SqliteConnection(destConnStr);
+            dst.Open();
+            src.BackupDatabase(dst);
+        }
     }
 
     public ConnectorItemRecord? GetConnectorItem(string id)

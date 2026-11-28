@@ -27,10 +27,11 @@ def _export_provider_env(settings: Settings) -> None:
 def _get_model_string(settings: Settings) -> str:
     """Return the LangGraph model string based on configured provider."""
     if settings.ai_provider == "gemini":
-        return "google-genai:gemini-2.0-flash"
+        return "google_genai:gemini-2.0-flash"
     if settings.ai_provider == "proxy":
-        os.environ["ANTHROPIC_BASE_URL"] = f"{settings.proxy_base_url}/v1"
+        os.environ["ANTHROPIC_BASE_URL"] = f"{settings.proxy_base_url.rstrip('/')}/v1"
         return "anthropic:claude-sonnet-4-5-20250929"
+    os.environ.pop("ANTHROPIC_BASE_URL", None)
     return "anthropic:claude-sonnet-4-20250514"
 
 

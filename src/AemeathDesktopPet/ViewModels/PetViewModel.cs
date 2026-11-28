@@ -47,11 +47,11 @@ public class PetViewModel : INotifyPropertyChanged
     // Activity monitor
     private readonly ActivityMonitorService _activityMonitor;
 
-    // Backend integration
-    private BackendProcessManager? _backendManager;
+    // Backend integration (unified through AssistantHost.Sidecar — zero duplicate BackendProcessManager)
     private readonly Host.AssistantHost? _assistantHost;
     private AssistantStatusSnapshot _assistantStatus = AssistantPresentationReducer.Reduce(
         ExecutionProfile.LocalOnly, false, false, false, 0, 0);
+    private Action? _onHostStateChanged;
 
     // Memory services
     private readonly CoreMemoryService _coreMemory;
@@ -126,7 +126,7 @@ public class PetViewModel : INotifyPropertyChanged
     public IScreenAwarenessService ScreenAwareness => _screenAwareness;
     public BehaviorEngine Behavior => _behavior;
     public AemeathStats CurrentStats => _stats.Stats;
-    public BackendProcessManager? BackendManager => _backendManager;
+    public BackendProcessManager? BackendManager => _assistantHost?.Sidecar.Manager;
     public CoreMemoryService CoreMemory => _coreMemory;
     public ProceduralMemoryService ProceduralMemory => _proceduralMemory;
     public ObservationBufferService ObservationBuffer => _observationBuffer;
@@ -252,53 +252,49 @@ public class PetViewModel : INotifyPropertyChanged
 
         _pomodoroIntegration?.Start();
 
-        if (_screenAwareness.IsEnabled)
+        if (_screenAwareness.IsEnabled && _config.Config.ResolveExecutionProfile() != ExecutionProfile.LocalOnly)
             _screenAwareness.Start();
 
-        // Start backend only when explicitly enabled AND execution profile permits it
+        // Memory bridge reads the active Sidecar manager dynamically (always uses current Bearer token)
+        _memoryBridge = MemoryBridgeService.CreateDynamic(
+            _coreMemory, _proceduralMemory, _observationBuffer, () => _assistantHost?.Sidecar.Manager);
+
+        // Start unified host-governed sidecar ONLY when explicitly enabled AND profile permits it
         var allowBackend = _config.Config.Backend.Enabled &&
                            _config.Config.ResolveExecutionProfile() != ExecutionProfile.LocalOnly;
-        if (allowBackend)
+        if (allowBackend && _assistantHost != null)
         {
-            // Unauthenticated InternalApiServer (18901) is retired for security;
-            // all host capabilities are mediated via the authenticated host CapabilityBroker.
-            _backendManager = new BackendProcessManager(_config.Config.Backend, () => _config.Config);
-            _memoryBridge = new MemoryBridgeService(
-                _coreMemory, _proceduralMemory, _observationBuffer, _backendManager);
-            _backendManager.BackendReady += (_, _) =>
-            {
-                _chat = CreateChatService();
-                _stt = CreateSttService();
-                RefreshAssistantStatus();
-            };
-            _ = _backendManager.StartAsync();
-        }
-        else
-        {
-            // Local-first mode: zero sidecar process and zero unauthenticated listening sockets
-            _memoryBridge = new MemoryBridgeService(
-                _coreMemory, _proceduralMemory, _observationBuffer, null);
+            _ = _assistantHost.Sidecar.StartOrReconnectAsync();
         }
 
         if (_assistantHost != null)
         {
-            _assistantHost.Broker.StateChanged += () => RefreshAssistantStatus();
-            _assistantHost.Reminders.RemindersChanged += () => RefreshAssistantStatus();
-            _assistantHost.ContextCapture.AttachmentsChanged += () => RefreshAssistantStatus();
+            _onHostStateChanged = () => RefreshAssistantStatus();
+            _assistantHost.Broker.StateChanged += _onHostStateChanged;
+            _assistantHost.Reminders.RemindersChanged += _onHostStateChanged;
+            _assistantHost.ContextCapture.AttachmentsChanged += _onHostStateChanged;
+            _assistantHost.Sidecar.HealthChanged += OnSidecarHealthChanged;
         }
+        RefreshAssistantStatus();
+    }
+
+    private void OnSidecarHealthChanged(SidecarHealthSnapshot snap)
+    {
+        _chat = CreateChatService();
+        _stt = CreateSttService();
         RefreshAssistantStatus();
     }
 
     public void RefreshAssistantStatus(bool isThinking = false)
     {
         var profile = _config.Config.ResolveExecutionProfile();
-        var pendingApprovals = _assistantHost?.Database.ListTasks(AssistantTaskState.WaitingApproval).Count ?? 0;
+        var pendingApprovals = _assistantHost?.Database.CountPendingTasks() ?? 0;
         var dueReminders = _assistantHost?.Reminders.GetDueReminders(DateTime.UtcNow).Count ?? 0;
         var capturing = _assistantHost?.ContextCapture.HasActiveContext ?? false;
 
         AssistantStatus = AssistantPresentationReducer.Reduce(
             profile: profile,
-            isBackendReady: _backendManager is { IsReady: true },
+            isBackendReady: _assistantHost?.Sidecar.Manager is { IsReady: true },
             isThinking: isThinking,
             isCapturingContext: capturing,
             pendingApprovalsCount: pendingApprovals,
@@ -307,7 +303,17 @@ public class PetViewModel : INotifyPropertyChanged
 
     public void Shutdown()
     {
+        if (_assistantHost != null && _onHostStateChanged != null)
+        {
+            _assistantHost.Broker.StateChanged -= _onHostStateChanged;
+            _assistantHost.Reminders.RemindersChanged -= _onHostStateChanged;
+            _assistantHost.ContextCapture.AttachmentsChanged -= _onHostStateChanged;
+            _assistantHost.Sidecar.HealthChanged -= OnSidecarHealthChanged;
+        }
+
         _screenAwareness.Stop();
+        _screenAwareness.Dispose();
+        _memoryBridge?.Dispose();
         _tts.Stop();
         if (_tts is IDisposable disposableTts)
             disposableTts.Dispose();
@@ -326,13 +332,6 @@ public class PetViewModel : INotifyPropertyChanged
         _globalHotkey.Dispose();
         _voiceInput.Dispose();
         _pomodoroIntegration?.Dispose();
-
-        // Stop backend
-        if (_backendManager != null)
-        {
-            _backendManager.StopAsync().GetAwaiter().GetResult();
-            _backendManager.Dispose();
-        }
     }
 
     /// <summary>
@@ -357,9 +356,9 @@ public class PetViewModel : INotifyPropertyChanged
         // Recreate STT service
         _stt = CreateSttService();
 
-        // Restart screen awareness if settings changed
+        // Restart screen awareness only if enabled AND execution profile permits cloud/external vision
         _screenAwareness.Stop();
-        if (_screenAwareness.IsEnabled)
+        if (_screenAwareness.IsEnabled && _config.Config.ResolveExecutionProfile() != ExecutionProfile.LocalOnly)
             _screenAwareness.Start();
 
         // Reconfigure global hotkey
@@ -373,73 +372,67 @@ public class PetViewModel : INotifyPropertyChanged
             _globalHotkey.Stop();
         }
 
-        // Sync config to backend if running
-        if (_backendManager is { IsReady: true })
+        // Synchronize unified sidecar with current ExecutionProfile and settings
+        if (_assistantHost != null)
         {
-            var c = _config.Config;
-            var token = _backendManager.AuthToken;
-            var port = _backendManager.Port;
-            _ = Task.Run(async () =>
+            var profile = _config.Config.ResolveExecutionProfile();
+            if (profile == ExecutionProfile.LocalOnly || !_config.Config.Backend.Enabled)
             {
-                try
-                {
-                    using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(5) };
-                    var payload = new
-                    {
-                        ai_provider = c.AiProvider,
-                        anthropic_api_key = c.ApiKey,
-                        google_api_key = c.GeminiApiKey,
-                        tavily_api_key = c.Backend.TavilyApiKey,
-                        openweather_api_key = c.Backend.OpenWeatherMapApiKey,
-                        vision_provider = c.ScreenAwareness.VisionProvider,
-                        ollama_base_url = c.ScreenAwareness.OllamaBaseUrl,
-                        ollama_model_name = c.ScreenAwareness.OllamaModelName,
-                        proxy_base_url = c.ProxyBaseUrl
-                    };
-                    var json = System.Text.Json.JsonSerializer.Serialize(payload);
-                    using var req = new System.Net.Http.HttpRequestMessage(
-                        System.Net.Http.HttpMethod.Post,
-                        $"http://127.0.0.1:{port}/config/sync")
-                    {
-                        Content = new System.Net.Http.StringContent(
-                            json, System.Text.Encoding.UTF8, "application/json")
-                    };
-                    if (!string.IsNullOrEmpty(token))
-                    {
-                        req.Headers.Authorization =
-                            new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
-                    }
-
-                    await http.SendAsync(req);
-                }
-                catch
-                {
-                    // Backend may not be ready
-                }
-            });
+                _ = _assistantHost.Sidecar.EnforceExecutionProfileAsync(ExecutionProfile.LocalOnly);
+            }
+            else if (_assistantHost.Sidecar.Manager is { IsReady: true } liveMgr)
+            {
+                _ = liveMgr.SyncConfigAsync(_config.Config);
+            }
         }
     }
 
     private IChatService CreateChatService()
     {
-        // Three-tier fallback: Backend agent > Cloud API > Offline
-        if (_backendManager is { IsReady: true })
+        var profile = _config.Config.ResolveExecutionProfile();
+
+        // Enforce LocalOnly zero-cloud egress: permit ONLY loopback Ollama or offline responses
+        if (profile == ExecutionProfile.LocalOnly)
         {
-            // Persist thread ID so the Python agent maintains conversation continuity across sessions
-            if (string.IsNullOrEmpty(_config.Config.AgentThreadId))
+            if (string.Equals(_config.Config.AiProvider, "ollama", StringComparison.OrdinalIgnoreCase) &&
+                OllamaChatService.IsLoopbackEndpoint(_config.Config.ScreenAwareness.OllamaBaseUrl))
             {
-                _config.Config.AgentThreadId = Guid.NewGuid().ToString("N")[..12];
-                _config.Save();
+                return new OllamaChatService(
+                    () => _config.Config.ScreenAwareness.OllamaBaseUrl,
+                    () => _config.Config.ScreenAwareness.OllamaModelName);
             }
-            return new BackendAgentService(_backendManager, () => _stats.Stats, _config.Config.AgentThreadId);
+
+            return new LocalOnlyOfflineChatService(() => _stats.Stats);
         }
+
+        // Hybrid / Cloud fallback: Unified Sidecar > Loopback Ollama > Cloud API
+        var sidecarChat = _assistantHost?.Sidecar.CreateLiveChatService(() => _stats.Stats);
+        if (sidecarChat != null)
+            return sidecarChat;
 
         return _config.Config.AiProvider switch
         {
+            "ollama" => new OllamaChatService(
+                () => _config.Config.ScreenAwareness.OllamaBaseUrl,
+                () => _config.Config.ScreenAwareness.OllamaModelName),
             "gemini" => new GeminiApiService(() => _config.Config, () => _stats.Stats),
             "proxy" => new ProxyApiService(() => _config.Config, () => _stats.Stats),
             _ => new ClaudeApiService(() => _config.Config, () => _stats.Stats),
         };
+    }
+
+    private sealed class LocalOnlyOfflineChatService : IChatService
+    {
+        private readonly Func<AemeathStats> _getStats;
+        public LocalOnlyOfflineChatService(Func<AemeathStats> getStats) => _getStats = getStats;
+        public bool IsAvailable => false;
+        public Task<string> SendMessageAsync(string userMessage, IReadOnlyList<ChatMessage> history) =>
+            Task.FromResult(OfflineResponses.GetContextual(_getStats(), DateTime.Now));
+        public async IAsyncEnumerable<string> StreamMessageAsync(string userMessage, IReadOnlyList<ChatMessage> history)
+        {
+            yield return OfflineResponses.GetContextual(_getStats(), DateTime.Now);
+            await Task.CompletedTask;
+        }
     }
 
     private ISpeechToTextService? CreateSttService()
@@ -448,9 +441,12 @@ public class PetViewModel : INotifyPropertyChanged
         if (!vi.Enabled)
             return null;
 
-        // If backend is ready, use its STT endpoint
-        if (_backendManager is { IsReady: true })
-            return new BackendSttService(_backendManager);
+        var liveStt = _assistantHost?.Sidecar.CreateLiveSttService();
+        if (liveStt != null)
+            return liveStt;
+
+        if (_config.Config.ResolveExecutionProfile() == ExecutionProfile.LocalOnly)
+            return null;
 
         return vi.SttProvider switch
         {

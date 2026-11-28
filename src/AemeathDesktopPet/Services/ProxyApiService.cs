@@ -28,11 +28,15 @@ public class ProxyApiService : IChatService
         _getConfig = getConfig;
         _getStats = getStats;
         var config = getConfig();
+        var rawUrl = string.IsNullOrWhiteSpace(config.ProxyBaseUrl)
+            ? "http://localhost:42069"
+            : config.ProxyBaseUrl.Trim();
+        var baseUri = Uri.TryCreate(rawUrl, UriKind.Absolute, out var parsed)
+            ? parsed
+            : new Uri("http://localhost:42069");
         _http = new HttpClient
         {
-            BaseAddress = new Uri(string.IsNullOrWhiteSpace(config.ProxyBaseUrl)
-                ? "http://localhost:42069"
-                : config.ProxyBaseUrl),
+            BaseAddress = baseUri,
             Timeout = TimeSpan.FromSeconds(30)
         };
     }

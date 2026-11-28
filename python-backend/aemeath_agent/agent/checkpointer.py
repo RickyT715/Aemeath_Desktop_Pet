@@ -12,6 +12,7 @@ async def create_checkpointer(db_path: str) -> AsyncSqliteSaver:
     """Create and initialize an AsyncSqliteSaver backed by an explicit aiosqlite connection."""
     global _active_conn
 
+    await close_checkpointer()
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     conn = await aiosqlite.connect(db_path)
     saver = AsyncSqliteSaver(conn)

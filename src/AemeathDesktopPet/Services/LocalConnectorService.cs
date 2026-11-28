@@ -172,7 +172,7 @@ public sealed partial class LocalConnectorService
 
     private ConnectorSyncReport SyncSource(ConnectorSourceRecord source)
     {
-        var count = 0;
+        var collected = new List<ConnectorItemRecord>();
         var redacted = 0;
 
         if (source.Kind == "ics_calendar")
@@ -187,11 +187,7 @@ public sealed partial class LocalConnectorService
             {
                 var events = ParseIcsEvents(file, source.Id, out var redCount);
                 redacted += redCount;
-                foreach (var ev in events)
-                {
-                    _db.UpsertConnectorItem(ev);
-                    count++;
-                }
+                collected.AddRange(events);
             }
         }
         else if (source.Kind == "local_mail")
@@ -208,8 +204,7 @@ public sealed partial class LocalConnectorService
                     if (msg != null)
                     {
                         redacted += redCount;
-                        _db.UpsertConnectorItem(msg);
-                        count++;
+                        collected.Add(msg);
                     }
                 }
             }
@@ -225,13 +220,11 @@ public sealed partial class LocalConnectorService
                         if (msg != null)
                         {
                             redacted += redCount;
-                            _db.UpsertConnectorItem(msg);
-                            count++;
+                            collected.Add(msg);
                         }
                     }
                     else
                     {
-                        // Standard .mbox split on "\nFrom "
                         var chunks = MboxSplitRegex().Split(raw);
                         var idx = 0;
                         foreach (var chunk in chunks)
@@ -239,7 +232,6 @@ public sealed partial class LocalConnectorService
                             var trimmed = chunk.Trim();
                             if (trimmed.Length < 10)
                                 continue;
-                            // Strip leading mbox envelope line if present
                             if (trimmed.StartsWith("From ", StringComparison.Ordinal))
                             {
                                 var nl = trimmed.IndexOf('\n');
@@ -250,8 +242,7 @@ public sealed partial class LocalConnectorService
                             if (msg != null)
                             {
                                 redacted += redCount;
-                                _db.UpsertConnectorItem(msg);
-                                count++;
+                                collected.Add(msg);
                             }
                         }
                     }
@@ -259,6 +250,13 @@ public sealed partial class LocalConnectorService
             }
         }
 
+        if (collected.Count > 0)
+            _db.UpsertConnectorItemsBatch(collected);
+
+        var retainedUids = collected.Select(c => c.ExternalUid).ToHashSet(StringComparer.Ordinal);
+        _db.PruneStaleConnectorItems(source.Id, retainedUids);
+
+        var count = collected.Count;
         source.ItemCount = count;
         source.LastSyncedUtc = DateTime.UtcNow;
         _db.UpsertConnectorSource(source);
@@ -327,20 +325,24 @@ public sealed partial class LocalConnectorService
             }
             else if (inEvent)
             {
-                if (line.StartsWith("UID:", StringComparison.OrdinalIgnoreCase))
-                    uid = line["UID:".Length..].Trim();
-                else if (line.StartsWith("SUMMARY:", StringComparison.OrdinalIgnoreCase))
-                    summary = line["SUMMARY:".Length..].Trim();
-                else if (line.StartsWith("LOCATION:", StringComparison.OrdinalIgnoreCase))
-                    location = line["LOCATION:".Length..].Trim();
-                else if (line.StartsWith("DESCRIPTION:", StringComparison.OrdinalIgnoreCase))
-                    description = line["DESCRIPTION:".Length..].Trim();
-                else if (line.StartsWith("DTSTART", StringComparison.OrdinalIgnoreCase))
-                {
-                    var colon = line.IndexOf(':');
-                    if (colon >= 0)
-                        startUtc = ParseIcsTimestamp(line[(colon + 1)..].Trim());
-                }
+                var colon = line.IndexOf(':');
+                if (colon <= 0)
+                    continue;
+                var propPart = line[..colon];
+                var semi = propPart.IndexOf(';');
+                var propName = (semi >= 0 ? propPart[..semi] : propPart).Trim();
+                var propValue = line[(colon + 1)..].Trim();
+
+                if (propName.Equals("UID", StringComparison.OrdinalIgnoreCase))
+                    uid = propValue;
+                else if (propName.Equals("SUMMARY", StringComparison.OrdinalIgnoreCase))
+                    summary = propValue;
+                else if (propName.Equals("LOCATION", StringComparison.OrdinalIgnoreCase))
+                    location = propValue;
+                else if (propName.Equals("DESCRIPTION", StringComparison.OrdinalIgnoreCase))
+                    description = propValue;
+                else if (propName.Equals("DTSTART", StringComparison.OrdinalIgnoreCase))
+                    startUtc = ParseIcsTimestamp(propValue);
             }
         }
 
@@ -509,12 +511,28 @@ public sealed partial class LocalConnectorService
 
     private static string DecodeQuotedPrintable(string input)
     {
-        var cleaned = input.Replace("=\n", "", StringComparison.Ordinal);
-        return QuotedPrintableHexRegex().Replace(cleaned, m =>
+        // Decode raw byte stream using UTF-8 so multi-byte characters (e.g. Chinese) never mojibake
+        var cleaned = input.Replace("=\r\n", "", StringComparison.Ordinal)
+                           .Replace("=\n", "", StringComparison.Ordinal);
+        var bytes = new List<byte>(cleaned.Length);
+        for (var i = 0; i < cleaned.Length; i++)
         {
-            var b = Convert.ToByte(m.Groups[1].Value, 16);
-            return ((char)b).ToString();
-        });
+            if (cleaned[i] == '=' && i + 2 < cleaned.Length &&
+                byte.TryParse(cleaned.AsSpan(i + 1, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var b))
+            {
+                bytes.Add(b);
+                i += 2;
+            }
+            else
+            {
+                var ch = cleaned[i];
+                if (ch < 128)
+                    bytes.Add((byte)ch);
+                else
+                    bytes.AddRange(Encoding.UTF8.GetBytes(new[] { ch }));
+            }
+        }
+        return Encoding.UTF8.GetString(bytes.ToArray());
     }
 
     [GeneratedRegex(@"(?m)^(?=From )", RegexOptions.Compiled)]

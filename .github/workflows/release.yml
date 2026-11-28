@@ -27,7 +27,7 @@ jobs:
         run: dotnet build AemeathDesktopPet.sln --no-restore --configuration Release
 
       - name: Run unit tests
-        run: dotnet test tests/AemeathDesktopPet.Tests/AemeathDesktopPet.Tests.csproj --no-build --configuration Release
+        run: dotnet test tests/AemeathDesktopPet.Tests/AemeathDesktopPet.Tests.csproj --no-build --configuration Release --filter "Category!=LiveSidecar"
 
       - name: Publish self-contained verification package
         run: >

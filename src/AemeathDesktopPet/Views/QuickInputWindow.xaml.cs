@@ -26,6 +26,16 @@ public partial class QuickInputWindow : Window
             QuickCommandBox.Focus();
             Keyboard.Focus(QuickCommandBox);
         };
+
+        // Window-level Escape works regardless of which button or textbox has keyboard focus
+        PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape)
+            {
+                e.Handled = true;
+                Close();
+            }
+        };
     }
 
     private void QuickCommandBox_TextChanged(object sender, TextChangedEventArgs e)
@@ -37,12 +47,7 @@ public partial class QuickInputWindow : Window
 
     private async void QuickCommandBox_KeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Escape)
-        {
-            e.Handled = true;
-            Close();
-        }
-        else if (e.Key == Key.Enter)
+        if (e.Key == Key.Enter)
         {
             e.Handled = true;
             await ExecuteCommandAsync();
@@ -64,6 +69,11 @@ public partial class QuickInputWindow : Window
             QuickResultText.Text = resp.ReplyText;
             ResultCard.Visibility = Visibility.Visible;
             QuickCommandBox.Clear();
+        }
+        catch (Exception ex)
+        {
+            QuickResultText.Text = $"Unable to complete command: {ex.Message}";
+            ResultCard.Visibility = Visibility.Visible;
         }
         finally
         {

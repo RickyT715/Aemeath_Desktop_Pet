@@ -7,6 +7,7 @@ import os
 import signal
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -19,6 +20,15 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger(__name__)
+
+# Active uvicorn.Server reference for graceful shutdown on Windows (runs FastAPI lifespan teardown)
+_active_server: Any = None
+
+
+def set_active_server(server: Any) -> None:
+    """Register the active uvicorn Server instance for graceful shutdown."""
+    global _active_server
+    _active_server = server
 
 
 @asynccontextmanager
@@ -91,9 +101,16 @@ def create_app() -> FastAPI:
 
     @app.post("/v1/runtime/shutdown", dependencies=[Depends(require_auth)])
     async def runtime_shutdown() -> dict[str, str]:
-        """Request graceful process shutdown from the WPF host."""
+        """Request graceful process shutdown from the WPF host (runs lifespan teardown cleanly)."""
         loop = asyncio.get_running_loop()
-        loop.call_later(0.05, lambda: os.kill(os.getpid(), signal.SIGTERM))
+
+        def _trigger_shutdown() -> None:
+            if _active_server is not None:
+                _active_server.should_exit = True
+            else:
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        loop.call_later(0.05, _trigger_shutdown)
         return {"status": "shutting_down"}
 
     return app
@@ -103,7 +120,7 @@ app = create_app()
 
 
 def cli() -> None:
-    """CLI entry point: run uvicorn with configurable host/port."""
+    """CLI entry point: run uvicorn with configurable host/port and graceful Windows teardown."""
     settings = get_settings()
     parser = argparse.ArgumentParser(description="Aemeath AI Backend")
     parser.add_argument("--host", default=settings.host, help="Bind host (default: 127.0.0.1)")
@@ -116,12 +133,15 @@ def cli() -> None:
 
     import uvicorn
 
-    uvicorn.run(
-        "aemeath_agent.main:app",
+    config = uvicorn.Config(
+        app,
         host=args.host,
         port=args.port,
         log_level="info",
     )
+    server = uvicorn.Server(config)
+    set_active_server(server)
+    server.run()
 
 
 if __name__ == "__main__":

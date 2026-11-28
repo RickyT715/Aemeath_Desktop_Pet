@@ -29,21 +29,93 @@ public partial class CommandCenterWindow : Window
         DataContext = _vm;
 
         _vm.PropertyChanged += OnViewModelPropertyChanged;
-        _vm.Conversation.CollectionChanged += (_, _) =>
-        {
-            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
-            {
-                if (IsLoaded && ConversationListBox.Items.Count > 0)
-                    ConversationListBox.ScrollIntoView(ConversationListBox.Items[^1]);
-            }));
-        };
+        _vm.Conversation.CollectionChanged += OnConversationCollectionChanged;
 
         Loaded += (_, _) => UpdateVisualIndicators();
+        PreviewKeyDown += OnWindowPreviewKeyDown;
+        Closed += OnWindowClosed;
+    }
+
+    private void OnConversationCollectionChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
+    {
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+        {
+            if (IsLoaded && ConversationListBox.Items.Count > 0)
+                ConversationListBox.ScrollIntoView(ConversationListBox.Items[^1]);
+        }));
+    }
+
+    private void OnWindowClosed(object? sender, EventArgs e)
+    {
+        _vm.PropertyChanged -= OnViewModelPropertyChanged;
+        _vm.Conversation.CollectionChanged -= OnConversationCollectionChanged;
+        _vm.Dispose();
+    }
+
+    private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (Keyboard.Modifiers == ModifierKeys.Control)
+        {
+            switch (e.Key)
+            {
+                case Key.D1:
+                    _vm.SelectedSection = CommandCenterSection.Today;
+                    e.Handled = true;
+                    break;
+                case Key.D2:
+                    _vm.SelectedSection = CommandCenterSection.Conversation;
+                    e.Handled = true;
+                    break;
+                case Key.D3:
+                    _vm.SelectedSection = CommandCenterSection.Knowledge;
+                    e.Handled = true;
+                    break;
+                case Key.D4:
+                    _vm.SelectedSection = CommandCenterSection.Approvals;
+                    e.Handled = true;
+                    break;
+                case Key.D5:
+                    _vm.SelectedSection = CommandCenterSection.Memory;
+                    e.Handled = true;
+                    break;
+                case Key.D6:
+                    _vm.SelectedSection = CommandCenterSection.Privacy;
+                    e.Handled = true;
+                    break;
+                case Key.K:
+                    _openQuickInputAction?.Invoke();
+                    e.Handled = true;
+                    break;
+                case Key.OemComma:
+                    _openSettingsAction?.Invoke();
+                    e.Handled = true;
+                    break;
+            }
+        }
+    }
+
+    private async Task RunSafeAsync(Func<Task> action)
+    {
+        try
+        {
+            await action();
+        }
+        catch (Exception ex)
+        {
+            _vm.Host.Database.AppendAudit("ui", "command_error", "recovered", ex.Message);
+        }
     }
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        Dispatcher.BeginInvoke(DispatcherPriority.DataBind, new Action(UpdateVisualIndicators));
+        if (e.PropertyName is nameof(CommandCenterViewModel.SelectedSection)
+            or nameof(CommandCenterViewModel.SelectedProfileTag)
+            or nameof(CommandCenterViewModel.PendingApprovalsBadge)
+            or nameof(CommandCenterViewModel.ChatInput)
+            or null)
+        {
+            Dispatcher.BeginInvoke(DispatcherPriority.DataBind, new Action(UpdateVisualIndicators));
+        }
     }
 
     private void UpdateVisualIndicators()
@@ -119,14 +191,14 @@ public partial class CommandCenterWindow : Window
             _vm.ImportIcs(dialog.FileName);
     }
 
-    private async void SendChat_Click(object sender, RoutedEventArgs e) => await _vm.SendChatAsync();
+    private async void SendChat_Click(object sender, RoutedEventArgs e) => await RunSafeAsync(() => _vm.SendChatAsync());
 
     private async void ChatInputBox_KeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.Enter && !Keyboard.Modifiers.HasFlag(ModifierKeys.Shift))
         {
             e.Handled = true;
-            await _vm.SendChatAsync();
+            await RunSafeAsync(() => _vm.SendChatAsync());
         }
     }
 
@@ -160,13 +232,24 @@ public partial class CommandCenterWindow : Window
     private void ClearContext_Click(object sender, RoutedEventArgs e) => _vm.ClearAllContext();
 
     private async void ProposeScratchNote_Click(object sender, RoutedEventArgs e) =>
-        await _vm.ProposeScratchNoteAsync();
+        await RunSafeAsync(() => _vm.ProposeScratchNoteAsync());
 
     private async void ApproveTask_Click(object sender, RoutedEventArgs e)
     {
         if (sender is Button { Tag: string id })
-            await _vm.ApproveTaskAsync(id);
+            await RunSafeAsync(() => _vm.ApproveTaskAsync(id));
     }
+
+    private void EditApprovalTask_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string id })
+            _vm.BeginEditApproval(id);
+    }
+
+    private async void ApproveEditedTask_Click(object sender, RoutedEventArgs e) =>
+        await RunSafeAsync(() => _vm.ApproveEditedTaskAsync());
+
+    private void CancelEditApproval_Click(object sender, RoutedEventArgs e) => _vm.CancelEditApproval();
 
     private void RejectTask_Click(object sender, RoutedEventArgs e)
     {
@@ -177,7 +260,7 @@ public partial class CommandCenterWindow : Window
     private async void UndoReceipt_Click(object sender, RoutedEventArgs e)
     {
         if (sender is Button { Tag: string id })
-            await _vm.UndoReceiptAsync(id);
+            await RunSafeAsync(() => _vm.UndoReceiptAsync(id));
     }
 
     private void AddMemory_Click(object sender, RoutedEventArgs e) => _vm.AddCanonicalMemory();
@@ -191,21 +274,51 @@ public partial class CommandCenterWindow : Window
         }
     }
 
+    private void BeginEditMemory_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string id })
+            _vm.BeginEditMemory(id);
+    }
+
+    private void SaveEditMemory_Click(object sender, RoutedEventArgs e) => _vm.SaveEditMemory();
+    private void CancelEditMemory_Click(object sender, RoutedEventArgs e) => _vm.CancelEditMemory();
+
     private async void ForgetMemory_Click(object sender, RoutedEventArgs e)
     {
         if (sender is Button { Tag: string id })
-            await _vm.ForgetCanonicalMemoryAsync(id, preventRelearn: true);
+            await RunSafeAsync(() => _vm.ForgetCanonicalMemoryAsync(id, preventRelearn: true));
     }
 
     private void SelectLocalProfile_Click(object sender, RoutedEventArgs e) => _vm.SelectedProfileTag = "local";
     private void SelectHybridProfile_Click(object sender, RoutedEventArgs e) => _vm.SelectedProfileTag = "hybrid";
     private void SelectCloudProfile_Click(object sender, RoutedEventArgs e) => _vm.SelectedProfileTag = "cloud";
 
-    private async void ToggleVoice_Click(object sender, RoutedEventArgs e) => await _vm.ToggleVoiceListeningAsync();
+    private async void RunStandupRecipe_Click(object sender, RoutedEventArgs e) =>
+        await RunSafeAsync(() => _vm.RunRecipeAsync("morning-standup"));
+
+    private async void RunTriageRecipe_Click(object sender, RoutedEventArgs e) =>
+        await RunSafeAsync(() => _vm.RunRecipeAsync("inbox-triage"));
+
+    private async void RunRetroRecipe_Click(object sender, RoutedEventArgs e) =>
+        await RunSafeAsync(() => _vm.RunRecipeAsync("evening-retro"));
+
+    private async void ToggleVoice_Click(object sender, RoutedEventArgs e) =>
+        await RunSafeAsync(() => _vm.ToggleVoiceListeningAsync());
+
     private void StopVoice_Click(object sender, RoutedEventArgs e) => _vm.StopVoice();
 
-    private void AddKnowledgeFolder_Click(object sender, RoutedEventArgs e) => _vm.AddKnowledgeFolder();
-    private void ReindexKnowledge_Click(object sender, RoutedEventArgs e) => _vm.ReindexKnowledge();
+    private void BrowseKnowledgeFolder_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFolderDialog { Title = "Select Local Folder for Knowledge Base" };
+        if (dialog.ShowDialog(this) == true)
+            _vm.KnowledgeFolderInput = dialog.FolderName;
+    }
+
+    private async void AddKnowledgeFolder_Click(object sender, RoutedEventArgs e) =>
+        await RunSafeAsync(() => _vm.AddKnowledgeFolderAsync());
+
+    private async void ReindexKnowledge_Click(object sender, RoutedEventArgs e) =>
+        await RunSafeAsync(() => _vm.ReindexKnowledgeAsync());
 
     private void RemoveKnowledgeRoot_Click(object sender, RoutedEventArgs e)
     {
@@ -224,9 +337,23 @@ public partial class CommandCenterWindow : Window
         }
     }
 
+    private void BrowseConnectorFile_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "Select Local Calendar (.ics) or Mail Archive (.eml / .mbox)",
+            Filter = "Calendar & Mail|*.ics;*.eml;*.mbox;*.mbx|All files|*.*",
+            CheckFileExists = true
+        };
+        if (dialog.ShowDialog(this) == true)
+            _vm.ConnectorPathInput = dialog.FileName;
+    }
+
     private void AddCalendarConnector_Click(object sender, RoutedEventArgs e) => _vm.AddCalendarConnector();
     private void AddMailConnector_Click(object sender, RoutedEventArgs e) => _vm.AddMailConnector();
-    private void SyncConnectors_Click(object sender, RoutedEventArgs e) => _vm.SyncConnectors();
+
+    private async void SyncConnectors_Click(object sender, RoutedEventArgs e) =>
+        await RunSafeAsync(() => _vm.SyncConnectorsAsync());
 
     private void RemoveConnectorSource_Click(object sender, RoutedEventArgs e)
     {
@@ -243,10 +370,39 @@ public partial class CommandCenterWindow : Window
     private async void MailDraftReply_Click(object sender, RoutedEventArgs e)
     {
         if (sender is Button { Tag: string id })
-            await _vm.ProposeReplyDraftFromMailAsync(id);
+            await RunSafeAsync(() => _vm.ProposeReplyDraftFromMailAsync(id));
     }
 
-    private async void StartSidecar_Click(object sender, RoutedEventArgs e) => await _vm.StartSidecarAsync();
-    private async void ProbeSidecar_Click(object sender, RoutedEventArgs e) => await _vm.ProbeSidecarAsync();
-    private async void StopSidecar_Click(object sender, RoutedEventArgs e) => await _vm.StopSidecarAsync();
+    private async void StartSidecar_Click(object sender, RoutedEventArgs e) =>
+        await RunSafeAsync(() => _vm.StartSidecarAsync());
+
+    private async void ProbeSidecar_Click(object sender, RoutedEventArgs e) =>
+        await RunSafeAsync(() => _vm.ProbeSidecarAsync());
+
+    private async void StopSidecar_Click(object sender, RoutedEventArgs e) =>
+        await RunSafeAsync(() => _vm.StopSidecarAsync());
+
+    private void ExportBackup_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new SaveFileDialog
+        {
+            Title = "Export Portable Assistant Backup (.zip)",
+            Filter = "ZIP Archive|*.zip",
+            FileName = $"aemeath-backup-{DateTime.Now:yyyyMMdd-HHmm}.zip"
+        };
+        if (dialog.ShowDialog(this) == true)
+            _vm.ExportBackupZip(dialog.FileName);
+    }
+
+    private void RestoreBackup_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "Restore Portable Assistant Backup (.zip)",
+            Filter = "ZIP Archive|*.zip",
+            CheckFileExists = true
+        };
+        if (dialog.ShowDialog(this) == true)
+            _vm.RestoreBackupZip(dialog.FileName);
+    }
 }

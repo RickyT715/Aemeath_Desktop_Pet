@@ -25,11 +25,25 @@ NAMESPACE_PREFERENCES = ("memory", "preferences")  # User preferences
 
 
 def _default_memory_dir() -> Path:
-    """Return the default directory for memory JSON files."""
+    """Return the default directory for memory JSON files, honoring AEMEATH_DATA_DIR."""
+    data_dir = os.environ.get("AEMEATH_DATA_DIR", "").strip()
+    if data_dir:
+        return Path(data_dir)
     local_app_data = os.environ.get("LOCALAPPDATA", "")
     if local_app_data:
         return Path(local_app_data) / "AemeathDesktopPet"
     return Path.home() / ".aemeath"
+
+
+def _atomic_write_json(target: Path, payload: Any) -> None:
+    """Atomically write JSON via sibling temp file + os.replace to prevent half-written files."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_suffix(target.suffix + ".tmp")
+    tmp_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    os.replace(tmp_path, target)
 
 
 def _default_store_path() -> Path:
@@ -101,10 +115,7 @@ class JsonPersistentStore(InMemoryStore):
                         "created_at": item.created_at.isoformat(),
                         "updated_at": item.updated_at.isoformat(),
                     }
-            self._json_path.write_text(
-                json.dumps(serializable, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            _atomic_write_json(self._json_path, serializable)
         except Exception:
             logger.exception("Failed to flush memory store to %s", self._json_path)
 
@@ -163,10 +174,7 @@ class MemoryBlocks:
 
     def _flush(self) -> None:
         try:
-            self._json_path.write_text(
-                json.dumps(self._blocks, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            _atomic_write_json(self._json_path, self._blocks)
         except Exception:
             logger.exception("Failed to flush memory blocks to %s", self._json_path)
 

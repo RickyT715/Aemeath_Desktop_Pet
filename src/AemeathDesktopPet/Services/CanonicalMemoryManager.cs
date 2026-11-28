@@ -14,7 +14,7 @@ namespace AemeathDesktopPet.Services;
 public sealed class CanonicalMemoryManager
 {
     private readonly AssistantDatabase _db;
-    private readonly BackendProcessManager? _backend;
+    private readonly Func<BackendProcessManager?> _getBackend;
     private readonly HttpMessageHandler? _httpHandler;
 
     public event Action? MemoriesChanged;
@@ -25,9 +25,17 @@ public sealed class CanonicalMemoryManager
         AssistantDatabase db,
         BackendProcessManager? backend = null,
         HttpMessageHandler? httpHandler = null)
+        : this(db, () => backend, httpHandler)
+    {
+    }
+
+    public CanonicalMemoryManager(
+        AssistantDatabase db,
+        Func<BackendProcessManager?> getBackend,
+        HttpMessageHandler? httpHandler = null)
     {
         _db = db;
-        _backend = backend;
+        _getBackend = getBackend;
         _httpHandler = httpHandler;
     }
 
@@ -75,7 +83,7 @@ public sealed class CanonicalMemoryManager
 
     public bool UpdateMemory(string id, string newContent, string? newCategory = null)
     {
-        var existing = _db.ListMemoryItems(statusFilter: null).FirstOrDefault(m => m.Id == id);
+        var existing = _db.GetMemoryItem(id);
         if (existing == null || string.IsNullOrWhiteSpace(newContent))
             return false;
 
@@ -85,20 +93,27 @@ public sealed class CanonicalMemoryManager
             existing.Category = newCategory;
         existing.Status = "active";
 
-        _db.UpsertMemoryItem(existing);
-        _db.AppendAudit("memory", "edit", "completed", $"id={id}");
+        var rev = _db.UpsertMemoryItem(existing);
+        if (rev < 0)
+        {
+            _db.AppendAudit("memory", "edit_blocked", "blocked", safeContent);
+            return false;
+        }
+        _db.AppendAudit("memory", "edit", "completed", $"id={id} rev={rev}");
         MemoriesChanged?.Invoke();
         return true;
     }
 
     public bool ConfirmProposal(string id)
     {
-        var existing = _db.ListMemoryItems(statusFilter: "pending_review").FirstOrDefault(m => m.Id == id);
-        if (existing == null)
+        var existing = _db.GetMemoryItem(id);
+        if (existing == null || existing.Status != "pending_review")
             return false;
 
         existing.Status = "active";
-        _db.UpsertMemoryItem(existing);
+        var rev = _db.UpsertMemoryItem(existing);
+        if (rev < 0)
+            return false;
         _db.AppendAudit("memory", "confirm_proposal", "completed", existing.Content);
         MemoriesChanged?.Invoke();
         return true;
@@ -106,7 +121,7 @@ public sealed class CanonicalMemoryManager
 
     public async Task<bool> ForgetMemoryAsync(string id, bool preventRelearn = true, CancellationToken ct = default)
     {
-        var existing = _db.ListMemoryItems(statusFilter: null).FirstOrDefault(m => m.Id == id);
+        var existing = _db.GetMemoryItem(id);
         if (existing == null)
             return false;
 
@@ -114,7 +129,8 @@ public sealed class CanonicalMemoryManager
         _db.AppendAudit("memory", "forget", "completed", $"id={id}, preventRelearn={preventRelearn}, rev={rev}");
 
         // Propagate deletion to derived Python ChromaDB cache if sidecar is live
-        if (_backend is { IsReady: true })
+        var backend = _getBackend();
+        if (backend is { IsReady: true })
         {
             try
             {
@@ -124,20 +140,20 @@ public sealed class CanonicalMemoryManager
 
                 using var req = new HttpRequestMessage(
                     HttpMethod.Delete,
-                    $"http://127.0.0.1:{_backend.Port}/memory/forget")
+                    $"http://127.0.0.1:{backend.Port}/memory/forget")
                 {
                     Content = new StringContent(
                         JsonSerializer.Serialize(new { query = existing.Content }),
                         Encoding.UTF8,
                         "application/json")
                 };
-                if (!string.IsNullOrEmpty(_backend.AuthToken))
+                if (!string.IsNullOrEmpty(backend.AuthToken))
                 {
                     req.Headers.Authorization =
-                        new AuthenticationHeaderValue("Bearer", _backend.AuthToken);
+                        new AuthenticationHeaderValue("Bearer", backend.AuthToken);
                 }
 
-                await http.SendAsync(req, ct);
+                using var _ = await http.SendAsync(req, ct).ConfigureAwait(false);
             }
             catch
             {

@@ -91,45 +91,63 @@ public class GlobalHotkeyService : IDisposable
             var hookStruct = Marshal.PtrToStructure<Win32Api.KBDLLHOOKSTRUCT>(lParam);
             var vk = (int)hookStruct.vkCode;
             var key = KeyInterop.KeyFromVirtualKey(vk);
+            var msg = wParam.ToInt32();
+            var isDown = msg is Win32Api.WM_KEYDOWN or Win32Api.WM_SYSKEYDOWN;
+            var isUp = msg is Win32Api.WM_KEYUP or Win32Api.WM_SYSKEYUP;
 
-            if (key == _targetKey && AreModifiersPressed())
-            {
-                int msg = wParam.ToInt32();
-                if (msg is Win32Api.WM_KEYDOWN or Win32Api.WM_SYSKEYDOWN)
-                {
-                    if (!_isKeyDown)
-                    {
-                        _isKeyDown = true;
-                        HotkeyPressed?.Invoke();
-                    }
-                }
-                else if (msg is Win32Api.WM_KEYUP or Win32Api.WM_SYSKEYUP)
-                {
-                    if (_isKeyDown)
-                    {
-                        _isKeyDown = false;
-                        HotkeyReleased?.Invoke();
-                    }
-                }
-            }
+            if (isDown || isUp)
+                ProcessKeyEvent(key, isDown, Keyboard.Modifiers);
         }
 
         return Win32Api.CallNextHookEx(_hookId, nCode, wParam, lParam);
     }
 
-    private bool AreModifiersPressed()
+    internal void ProcessKeyEvent(Key key, bool isDown, ModifierKeys activeModifiers)
+    {
+        if (isDown)
+        {
+            if (key == _targetKey && AreModifiersPressed(activeModifiers) && !_isKeyDown)
+            {
+                _isKeyDown = true;
+                HotkeyPressed?.Invoke();
+            }
+            return;
+        }
+
+        // Release hotkey on key-up of the primary key OR if a required modifier is released while held
+        if (_isKeyDown && (key == _targetKey || IsRequiredModifierKey(key)))
+        {
+            _isKeyDown = false;
+            HotkeyReleased?.Invoke();
+        }
+    }
+
+    private bool IsRequiredModifierKey(Key key)
+    {
+        if ((_targetModifiers & ModifierKeys.Control) != 0 && key is Key.LeftCtrl or Key.RightCtrl)
+            return true;
+        if ((_targetModifiers & ModifierKeys.Alt) != 0 && key is Key.LeftAlt or Key.RightAlt)
+            return true;
+        if ((_targetModifiers & ModifierKeys.Shift) != 0 && key is Key.LeftShift or Key.RightShift)
+            return true;
+        if ((_targetModifiers & ModifierKeys.Windows) != 0 && key is Key.LWin or Key.RWin)
+            return true;
+        return false;
+    }
+
+    private bool AreModifiersPressed(ModifierKeys currentModifiers)
     {
         if (_targetModifiers == ModifierKeys.None)
             return true;
 
         bool ctrl = (_targetModifiers & ModifierKeys.Control) == 0 ||
-                    (Keyboard.Modifiers & ModifierKeys.Control) != 0;
+                    (currentModifiers & ModifierKeys.Control) != 0;
         bool alt = (_targetModifiers & ModifierKeys.Alt) == 0 ||
-                   (Keyboard.Modifiers & ModifierKeys.Alt) != 0;
+                   (currentModifiers & ModifierKeys.Alt) != 0;
         bool shift = (_targetModifiers & ModifierKeys.Shift) == 0 ||
-                     (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
+                     (currentModifiers & ModifierKeys.Shift) != 0;
         bool win = (_targetModifiers & ModifierKeys.Windows) == 0 ||
-                   (Keyboard.Modifiers & ModifierKeys.Windows) != 0;
+                   (currentModifiers & ModifierKeys.Windows) != 0;
 
         return ctrl && alt && shift && win;
     }
@@ -137,5 +155,6 @@ public class GlobalHotkeyService : IDisposable
     public void Dispose()
     {
         Stop();
+        GC.SuppressFinalize(this);
     }
 }

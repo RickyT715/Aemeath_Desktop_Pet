@@ -130,6 +130,7 @@ public sealed partial class AssistantCoordinator
     private readonly CanonicalMemoryManager _memory;
     private readonly LocalKnowledgeService? _knowledge;
     private readonly LocalConnectorService? _connectors;
+    private readonly WorkflowRecipeService? _recipes;
 
     public AssistantDatabase Database => _db;
     public CapabilityBroker Broker => _broker;
@@ -138,6 +139,7 @@ public sealed partial class AssistantCoordinator
     public CanonicalMemoryManager Memory => _memory;
     public LocalKnowledgeService? Knowledge => _knowledge;
     public LocalConnectorService? Connectors => _connectors;
+    public WorkflowRecipeService? Recipes => _recipes;
     public PolicyEngine Policy => _policy;
     public ConfigService Config => _config;
 
@@ -150,7 +152,8 @@ public sealed partial class AssistantCoordinator
         ContextCaptureService context,
         CanonicalMemoryManager memory,
         LocalKnowledgeService? knowledge = null,
-        LocalConnectorService? connectors = null)
+        LocalConnectorService? connectors = null,
+        WorkflowRecipeService? recipes = null)
     {
         _config = config;
         _db = db;
@@ -161,6 +164,7 @@ public sealed partial class AssistantCoordinator
         _memory = memory;
         _knowledge = knowledge;
         _connectors = connectors;
+        _recipes = recipes;
     }
 
     public async Task<AssistantTurnResponse> HandleUserInputAsync(
@@ -247,6 +251,19 @@ public sealed partial class AssistantCoordinator
                 HandledLocally: true,
                 Citations: Array.Empty<string>(),
                 CreatedApprovalTask: submitted.Task);
+        }
+
+        // 4a. Workflow Recipes (multi-step local macros proposing single R1 approval)
+        var recipeMatch = WorkflowRecipeRegex().Match(text);
+        if (recipeMatch.Success && _recipes != null)
+        {
+            var recipeKey = recipeMatch.Groups["recipe"].Value.Trim();
+            var run = await _recipes.RunRecipeAsync(recipeKey, ct).ConfigureAwait(false);
+            return new AssistantTurnResponse(
+                run.Summary,
+                HandledLocally: true,
+                Citations: Array.Empty<string>(),
+                CreatedApprovalTask: run.QueuedApprovalTask);
         }
 
         // 4b. Local Knowledge Base (RAG) explicit search
@@ -351,9 +368,16 @@ public sealed partial class AssistantCoordinator
             return new AssistantTurnResponse(citedReply, HandledLocally: false, Citations: citations);
         }
 
-        // 6. Enforce LocalOnly profile (ZERO silent fallback to cloud!)
+        // 6. Enforce LocalOnly profile (ZERO silent fallback to cloud; strictly loopback Ollama permitted!)
         if (!_policy.IsCloudEgressAllowed(profile))
         {
+            if (chatService is OllamaChatService { IsAvailable: true } localOllama)
+            {
+                var promptWithMemory = AppendCanonicalMemoryPrompt(text);
+                var ollamaReply = await localOllama.SendMessageAsync(promptWithMemory, history ?? Array.Empty<ChatMessage>()).ConfigureAwait(false);
+                return new AssistantTurnResponse(ollamaReply, HandledLocally: true, Citations: new[] { "[Source: Local Ollama LLM]" });
+            }
+
             if (_knowledge != null)
             {
                 var kbHits = _knowledge.Search(text, limit: 3);
@@ -372,27 +396,29 @@ public sealed partial class AssistantCoordinator
             }
 
             return new AssistantTurnResponse(
-                "[Local-Only Mode] External cloud calls are disabled by your execution profile. Try 'daily brief', 'remind me in 20m to ...', 'search docs ...', 'check mail', 'remember that ...', 'save note Title: content', or attach desktop context.",
+                "[Local-Only Mode] External cloud calls are disabled by your execution profile. Try 'daily brief', 'remind me in 20m to ...', 'search docs ...', 'check mail', 'run recipe morning-standup', 'remember that ...', 'save note Title: content', or attach desktop context.",
                 HandledLocally: true,
                 Citations: Array.Empty<string>());
         }
 
-        // 7. Hybrid / Cloud chat path (grounded with local KB hits if available)
+        // 7. Hybrid / Cloud chat path (grounded with canonical memories + local KB hits if available)
         if (chatService != null && chatService.IsAvailable)
         {
             var kbHits = _knowledge?.Search(text, limit: 3) ?? new List<KnowledgeSearchHit>();
             if (kbHits.Count > 0)
             {
                 var kbCitations = kbHits.Select(h => h.CitationLabel).Distinct().ToList();
-                var kbPrompt = BuildGroundedKnowledgePrompt(text, kbHits);
-                var kbReply = await chatService.SendMessageAsync(kbPrompt, history ?? Array.Empty<ChatMessage>());
+                var kbPrompt = AppendCanonicalMemoryPrompt(BuildGroundedKnowledgePrompt(text, kbHits));
+                var kbReply = await chatService.SendMessageAsync(kbPrompt, history ?? Array.Empty<ChatMessage>()).ConfigureAwait(false);
                 return new AssistantTurnResponse(
                     $"{kbReply}\r\n\r\nSources: {string.Join(" ", kbCitations)}",
                     HandledLocally: false,
                     Citations: kbCitations);
             }
 
-            var reply = await chatService.SendMessageAsync(text, history ?? Array.Empty<ChatMessage>());
+            var reply = await chatService.SendMessageAsync(
+                AppendCanonicalMemoryPrompt(text),
+                history ?? Array.Empty<ChatMessage>()).ConfigureAwait(false);
             return new AssistantTurnResponse(reply, HandledLocally: false, Citations: Array.Empty<string>());
         }
 
@@ -539,6 +565,15 @@ public sealed partial class AssistantCoordinator
             || lower.Contains("查日程", StringComparison.Ordinal)
             || lower.Contains("日历安排", StringComparison.Ordinal);
     }
+
+    private string AppendCanonicalMemoryPrompt(string prompt)
+    {
+        var memBlock = _memory.FormatForPrompt(maxItems: 8);
+        return string.IsNullOrWhiteSpace(memBlock) ? prompt : $"{memBlock}\n\n{prompt}";
+    }
+
+    [GeneratedRegex(@"^(?:run\s+recipe|recipe|workflow|执行工作流|运行工作流)\s+(?<recipe>.+)$", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    private static partial Regex WorkflowRecipeRegex();
 
     [GeneratedRegex(@"^(?:search\s+docs?|kb|find\s+in\s+(?:docs?|notes?)|搜文档|查知识库)\s+(?<query>.+)$", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
     private static partial Regex KnowledgeSearchRegex();

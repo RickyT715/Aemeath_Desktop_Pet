@@ -29,6 +29,23 @@ public partial class App : Application
 
         AssistantHost = Host.AssistantHost.BuildAndStart(dataDir);
 
+        DispatcherUnhandledException += (_, args) =>
+        {
+            try
+            {
+                AssistantHost?.Database.AppendAudit(
+                    "ui",
+                    "unhandled_exception",
+                    "recovered",
+                    $"{args.Exception.GetType().Name}: {args.Exception.Message}");
+            }
+            catch
+            {
+                // Ignore audit write failure during error recovery
+            }
+            args.Handled = true;
+        };
+
         base.OnStartup(e);
 
         // Launch companion apps before the main window shows
