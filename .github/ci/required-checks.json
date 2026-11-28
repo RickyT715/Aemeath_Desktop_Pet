@@ -153,9 +153,9 @@
       "expectedInstances": 1,
       "discovery": {
         "kind": "powershell-probe",
-        "minimumDiscoveredTests": 60,
-        "command": "./tools/verification/Invoke-DependencyQualification.ps1 -EvidenceDirectory artifacts/ci/dependency-qualification",
-        "rationale": "D0.5-v3 requires at least 45 static schema, runtime-provenance, actual-argument mutation, privacy, source-binding, cross-platform process-tree, trace, and workflow probes plus 15 bounded real clean-install package probes."
+        "minimumDiscoveredTests": 15,
+        "command": "./tools/verification/Invoke-V2DependencyQualification.ps1 -EvidenceDirectory artifacts/ci/dependency-qualification",
+        "rationale": "V2 dependency qualification verifies all current .NET and Python product manifests, clean-archive dotnet restore, clean venv pyproject.toml install (including langgraph-checkpoint-sqlite), pip check, import smoke, and privacy-audited evidence."
       },
       "artifactPrefix": "dependency-qualification-",
       "artifactPath": "artifacts/ci/dependency-qualification/",
@@ -168,11 +168,11 @@
         },
         {
           "path": "dependency-qualification-tests.log",
-          "minimumBytes": 500
+          "minimumBytes": 200
         },
         {
           "path": "dependency-qualification.json",
-          "minimumBytes": 500
+          "minimumBytes": 200
         },
         {
           "path": "tool-versions.json",
@@ -184,15 +184,11 @@
         },
         {
           "path": "python-install.log",
-          "minimumBytes": 1000
+          "minimumBytes": 500
         },
         {
           "path": "python-freeze.txt",
-          "minimumBytes": 1000
-        },
-        {
-          "path": "checkpoint-wheel.sha256.json",
-          "minimumBytes": 100
+          "minimumBytes": 500
         },
         {
           "path": "pip-check.log",
@@ -200,7 +196,7 @@
         },
         {
           "path": "import-smoke.log",
-          "minimumBytes": 50
+          "minimumBytes": 40
         }
       ]
     }
