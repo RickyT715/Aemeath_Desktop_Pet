@@ -208,7 +208,7 @@ public sealed partial class ContextCaptureService
                 var rawOcr = await _ocrService.RecognizeTextAsync(ocrInputBytes, ct).ConfigureAwait(false);
                 if (!string.IsNullOrWhiteSpace(rawOcr))
                 {
-                    var bounded = Truncate(rawOcr.Trim(), MaxExtractedChars);
+                    var bounded = TruncateHeadAndTail(rawOcr.Trim(), MaxExtractedChars);
                     (ocrText, redactionCount) = RedactSensitiveText(bounded);
                 }
             }
@@ -275,7 +275,7 @@ public sealed partial class ContextCaptureService
         if (string.IsNullOrWhiteSpace(raw))
             return new ContextCaptureResult(false, null, "Clipboard text is empty.");
 
-        var bounded = Truncate(raw.Trim(), MaxExtractedChars);
+        var bounded = TruncateHeadAndTail(raw.Trim(), MaxExtractedChars);
         var (redacted, redactionCount) = RedactSensitiveText(bounded);
         var attachment = new ContextAttachment
         {
@@ -326,7 +326,7 @@ public sealed partial class ContextCaptureService
             return new ContextCaptureResult(false, null, $"Unable to read file: {ex.Message}");
         }
 
-        var bounded = Truncate(raw, MaxExtractedChars);
+        var bounded = TruncateHeadAndTail(raw, MaxExtractedChars);
         var (redacted, redactionCount) = RedactSensitiveText(bounded);
         var attachment = new ContextAttachment
         {
@@ -510,6 +510,25 @@ public sealed partial class ContextCaptureService
     }
 
     private static string Truncate(string s, int max) => s.Length <= max ? s : s[..max];
+
+    /// <summary>
+    /// Preserves both the opening header (60%) and trailing error/stack-trace tail (40%)
+    /// when bounding oversized logs, files, or clipboard text (Claude Code / Codex Head+Tail rule).
+    /// </summary>
+    public static string TruncateHeadAndTail(string s, int max)
+    {
+        if (string.IsNullOrEmpty(s) || s.Length <= max)
+            return s;
+        if (max < 200)
+            return s[..max];
+
+        var omitted = s.Length - max;
+        var marker = $"\n... [truncated ~{omitted} chars in middle; head & tail preserved] ...\n";
+        var budget = max - marker.Length;
+        var headLen = (int)(budget * 0.60);
+        var tailLen = Math.Max(0, budget - headLen);
+        return string.Concat(s.AsSpan(0, headLen), marker, s.AsSpan(s.Length - tailLen));
+    }
 
     public static bool IsAppBlacklisted(string processName, string windowTitle, IEnumerable<string> rules)
     {

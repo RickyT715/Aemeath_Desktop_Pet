@@ -4,6 +4,7 @@ using AemeathDesktopPet.ViewModels;
 
 namespace AemeathDesktopPet.Tests.ViewModels;
 
+[Collection("AemeathPetTools")]
 public class PetViewModelTests
 {
     [Fact]
