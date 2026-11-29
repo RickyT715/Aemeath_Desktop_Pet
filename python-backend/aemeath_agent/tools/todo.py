@@ -32,6 +32,14 @@ def configure(db_path: str = "data/todos.db") -> None:
 def _resolve_assistant_db() -> Path | None:
     if _db_path.endswith("assistant.db"):
         return Path(_db_path)
+    # Production unification: when settings.todos_db_path points to <data_dir>/todos.db
+    # and the host's canonical assistant.db sits beside it, always use assistant.db.
+    try:
+        sibling = Path(_db_path).expanduser().resolve().parent / "assistant.db"
+        if sibling.exists():
+            return sibling
+    except Exception:
+        pass
     if _explicit_override:
         return None
     data_dir = os.environ.get("AEMEATH_DATA_DIR", "").strip()

@@ -162,12 +162,28 @@ public sealed partial class LocalConnectorService
             ? $"Hi,\n\nThanks for your email regarding \"{item.Title}\". I will follow up shortly.\n\nBest,"
             : guidance.Trim());
 
+        if (_broker.HasHandler(EmailDraftCapabilityHandler.Id))
+        {
+            var emlBody = string.IsNullOrWhiteSpace(guidance)
+                ? $"Hi,\n\nThanks for your email regarding \"{item.Title}\" ({item.TimestampDisplayLocal}). I will follow up shortly.\n\nBest,"
+                : guidance.Trim();
+            var emlPayload = JsonSerializer.Serialize(new EmailDraftPayload(
+                item.Sender,
+                item.Title.StartsWith("Re:", StringComparison.OrdinalIgnoreCase) ? item.Title : $"Re: {item.Title}",
+                emlBody));
+            return await _broker.SubmitAsync(
+                EmailDraftCapabilityHandler.Id,
+                $"Email reply draft (.eml): {item.Title}",
+                emlPayload,
+                ct: ct).ConfigureAwait(false);
+        }
+
         var payload = JsonSerializer.Serialize(new ScratchNotePayload($"Reply Draft - {item.Title}", body.ToString()));
         return await _broker.SubmitAsync(
             ScratchNoteCapabilityHandler.Id,
             $"Draft reply note: {item.Title}",
             payload,
-            ct: ct);
+            ct: ct).ConfigureAwait(false);
     }
 
     private ConnectorSyncReport SyncSource(ConnectorSourceRecord source)

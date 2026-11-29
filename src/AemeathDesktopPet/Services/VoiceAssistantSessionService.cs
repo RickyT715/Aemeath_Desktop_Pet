@@ -55,7 +55,7 @@ public sealed class VoiceAssistantSessionService : IDisposable
     private readonly ConfigService _config;
     private readonly IAudioCaptureSource _audioCapture;
     private readonly Func<ISpeechToTextService?> _getStt;
-    private readonly Func<ITtsService?> _getTts;
+    private Func<ITtsService?> _getTts;
     private readonly Func<IChatService?> _getChat;
     private readonly object _sync = new();
 
@@ -101,6 +101,11 @@ public sealed class VoiceAssistantSessionService : IDisposable
             LatestAudioLevel = level;
             AudioLevelChanged?.Invoke(level);
         };
+    }
+
+    public void AttachTtsProvider(Func<ITtsService?> getTts)
+    {
+        _getTts = getTts ?? (() => null);
     }
 
     /// <summary>
@@ -163,13 +168,13 @@ public sealed class VoiceAssistantSessionService : IDisposable
                 return FailTurn("Speech-to-Text provider is not configured. Configure local Backend STT or Whisper/Gemini STT in Settings.");
             }
 
-            // Enforce LocalOnly egress policy for cloud STT providers
+            // Enforce LocalOnly egress policy for cloud STT providers (allow both local sidecar STT and loopback Whisper STT)
             var profile = _config.Config.ResolveExecutionProfile();
-            var isLocalBackendStt = stt is BackendSttService;
-            if (!_policy.IsCloudEgressAllowed(profile) && !isLocalBackendStt)
+            var isLocalStt = stt is BackendSttService or LocalWhisperSttService;
+            if (!_policy.IsCloudEgressAllowed(profile) && !isLocalStt)
             {
                 _db.AppendAudit("policy", "voice_stt_cloud", "denied", "Blocked external STT call under Local-Only profile");
-                return FailTurn("[Local-Only Mode] Cloud STT is blocked by your execution profile. Switch to Hybrid/Cloud or type your request.");
+                return FailTurn("[Local-Only Mode] Cloud STT is blocked by your execution profile. Switch to Hybrid/Cloud or configure Local Whisper STT.");
             }
 
             SetState(VoiceSessionState.Transcribing);

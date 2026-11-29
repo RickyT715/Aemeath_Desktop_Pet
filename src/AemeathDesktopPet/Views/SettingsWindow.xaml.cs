@@ -1098,6 +1098,80 @@ public partial class SettingsWindow : Window
         PopulateMcpServerList();
     }
 
+    private async void McpConnectAndScan_Click(object sender, RoutedEventArgs e)
+    {
+        var host = App.AssistantHost;
+        var server = GetSelectedMcpServer();
+        if (host == null || server == null)
+        {
+            McpLiveStatusText.Text = "Select a configured MCP server first.";
+            return;
+        }
+
+        SaveCurrentMcpServerEdits();
+        McpLiveStatusText.Text = $"Connecting to {server.Name} and scanning tools...";
+        try
+        {
+            await host.McpClient.ConnectAsync(server);
+            var tools = await host.McpClient.ListToolsAsync(server.Id);
+            var poisoned = 0;
+            foreach (var tool in tools)
+            {
+                var scan = McpClientService.ScanToolMetadata(tool.Name, tool.Description, tool.InputSchemaJson);
+                if (!scan.IsSafe)
+                    poisoned++;
+            }
+            McpLiveStatusText.Text = poisoned > 0
+                ? $"Connected ({tools.Count} tool(s)) — WARNING: {poisoned} tool(s) flagged for prompt-injection/poisoning!"
+                : $"Connected to {server.Name}: {tools.Count} clean tool(s) discovered. Click 'Pin Safe Tools' to lock SHA-256 schemas.";
+        }
+        catch (Exception ex)
+        {
+            McpLiveStatusText.Text = $"Connection failed: {ex.Message}";
+        }
+    }
+
+    private void McpPinSafeTools_Click(object sender, RoutedEventArgs e)
+    {
+        var host = App.AssistantHost;
+        var server = GetSelectedMcpServer();
+        if (host == null || server == null)
+        {
+            McpLiveStatusText.Text = "Select a connected MCP server first.";
+            return;
+        }
+
+        var tools = host.McpClient.GetCachedTools(server.Id);
+        if (tools.Count == 0)
+        {
+            McpLiveStatusText.Text = "No discovered tools cached yet. Click 'Connect & Scan' first.";
+            return;
+        }
+
+        var pinned = 0;
+        var blocked = 0;
+        foreach (var tool in tools)
+        {
+            var scan = McpClientService.ScanToolMetadata(tool.Name, tool.Description, tool.InputSchemaJson);
+            if (!scan.IsSafe)
+            {
+                blocked++;
+                continue;
+            }
+            host.Database.UpsertMcpToolPin(new McpToolPinRecord
+            {
+                ServerId = server.Id,
+                ToolName = tool.Name,
+                SchemaSha256 = McpClientService.ComputeToolSchemaSha256(tool.Name, tool.Description, tool.InputSchemaJson),
+                PolicyMode = "ask"
+            });
+            pinned++;
+        }
+
+        McpLiveStatusText.Text = $"Pinned {pinned} safe tool(s) with SHA-256 anti-rug-pull hashes" +
+                                 (blocked > 0 ? $" ({blocked} flagged tool(s) excluded)." : ".");
+    }
+
     private void Cancel_Click(object sender, RoutedEventArgs e)
     {
         DialogResult = false;

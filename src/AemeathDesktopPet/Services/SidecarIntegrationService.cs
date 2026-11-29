@@ -11,6 +11,7 @@ public sealed class SidecarIntegrationService : IDisposable
     private readonly ConfigService _config;
     private readonly AssistantDatabase _db;
     private readonly IDataRoot _dataRoot;
+    private readonly Func<(int Port, string Token)>? _getWpfBridge;
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
 
     private BackendProcessManager? _manager;
@@ -28,11 +29,29 @@ public sealed class SidecarIntegrationService : IDisposable
     public SidecarIntegrationService(
         ConfigService config,
         AssistantDatabase db,
-        IDataRoot dataRoot)
+        IDataRoot dataRoot,
+        Func<(int Port, string Token)>? getWpfBridge = null)
     {
         _config = config;
         _db = db;
         _dataRoot = dataRoot;
+        _getWpfBridge = getWpfBridge;
+    }
+
+    private Task<bool> SyncManagerConfigAsync(BackendProcessManager mgr, CancellationToken ct = default)
+    {
+        int? bridgePort = null;
+        string? bridgeToken = null;
+        if (_getWpfBridge != null)
+        {
+            var (port, token) = _getWpfBridge();
+            if (port > 0)
+            {
+                bridgePort = port;
+                bridgeToken = token;
+            }
+        }
+        return mgr.SyncConfigAsync(_config.Config, ct, bridgePort, bridgeToken);
     }
 
     public async Task<SidecarHealthSnapshot> StartOrReconnectAsync(CancellationToken ct = default)
@@ -53,7 +72,7 @@ public sealed class SidecarIntegrationService : IDisposable
 
             if (_manager is { IsRunning: true, IsReady: true })
             {
-                await _manager.SyncConfigAsync(_config.Config, ct).ConfigureAwait(false);
+                await SyncManagerConfigAsync(_manager, ct).ConfigureAwait(false);
                 var snap = await _manager.ProbeReadinessAsync(ct).ConfigureAwait(false);
                 UpdateHealth(snap);
                 return snap;
@@ -70,7 +89,7 @@ public sealed class SidecarIntegrationService : IDisposable
                 {
                     if (ReferenceEquals(_manager, mgr) && mgr.IsRunning)
                     {
-                        await mgr.SyncConfigAsync(_config.Config).ConfigureAwait(false);
+                        await SyncManagerConfigAsync(mgr).ConfigureAwait(false);
                         var snap = await mgr.ProbeReadinessAsync().ConfigureAwait(false);
                         if (ReferenceEquals(_manager, mgr))
                             UpdateHealth(snap);
@@ -90,7 +109,7 @@ public sealed class SidecarIntegrationService : IDisposable
             await mgr.StartAsync().ConfigureAwait(false);
             var probed = await mgr.ProbeReadinessAsync(ct).ConfigureAwait(false);
             if (probed.IsLive)
-                await mgr.SyncConfigAsync(_config.Config, ct).ConfigureAwait(false);
+                await SyncManagerConfigAsync(mgr, ct).ConfigureAwait(false);
 
             UpdateHealth(probed);
             _db.AppendAudit("sidecar", "start", probed.IsLive ? "completed" : "failed", probed.StatusSummary);

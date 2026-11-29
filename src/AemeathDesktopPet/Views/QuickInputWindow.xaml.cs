@@ -1,6 +1,8 @@
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using AemeathDesktopPet.Models;
 using AemeathDesktopPet.Services;
 
 namespace AemeathDesktopPet.Views;
@@ -65,9 +67,66 @@ public partial class QuickInputWindow : Window
         QuickRunButton.IsEnabled = false;
         try
         {
-            var resp = await _coordinator.HandleUserInputAsync(input, _getChatService());
-            QuickResultText.Text = resp.ReplyText;
+            // Persist Quick Input into the active canonical SQLite thread so Command Center stays unified
+            var db = _coordinator.Database;
+            var threads = db.ListConversationThreads(limit: 1);
+            ConversationThreadRecord thread;
+            if (threads.Count > 0)
+            {
+                thread = threads[0];
+            }
+            else
+            {
+                thread = new ConversationThreadRecord
+                {
+                    Title = input.Length <= 36 ? input : input[..36] + "..."
+                };
+                db.UpsertConversationThread(thread);
+            }
+
+            var priorHistory = db.ListConversationMessages(thread.Id, limit: 20)
+                .Select(m => new ChatMessage(m.Role, m.Content))
+                .ToList();
+
+            db.AppendConversationMessage(new ConversationMessageRecord
+            {
+                ThreadId = thread.Id,
+                Role = "user",
+                Content = input,
+                ProviderLabel = "QuickInput"
+            });
+
+            QuickResultText.Text = "";
             ResultCard.Visibility = Visibility.Visible;
+            var streamedAny = false;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+
+            var resp = await _coordinator.HandleUserInputStreamAsync(
+                input,
+                _getChatService(),
+                priorHistory,
+                onToken: chunk =>
+                {
+                    streamedAny = true;
+                    Dispatcher.BeginInvoke(() => QuickResultText.Text += chunk);
+                },
+                threadId: thread.Id);
+            sw.Stop();
+
+            QuickResultText.Text = resp.ReplyText;
+            if (!streamedAny)
+                ResultCard.Visibility = Visibility.Visible;
+
+            db.AppendConversationMessage(new ConversationMessageRecord
+            {
+                ThreadId = thread.Id,
+                Role = "assistant",
+                Content = resp.ReplyText,
+                ProviderLabel = resp.HandledLocally ? "Local" : "AI",
+                LatencyMs = Math.Max(1, (int)sw.ElapsedMilliseconds),
+                CitationsJson = JsonSerializer.Serialize(resp.Citations)
+            });
+
             QuickCommandBox.Clear();
         }
         catch (Exception ex)

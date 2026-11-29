@@ -51,18 +51,25 @@ public sealed class OpenAiCompatibleChatService : IChatService, IDisposable
     }
 
     public Task<string> SendMessageAsync(string userMessage, IReadOnlyList<ChatMessage> history)
-        => SendMessageAsync(userMessage, history, extraContext: null);
+        => SendMessageAsync(userMessage, history, extraContext: null, screenshot: null);
+
+    public Task<string> SendMessageAsync(string userMessage, IReadOnlyList<ChatMessage> history, byte[]? screenshot)
+        => SendMessageAsync(userMessage, history, extraContext: null, screenshot: screenshot);
 
     public IAsyncEnumerable<string> StreamMessageAsync(string userMessage, IReadOnlyList<ChatMessage> history)
-        => StreamMessageAsync(userMessage, history, extraContext: null, CancellationToken.None);
+        => StreamMessageAsync(userMessage, history, extraContext: null, screenshot: null, CancellationToken.None);
+
+    public IAsyncEnumerable<string> StreamMessageAsync(string userMessage, IReadOnlyList<ChatMessage> history, byte[]? screenshot)
+        => StreamMessageAsync(userMessage, history, extraContext: null, screenshot: screenshot, CancellationToken.None);
 
     public async Task<string> SendMessageAsync(
         string userMessage,
         IReadOnlyList<ChatMessage> history,
-        string? extraContext)
+        string? extraContext,
+        byte[]? screenshot = null)
     {
         var sb = new StringBuilder();
-        await foreach (var chunk in StreamMessageAsync(userMessage, history, extraContext).ConfigureAwait(false))
+        await foreach (var chunk in StreamMessageAsync(userMessage, history, extraContext, screenshot).ConfigureAwait(false))
         {
             sb.Append(chunk);
         }
@@ -73,6 +80,7 @@ public sealed class OpenAiCompatibleChatService : IChatService, IDisposable
         string userMessage,
         IReadOnlyList<ChatMessage> history,
         string? extraContext = null,
+        byte[]? screenshot = null,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
         var rawBase = (_getBaseUrl() ?? "").Trim().TrimEnd('/');
@@ -91,11 +99,29 @@ public sealed class OpenAiCompatibleChatService : IChatService, IDisposable
         {
             new { role = "system", content = string.IsNullOrWhiteSpace(extraContext) ? "You are Aemeath, a helpful, concise personal AI assistant." : extraContext }
         };
-        foreach (var m in history.TakeLast(12))
+        foreach (var m in history.TakeLast(16))
             messages.Add(new { role = m.Role == "user" ? "user" : "assistant", content = m.Content });
-        messages.Add(new { role = "user", content = userMessage });
 
-        var payload = new { model, messages, stream = true, temperature = 0.4 };
+        if (screenshot is { Length: > 0 })
+        {
+            var mime = ScreenCaptureService.DetectImageMimeType(screenshot);
+            var dataUri = $"data:{mime};base64,{Convert.ToBase64String(screenshot)}";
+            messages.Add(new
+            {
+                role = "user",
+                content = new object[]
+                {
+                    new { type = "text", text = userMessage },
+                    new { type = "image_url", image_url = new { url = dataUri } }
+                }
+            });
+        }
+        else
+        {
+            messages.Add(new { role = "user", content = userMessage });
+        }
+
+        var payload = new { model, messages, stream = true, max_tokens = 2048, temperature = 0.4 };
         using var req = new HttpRequestMessage(HttpMethod.Post, endpoint)
         {
             Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")

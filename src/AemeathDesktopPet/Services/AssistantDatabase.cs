@@ -278,6 +278,50 @@ public sealed class AssistantDatabase
 
                 INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc)
                 VALUES (3, @now);
+
+                -- Schema v4: Cognitive memory links, non-destructive thread compactions, LLM usage ledger
+                CREATE TABLE IF NOT EXISTS memory_links (
+                    id TEXT PRIMARY KEY,
+                    source_memory_id TEXT NOT NULL,
+                    target_memory_id TEXT NOT NULL,
+                    relation_type TEXT NOT NULL DEFAULT 'related_entity',
+                    weight REAL NOT NULL DEFAULT 0.5,
+                    created_at_utc TEXT NOT NULL,
+                    UNIQUE(source_memory_id, target_memory_id, relation_type),
+                    FOREIGN KEY(source_memory_id) REFERENCES memory_items(id) ON DELETE CASCADE,
+                    FOREIGN KEY(target_memory_id) REFERENCES memory_items(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_memory_links_src ON memory_links(source_memory_id);
+                CREATE INDEX IF NOT EXISTS idx_memory_links_dst ON memory_links(target_memory_id);
+
+                CREATE TABLE IF NOT EXISTS thread_compactions (
+                    thread_id TEXT PRIMARY KEY,
+                    compacted_up_to_message_id TEXT NOT NULL DEFAULT '',
+                    summary_json TEXT NOT NULL DEFAULT '{}',
+                    summary_markdown TEXT NOT NULL DEFAULT '',
+                    original_token_estimate INTEGER NOT NULL DEFAULT 0,
+                    compacted_token_estimate INTEGER NOT NULL DEFAULT 0,
+                    compaction_count INTEGER NOT NULL DEFAULT 0,
+                    updated_at_utc TEXT NOT NULL,
+                    FOREIGN KEY(thread_id) REFERENCES conversation_threads(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS llm_usage_ledger (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at_utc TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    operation TEXT NOT NULL DEFAULT 'chat',
+                    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    completion_tokens INTEGER NOT NULL DEFAULT 0,
+                    cached_tokens INTEGER NOT NULL DEFAULT 0,
+                    latency_ms INTEGER NOT NULL DEFAULT 0,
+                    estimated_cost_usd REAL NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_llm_usage_created ON llm_usage_ledger(created_at_utc DESC);
+
+                INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc)
+                VALUES (4, @now);
                 """;
             cmd.Parameters.AddWithValue("@now", FormatIso(DateTime.UtcNow));
             cmd.ExecuteNonQuery();
@@ -285,6 +329,13 @@ public sealed class AssistantDatabase
             EnsureColumnExists(conn, tx, "memory_items", "valid_from_utc", "TEXT NOT NULL DEFAULT ''");
             EnsureColumnExists(conn, tx, "memory_items", "valid_until_utc", "TEXT NULL");
             EnsureColumnExists(conn, tx, "memory_items", "superseded_by_id", "TEXT NOT NULL DEFAULT ''");
+            EnsureColumnExists(conn, tx, "memory_items", "memory_type", "TEXT NOT NULL DEFAULT 'semantic'");
+            EnsureColumnExists(conn, tx, "memory_items", "importance", "REAL NOT NULL DEFAULT 0.65");
+            EnsureColumnExists(conn, tx, "memory_items", "access_count", "INTEGER NOT NULL DEFAULT 0");
+            EnsureColumnExists(conn, tx, "memory_items", "last_accessed_utc", "TEXT NULL");
+            EnsureColumnExists(conn, tx, "memory_items", "entities_json", "TEXT NOT NULL DEFAULT '[]'");
+            EnsureColumnExists(conn, tx, "knowledge_chunk_vectors", "quantization", "TEXT NOT NULL DEFAULT 'f32'");
+            EnsureColumnExists(conn, tx, "knowledge_chunk_vectors", "scale", "REAL NOT NULL DEFAULT 1.0");
 
             tx.Commit();
         }
@@ -493,30 +544,54 @@ public sealed class AssistantDatabase
             using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText = """
-                INSERT INTO memory_items(id, category, memory_key, content, confidence, provenance, revision, status, prevent_relearn, expires_at_utc, created_at_utc, updated_at_utc)
-                VALUES(@id, @cat, @key, @content, @conf, @prov, @rev, @status, @prevent, @exp, @created, @updated)
+                INSERT INTO memory_items(
+                    id, category, memory_type, memory_key, content, confidence, importance,
+                    access_count, last_accessed_utc, entities_json, provenance, revision, status,
+                    prevent_relearn, expires_at_utc, valid_from_utc, valid_until_utc, superseded_by_id,
+                    created_at_utc, updated_at_utc)
+                VALUES(
+                    @id, @cat, @mtype, @key, @content, @conf, @imp,
+                    @acc, @lastAcc, @ents, @prov, @rev, @status,
+                    @prevent, @exp, @vfrom, @vuntil, @sup,
+                    @created, @updated)
                 ON CONFLICT(id) DO UPDATE SET
                     category = excluded.category,
+                    memory_type = excluded.memory_type,
                     memory_key = excluded.memory_key,
                     content = excluded.content,
                     confidence = excluded.confidence,
+                    importance = excluded.importance,
+                    access_count = excluded.access_count,
+                    last_accessed_utc = excluded.last_accessed_utc,
+                    entities_json = excluded.entities_json,
                     provenance = excluded.provenance,
                     revision = excluded.revision,
                     status = excluded.status,
                     prevent_relearn = excluded.prevent_relearn,
                     expires_at_utc = excluded.expires_at_utc,
+                    valid_from_utc = excluded.valid_from_utc,
+                    valid_until_utc = excluded.valid_until_utc,
+                    superseded_by_id = excluded.superseded_by_id,
                     updated_at_utc = excluded.updated_at_utc;
                 """;
             cmd.Parameters.AddWithValue("@id", item.Id);
             cmd.Parameters.AddWithValue("@cat", item.Category);
+            cmd.Parameters.AddWithValue("@mtype", string.IsNullOrWhiteSpace(item.MemoryType) ? "semantic" : item.MemoryType);
             cmd.Parameters.AddWithValue("@key", item.MemoryKey);
             cmd.Parameters.AddWithValue("@content", item.Content);
             cmd.Parameters.AddWithValue("@conf", item.Confidence);
+            cmd.Parameters.AddWithValue("@imp", Math.Clamp(item.Importance, 0.05, 1.0));
+            cmd.Parameters.AddWithValue("@acc", Math.Max(0, item.AccessCount));
+            cmd.Parameters.AddWithValue("@lastAcc", item.LastAccessedUtc.HasValue ? FormatIso(item.LastAccessedUtc.Value) : DBNull.Value);
+            cmd.Parameters.AddWithValue("@ents", string.IsNullOrWhiteSpace(item.EntitiesJson) ? "[]" : item.EntitiesJson);
             cmd.Parameters.AddWithValue("@prov", item.Provenance);
             cmd.Parameters.AddWithValue("@rev", item.Revision);
             cmd.Parameters.AddWithValue("@status", item.Status);
             cmd.Parameters.AddWithValue("@prevent", item.PreventRelearn ? 1 : 0);
             cmd.Parameters.AddWithValue("@exp", item.ExpiresAtUtc.HasValue ? FormatIso(item.ExpiresAtUtc.Value) : DBNull.Value);
+            cmd.Parameters.AddWithValue("@vfrom", FormatIso(item.ValidFromUtc == default ? item.CreatedAtUtc : item.ValidFromUtc));
+            cmd.Parameters.AddWithValue("@vuntil", item.ValidUntilUtc.HasValue ? FormatIso(item.ValidUntilUtc.Value) : DBNull.Value);
+            cmd.Parameters.AddWithValue("@sup", item.SupersededById ?? "");
             cmd.Parameters.AddWithValue("@created", FormatIso(item.CreatedAtUtc));
             cmd.Parameters.AddWithValue("@updated", FormatIso(item.UpdatedAtUtc));
             cmd.ExecuteNonQuery();
@@ -530,7 +605,10 @@ public sealed class AssistantDatabase
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
         var sql = """
-            SELECT id, category, memory_key, content, confidence, provenance, revision, status, prevent_relearn, expires_at_utc, created_at_utc, updated_at_utc
+            SELECT id, category, memory_key, content, confidence, provenance, revision, status,
+                   prevent_relearn, expires_at_utc, created_at_utc, updated_at_utc,
+                   valid_from_utc, valid_until_utc, superseded_by_id,
+                   memory_type, importance, access_count, last_accessed_utc, entities_json
             FROM memory_items
             WHERE 1=1
             """;
@@ -541,7 +619,7 @@ public sealed class AssistantDatabase
         }
         if (!string.IsNullOrWhiteSpace(query))
         {
-            sql += " AND (LOWER(content) LIKE @q OR LOWER(category) LIKE @q OR LOWER(memory_key) LIKE @q)";
+            sql += " AND (LOWER(content) LIKE @q OR LOWER(category) LIKE @q OR LOWER(memory_key) LIKE @q OR LOWER(entities_json) LIKE @q)";
             cmd.Parameters.AddWithValue("@q", $"%{query.Trim().ToLowerInvariant()}%");
         }
         sql += " ORDER BY updated_at_utc DESC;";
@@ -551,23 +629,38 @@ public sealed class AssistantDatabase
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
         {
-            list.Add(new CanonicalMemoryItem
-            {
-                Id = reader.GetString(0),
-                Category = reader.GetString(1),
-                MemoryKey = reader.GetString(2),
-                Content = reader.GetString(3),
-                Confidence = reader.GetDouble(4),
-                Provenance = reader.GetString(5),
-                Revision = reader.GetInt64(6),
-                Status = reader.GetString(7),
-                PreventRelearn = reader.GetInt32(8) == 1,
-                ExpiresAtUtc = reader.IsDBNull(9) ? null : ParseIso(reader.GetString(9)),
-                CreatedAtUtc = ParseIso(reader.GetString(10)),
-                UpdatedAtUtc = ParseIso(reader.GetString(11))
-            });
+            list.Add(ReadMemoryItem(reader));
         }
         return list;
+    }
+
+    private static CanonicalMemoryItem ReadMemoryItem(SqliteDataReader reader)
+    {
+        var created = ParseIso(reader.GetString(10));
+        var validFromRaw = reader.IsDBNull(12) ? "" : reader.GetString(12);
+        return new CanonicalMemoryItem
+        {
+            Id = reader.GetString(0),
+            Category = reader.GetString(1),
+            MemoryKey = reader.GetString(2),
+            Content = reader.GetString(3),
+            Confidence = reader.GetDouble(4),
+            Provenance = reader.GetString(5),
+            Revision = reader.GetInt64(6),
+            Status = reader.GetString(7),
+            PreventRelearn = reader.GetInt32(8) == 1,
+            ExpiresAtUtc = reader.IsDBNull(9) ? null : ParseIso(reader.GetString(9)),
+            CreatedAtUtc = created,
+            UpdatedAtUtc = ParseIso(reader.GetString(11)),
+            ValidFromUtc = string.IsNullOrWhiteSpace(validFromRaw) ? created : ParseIso(validFromRaw),
+            ValidUntilUtc = reader.IsDBNull(13) ? null : ParseIso(reader.GetString(13)),
+            SupersededById = reader.IsDBNull(14) ? "" : reader.GetString(14),
+            MemoryType = reader.IsDBNull(15) || string.IsNullOrWhiteSpace(reader.GetString(15)) ? "semantic" : reader.GetString(15),
+            Importance = reader.IsDBNull(16) ? 0.65 : reader.GetDouble(16),
+            AccessCount = reader.IsDBNull(17) ? 0 : reader.GetInt32(17),
+            LastAccessedUtc = reader.IsDBNull(18) ? null : ParseIso(reader.GetString(18)),
+            EntitiesJson = reader.IsDBNull(19) || string.IsNullOrWhiteSpace(reader.GetString(19)) ? "[]" : reader.GetString(19)
+        };
     }
 
     public long ForgetMemoryItem(string id, bool preventRelearn)
@@ -615,28 +708,45 @@ public sealed class AssistantDatabase
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT id, category, memory_key, content, confidence, provenance, revision, status, prevent_relearn, expires_at_utc, created_at_utc, updated_at_utc
+            SELECT id, category, memory_key, content, confidence, provenance, revision, status,
+                   prevent_relearn, expires_at_utc, created_at_utc, updated_at_utc,
+                   valid_from_utc, valid_until_utc, superseded_by_id,
+                   memory_type, importance, access_count, last_accessed_utc, entities_json
             FROM memory_items WHERE id = @id LIMIT 1;
             """;
         cmd.Parameters.AddWithValue("@id", id);
         using var reader = cmd.ExecuteReader();
         if (!reader.Read())
             return null;
-        return new CanonicalMemoryItem
+        return ReadMemoryItem(reader);
+    }
+
+    public void RecordMemoryAccess(IEnumerable<string> memoryIds)
+    {
+        var ids = memoryIds.Where(id => !string.IsNullOrWhiteSpace(id)).Distinct(StringComparer.Ordinal).ToList();
+        if (ids.Count == 0)
+            return;
+        lock (_writeLock)
         {
-            Id = reader.GetString(0),
-            Category = reader.GetString(1),
-            MemoryKey = reader.GetString(2),
-            Content = reader.GetString(3),
-            Confidence = reader.GetDouble(4),
-            Provenance = reader.GetString(5),
-            Revision = reader.GetInt64(6),
-            Status = reader.GetString(7),
-            PreventRelearn = reader.GetInt32(8) == 1,
-            ExpiresAtUtc = reader.IsDBNull(9) ? null : ParseIso(reader.GetString(9)),
-            CreatedAtUtc = ParseIso(reader.GetString(10)),
-            UpdatedAtUtc = ParseIso(reader.GetString(11))
-        };
+            var nowIso = FormatIso(DateTime.UtcNow);
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+            foreach (var id in ids)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    UPDATE memory_items
+                    SET access_count = COALESCE(access_count, 0) + 1,
+                        last_accessed_utc = @now
+                    WHERE id = @id;
+                    """;
+                cmd.Parameters.AddWithValue("@now", nowIso);
+                cmd.Parameters.AddWithValue("@id", id);
+                cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
+        }
     }
 
     public int CountActiveMemories()
@@ -2022,5 +2132,295 @@ public sealed class AssistantDatabase
             results.Add((hit, vec));
         }
         return results;
+    }
+
+    // --- Schema v4: SQ8 / Float32 Quantized Chunk Vectors ---
+
+    public void UpsertQuantizedChunkVectorsBatch(
+        IEnumerable<(string ChunkId, string Model, int Dimensions, string Quantization, double Scale, byte[] Blob)> vectors)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+            foreach (var (chunkId, model, dims, quant, scale, blob) in vectors)
+            {
+                if (blob.Length == 0 || dims <= 0)
+                    continue;
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT INTO knowledge_chunk_vectors(chunk_id, model, dimensions, vector_blob, quantization, scale)
+                    VALUES(@cid, @model, @dim, @blob, @quant, @scale)
+                    ON CONFLICT(chunk_id) DO UPDATE SET
+                        model = excluded.model,
+                        dimensions = excluded.dimensions,
+                        vector_blob = excluded.vector_blob,
+                        quantization = excluded.quantization,
+                        scale = excluded.scale;
+                    """;
+                cmd.Parameters.AddWithValue("@cid", chunkId);
+                cmd.Parameters.AddWithValue("@model", model);
+                cmd.Parameters.AddWithValue("@dim", dims);
+                cmd.Parameters.AddWithValue("@blob", blob);
+                cmd.Parameters.AddWithValue("@quant", string.IsNullOrWhiteSpace(quant) ? "f32" : quant);
+                cmd.Parameters.AddWithValue("@scale", scale <= 0 ? 1.0 : scale);
+                cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
+        }
+    }
+
+    public List<(KnowledgeSearchHit Chunk, int Dimensions, string Quantization, float Scale, byte[] Blob)> ListQuantizedKnowledgeChunkVectors(
+        string? model = null,
+        int maxChunks = 50000)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = string.IsNullOrWhiteSpace(model)
+            ? """
+              SELECT c.doc_id, d.relative_path, d.full_path, c.start_line, c.end_line, c.content,
+                     v.dimensions, COALESCE(v.quantization, 'f32'), COALESCE(v.scale, 1.0), v.vector_blob
+              FROM knowledge_chunk_vectors v
+              JOIN knowledge_chunks c ON c.id = v.chunk_id
+              JOIN knowledge_documents d ON d.id = c.doc_id
+              LIMIT @lim;
+              """
+            : """
+              SELECT c.doc_id, d.relative_path, d.full_path, c.start_line, c.end_line, c.content,
+                     v.dimensions, COALESCE(v.quantization, 'f32'), COALESCE(v.scale, 1.0), v.vector_blob
+              FROM knowledge_chunk_vectors v
+              JOIN knowledge_chunks c ON c.id = v.chunk_id
+              JOIN knowledge_documents d ON d.id = c.doc_id
+              WHERE v.model = @model
+              LIMIT @lim;
+              """;
+        if (!string.IsNullOrWhiteSpace(model))
+            cmd.Parameters.AddWithValue("@model", model);
+        cmd.Parameters.AddWithValue("@lim", maxChunks);
+
+        var results = new List<(KnowledgeSearchHit, int, string, float, byte[])>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            var blob = (byte[])reader.GetValue(9);
+            if (blob.Length == 0)
+                continue;
+            var hit = new KnowledgeSearchHit(
+                DocumentId: reader.GetString(0),
+                RelativePath: reader.GetString(1),
+                FullPath: reader.GetString(2),
+                StartLine: reader.GetInt32(3),
+                EndLine: reader.GetInt32(4),
+                Snippet: reader.GetString(5),
+                Score: 0);
+            results.Add((hit, reader.GetInt32(6), reader.GetString(7), (float)reader.GetDouble(8), blob));
+        }
+        return results;
+    }
+
+    public List<(string ChunkId, string RelativePath, string Content)> ListAllKnowledgeChunksForReindex(int limit = 50000)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT c.id, d.relative_path, c.content
+            FROM knowledge_chunks c
+            JOIN knowledge_documents d ON d.id = c.doc_id
+            LIMIT @lim;
+            """;
+        cmd.Parameters.AddWithValue("@lim", limit);
+        var list = new List<(string, string, string)>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            list.Add((reader.GetString(0), reader.GetString(1), reader.GetString(2)));
+        return list;
+    }
+
+    // --- Schema v4: Cognitive Memory Links (Zettelkasten Associative Graph) ---
+
+    public void UpsertMemoryLink(MemoryLinkRecord link)
+    {
+        if (string.IsNullOrWhiteSpace(link.SourceMemoryId) ||
+            string.IsNullOrWhiteSpace(link.TargetMemoryId) ||
+            link.SourceMemoryId == link.TargetMemoryId)
+            return;
+
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO memory_links(id, source_memory_id, target_memory_id, relation_type, weight, created_at_utc)
+                VALUES(@id, @src, @dst, @rel, @w, @at)
+                ON CONFLICT(source_memory_id, target_memory_id, relation_type) DO UPDATE SET
+                    weight = MAX(memory_links.weight, excluded.weight);
+                """;
+            cmd.Parameters.AddWithValue("@id", link.Id);
+            cmd.Parameters.AddWithValue("@src", link.SourceMemoryId);
+            cmd.Parameters.AddWithValue("@dst", link.TargetMemoryId);
+            cmd.Parameters.AddWithValue("@rel", string.IsNullOrWhiteSpace(link.RelationType) ? "related_entity" : link.RelationType);
+            cmd.Parameters.AddWithValue("@w", Math.Clamp(link.Weight, 0.05, 1.0));
+            cmd.Parameters.AddWithValue("@at", FormatIso(link.CreatedAtUtc));
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public List<MemoryLinkRecord> ListMemoryLinksFor(string memoryId)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, source_memory_id, target_memory_id, relation_type, weight, created_at_utc
+            FROM memory_links
+            WHERE source_memory_id = @id OR target_memory_id = @id
+            ORDER BY weight DESC;
+            """;
+        cmd.Parameters.AddWithValue("@id", memoryId);
+        var list = new List<MemoryLinkRecord>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(new MemoryLinkRecord
+            {
+                Id = reader.GetString(0),
+                SourceMemoryId = reader.GetString(1),
+                TargetMemoryId = reader.GetString(2),
+                RelationType = reader.GetString(3),
+                Weight = reader.GetDouble(4),
+                CreatedAtUtc = ParseIso(reader.GetString(5))
+            });
+        }
+        return list;
+    }
+
+    // --- Schema v4: Non-Destructive Thread Compaction Anchors ---
+
+    public void UpsertThreadCompaction(ThreadCompactionRecord record)
+    {
+        lock (_writeLock)
+        {
+            record.UpdatedAtUtc = DateTime.UtcNow;
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO thread_compactions(
+                    thread_id, compacted_up_to_message_id, summary_json, summary_markdown,
+                    original_token_estimate, compacted_token_estimate, compaction_count, updated_at_utc)
+                VALUES(@tid, @upto, @json, @md, @orig, @comp, @cnt, @at)
+                ON CONFLICT(thread_id) DO UPDATE SET
+                    compacted_up_to_message_id = excluded.compacted_up_to_message_id,
+                    summary_json = excluded.summary_json,
+                    summary_markdown = excluded.summary_markdown,
+                    original_token_estimate = excluded.original_token_estimate,
+                    compacted_token_estimate = excluded.compacted_token_estimate,
+                    compaction_count = excluded.compaction_count,
+                    updated_at_utc = excluded.updated_at_utc;
+                """;
+            cmd.Parameters.AddWithValue("@tid", record.ThreadId);
+            cmd.Parameters.AddWithValue("@upto", record.CompactedUpToMessageId);
+            cmd.Parameters.AddWithValue("@json", record.SummaryJson);
+            cmd.Parameters.AddWithValue("@md", record.SummaryMarkdown);
+            cmd.Parameters.AddWithValue("@orig", record.OriginalTokenEstimate);
+            cmd.Parameters.AddWithValue("@comp", record.CompactedTokenEstimate);
+            cmd.Parameters.AddWithValue("@cnt", record.CompactionCount);
+            cmd.Parameters.AddWithValue("@at", FormatIso(record.UpdatedAtUtc));
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public ThreadCompactionRecord? GetThreadCompaction(string threadId)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT thread_id, compacted_up_to_message_id, summary_json, summary_markdown,
+                   original_token_estimate, compacted_token_estimate, compaction_count, updated_at_utc
+            FROM thread_compactions
+            WHERE thread_id = @tid
+            LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("@tid", threadId);
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read())
+            return null;
+        return new ThreadCompactionRecord
+        {
+            ThreadId = reader.GetString(0),
+            CompactedUpToMessageId = reader.GetString(1),
+            SummaryJson = reader.GetString(2),
+            SummaryMarkdown = reader.GetString(3),
+            OriginalTokenEstimate = reader.GetInt32(4),
+            CompactedTokenEstimate = reader.GetInt32(5),
+            CompactionCount = reader.GetInt32(6),
+            UpdatedAtUtc = ParseIso(reader.GetString(7))
+        };
+    }
+
+    public void DeleteThreadCompaction(string threadId)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM thread_compactions WHERE thread_id = @tid;";
+            cmd.Parameters.AddWithValue("@tid", threadId);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    // --- Schema v4: LLM Token, Cache & Cost Ledger ---
+
+    public void AppendLlmUsage(LlmUsageRecord usage)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO llm_usage_ledger(
+                    created_at_utc, provider, model, operation, prompt_tokens,
+                    completion_tokens, cached_tokens, latency_ms, estimated_cost_usd)
+                VALUES(@at, @prov, @model, @op, @pt, @ct, @cache, @lat, @cost);
+                """;
+            cmd.Parameters.AddWithValue("@at", FormatIso(usage.CreatedAtUtc));
+            cmd.Parameters.AddWithValue("@prov", usage.Provider);
+            cmd.Parameters.AddWithValue("@model", usage.Model);
+            cmd.Parameters.AddWithValue("@op", usage.Operation);
+            cmd.Parameters.AddWithValue("@pt", Math.Max(0, usage.PromptTokens));
+            cmd.Parameters.AddWithValue("@ct", Math.Max(0, usage.CompletionTokens));
+            cmd.Parameters.AddWithValue("@cache", Math.Max(0, usage.CachedTokens));
+            cmd.Parameters.AddWithValue("@lat", Math.Max(0, usage.LatencyMs));
+            cmd.Parameters.AddWithValue("@cost", Math.Max(0, usage.EstimatedCostUsd));
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public LlmUsageSummary GetLlmUsageSummary(int lastDays = 30)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        var sinceIso = FormatIso(DateTime.UtcNow.AddDays(-Math.Max(1, lastDays)));
+        cmd.CommandText = """
+            SELECT COUNT(1),
+                   COALESCE(SUM(prompt_tokens), 0),
+                   COALESCE(SUM(completion_tokens), 0),
+                   COALESCE(SUM(cached_tokens), 0),
+                   COALESCE(SUM(estimated_cost_usd), 0.0),
+                   COALESCE(AVG(latency_ms), 0.0)
+            FROM llm_usage_ledger
+            WHERE created_at_utc >= @since;
+            """;
+        cmd.Parameters.AddWithValue("@since", sinceIso);
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read())
+            return new LlmUsageSummary(0, 0, 0, 0, 0, 0);
+        return new LlmUsageSummary(
+            TotalCalls: reader.GetInt32(0),
+            TotalPromptTokens: reader.GetInt64(1),
+            TotalCompletionTokens: reader.GetInt64(2),
+            TotalCachedTokens: reader.GetInt64(3),
+            TotalEstimatedCostUsd: reader.GetDouble(4),
+            AverageLatencyMs: reader.GetDouble(5));
     }
 }

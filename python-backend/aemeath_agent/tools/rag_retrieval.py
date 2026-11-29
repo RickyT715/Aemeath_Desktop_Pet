@@ -3,17 +3,61 @@
 import json
 import logging
 
+import httpx
 from langchain_core.tools import tool
 
 logger = logging.getLogger(__name__)
 
 _retriever = None
+_wpf_port: int = 0
+_wpf_token: str = ""
 
 
 def configure(retriever: object | None) -> None:
     """Set the RAG retriever instance (called once RAG module is initialized)."""
     global _retriever
     _retriever = retriever
+
+
+def configure_wpf_bridge(wpf_port: int, auth_token: str = "") -> None:
+    """Configure authenticated loopback bridge to C# LocalKnowledgeService."""
+    global _wpf_port, _wpf_token
+    _wpf_port = wpf_port
+    _wpf_token = auth_token
+
+
+def _query_wpf_knowledge_bridge(query: str, limit: int = 5) -> str | None:
+    if _wpf_port <= 0:
+        return None
+    headers: dict[str, str] = {}
+    if _wpf_token:
+        headers["Authorization"] = f"Bearer {_wpf_token}"
+    try:
+        resp = httpx.post(
+            f"http://127.0.0.1:{_wpf_port}/internal/rag/search",
+            json={"query": query, "limit": limit},
+            headers=headers,
+            timeout=5.0,
+        )
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        hits = data.get("hits", [])
+        results = [
+            {
+                "source": h.get("citation") or h.get("relative_path", "unknown"),
+                "content": (h.get("snippet") or "")[:500],
+            }
+            for h in hits
+        ]
+        if not results:
+            return json.dumps(
+                {"status": "success", "message": "No relevant documents found.", "results": []}
+            )
+        return json.dumps({"status": "success", "results": results})
+    except Exception as exc:
+        logger.debug("WPF RAG bridge query unavailable: %s", exc)
+        return None
 
 
 @tool
@@ -27,6 +71,9 @@ def rag_retrieve(query: str) -> str:
         query: The search query to find relevant documents.
     """
     if _retriever is None:
+        bridged = _query_wpf_knowledge_bridge(query)
+        if bridged is not None:
+            return bridged
         return json.dumps(
             {
                 "status": "error",

@@ -170,11 +170,61 @@ async def test_wpf_bridge_client_and_config_sync_send_bearer_auth():
         assert settings.wpf_internal_port == 55123
         assert settings.wpf_internal_token == "ephemeral-tok-99"
 
-        from aemeath_agent.tools import music_control, pet_stats, screen_reader
+        from aemeath_agent.tools import music_control, pet_stats, rag_retrieval, screen_reader
 
         assert pet_stats._wpf_port == 55123
         assert pet_stats._wpf_token == "ephemeral-tok-99"
         assert music_control._wpf_port == 55123
         assert screen_reader._wpf_token == "ephemeral-tok-99"
+        assert rag_retrieval._wpf_port == 55123
+        assert rag_retrieval._wpf_token == "ephemeral-tok-99"
     finally:
         settings.auth_token, settings.wpf_internal_port, settings.wpf_internal_token = orig
+
+
+def test_manage_todo_production_sibling_todos_db_path_still_unifies_to_assistant_db(
+    tmp_path, monkeypatch
+):
+    """Regression: config.py passes <data_dir>/todos.db; must still unify onto assistant.db."""
+    from aemeath_agent.tools import todo as todo_mod
+
+    db_path = tmp_path / "assistant.db"
+    _init_canonical_assistant_db(db_path)
+    monkeypatch.setenv("AEMEATH_DATA_DIR", str(tmp_path))
+    todo_mod.configure(str(tmp_path / "todos.db"))
+
+    res = json.loads(
+        todo_mod.manage_todo.invoke({"action": "add", "task": "Production path unification test"})
+    )
+    assert res["status"] == "success"
+
+    conn = sqlite3.connect(str(db_path))
+    rows = conn.execute("SELECT title, source FROM reminders").fetchall()
+    conn.close()
+    assert rows == [("Production path unification test", "python_agent")]
+    assert not (tmp_path / "todos.db").exists()
+
+
+def test_rag_retrieve_uses_authenticated_wpf_bridge_when_local_retriever_uninitialized():
+    from aemeath_agent.tools import rag_retrieval
+
+    orig = (rag_retrieval._retriever, rag_retrieval._wpf_port, rag_retrieval._wpf_token)
+    try:
+        rag_retrieval.configure(None)
+        rag_retrieval.configure_wpf_bridge(55444, "bridge-tok-123")
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "hits": [{"citation": "[Doc: spec.md#L1-L5]", "snippet": "Qwen3 RAG specification"}]
+        }
+
+        with patch("aemeath_agent.tools.rag_retrieval.httpx.post", return_value=mock_resp) as m:
+            raw = rag_retrieval.rag_retrieve.invoke({"query": "Qwen3 RAG"})
+            parsed = json.loads(raw)
+            assert parsed["status"] == "success"
+            assert parsed["results"][0]["source"] == "[Doc: spec.md#L1-L5]"
+            _, kwargs = m.call_args
+            assert kwargs["headers"]["Authorization"] == "Bearer bridge-tok-123"
+    finally:
+        rag_retrieval._retriever, rag_retrieval._wpf_port, rag_retrieval._wpf_token = orig

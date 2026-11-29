@@ -151,33 +151,45 @@ public partial class PetWindow : Window
         UpdateScreenWatchBadge();
         UpdateAssistantStatusVisuals();
 
-        // Surface local due reminders as both Aemeath speech bubble and interactive desktop toast
+        // Surface local due reminders as Aemeath speech bubble + stacked interactive desktop toast (DND-safe in fullscreen)
         if (_vm.AssistantHost != null)
         {
             _vm.AssistantHost.Scheduler.ReminderDue += reminder =>
             {
                 Dispatcher.BeginInvoke(() =>
                 {
-                    SpeechBubbleControl.ShowMessage($"Reminder: {reminder.Title}", 8.0);
-                    try
+                    var isFullscreenDnd = _vm.Environment.IsFullscreenAppActive();
+                    if (!isFullscreenDnd)
                     {
-                        var toast = new ReminderToastWindow(
-                            reminder,
-                            onComplete: id =>
-                            {
-                                _vm.AssistantHost?.Reminders.CompleteReminder(id);
-                                _vm.RefreshAssistantStatus();
-                            },
-                            onSnooze: (id, mins) =>
-                            {
-                                _vm.AssistantHost?.Reminders.SnoozeReminder(id, TimeSpan.FromMinutes(mins));
-                                _vm.RefreshAssistantStatus();
-                            });
-                        toast.Show();
+                        SpeechBubbleControl.ShowMessage($"Reminder: {reminder.Title}", 8.0);
+                        try
+                        {
+                            var toast = new ReminderToastWindow(
+                                reminder,
+                                onComplete: id =>
+                                {
+                                    _vm.AssistantHost?.Reminders.CompleteReminder(id);
+                                    _vm.RefreshAssistantStatus();
+                                },
+                                onSnooze: (id, mins) =>
+                                {
+                                    _vm.AssistantHost?.Reminders.SnoozeReminder(id, TimeSpan.FromMinutes(mins));
+                                    _vm.RefreshAssistantStatus();
+                                });
+                            toast.Show();
+                        }
+                        catch
+                        {
+                            // Best-effort desktop toast
+                        }
                     }
-                    catch
+                    else
                     {
-                        // Best-effort desktop toast
+                        _vm.AssistantHost?.Database.AppendAudit(
+                            "reminder",
+                            "toast_deferred_dnd",
+                            "deferred",
+                            $"Fullscreen app active; kept due reminder '{reminder.Title}' in status badge.");
                     }
                     _vm.RefreshAssistantStatus();
                 });
@@ -200,6 +212,8 @@ public partial class PetWindow : Window
         _chatWindow?.Close();
         _quickInputWindow?.Close();
         _commandCenterWindow?.Close();
+        _quickInputHotkey?.Dispose();
+        _quickInputHotkey = null;
         _vm.Shutdown();
         _trayIcon?.Dispose();
     }
@@ -457,7 +471,7 @@ public partial class PetWindow : Window
 
         _quickInputWindow = new QuickInputWindow(
             _vm.AssistantHost.Coordinator,
-            () => _vm.Chat,
+            () => _vm.AssistantHost.Sidecar.CreateLiveChatService() ?? _vm.Chat,
             () => OpenCommandCenter(CommandCenterSection.Conversation));
         _quickInputWindow.Closed += (_, _) => _quickInputWindow = null;
         _quickInputWindow.Show();
@@ -535,6 +549,7 @@ public partial class PetWindow : Window
     // --- Global Hotkey (Push-to-Talk) ---
 
     private ChatViewModel? _hotkeyVm;
+    private GlobalHotkeyService? _quickInputHotkey;
 
     private void SetupGlobalHotkey()
     {
@@ -568,6 +583,23 @@ public partial class PetWindow : Window
 
         if (vi.Enabled)
             _vm.GlobalHotkey.Start();
+
+        // Register global Quick Input hotkey (default Alt+Space) for instant desktop-wide palette access
+        var quickCombo = _vm.Config.Config.QuickInputHotkey;
+        if (!string.IsNullOrWhiteSpace(quickCombo))
+        {
+            try
+            {
+                _quickInputHotkey = new GlobalHotkeyService();
+                _quickInputHotkey.Configure(quickCombo);
+                _quickInputHotkey.HotkeyPressed += () => Dispatcher.BeginInvoke(OpenQuickInput);
+                _quickInputHotkey.Start();
+            }
+            catch
+            {
+                // Ignore if hotkey is already claimed by another launcher
+            }
+        }
     }
 
     // --- Pomodoro Integration ---

@@ -87,4 +87,55 @@ public static class ScreenCaptureService
                 output.Dispose();
         }
     }
+
+    /// <summary>
+    /// Detects PNG vs JPEG from magic bytes so multimodal API payloads always send the true MIME type.
+    /// </summary>
+    public static string DetectImageMimeType(byte[]? bytes)
+    {
+        if (bytes is { Length: >= 4 } &&
+            bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47)
+            return "image/png";
+        return "image/jpeg";
+    }
+
+    /// <summary>
+    /// Downscales an already-captured image buffer (e.g. after full-resolution offline OCR)
+    /// to fit within maxWidth and encodes as JPEG 70% for compact privacy-safe storage/transmission.
+    /// </summary>
+    public static byte[] DownscaleImageBytes(byte[] rawBytes, int maxWidth)
+    {
+        if (rawBytes.Length == 0 || maxWidth <= 0)
+            return rawBytes;
+
+        try
+        {
+            using var inputMs = new MemoryStream(rawBytes);
+            using var bmp = new Bitmap(inputMs);
+            if (bmp.Width <= maxWidth)
+                return rawBytes;
+
+            double scale = (double)maxWidth / bmp.Width;
+            int newW = maxWidth;
+            int newH = Math.Max(1, (int)(bmp.Height * scale));
+            using var output = new Bitmap(newW, newH, PixelFormat.Format24bppRgb);
+            using (var g = Graphics.FromImage(output))
+            {
+                g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                g.DrawImage(bmp, 0, 0, newW, newH);
+            }
+
+            using var outMs = new MemoryStream();
+            var jpegCodec = ImageCodecInfo.GetImageEncoders()
+                .First(c => c.FormatID == ImageFormat.Jpeg.Guid);
+            var encoderParams = new EncoderParameters(1);
+            encoderParams.Param[0] = new EncoderParameter(Encoder.Quality, 70L);
+            output.Save(outMs, jpegCodec, encoderParams);
+            return outMs.ToArray();
+        }
+        catch
+        {
+            return rawBytes;
+        }
+    }
 }

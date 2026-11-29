@@ -204,6 +204,24 @@ public partial class CommandCenterWindow : Window
 
     private void NewConversation_Click(object sender, RoutedEventArgs e) => _vm.StartNewConversation();
     private void DeleteConversation_Click(object sender, RoutedEventArgs e) => _vm.DeleteCurrentConversation();
+    private void CompactConversation_Click(object sender, RoutedEventArgs e) => _vm.CompactCurrentConversation();
+
+    private void AddAutomationRule_Click(object sender, RoutedEventArgs e) => _vm.AddAutomationRule();
+
+    private void ToggleAutomationRule_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string id })
+            _vm.ToggleAutomationRule(id);
+    }
+
+    private void DeleteAutomationRule_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string id })
+            _vm.DeleteAutomationRule(id);
+    }
+
+    private void ConsolidateMemories_Click(object sender, RoutedEventArgs e) => _vm.RunMemoryConsolidationNow();
+    private void EvolveEditMemory_Click(object sender, RoutedEventArgs e) => _vm.EvolveEditMemory();
 
     private void CopyMessage_Click(object sender, RoutedEventArgs e)
     {

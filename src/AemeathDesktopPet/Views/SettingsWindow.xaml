@@ -954,10 +954,15 @@
                                  BorderBrush="{StaticResource SeparatorBrush}"
                                  SelectionChanged="McpServerList_SelectionChanged"/>
 
-                        <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
                             <Button Content="Add Server" Padding="12,4" Margin="0,0,8,0" Click="McpAddServer_Click"/>
-                            <Button Content="Remove" Padding="12,4" Click="McpRemoveServer_Click"/>
+                            <Button Content="Remove" Padding="12,4" Margin="0,0,8,0" Click="McpRemoveServer_Click"/>
+                            <Button Content="Connect &amp; Scan" Padding="12,4" Margin="0,0,8,0" Click="McpConnectAndScan_Click"/>
+                            <Button Content="Pin Safe Tools" Padding="12,4" Click="McpPinSafeTools_Click"/>
                         </StackPanel>
+                        <TextBlock x:Name="McpLiveStatusText"
+                                   Text="CLI MCP Server mode: run AemeathDesktopPet.exe --mcp-server"
+                                   Foreground="#9BB8FF" FontSize="11" Margin="0,0,0,10" TextWrapping="Wrap"/>
 
                         <StackPanel x:Name="McpServerEditor" Visibility="Collapsed">
                             <TextBlock Text="Server name" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>

@@ -174,6 +174,32 @@ async def extract_memories(request: MemoryExtractRequest) -> MemoryExtractRespon
     events = parsed.get("events", [])
     preferences = parsed.get("preferences", [])
 
+    # Enforce host canonical assistant.db prevent_relearn tombstones & write through canonically
+    try:
+        from aemeath_agent.tools.save_memory import _sync_to_canonical_db
+
+        filtered_facts: list[ExtractedFact] = []
+        for f in facts:
+            if _sync_to_canonical_db(f.fact, f.category) != "blocked":
+                filtered_facts.append(f)
+        facts = filtered_facts
+
+        filtered_prefs = []
+        for p in preferences:
+            pref_text = p.get("preference", "")
+            if pref_text and _sync_to_canonical_db(pref_text, "preference") != "blocked":
+                filtered_prefs.append(p)
+        preferences = filtered_prefs
+
+        filtered_events = []
+        for e in events:
+            ev_text = e.get("event", "")
+            if ev_text and _sync_to_canonical_db(ev_text, "event") != "blocked":
+                filtered_events.append(e)
+        events = filtered_events
+    except Exception:
+        logger.debug("Canonical assistant.db sync skipped during extraction")
+
     # Persist to the memory store
     try:
         from aemeath_agent.agent.memory_store import (

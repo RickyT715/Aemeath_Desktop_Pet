@@ -55,6 +55,11 @@ public sealed class CapabilityBroker
         _handlers[handler.CapabilityId] = handler;
     }
 
+    public bool HasHandler(string capabilityId)
+        => !string.IsNullOrWhiteSpace(capabilityId) && _handlers.ContainsKey(capabilityId);
+
+    public IReadOnlyCollection<string> RegisteredCapabilities => _handlers.Keys;
+
     public async Task<BrokerSubmitResult> SubmitAsync(
         string capabilityId,
         string title,

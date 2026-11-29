@@ -29,7 +29,10 @@ public class AppConfig
     // Local Loopback LLM (Ollama / LM Studio — allowed inside LocalOnly profile)
     public string OllamaChatBaseUrl { get; set; } = "http://127.0.0.1:11434";
     public string OllamaChatModel { get; set; } = "qwen2.5:7b";
-    public string OllamaEmbeddingModel { get; set; } = "nomic-embed-text";
+    public string OllamaEmbeddingModel { get; set; } = "qwen3-embedding:0.6b";
+
+    // Local Hybrid RAG v3 (Qwen3-Embedding-0.6B MRL-512 SQ8 + RRF + Qwen3-Reranker-0.6B + RAM Governance)
+    public LocalRagConfig LocalRag { get; set; } = new();
 
     // OpenAI-Compatible Provider (OpenAI / DeepSeek / OpenRouter / vLLM)
     public string OpenAiCompatBaseUrl { get; set; } = "https://api.openai.com";
@@ -270,6 +273,22 @@ public class McpServerDefinition
     public string Name { get; set; } = "";
     public string Command { get; set; } = "";
     public string Arguments { get; set; } = "";
-    public string TransportType { get; set; } = "stdio";
+    public string TransportType { get; set; } = "stdio"; // "stdio", "sse", "streamable_http"
     public bool Enabled { get; set; } = true;
+}
+
+public class LocalRagConfig
+{
+    public bool EnableDenseEmbeddings { get; set; } = true;
+    public string EmbeddingBaseUrl { get; set; } = "http://127.0.0.1:11434";
+    public string EmbeddingModel { get; set; } = "qwen3-embedding:0.6b";
+    public int EmbeddingDimensions { get; set; } = 512; // MRL truncation: 256, 512, or 1024
+    public bool UseSq8Quantization { get; set; } = true;
+    public bool EnableReranker { get; set; }
+    public string RerankerBaseUrl { get; set; } = "http://127.0.0.1:8081";
+    public string RerankerModel { get; set; } = "qwen3-reranker:0.6b";
+    public int RerankerTimeoutMs { get; set; } = 600;
+    public int RerankerTopN { get; set; } = 15;
+    public int IdleEvictionMinutes { get; set; } = 4;
+    public bool PauseIndexingOnFullscreen { get; set; } = true;
 }

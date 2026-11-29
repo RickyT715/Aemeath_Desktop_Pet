@@ -53,16 +53,33 @@ public sealed partial class LocalKnowledgeService : IDisposable
     };
 
     private readonly AssistantDatabase _db;
+    private readonly ILocalEmbeddingProvider? _embedder;
+    private readonly ILocalRerankerProvider? _reranker;
+    private readonly LocalRagResourceGovernor? _governor;
+    private readonly Func<LocalRagConfig> _getRagConfig;
+    private readonly Engine.EnvironmentDetector? _environment;
     private readonly ConcurrentDictionary<string, FileSystemWatcher> _watchers = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _debounceTimers = new(StringComparer.Ordinal);
     private bool _liveWatchingEnabled;
     private bool _disposed;
 
+    public RagRetrievalTelemetry? LastTelemetry { get; private set; }
     public event Action? KnowledgeChanged;
 
-    public LocalKnowledgeService(AssistantDatabase db)
+    public LocalKnowledgeService(
+        AssistantDatabase db,
+        ILocalEmbeddingProvider? embedder = null,
+        ILocalRerankerProvider? reranker = null,
+        LocalRagResourceGovernor? governor = null,
+        Func<LocalRagConfig>? getRagConfig = null,
+        Engine.EnvironmentDetector? environment = null)
     {
         _db = db;
+        _embedder = embedder;
+        _reranker = reranker;
+        _governor = governor;
+        _getRagConfig = getRagConfig ?? (() => new LocalRagConfig());
+        _environment = environment;
     }
 
     public List<KnowledgeRootRecord> ListRoots() => _db.ListKnowledgeRoots();
@@ -146,7 +163,247 @@ public sealed partial class LocalKnowledgeService : IDisposable
     }
 
     /// <summary>
-    /// Hybrid RAG retrieval combining SQLite FTS5 lexical BM25 hits and local semantic
+    /// Full Hybrid RAG v3 async retrieval pipeline:
+    /// Stage 1: SQLite FTS5 BM25
+    /// Stage 2: Qwen3-Embedding-0.6B (MRL-512 + SQ8 SQLite SIMD) with seamless fallback to local-trigram-128
+    /// Stage 3: Reciprocal Rank Fusion (RRF, k=60)
+    /// Stage 4: Confidence Early-Exit Gate -> Qwen3-Reranker-0.6B (600ms hard budget + LowRam mutex).
+    /// </summary>
+    public async Task<List<KnowledgeSearchHit>> SearchAsync(
+        string query,
+        int limit = 6,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+            return new List<KnowledgeSearchHit>();
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var clampedLimit = Math.Clamp(limit, 1, 20);
+        var ragCfg = _getRagConfig();
+        var candidateDepth = Math.Max(clampedLimit * 3, Math.Clamp(ragCfg.RerankerTopN, 8, 30));
+
+        // Stage 1: SQLite FTS5 BM25 lexical recall
+        var lexicalHits = _db.SearchKnowledgeChunks(query, candidateDepth);
+
+        // Stage 2: Dense Qwen3-Embedding-0.6B SQ8 SIMD recall (fallback to local-trigram-128)
+        var usedDense = false;
+        var modelUsed = LocalVectorModel;
+        List<KnowledgeSearchHit> semanticHits;
+
+        if (_embedder is { IsConfigured: true })
+        {
+            var denseHits = await SearchDenseSq8VectorsAsync(query, candidateDepth, ct).ConfigureAwait(false);
+            if (denseHits.Count > 0)
+            {
+                semanticHits = denseHits;
+                usedDense = true;
+                modelUsed = _embedder.ModelId;
+            }
+            else
+            {
+                semanticHits = SearchSemanticVectors(query, candidateDepth);
+            }
+        }
+        else
+        {
+            semanticHits = SearchSemanticVectors(query, candidateDepth);
+        }
+
+        // Stage 3: Reciprocal Rank Fusion (RRF, k=60)
+        var rrfPoolSize = Math.Max(clampedLimit, Math.Clamp(ragCfg.RerankerTopN, 5, 25));
+        var rrfCandidates = FuseWithRrf(lexicalHits, semanticHits, rrfPoolSize);
+
+        // Stage 4: Confidence Early-Exit Gate + Qwen3-Reranker-0.6B (bounded latency & RAM slot)
+        var usedReranker = false;
+        var earlyExitSkipped = false;
+        List<KnowledgeSearchHit> finalHits;
+
+        if (_reranker is { IsConfigured: true } && rrfCandidates.Count > 1)
+        {
+            if (LocalRagResourceGovernor.ShouldEarlyExitRerank(rrfCandidates, query))
+            {
+                earlyExitSkipped = true;
+                finalHits = rrfCandidates.Take(clampedLimit).ToList();
+            }
+            else
+            {
+                var docTexts = rrfCandidates
+                    .Select(h => BuildContextualChunkText(h.RelativePath, h.StartLine, h.EndLine, h.Snippet))
+                    .ToList();
+
+                List<(int Index, double Score)>? reranked = _governor != null
+                    ? await _governor.RunWithSlotAsync(
+                        () => _reranker.RerankAsync(query, docTexts, clampedLimit, ct),
+                        ct).ConfigureAwait(false)
+                    : await _reranker.RerankAsync(query, docTexts, clampedLimit, ct).ConfigureAwait(false);
+
+                if (reranked is { Count: > 0 })
+                {
+                    usedReranker = true;
+                    finalHits = reranked
+                        .Take(clampedLimit)
+                        .Select(r => rrfCandidates[r.Index] with { Score = r.Score })
+                        .ToList();
+                }
+                else
+                {
+                    finalHits = rrfCandidates.Take(clampedLimit).ToList();
+                }
+            }
+        }
+        else
+        {
+            finalHits = rrfCandidates.Take(clampedLimit).ToList();
+        }
+
+        sw.Stop();
+        LastTelemetry = new RagRetrievalTelemetry(
+            TotalMs: Math.Max(1, (int)sw.ElapsedMilliseconds),
+            EmbeddingModelUsed: modelUsed,
+            UsedDenseVectors: usedDense,
+            UsedReranker: usedReranker,
+            EarlyExitSkippedRerank: earlyExitSkipped,
+            MemoryTier: _governor?.MemoryTier ?? RagMemoryTier.Balanced,
+            CandidateCount: rrfCandidates.Count,
+            ReturnedCount: finalHits.Count);
+
+        _db.AppendAudit(
+            "knowledge",
+            "search",
+            "completed",
+            $"query='{Truncate(query, 48)}' hits={finalHits.Count} ({LastTelemetry.SummaryLabel})");
+        return finalHits;
+    }
+
+    /// <summary>
+    /// Low-priority, fullscreen-aware background dense vector indexing using Qwen3-Embedding-0.6B
+    /// with Contextual Chunking headers, MRL dimension truncation (512), and SQ8 scalar quantization.
+    /// </summary>
+    public async Task<(int EmbeddedChunks, bool PausedForFullscreen)> ReindexDenseVectorsAsync(
+        int batchSize = 16,
+        CancellationToken ct = default)
+    {
+        if (_embedder is not { IsConfigured: true })
+            return (0, false);
+
+        var cfg = _getRagConfig();
+        if (cfg.PauseIndexingOnFullscreen && _environment?.IsFullscreenAppActive() == true)
+            return (0, true);
+
+        var chunks = _db.ListAllKnowledgeChunksForReindex(limit: 50000);
+        if (chunks.Count == 0)
+            return (0, false);
+
+        var embeddedTotal = 0;
+        var clampedBatch = Math.Clamp(batchSize, 1, 64);
+
+        for (var offset = 0; offset < chunks.Count; offset += clampedBatch)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (cfg.PauseIndexingOnFullscreen && _environment?.IsFullscreenAppActive() == true)
+                return (embeddedTotal, true);
+
+            var slice = chunks.Skip(offset).Take(clampedBatch).ToList();
+            var texts = slice.Select(c => BuildContextualChunkText(c.RelativePath, 1, 1, c.Content)).ToList();
+
+            var vectors = _governor != null
+                ? await _governor.RunWithSlotAsync(() => _embedder.EmbedDocumentsBatchAsync(texts, ct), ct).ConfigureAwait(false)
+                : await _embedder.EmbedDocumentsBatchAsync(texts, ct).ConfigureAwait(false);
+
+            if (vectors == null || vectors.Count != slice.Count)
+                break;
+
+            var toStore = new List<(string ChunkId, string Model, int Dimensions, string Quantization, double Scale, byte[] Blob)>(slice.Count);
+            for (var i = 0; i < slice.Count; i++)
+            {
+                var vec = vectors[i];
+                if (vec.Length == 0)
+                    continue;
+                if (cfg.UseSq8Quantization)
+                {
+                    var (sq8Blob, scale) = VectorMathSq8.QuantizeSq8(vec);
+                    toStore.Add((slice[i].ChunkId, _embedder.ModelId, vec.Length, "sq8", scale, sq8Blob));
+                }
+                else
+                {
+                    var f32Blob = new byte[vec.Length * sizeof(float)];
+                    Buffer.BlockCopy(vec, 0, f32Blob, 0, f32Blob.Length);
+                    toStore.Add((slice[i].ChunkId, _embedder.ModelId, vec.Length, "f32", 1.0, f32Blob));
+                }
+            }
+
+            if (toStore.Count > 0)
+            {
+                _db.UpsertQuantizedChunkVectorsBatch(toStore);
+                embeddedTotal += toStore.Count;
+            }
+        }
+
+        if (embeddedTotal > 0)
+        {
+            _db.AppendAudit(
+                "knowledge",
+                "dense_reindex",
+                "completed",
+                $"model={_embedder.ModelId}, dims={_embedder.TargetDimensions}, sq8={cfg.UseSq8Quantization}, chunks={embeddedTotal}");
+        }
+
+        return (embeddedTotal, false);
+    }
+
+    public static string BuildContextualChunkText(string relativePath, int startLine, int endLine, string content)
+        => $"[Doc: {relativePath} | Lines {startLine}-{endLine}]\n{content}";
+
+    private async Task<List<KnowledgeSearchHit>> SearchDenseSq8VectorsAsync(
+        string query,
+        int limit,
+        CancellationToken ct)
+    {
+        if (_embedder is not { IsConfigured: true })
+            return new List<KnowledgeSearchHit>();
+
+        var stored = _db.ListQuantizedKnowledgeChunkVectors(_embedder.ModelId, maxChunks: 50000);
+        if (stored.Count == 0)
+            return new List<KnowledgeSearchHit>();
+
+        var queryVec = _governor != null
+            ? await _governor.RunWithSlotAsync(() => _embedder.EmbedQueryAsync(query, ct), ct).ConfigureAwait(false)
+            : await _embedder.EmbedQueryAsync(query, ct).ConfigureAwait(false);
+
+        if (queryVec == null || queryVec.Length == 0)
+            return new List<KnowledgeSearchHit>();
+
+        var scored = new List<KnowledgeSearchHit>(Math.Min(stored.Count, 256));
+        foreach (var (chunk, dims, quant, scale, blob) in stored)
+        {
+            double sim;
+            if (string.Equals(quant, "sq8", StringComparison.OrdinalIgnoreCase))
+            {
+                sim = VectorMathSq8.CosineSimilaritySq8(queryVec, blob, scale);
+            }
+            else if (blob.Length == dims * sizeof(float))
+            {
+                var docF32 = new float[dims];
+                Buffer.BlockCopy(blob, 0, docF32, 0, blob.Length);
+                sim = VectorMathSq8.CosineSimilarityF32(queryVec, docF32);
+            }
+            else
+            {
+                continue;
+            }
+
+            if (sim >= 0.15)
+                scored.Add(chunk with { Score = sim });
+        }
+
+        return scored
+            .OrderByDescending(h => h.Score)
+            .Take(limit)
+            .ToList();
+    }
+
+    /// <summary>
+    /// Synchronous Hybrid RAG retrieval combining SQLite FTS5 lexical BM25 hits and local semantic
     /// n-gram/token cosine similarity hits via Reciprocal Rank Fusion (RRF).
     /// </summary>
     public List<KnowledgeSearchHit> Search(string query, int limit = 6)
@@ -172,14 +429,14 @@ public sealed partial class LocalKnowledgeService : IDisposable
         if (!hasSignal)
             return new List<KnowledgeSearchHit>();
 
-        var stored = _db.ListKnowledgeChunkVectors(LocalVectorModel, maxChunks: 2000);
+        var stored = _db.ListKnowledgeChunkVectors(LocalVectorModel, maxChunks: 25000);
         if (stored.Count == 0)
             return new List<KnowledgeSearchHit>();
 
         var scored = new List<KnowledgeSearchHit>(stored.Count);
         foreach (var (chunk, vec) in stored)
         {
-            var sim = CosineSimilarity(queryVec, vec);
+            var sim = VectorMathSq8.CosineSimilarityF32(queryVec, vec);
             if (sim >= 0.16)
             {
                 scored.Add(chunk with { Score = sim });

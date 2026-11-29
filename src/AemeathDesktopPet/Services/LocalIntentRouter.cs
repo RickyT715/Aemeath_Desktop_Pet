@@ -10,7 +10,8 @@ public sealed record AssistantTurnResponse(
     bool HandledLocally,
     IReadOnlyList<string> Citations,
     AssistantTaskRecord? CreatedApprovalTask = null,
-    ReminderItem? CreatedReminder = null);
+    ReminderItem? CreatedReminder = null,
+    ContextBudgetSnapshot? ContextBudget = null);
 
 /// <summary>
 /// Single pure presentation reducer driving both PetWindow compact status pill
@@ -131,6 +132,7 @@ public sealed partial class AssistantCoordinator
     private readonly LocalKnowledgeService? _knowledge;
     private readonly LocalConnectorService? _connectors;
     private readonly WorkflowRecipeService? _recipes;
+    private readonly ContextWindowManager? _contextWindow;
 
     public AssistantDatabase Database => _db;
     public CapabilityBroker Broker => _broker;
@@ -140,6 +142,7 @@ public sealed partial class AssistantCoordinator
     public LocalKnowledgeService? Knowledge => _knowledge;
     public LocalConnectorService? Connectors => _connectors;
     public WorkflowRecipeService? Recipes => _recipes;
+    public ContextWindowManager? ContextWindow => _contextWindow;
     public PolicyEngine Policy => _policy;
     public ConfigService Config => _config;
 
@@ -153,7 +156,8 @@ public sealed partial class AssistantCoordinator
         CanonicalMemoryManager memory,
         LocalKnowledgeService? knowledge = null,
         LocalConnectorService? connectors = null,
-        WorkflowRecipeService? recipes = null)
+        WorkflowRecipeService? recipes = null,
+        ContextWindowManager? contextWindow = null)
     {
         _config = config;
         _db = db;
@@ -165,17 +169,40 @@ public sealed partial class AssistantCoordinator
         _knowledge = knowledge;
         _connectors = connectors;
         _recipes = recipes;
+        _contextWindow = contextWindow;
     }
 
-    public async Task<AssistantTurnResponse> HandleUserInputAsync(
+    public Task<AssistantTurnResponse> HandleUserInputAsync(
         string userInput,
         IChatService? chatService = null,
         IReadOnlyList<ChatMessage>? history = null,
+        CancellationToken ct = default)
+        => HandleUserInputStreamAsync(userInput, chatService, history, onToken: null, threadId: null, ct);
+
+    public async Task<AssistantTurnResponse> HandleUserInputStreamAsync(
+        string userInput,
+        IChatService? chatService = null,
+        IReadOnlyList<ChatMessage>? history = null,
+        Action<string>? onToken = null,
+        string? threadId = null,
         CancellationToken ct = default)
     {
         var text = (userInput ?? "").Trim();
         if (string.IsNullOrEmpty(text))
             return new AssistantTurnResponse("", true, Array.Empty<string>());
+
+        // 0. Deterministic /compact slash command (Factory.ai / Claude Code non-destructive compaction)
+        if (string.Equals(text, "/compact", StringComparison.OrdinalIgnoreCase) &&
+            _contextWindow != null &&
+            !string.IsNullOrWhiteSpace(threadId))
+        {
+            var rec = _contextWindow.CompactThread(threadId, keepRecentCount: 4);
+            var budget = _contextWindow.InspectThreadBudget(threadId, ResolveActiveContextProfile(chatService));
+            var msg = rec != null
+                ? $"Compacted thread context (×{rec.CompactionCount}): {rec.OriginalTokenEstimate} -> {rec.CompactedTokenEstimate} est. tokens. Original chat history remains intact."
+                : "Conversation is already concise — nothing needed compaction yet.";
+            return new AssistantTurnResponse(msg, HandledLocally: true, Citations: Array.Empty<string>(), ContextBudget: budget);
+        }
 
         // 1. Loop 1 — Deterministic natural-language reminder creation
         var parsedReminder = ReminderAndBriefService.TryParseNaturalReminder(text, DateTime.Now);
@@ -304,12 +331,12 @@ public sealed partial class AssistantCoordinator
                 CreatedApprovalTask: submitted.Task);
         }
 
-        // 4b. Local Knowledge Base (RAG) explicit search
+        // 4b. Local Knowledge Base (RAG v3: FTS5 + Qwen3-Embedding SQ8 + RRF + Qwen3-Reranker)
         var kbMatch = KnowledgeSearchRegex().Match(text);
         if (kbMatch.Success && _knowledge != null)
         {
             var query = kbMatch.Groups["query"].Value.Trim();
-            var hits = _knowledge.Search(query, limit: 5);
+            var hits = await _knowledge.SearchAsync(query, limit: 5, ct).ConfigureAwait(false);
             if (hits.Count == 0)
             {
                 return new AssistantTurnResponse(
@@ -373,10 +400,11 @@ public sealed partial class AssistantCoordinator
             return new AssistantTurnResponse(sb.ToString().TrimEnd(), HandledLocally: true, Citations: calCitations);
         }
 
-        // 5. Loop 2 — Explicit Opt-In Desktop Context Q&A (with untrusted-data quarantine)
+        // 5. Loop 2 — Explicit Opt-In Desktop Context Q&A (with untrusted-data quarantine & streaming)
         var attachments = _context.GetActiveAttachments();
         var citations = attachments.Select(a => a.CitationLabel).ToList();
         var profile = _config.Config.ResolveExecutionProfile();
+        var isLoopbackLocalLlm = IsLoopbackLocalLlm(chatService);
 
         if (attachments.Count > 0)
         {
@@ -388,7 +416,9 @@ public sealed partial class AssistantCoordinator
                     "Untrusted instruction pattern detected inside desktop context snapshot; isolated as data only.");
             }
 
-            if (!_policy.IsCloudEgressAllowed(profile) || chatService == null || !chatService.IsAvailable)
+            var canUseChat = chatService != null && chatService.IsAvailable &&
+                             (_policy.IsCloudEgressAllowed(profile) || isLoopbackLocalLlm);
+            if (!canUseChat)
             {
                 return new AssistantTurnResponse(
                     BuildLocalGroundedContextAnswer(text, attachments, suspicious),
@@ -396,30 +426,52 @@ public sealed partial class AssistantCoordinator
                     Citations: citations);
             }
 
-            var groundedPrompt = BuildGroundedCloudPrompt(text, attachments);
             var screenshotBytes = attachments.FirstOrDefault(a => a.ImageBytes is { Length: > 0 })?.ImageBytes;
-            var reply = await chatService.SendMessageAsync(
-                groundedPrompt,
-                history ?? Array.Empty<ChatMessage>(),
-                screenshotBytes);
+            var (reply, budget) = await InvokeChatWithContextAsync(
+                chatService!,
+                threadId,
+                text,
+                history,
+                attachments,
+                ragHits: null,
+                screenshotBytes,
+                onToken,
+                ct).ConfigureAwait(false);
+
+            if (isLoopbackLocalLlm)
+                citations.Add(chatService is OllamaChatService ? "[Source: Local Ollama LLM]" : "[Source: Local Loopback LLM]");
             var citedReply = $"{reply}\r\n\r\nSources: {string.Join(" ", citations)}";
-            return new AssistantTurnResponse(citedReply, HandledLocally: false, Citations: citations);
+            return new AssistantTurnResponse(citedReply, HandledLocally: isLoopbackLocalLlm, Citations: citations, ContextBudget: budget);
         }
 
         // 6. Enforce LocalOnly profile (ZERO silent fallback to cloud; strictly loopback local LLM permitted!)
         if (!_policy.IsCloudEgressAllowed(profile))
         {
-            if (chatService is OllamaChatService { IsAvailable: true } localOllama)
+            if (isLoopbackLocalLlm && chatService != null)
             {
-                var promptWithMemory = AppendCanonicalMemoryPrompt(text);
-                var ollamaReply = await localOllama.SendMessageAsync(promptWithMemory, history ?? Array.Empty<ChatMessage>()).ConfigureAwait(false);
-                return new AssistantTurnResponse(ollamaReply, HandledLocally: true, Citations: new[] { "[Source: Local Ollama LLM]" });
-            }
-            if (chatService is OpenAiCompatibleChatService { IsAvailable: true } localOpenAiCompat)
-            {
-                var promptWithMemory = AppendCanonicalMemoryPrompt(text);
-                var localReply = await localOpenAiCompat.SendMessageAsync(promptWithMemory, history ?? Array.Empty<ChatMessage>()).ConfigureAwait(false);
-                return new AssistantTurnResponse(localReply, HandledLocally: true, Citations: new[] { "[Source: Local Loopback LLM]" });
+                var kbHitsLocal = _knowledge != null
+                    ? await _knowledge.SearchAsync(text, limit: 3, ct).ConfigureAwait(false)
+                    : new List<KnowledgeSearchHit>();
+                var (localReply, localBudget) = await InvokeChatWithContextAsync(
+                    chatService,
+                    threadId,
+                    text,
+                    history,
+                    attachments: null,
+                    ragHits: kbHitsLocal.Count > 0 ? kbHitsLocal : null,
+                    screenshotBytes: null,
+                    onToken,
+                    ct).ConfigureAwait(false);
+                var localCites = new List<string>
+                {
+                    chatService is OllamaChatService ? "[Source: Local Ollama LLM]" : "[Source: Local Loopback LLM]"
+                };
+                if (kbHitsLocal.Count > 0)
+                {
+                    localCites.AddRange(kbHitsLocal.Select(h => h.CitationLabel).Distinct());
+                    localReply = $"{localReply}\r\n\r\nSources: {string.Join(" ", kbHitsLocal.Select(h => h.CitationLabel).Distinct())}";
+                }
+                return new AssistantTurnResponse(localReply, HandledLocally: true, Citations: localCites, ContextBudget: localBudget);
             }
 
             if (_knowledge != null)
@@ -445,31 +497,189 @@ public sealed partial class AssistantCoordinator
                 Citations: Array.Empty<string>());
         }
 
-        // 7. Hybrid / Cloud chat path (grounded with canonical memories + local KB hits if available)
+        // 7. Hybrid / Cloud chat path (grounded with KV-cache context window + local RAG v3 hits if available)
         if (chatService != null && chatService.IsAvailable)
         {
-            var kbHits = _knowledge?.Search(text, limit: 3) ?? new List<KnowledgeSearchHit>();
+            var kbHits = _knowledge != null
+                ? await _knowledge.SearchAsync(text, limit: 4, ct).ConfigureAwait(false)
+                : new List<KnowledgeSearchHit>();
+            var (reply, budget) = await InvokeChatWithContextAsync(
+                chatService,
+                threadId,
+                text,
+                history,
+                attachments: null,
+                ragHits: kbHits.Count > 0 ? kbHits : null,
+                screenshotBytes: null,
+                onToken,
+                ct).ConfigureAwait(false);
+
             if (kbHits.Count > 0)
             {
                 var kbCitations = kbHits.Select(h => h.CitationLabel).Distinct().ToList();
-                var kbPrompt = AppendCanonicalMemoryPrompt(BuildGroundedKnowledgePrompt(text, kbHits));
-                var kbReply = await chatService.SendMessageAsync(kbPrompt, history ?? Array.Empty<ChatMessage>()).ConfigureAwait(false);
                 return new AssistantTurnResponse(
-                    $"{kbReply}\r\n\r\nSources: {string.Join(" ", kbCitations)}",
+                    $"{reply}\r\n\r\nSources: {string.Join(" ", kbCitations)}",
                     HandledLocally: false,
-                    Citations: kbCitations);
+                    Citations: kbCitations,
+                    ContextBudget: budget);
             }
 
-            var reply = await chatService.SendMessageAsync(
-                AppendCanonicalMemoryPrompt(text),
-                history ?? Array.Empty<ChatMessage>()).ConfigureAwait(false);
-            return new AssistantTurnResponse(reply, HandledLocally: false, Citations: Array.Empty<string>());
+            return new AssistantTurnResponse(reply, HandledLocally: false, Citations: Array.Empty<string>(), ContextBudget: budget);
         }
 
         return new AssistantTurnResponse(
             "No cloud AI provider is configured yet — local reminders, daily brief, memory center, context snapshots, and scratch notes all work offline!",
             HandledLocally: true,
             Citations: Array.Empty<string>());
+    }
+
+    private static bool IsLoopbackLocalLlm(IChatService? chatService)
+        => chatService is OllamaChatService { IsAvailable: true }
+           || chatService is OpenAiCompatibleChatService { IsAvailable: true };
+
+    private ModelContextProfile ResolveActiveContextProfile(IChatService? chatService)
+    {
+        if (chatService is OllamaChatService)
+            return ContextWindowManager.ResolveProfile("ollama", _config.Config.OllamaChatModel);
+        if (chatService is OpenAiCompatibleChatService)
+            return ContextWindowManager.ResolveProfile("openai_compat", _config.Config.OpenAiCompatModel);
+        if (chatService is GeminiApiService)
+            return ContextWindowManager.ResolveProfile("gemini", "gemini-2.5-flash");
+        if (chatService is ClaudeApiService)
+            return ContextWindowManager.ResolveProfile("claude", "claude-sonnet-4-5");
+        return ContextWindowManager.ResolveProfile(_config.Config.AiProvider, _config.Config.ProxyModel);
+    }
+
+    private async Task<(string Reply, ContextBudgetSnapshot? Budget)> InvokeChatWithContextAsync(
+        IChatService chatService,
+        string? threadId,
+        string userQuestion,
+        IReadOnlyList<ChatMessage>? history,
+        IReadOnlyList<ContextAttachment>? attachments,
+        IReadOnlyList<KnowledgeSearchHit>? ragHits,
+        byte[]? screenshotBytes,
+        Action<string>? onToken,
+        CancellationToken ct)
+    {
+        var modelProfile = ResolveActiveContextProfile(chatService);
+        IReadOnlyList<ChatMessage> effectiveHistory = history ?? Array.Empty<ChatMessage>();
+        string promptToSend;
+        string? stablePrefix = null;
+        ContextBudgetSnapshot? budget = null;
+
+        if (_contextWindow != null)
+        {
+            var prepared = _contextWindow.PrepareWindow(
+                threadId,
+                userQuestion,
+                effectiveHistory,
+                modelProfile,
+                attachments,
+                ragHits);
+            effectiveHistory = prepared.WindowedHistory;
+            promptToSend = prepared.CurrentTurnPrompt;
+            stablePrefix = prepared.StableSystemPrefix;
+            budget = prepared.Budget;
+        }
+        else
+        {
+            if (attachments is { Count: > 0 })
+                promptToSend = BuildGroundedCloudPrompt(userQuestion, attachments);
+            else if (ragHits is { Count: > 0 })
+                promptToSend = AppendCanonicalMemoryPrompt(BuildGroundedKnowledgePrompt(userQuestion, ragHits));
+            else
+                promptToSend = AppendCanonicalMemoryPrompt(userQuestion);
+        }
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        string finalReply;
+
+        if (onToken != null)
+        {
+            var sb = new StringBuilder();
+            IAsyncEnumerable<string> stream = chatService switch
+            {
+                OllamaChatService ollama => ollama.StreamMessageCoreAsync(promptToSend, effectiveHistory, screenshotBytes, stablePrefix, ct),
+                OpenAiCompatibleChatService oai => oai.StreamMessageAsync(promptToSend, effectiveHistory, stablePrefix, screenshotBytes, ct),
+                _ when screenshotBytes is { Length: > 0 } => chatService.StreamMessageAsync(promptToSend, effectiveHistory, screenshotBytes),
+                _ => chatService.StreamMessageAsync(promptToSend, effectiveHistory)
+            };
+
+            await foreach (var chunk in stream.WithCancellation(ct).ConfigureAwait(false))
+            {
+                if (string.IsNullOrEmpty(chunk))
+                    continue;
+                sb.Append(chunk);
+                onToken(chunk);
+            }
+            finalReply = sb.ToString().Trim();
+        }
+        else
+        {
+            finalReply = chatService switch
+            {
+                OllamaChatService ollama => await ollama.SendMessageCoreAsync(promptToSend, effectiveHistory, screenshotBytes, stablePrefix).ConfigureAwait(false),
+                OpenAiCompatibleChatService oai => await oai.SendMessageAsync(promptToSend, effectiveHistory, stablePrefix, screenshotBytes).ConfigureAwait(false),
+                _ when screenshotBytes is { Length: > 0 } => await chatService.SendMessageAsync(promptToSend, effectiveHistory, screenshotBytes).ConfigureAwait(false),
+                _ => await chatService.SendMessageAsync(promptToSend, effectiveHistory).ConfigureAwait(false)
+            };
+        }
+
+        sw.Stop();
+        RecordLlmUsageBestEffort(modelProfile, stablePrefix, effectiveHistory, promptToSend, finalReply, (int)sw.ElapsedMilliseconds);
+        return (finalReply, budget);
+    }
+
+    private void RecordLlmUsageBestEffort(
+        ModelContextProfile profile,
+        string? stablePrefix,
+        IReadOnlyList<ChatMessage> history,
+        string prompt,
+        string completion,
+        int latencyMs)
+    {
+        try
+        {
+            var prefixTokens = ContextWindowManager.EstimateTokens(stablePrefix);
+            var dynamicTokens = history.Sum(m => ContextWindowManager.EstimateTokens(m.Content))
+                + ContextWindowManager.EstimateTokens(prompt);
+            var promptTokens = prefixTokens + dynamicTokens;
+            var completionTokens = ContextWindowManager.EstimateTokens(completion);
+            var cachedTokens = profile.SupportsPrefixCaching && history.Count > 0 ? prefixTokens : 0;
+
+            var costPer1MInput = profile.Provider switch
+            {
+                "gemini" => 0.15,
+                "claude" => 3.00,
+                "openai_compat" or "proxy" => 0.50,
+                _ => 0.0
+            };
+            var costPer1MOutput = profile.Provider switch
+            {
+                "gemini" => 0.60,
+                "claude" => 15.00,
+                "openai_compat" or "proxy" => 1.50,
+                _ => 0.0
+            };
+            var uncachedInput = Math.Max(0, promptTokens - cachedTokens);
+            var estCost = ((uncachedInput * costPer1MInput) + (cachedTokens * costPer1MInput * 0.10) + (completionTokens * costPer1MOutput)) / 1_000_000.0;
+
+            _db.AppendLlmUsage(new LlmUsageRecord
+            {
+                Provider = profile.Provider,
+                Model = profile.Model,
+                Operation = "chat",
+                PromptTokens = promptTokens,
+                CompletionTokens = completionTokens,
+                CachedTokens = cachedTokens,
+                LatencyMs = latencyMs,
+                EstimatedCostUsd = estCost
+            });
+        }
+        catch
+        {
+            // Usage logging must never interrupt assistant responses
+        }
     }
 
     public static bool ContainsPromptInjectionAttempt(string text)

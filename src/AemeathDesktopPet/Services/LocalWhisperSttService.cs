@@ -31,10 +31,10 @@ public sealed class LocalWhisperSttService : ISpeechToTextService, IDisposable
         _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
     }
 
-    public async Task<string?> TranscribeAsync(byte[] wavAudio, string language = "en")
+    public async Task<string> TranscribeAsync(byte[] wavAudio, string language = "en")
     {
         if (wavAudio == null || wavAudio.Length == 0)
-            return null;
+            return "";
 
         var rawBase = (_getBaseUrl() ?? "").Trim().TrimEnd('/');
         if (!Uri.TryCreate(rawBase, UriKind.Absolute, out var uri) || !OllamaChatService.IsLoopbackUri(uri))
@@ -57,20 +57,20 @@ public sealed class LocalWhisperSttService : ISpeechToTextService, IDisposable
         resp.EnsureSuccessStatusCode();
         var body = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(body))
-            return null;
+            return "";
 
         try
         {
             using var doc = JsonDocument.Parse(body);
             if (doc.RootElement.TryGetProperty("text", out var textProp))
-                return textProp.GetString()?.Trim();
+                return textProp.GetString()?.Trim() ?? "";
         }
         catch
         {
             return body.Trim();
         }
 
-        return null;
+        return "";
     }
 
     public void Dispose()
