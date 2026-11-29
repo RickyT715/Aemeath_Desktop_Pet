@@ -452,15 +452,18 @@ public sealed partial class CanonicalMemoryManager
     {
         if (entities.Count == 0)
             return;
-        var entitySet = new HashSet<string>(entities, StringComparer.OrdinalIgnoreCase);
-        var existingActive = _db.ListMemoryItems("active", null);
-        var linked = 0;
 
-        foreach (var other in existingActive)
+        // Bound inline linking to the 32 most recent active memories and write in a single
+        // batched WAL transaction (O(1) fsync). Full graph backfill runs in MemoryConsolidationService.
+        var entitySet = new HashSet<string>(entities, StringComparer.OrdinalIgnoreCase);
+        var recentCandidates = _db.ListRecentMemoryEntitiesForLinking(limit: 32);
+        var links = new List<MemoryLinkRecord>(4);
+
+        foreach (var (otherId, otherEntitiesJson) in recentCandidates)
         {
-            if (other.Id == item.Id || linked >= 8)
+            if (otherId == item.Id)
                 continue;
-            var otherEntities = ParseEntities(other.EntitiesJson);
+            var otherEntities = ParseEntities(otherEntitiesJson);
             if (otherEntities.Count == 0)
                 continue;
             var overlap = otherEntities.Count(e => entitySet.Contains(e));
@@ -468,15 +471,19 @@ public sealed partial class CanonicalMemoryManager
                 continue;
 
             var weight = Math.Clamp(0.35 + (0.20 * overlap), 0.35, 0.95);
-            _db.UpsertMemoryLink(new MemoryLinkRecord
+            links.Add(new MemoryLinkRecord
             {
                 SourceMemoryId = item.Id,
-                TargetMemoryId = other.Id,
+                TargetMemoryId = otherId,
                 RelationType = "related_entity",
                 Weight = weight
             });
-            linked++;
+            if (links.Count >= 4)
+                break;
         }
+
+        if (links.Count > 0)
+            _db.UpsertMemoryLinksBatch(links);
     }
 
     public static List<string> ExtractEntities(string text)

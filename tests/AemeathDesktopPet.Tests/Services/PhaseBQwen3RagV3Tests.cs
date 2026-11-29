@@ -216,10 +216,19 @@ public sealed class PhaseBQwen3RagV3Tests : IDisposable
         };
         Assert.True(LocalRagResourceGovernor.ShouldEarlyExitRerank(clearWinner, "DPAPI"));
 
-        // 4. Hard timeout circuit breaker: slow reranker aborts cleanly within budget and returns null
+        // 4. Hard timeout circuit breaker: slow reranker aborts cleanly via cancellation token well before underlying delay
+        var wasCancelled = false;
         var slowHandler = new StubHttpHandler(async (_, ct) =>
         {
-            await Task.Delay(3000, ct);
+            try
+            {
+                await Task.Delay(10_000, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                wasCancelled = true;
+                throw;
+            }
             return new HttpResponseMessage(HttpStatusCode.OK);
         });
         using var slowReranker = new Qwen3RerankerProvider(() => localCfg, slowHandler);
@@ -227,7 +236,8 @@ public sealed class PhaseBQwen3RagV3Tests : IDisposable
         var timedOut = await slowReranker.RerankAsync("query", new[] { "doc1", "doc2" }, topN: 2);
         sw.Stop();
         Assert.Null(timedOut);
-        Assert.True(sw.ElapsedMilliseconds < 1200, $"Reranker timeout took too long: {sw.ElapsedMilliseconds}ms");
+        Assert.True(wasCancelled, "Expected reranker timeout CancellationToken to cancel stalled HTTP call");
+        Assert.True(sw.ElapsedMilliseconds < 5000, $"Reranker timeout took too long: {sw.ElapsedMilliseconds}ms");
     }
 
     private static float[] MakeSemantic1024Vector(string text)

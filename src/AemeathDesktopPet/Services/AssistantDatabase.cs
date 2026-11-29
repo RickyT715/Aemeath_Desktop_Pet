@@ -10,7 +10,7 @@ namespace AemeathDesktopPet.Services;
 /// Owns reminders, canonical memory items, durable tasks/approvals/receipts,
 /// versioned scratch notes, and privacy/action audit logs.
 /// </summary>
-public sealed class AssistantDatabase
+public sealed class AssistantDatabase : IDisposable
 {
     private readonly string _dbPath;
     private readonly string _connectionString;
@@ -27,28 +27,52 @@ public sealed class AssistantDatabase
         {
             DataSource = _dbPath,
             Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Shared,
-            Pooling = false
+            Cache = SqliteCacheMode.Default,
+            Pooling = true
         }.ToString();
 
         InitializeSchema();
     }
 
-    private SqliteConnection OpenConnection()
+    public void CloseConnections()
+    {
+        lock (_writeLock)
+        {
+            using var conn = new SqliteConnection(_connectionString);
+            SqliteConnection.ClearPool(conn);
+        }
+    }
+
+    public void Dispose()
+    {
+        CloseConnections();
+    }
+
+    private SqliteConnection OpenConnection(bool enableWalMode = false)
     {
         var conn = new SqliteConnection(_connectionString);
         conn.Open();
         using var pragma = conn.CreateCommand();
-        pragma.CommandText = "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;";
+        pragma.CommandText = enableWalMode
+            ? "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;"
+            : "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;";
         pragma.ExecuteNonQuery();
         return conn;
+    }
+
+    public void EnsureWalMode()
+    {
+        lock (_writeLock)
+        {
+            using var _ = OpenConnection(enableWalMode: true);
+        }
     }
 
     private void InitializeSchema()
     {
         lock (_writeLock)
         {
-            using var conn = OpenConnection();
+            using var conn = OpenConnection(enableWalMode: true);
             using var tx = conn.BeginTransaction();
             using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
@@ -2239,30 +2263,70 @@ public sealed class AssistantDatabase
 
     // --- Schema v4: Cognitive Memory Links (Zettelkasten Associative Graph) ---
 
-    public void UpsertMemoryLink(MemoryLinkRecord link)
+    public List<(string Id, string EntitiesJson)> ListRecentMemoryEntitiesForLinking(int limit = 32)
     {
-        if (string.IsNullOrWhiteSpace(link.SourceMemoryId) ||
-            string.IsNullOrWhiteSpace(link.TargetMemoryId) ||
-            link.SourceMemoryId == link.TargetMemoryId)
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, COALESCE(entities_json, '[]')
+            FROM memory_items
+            WHERE status = 'active' AND entities_json IS NOT NULL AND entities_json <> '[]'
+            ORDER BY updated_at_utc DESC
+            LIMIT @lim;
+            """;
+        cmd.Parameters.AddWithValue("@lim", Math.Clamp(limit, 1, 256));
+        var list = new List<(string, string)>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            list.Add((reader.GetString(0), reader.GetString(1)));
+        return list;
+    }
+
+    public void UpsertMemoryLink(MemoryLinkRecord link)
+        => UpsertMemoryLinksBatch(new[] { link });
+
+    public void UpsertMemoryLinksBatch(IEnumerable<MemoryLinkRecord> links)
+    {
+        var valid = links
+            .Where(link =>
+                !string.IsNullOrWhiteSpace(link.SourceMemoryId) &&
+                !string.IsNullOrWhiteSpace(link.TargetMemoryId) &&
+                link.SourceMemoryId != link.TargetMemoryId)
+            .ToList();
+        if (valid.Count == 0)
             return;
 
         lock (_writeLock)
         {
             using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
             using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
             cmd.CommandText = """
                 INSERT INTO memory_links(id, source_memory_id, target_memory_id, relation_type, weight, created_at_utc)
                 VALUES(@id, @src, @dst, @rel, @w, @at)
                 ON CONFLICT(source_memory_id, target_memory_id, relation_type) DO UPDATE SET
                     weight = MAX(memory_links.weight, excluded.weight);
                 """;
-            cmd.Parameters.AddWithValue("@id", link.Id);
-            cmd.Parameters.AddWithValue("@src", link.SourceMemoryId);
-            cmd.Parameters.AddWithValue("@dst", link.TargetMemoryId);
-            cmd.Parameters.AddWithValue("@rel", string.IsNullOrWhiteSpace(link.RelationType) ? "related_entity" : link.RelationType);
-            cmd.Parameters.AddWithValue("@w", Math.Clamp(link.Weight, 0.05, 1.0));
-            cmd.Parameters.AddWithValue("@at", FormatIso(link.CreatedAtUtc));
-            cmd.ExecuteNonQuery();
+            var pId = cmd.Parameters.Add("@id", SqliteType.Text);
+            var pSrc = cmd.Parameters.Add("@src", SqliteType.Text);
+            var pDst = cmd.Parameters.Add("@dst", SqliteType.Text);
+            var pRel = cmd.Parameters.Add("@rel", SqliteType.Text);
+            var pW = cmd.Parameters.Add("@w", SqliteType.Real);
+            var pAt = cmd.Parameters.Add("@at", SqliteType.Text);
+
+            foreach (var link in valid)
+            {
+                pId.Value = link.Id;
+                pSrc.Value = link.SourceMemoryId;
+                pDst.Value = link.TargetMemoryId;
+                pRel.Value = string.IsNullOrWhiteSpace(link.RelationType) ? "related_entity" : link.RelationType;
+                pW.Value = Math.Clamp(link.Weight, 0.05, 1.0);
+                pAt.Value = FormatIso(link.CreatedAtUtc);
+                cmd.ExecuteNonQuery();
+            }
+
+            tx.Commit();
         }
     }
 

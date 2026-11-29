@@ -126,6 +126,7 @@ public sealed class MemoryConsolidationService
             }
         }
 
+        var pendingLinks = new List<MemoryLinkRecord>();
         foreach (var group in entityLookup.Values)
         {
             if (group.Count < 2)
@@ -134,16 +135,20 @@ public sealed class MemoryConsolidationService
             {
                 for (var j = i + 1; j < Math.Min(group.Count, i + 4); j++)
                 {
-                    _db.UpsertMemoryLink(new MemoryLinkRecord
+                    pendingLinks.Add(new MemoryLinkRecord
                     {
                         SourceMemoryId = group[i],
                         TargetMemoryId = group[j],
                         RelationType = "related_entity",
                         Weight = 0.55
                     });
-                    linksCreated++;
                 }
             }
+        }
+        if (pendingLinks.Count > 0)
+        {
+            _db.UpsertMemoryLinksBatch(pendingLinks);
+            linksCreated += pendingLinks.Count;
         }
 
         // 3. Synaptic decay: archive stale, low-importance, never-accessed episodic items (> 30 days)
