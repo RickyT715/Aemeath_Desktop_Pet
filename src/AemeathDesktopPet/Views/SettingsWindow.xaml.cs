@@ -88,6 +88,13 @@ public partial class SettingsWindow : Window
         SelectComboByTag(ExecutionProfileCombo, c.ExecutionProfile);
         VaultStatusLabel.Text = $"Windows DPAPI Vault Active ({c.VaultSecretKeys.Count} encrypted key(s), zero plaintext in config.json)";
         SelectComboByTag(AiProviderCombo, c.AiProvider);
+        SelectComboByTag(AntigravityModelCombo, c.Antigravity.Model);
+        AntigravityCliPathBox.Text = c.Antigravity.CliPath;
+        AntigravityAllowConvServiceCheck.IsChecked = c.Antigravity.AllowConversationService;
+        using (var agyProbe = new AntigravityChatService(() => c.Antigravity, () => c.ResolveExecutionProfile()))
+        {
+            AntigravityStatusLabel.Text = agyProbe.GetTransportStatusSummary();
+        }
         OllamaChatBaseUrlBox.Text = c.OllamaChatBaseUrl;
         OllamaChatModelBox.Text = c.OllamaChatModel;
         OpenAiCompatBaseUrlBox.Text = c.OpenAiCompatBaseUrl;
@@ -316,6 +323,8 @@ public partial class SettingsWindow : Window
 
         var provider = GetComboTag(AiProviderCombo, "claude");
 
+        if (AntigravityPanel != null)
+            AntigravityPanel.Opacity = provider == "antigravity" ? 1.0 : 0.6;
         if (OllamaChatPanel != null)
             OllamaChatPanel.Opacity = provider == "ollama" ? 1.0 : 0.6;
         if (OpenAiCompatPanel != null)
@@ -489,6 +498,9 @@ public partial class SettingsWindow : Window
         // AI
         c.ExecutionProfile = GetComboTag(ExecutionProfileCombo, "local");
         c.AiProvider = GetComboTag(AiProviderCombo, "claude");
+        c.Antigravity.Model = GetComboTag(AntigravityModelCombo, "flash");
+        c.Antigravity.CliPath = string.IsNullOrWhiteSpace(AntigravityCliPathBox.Text) ? "agy" : AntigravityCliPathBox.Text.Trim();
+        c.Antigravity.AllowConversationService = AntigravityAllowConvServiceCheck.IsChecked == true;
         c.OllamaChatBaseUrl = OllamaChatBaseUrlBox.Text;
         c.OllamaChatModel = OllamaChatModelBox.Text;
         c.OpenAiCompatBaseUrl = OpenAiCompatBaseUrlBox.Text;

@@ -117,6 +117,7 @@ public sealed class AssistantHost : IDisposable
     public ILocalRerankerProvider RerankerProvider => Services.GetRequiredService<ILocalRerankerProvider>();
     public SkillEngineService Skills => Services.GetRequiredService<SkillEngineService>();
     public AgenticToolOrchestrator AgentOrchestrator => Services.GetRequiredService<AgenticToolOrchestrator>();
+    public AntigravityChatService Antigravity => Services.GetRequiredService<AntigravityChatService>();
     public InternalApiServer InternalBridge => Services.GetRequiredService<InternalApiServer>();
     public AssistantCoordinator Coordinator => Services.GetRequiredService<AssistantCoordinator>();
     public ReminderSchedulerService Scheduler => Services.GetRequiredService<ReminderSchedulerService>();
@@ -217,6 +218,11 @@ public sealed class AssistantHost : IDisposable
         builder.Services.AddSingleton<SkillEngineService>(_ => new SkillEngineService(dataRoot.DirectoryPath));
         builder.Services.AddSingleton<AgenticToolOrchestrator>();
         builder.Services.AddSingleton<MemoryConsolidationService>();
+        builder.Services.AddSingleton<AntigravityChatService>(sp =>
+            new AntigravityChatService(
+                () => sp.GetRequiredService<ConfigService>().Config.Antigravity,
+                () => sp.GetRequiredService<ConfigService>().Config.ResolveExecutionProfile(),
+                sp.GetRequiredService<AssistantDatabase>()));
         builder.Services.AddSingleton<AssistantCoordinator>(sp =>
             new AssistantCoordinator(
                 sp.GetRequiredService<ConfigService>(),
@@ -229,7 +235,10 @@ public sealed class AssistantHost : IDisposable
                 sp.GetRequiredService<LocalKnowledgeService>(),
                 sp.GetRequiredService<LocalConnectorService>(),
                 sp.GetRequiredService<WorkflowRecipeService>(),
-                sp.GetRequiredService<ContextWindowManager>()));
+                sp.GetRequiredService<ContextWindowManager>(),
+                sp.GetRequiredService<AntigravityChatService>(),
+                sp.GetRequiredService<MemoryConsolidationService>(),
+                sp.GetRequiredService<SkillEngineService>()));
         builder.Services.AddSingleton<VoiceAssistantSessionService>(sp =>
         {
             var cfg = sp.GetRequiredService<ConfigService>();

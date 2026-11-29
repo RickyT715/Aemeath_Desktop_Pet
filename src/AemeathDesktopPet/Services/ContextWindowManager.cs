@@ -58,6 +58,8 @@ public sealed class ContextWindowManager
         {
             "gemini" => new ModelContextProfile("gemini", string.IsNullOrEmpty(m) ? "gemini-2.5-flash" : m,
                 RawContextWindow: 1_000_000, EffectiveBudgetTokens: 100_000, ReserveOutputTokens: 4_096, SupportsPrefixCaching: true),
+            "antigravity" => new ModelContextProfile("antigravity", string.IsNullOrEmpty(m) ? "flash" : m,
+                RawContextWindow: 1_000_000, EffectiveBudgetTokens: 100_000, ReserveOutputTokens: 4_096, SupportsPrefixCaching: true),
             "claude" => new ModelContextProfile("claude", string.IsNullOrEmpty(m) ? "claude-sonnet-4-5" : m,
                 RawContextWindow: 200_000, EffectiveBudgetTokens: 100_000, ReserveOutputTokens: 4_096, SupportsPrefixCaching: true),
             "openai_compat" or "proxy" => new ModelContextProfile(p, string.IsNullOrEmpty(m) ? "gpt-4o-mini" : m,

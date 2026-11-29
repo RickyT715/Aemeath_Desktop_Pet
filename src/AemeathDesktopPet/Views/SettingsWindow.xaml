@@ -314,8 +314,9 @@
                         <!-- Provider selector -->
                         <StackPanel Margin="0,0,0,12">
                             <TextBlock Text="AI Provider" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <ComboBox x:Name="AiProviderCombo" Width="240" HorizontalAlignment="Left"
+                            <ComboBox x:Name="AiProviderCombo" Width="260" HorizontalAlignment="Left"
                                       SelectionChanged="AiProviderCombo_SelectionChanged">
+                                <ComboBoxItem Content="Antigravity (agy CLI / App)" Tag="antigravity"/>
                                 <ComboBoxItem Content="Ollama (Local Loopback)" Tag="ollama"/>
                                 <ComboBoxItem Content="OpenAI-Compatible (OpenAI/DeepSeek/LM Studio)" Tag="openai_compat"/>
                                 <ComboBoxItem Content="Claude (Anthropic)" Tag="claude"/>
@@ -325,6 +326,27 @@
                         </StackPanel>
 
                         <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,0,0,12"/>
+
+                        <!-- Official Antigravity Integration (agy CLI + Local ConversationService) -->
+                        <StackPanel x:Name="AntigravityPanel" Margin="0,0,0,10">
+                            <TextBlock Text="Antigravity (Official agy CLI &amp; Local ConversationService)" Foreground="{StaticResource DigitalBlueBrush}" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                            <TextBlock Text="Model Tier / ID" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                            <ComboBox x:Name="AntigravityModelCombo" Width="220" HorizontalAlignment="Left" Margin="0,0,0,6">
+                                <ComboBoxItem Content="Flash (Default)" Tag="flash"/>
+                                <ComboBoxItem Content="Flash Lite (Fast)" Tag="flash_lite"/>
+                                <ComboBoxItem Content="Pro (Deep Reasoning)" Tag="pro"/>
+                            </ComboBox>
+                            <TextBlock Text="agy CLI Executable Path" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                            <TextBox x:Name="AntigravityCliPathBox"
+                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
+                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
+                            <CheckBox x:Name="AntigravityAllowConvServiceCheck"
+                                      Content="Allow local ConversationService dispatch into Antigravity App"
+                                      Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                            <TextBlock x:Name="AntigravityStatusLabel"
+                                       Text="Requires Hybrid/Cloud Execution Profile. Sends full Aemeath context + message via official agy CLI or ConversationService."
+                                       Foreground="#9A9AB2" FontSize="11" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                        </StackPanel>
 
                         <!-- Ollama Local Loopback LLM -->
                         <StackPanel x:Name="OllamaChatPanel" Margin="0,0,0,10">

@@ -132,6 +132,21 @@ public sealed class SkillEngineService
         return matched.Take(Math.Max(1, maxSkills)).ToList();
     }
 
+    public string BuildActiveSkillPromptBlock(string userInput, int maxSkills = 3)
+    {
+        var matched = MatchSkillsForTurn(userInput, maxSkills);
+        if (matched.Count == 0)
+            return "";
+        var sb = new StringBuilder();
+        foreach (var s in matched)
+        {
+            sb.AppendLine($"### Skill @{s.Id} ({s.Name})");
+            sb.AppendLine(s.InstructionsBody.Trim());
+            sb.AppendLine();
+        }
+        return sb.ToString().TrimEnd();
+    }
+
     public static SkillDefinition? ParseSkillMarkdown(string rawMarkdown, string sourcePath)
     {
         if (string.IsNullOrWhiteSpace(rawMarkdown))

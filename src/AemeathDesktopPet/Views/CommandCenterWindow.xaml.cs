@@ -205,6 +205,7 @@ public partial class CommandCenterWindow : Window
     private void NewConversation_Click(object sender, RoutedEventArgs e) => _vm.StartNewConversation();
     private void DeleteConversation_Click(object sender, RoutedEventArgs e) => _vm.DeleteCurrentConversation();
     private void CompactConversation_Click(object sender, RoutedEventArgs e) => _vm.CompactCurrentConversation();
+    private async void SendToAntigravity_Click(object sender, RoutedEventArgs e) => await RunSafeAsync(() => _vm.SendToAntigravityAsync());
 
     private void AddAutomationRule_Click(object sender, RoutedEventArgs e) => _vm.AddAutomationRule();
 

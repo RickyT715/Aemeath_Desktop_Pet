@@ -194,7 +194,7 @@ public sealed class MemoryConsolidationService
     /// Builds a compact Working Brief (Cline Memory Bank / Letta Working Memory style)
     /// summarizing active Open Loops + top pinned semantic/procedural memories.
     /// </summary>
-    public string BuildWorkingBrief(int maxMemories = 6)
+    public string BuildWorkingBrief(int maxMemories = 6, bool includePinnedMemories = true)
     {
         var sb = new StringBuilder();
         var due = _reminders.GetDueReminders(DateTime.UtcNow);
@@ -209,12 +209,15 @@ public sealed class MemoryConsolidationService
                 sb.AppendLine($"- [Pending Approval] {t.Title} ({t.CapabilityId})");
         }
 
-        var pinned = _memory.FormatForPrompt(maxItems: maxMemories);
-        if (!string.IsNullOrWhiteSpace(pinned))
+        if (includePinnedMemories && maxMemories > 0)
         {
-            if (sb.Length > 0)
-                sb.AppendLine();
-            sb.AppendLine(pinned);
+            var pinned = _memory.FormatForPrompt(maxItems: maxMemories);
+            if (!string.IsNullOrWhiteSpace(pinned))
+            {
+                if (sb.Length > 0)
+                    sb.AppendLine();
+                sb.AppendLine(pinned);
+            }
         }
 
         return sb.ToString().Trim();

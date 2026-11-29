@@ -456,6 +456,10 @@ public class PetViewModel : INotifyPropertyChanged
                 () => _config.Config.OpenAiCompatApiKey,
                 () => _config.Config.ResolveExecutionProfile()),
             "gemini" => new GeminiApiService(() => _config.Config, () => _stats.Stats),
+            "antigravity" when _assistantHost?.Antigravity != null => _assistantHost.Antigravity,
+            "antigravity" => new AntigravityChatService(
+                () => _config.Config.Antigravity,
+                () => _config.Config.ResolveExecutionProfile()),
             "proxy" => new ProxyApiService(() => _config.Config, () => _stats.Stats),
             _ => new ClaudeApiService(() => _config.Config, () => _stats.Stats),
         };
