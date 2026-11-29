@@ -265,7 +265,7 @@ public class ProxyApiService : IChatService
         {
             var contentParts = new object[]
             {
-                new { type = "image", source = new { type = "base64", media_type = "image/jpeg", data = Convert.ToBase64String(screenshot) } },
+                new { type = "image", source = new { type = "base64", media_type = ScreenCaptureService.DetectImageMimeType(screenshot), data = Convert.ToBase64String(screenshot) } },
                 new { type = "text", text = userMessage }
             };
             messages.Add(new { role = "user", content = contentParts });
@@ -282,7 +282,7 @@ public class ProxyApiService : IChatService
         var payload = new
         {
             model,
-            max_tokens = 300,
+            max_tokens = 2048,
             system = systemPrompt,
             messages,
             stream,

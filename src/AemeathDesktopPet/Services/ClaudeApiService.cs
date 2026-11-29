@@ -155,7 +155,7 @@ public class ClaudeApiService : IChatService
         {
             var contentParts = new object[]
             {
-                new { type = "image", source = new { type = "base64", media_type = "image/jpeg", data = Convert.ToBase64String(screenshot) } },
+                new { type = "image", source = new { type = "base64", media_type = ScreenCaptureService.DetectImageMimeType(screenshot), data = Convert.ToBase64String(screenshot) } },
                 new { type = "text", text = userMessage }
             };
             messages.Add(new { role = "user", content = contentParts });
@@ -165,11 +165,22 @@ public class ClaudeApiService : IChatService
             messages.Add(new { role = "user", content = userMessage });
         }
 
+        // Pin static system prompt with Anthropic ephemeral cache_control for KV-cache savings
+        var systemBlocks = new object[]
+        {
+            new
+            {
+                type = "text",
+                text = systemPrompt,
+                cache_control = new { type = "ephemeral" }
+            }
+        };
+
         var payload = new
         {
             model = "claude-sonnet-4-5-20250929",
-            max_tokens = 300,
-            system = systemPrompt,
+            max_tokens = 2048,
+            system = systemBlocks,
             messages,
             stream,
         };

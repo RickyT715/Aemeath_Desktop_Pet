@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -17,17 +18,70 @@ public sealed record McpToolSecurityCheck(
 
 /// <summary>
 /// Hardened Model Context Protocol (MCP) client over stdio JSON-RPC 2.0.
-/// Features background stderr draining, request/response ID correlation, timeouts,
-/// static tool-poisoning detection, and SHA-256 schema pinning against rug-pull attacks.
+/// Features environment-variable allowlist scrubbing (never leaks host API keys),
+/// Windows Job Object containment (zero orphan children), background stderr draining,
+/// request/response ID correlation, timeouts, static tool-poisoning detection, and
+/// SHA-256 schema pinning against rug-pull attacks.
 /// </summary>
 public partial class McpClientService : IDisposable
 {
+    private static readonly HashSet<string> AllowedChildEnvVars = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP",
+        "PATHEXT", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"
+    };
+
     private readonly ConcurrentDictionary<string, McpConnection> _connections = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, McpToolInfo> _discoveredTools = new(StringComparer.Ordinal);
+    private readonly IntPtr _childJobHandle;
     private int _requestId;
     private bool _disposed;
 
     public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(15);
+
+    public McpClientService()
+    {
+        _childJobHandle = CreateKillOnCloseJobObject();
+    }
+
+    /// <summary>
+    /// Builds a least-privilege environment dictionary forwarding ONLY OS essentials
+    /// and stripping all host secrets (ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, etc.).
+    /// </summary>
+    public static Dictionary<string, string> BuildSandboxedEnvironment(
+        IDictionary<string, string?>? sourceEnv = null,
+        IReadOnlyDictionary<string, string>? explicitAllowlistOverrides = null)
+    {
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (sourceEnv != null)
+        {
+            foreach (var kv in sourceEnv)
+            {
+                if (AllowedChildEnvVars.Contains(kv.Key) && !string.IsNullOrEmpty(kv.Value))
+                    result[kv.Key] = kv.Value;
+            }
+        }
+        else
+        {
+            foreach (var name in AllowedChildEnvVars)
+            {
+                var val = Environment.GetEnvironmentVariable(name);
+                if (!string.IsNullOrEmpty(val))
+                    result[name] = val;
+            }
+        }
+
+        if (explicitAllowlistOverrides != null)
+        {
+            foreach (var kv in explicitAllowlistOverrides)
+            {
+                if (!string.IsNullOrWhiteSpace(kv.Key) && kv.Value != null)
+                    result[kv.Key] = kv.Value;
+            }
+        }
+
+        return result;
+    }
 
     public async Task ConnectAsync(McpServerDefinition server, CancellationToken ct = default)
     {
@@ -50,8 +104,20 @@ public partial class McpClientService : IDisposable
             StandardErrorEncoding = Encoding.UTF8
         };
 
+        // Scrub parent process environment so host API keys never leak into MCP child processes
+        psi.Environment.Clear();
+        foreach (var kv in BuildSandboxedEnvironment())
+            psi.Environment[kv.Key] = kv.Value;
+
         var process = Process.Start(psi)
             ?? throw new InvalidOperationException($"Failed to start MCP server: {server.Name}");
+
+        if (_childJobHandle != IntPtr.Zero)
+        {
+            try
+            { AssignProcessToJobObject(_childJobHandle, process.Handle); }
+            catch { /* Best-effort Job Object assignment under nested job sandboxes */ }
+        }
 
         var conn = new McpConnection(server.Id, server.Name, process);
         _connections[server.Id] = conn;
@@ -338,7 +404,100 @@ public partial class McpClientService : IDisposable
             conn.Dispose();
         _connections.Clear();
         _discoveredTools.Clear();
+        if (_childJobHandle != IntPtr.Zero)
+            CloseHandle(_childJobHandle);
         GC.SuppressFinalize(this);
+    }
+
+    private static IntPtr CreateKillOnCloseJobObject()
+    {
+        if (!OperatingSystem.IsWindows())
+            return IntPtr.Zero;
+        try
+        {
+            var job = CreateJobObjectW(IntPtr.Zero, null);
+            if (job == IntPtr.Zero)
+                return IntPtr.Zero;
+
+            var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+            {
+                BasicLimitInformation = new JOBOBJECT_BASIC_LIMIT_INFORMATION
+                {
+                    LimitFlags = 0x2000 // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                }
+            };
+            var length = Marshal.SizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>();
+            var ptr = Marshal.AllocHGlobal(length);
+            try
+            {
+                Marshal.StructureToPtr(info, ptr, false);
+                if (!SetInformationJobObject(job, 9 /* JobObjectExtendedLimitInformation */, ptr, (uint)length))
+                {
+                    CloseHandle(job);
+                    return IntPtr.Zero;
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(ptr);
+            }
+            return job;
+        }
+        catch
+        {
+            return IntPtr.Zero;
+        }
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string? lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetInformationJobObject(IntPtr hJob, int infoClass, IntPtr lpJobObjectInfo, uint cbJobObjectInfoLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+    {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IO_COUNTERS
+    {
+        public ulong ReadOperationCount;
+        public ulong WriteOperationCount;
+        public ulong OtherOperationCount;
+        public ulong ReadTransferCount;
+        public ulong WriteTransferCount;
+        public ulong OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
     }
 
     [GeneratedRegex(

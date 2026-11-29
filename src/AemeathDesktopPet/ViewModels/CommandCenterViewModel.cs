@@ -19,22 +19,79 @@ public enum CommandCenterSection
     Privacy
 }
 
-public sealed class ConversationMessageVm
+public sealed class ConversationMessageVm : INotifyPropertyChanged
 {
+    private string _content = "";
+    private string _providerLabel = "";
+    private int _latencyMs;
+    private string _citationsText = "";
+
     public string Role { get; init; } = "assistant";
-    public string Content { get; init; } = "";
     public string TimestampLabel { get; init; } = DateTime.Now.ToString("HH:mm", CultureInfo.InvariantCulture);
-    public string ProviderLabel { get; init; } = "";
-    public int LatencyMs { get; init; }
-    public string CitationsText { get; init; } = "";
+
+    public string Content
+    {
+        get => _content;
+        set
+        {
+            if (_content == value)
+                return;
+            _content = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public string ProviderLabel
+    {
+        get => _providerLabel;
+        set
+        {
+            if (_providerLabel == value)
+                return;
+            _providerLabel = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(MetadataLine));
+        }
+    }
+
+    public int LatencyMs
+    {
+        get => _latencyMs;
+        set
+        {
+            if (_latencyMs == value)
+                return;
+            _latencyMs = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(MetadataLine));
+        }
+    }
+
+    public string CitationsText
+    {
+        get => _citationsText;
+        set
+        {
+            if (_citationsText == value)
+                return;
+            _citationsText = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(HasCitations));
+        }
+    }
+
     public bool IsUser => Role == "user";
     public bool IsAssistant => Role != "user";
-    public bool HasCitations => !string.IsNullOrWhiteSpace(CitationsText);
-    public string MetadataLine => string.IsNullOrWhiteSpace(ProviderLabel)
+    public bool HasCitations => !string.IsNullOrWhiteSpace(_citationsText);
+    public string MetadataLine => string.IsNullOrWhiteSpace(_providerLabel)
         ? TimestampLabel
-        : LatencyMs > 0
-            ? $"{ProviderLabel} · {LatencyMs} ms · {TimestampLabel}"
-            : $"{ProviderLabel} · {TimestampLabel}";
+        : _latencyMs > 0
+            ? $"{_providerLabel} · {_latencyMs} ms · {TimestampLabel}"
+            : $"{_providerLabel} · {TimestampLabel}";
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+    private void OnPropertyChanged([CallerMemberName] string? name = null)
+        => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 }
 
 /// <summary>
@@ -87,6 +144,10 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
     private string _knowledgeFolderInput = "";
     private string _knowledgeQuery = "";
     private string _connectorPathInput = "";
+    private string _contextBudgetLabel = "Context: 0/12k (0%)";
+    private string _usageLedgerSummary = "30d LLM: 0 calls";
+    private string _newAutomationName = "";
+    private string _newAutomationSchedule = "60m";
     private VoiceSessionState _voiceState = VoiceSessionState.Idle;
 
     public ObservableCollection<ReminderItem> Reminders { get; } = new();
@@ -352,6 +413,30 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         private set { _sidecarSummary = value; OnPropertyChanged(); }
     }
 
+    public string ContextBudgetLabel
+    {
+        get => _contextBudgetLabel;
+        private set { _contextBudgetLabel = value; OnPropertyChanged(); }
+    }
+
+    public string UsageLedgerSummary
+    {
+        get => _usageLedgerSummary;
+        private set { _usageLedgerSummary = value; OnPropertyChanged(); }
+    }
+
+    public string NewAutomationName
+    {
+        get => _newAutomationName;
+        set { _newAutomationName = value; OnPropertyChanged(); }
+    }
+
+    public string NewAutomationSchedule
+    {
+        get => _newAutomationSchedule;
+        set { _newAutomationSchedule = value; OnPropertyChanged(); }
+    }
+
     public IReadOnlyList<string> MemoryCategories { get; } = new[] { "fact", "preference", "profile", "event" };
 
     public bool IsEditingMemory => !string.IsNullOrEmpty(_editingMemoryId);
@@ -554,10 +639,104 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         RefreshKnowledge();
         RefreshConnectors();
         RefreshApprovalsAndReceipts();
+        RefreshAutomations();
         RefreshMemories();
         RefreshDiagnostics();
+        RefreshContextBudget();
         RefreshAudit();
         RefreshStatus();
+    }
+
+    public void RefreshAutomations()
+    {
+        if (_disposed || _host.IsDisposed)
+            return;
+        AutomationRules.Clear();
+        foreach (var rule in _host.Database.ListAutomationRules())
+            AutomationRules.Add(rule);
+    }
+
+    public void RefreshContextBudget(ContextBudgetSnapshot? overrideSnapshot = null)
+    {
+        if (_disposed || _host.IsDisposed)
+            return;
+        if (overrideSnapshot != null)
+        {
+            ContextBudgetLabel = overrideSnapshot.DisplayLabel;
+            return;
+        }
+        var profile = ContextWindowManager.ResolveProfile(
+            _host.Config.Config.AiProvider,
+            _host.Config.Config.AiProvider == "ollama"
+                ? _host.Config.Config.OllamaChatModel
+                : _host.Config.Config.OpenAiCompatModel);
+        var snap = _host.ContextWindow.InspectThreadBudget(_selectedThread?.Id, profile);
+        ContextBudgetLabel = snap.DisplayLabel;
+    }
+
+    public void CompactCurrentConversation()
+    {
+        if (_selectedThread == null)
+            return;
+        var rec = _host.ContextWindow.CompactThread(_selectedThread.Id, keepRecentCount: 4);
+        RefreshContextBudget();
+        StatusNotice = rec != null
+            ? $"Compacted context (×{rec.CompactionCount}): {rec.OriginalTokenEstimate} -> {rec.CompactedTokenEstimate} est. tokens."
+            : "Conversation is already concise — no compaction needed.";
+        RefreshAudit();
+    }
+
+    public void AddAutomationRule(string? name = null, string? schedule = null, string actionPayload = "morning-standup")
+    {
+        var resolvedName = (name ?? NewAutomationName).Trim();
+        var resolvedSchedule = (schedule ?? NewAutomationSchedule).Trim();
+        if (string.IsNullOrWhiteSpace(resolvedName))
+            resolvedName = "Scheduled Assistant Brief";
+        if (string.IsNullOrWhiteSpace(resolvedSchedule))
+            resolvedSchedule = "60m";
+
+        var triggerKind = resolvedSchedule.Contains(':') ? "daily_time" : "interval";
+        _host.Database.UpsertAutomationRule(new AutomationRuleRecord
+        {
+            Name = resolvedName,
+            TriggerKind = triggerKind,
+            ScheduleExpr = resolvedSchedule,
+            ActionKind = "recipe",
+            ActionPayload = actionPayload,
+            Enabled = true
+        });
+        NewAutomationName = "";
+        StatusNotice = $"Saved automation rule \"{resolvedName}\" ({triggerKind}: {resolvedSchedule}).";
+        RefreshAutomations();
+        RefreshAudit();
+    }
+
+    public void ToggleAutomationRule(string ruleId)
+    {
+        var rule = _host.Database.ListAutomationRules().FirstOrDefault(r => r.Id == ruleId);
+        if (rule == null)
+            return;
+        rule.Enabled = !rule.Enabled;
+        _host.Database.UpsertAutomationRule(rule);
+        StatusNotice = rule.Enabled ? $"Enabled rule \"{rule.Name}\"." : $"Paused rule \"{rule.Name}\".";
+        RefreshAutomations();
+    }
+
+    public void DeleteAutomationRule(string ruleId)
+    {
+        if (_host.Database.DeleteAutomationRule(ruleId))
+        {
+            StatusNotice = "Deleted automation rule.";
+            RefreshAutomations();
+        }
+    }
+
+    public void RunMemoryConsolidationNow()
+    {
+        var report = _host.MemoryConsolidation.ConsolidateNow();
+        StatusNotice = $"Sleep-time consolidation done: {report.MergedDuplicates} merged, {report.LinksCreated} links, {report.DecayedEpisodicArchived} decayed.";
+        RefreshMemories();
+        RefreshAudit();
     }
 
     private void LoadInitialConversation()
@@ -771,36 +950,46 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         RefreshStatus(isThinking: true);
         _suppressHostRefresh = true;
         var sw = System.Diagnostics.Stopwatch.StartNew();
+        var assistantVm = new ConversationMessageVm
+        {
+            Role = "assistant",
+            Content = "",
+            ProviderLabel = "Streaming..."
+        };
+        var placeholderAdded = false;
         try
         {
             var effectiveChat = _host.Sidecar.CreateLiveChatService() ?? _getChatService();
-            var resp = await _host.Coordinator.HandleUserInputAsync(
+            var resp = await _host.Coordinator.HandleUserInputStreamAsync(
                 text,
                 effectiveChat,
-                priorHistory);
+                priorHistory,
+                onToken: chunk =>
+                {
+                    DispatchUi(() =>
+                    {
+                        if (!placeholderAdded)
+                        {
+                            Conversation.Add(assistantVm);
+                            placeholderAdded = true;
+                        }
+                        assistantVm.Content += chunk;
+                    });
+                },
+                threadId: activeThread.Id);
             sw.Stop();
 
-            var providerLabel = resp.HandledLocally
-                ? (resp.Citations.Any(c => c.Contains("Ollama", StringComparison.OrdinalIgnoreCase)) ? "Local Ollama" : "Local")
-                : (_host.Config.Config.AiProvider switch
-                {
-                    "gemini" => "Gemini",
-                    "openai_compat" => "OpenAI-Compat",
-                    "ollama" => "Local Ollama",
-                    "proxy" => "Proxy",
-                    _ => "Cloud"
-                });
-
+            var providerLabel = ResolveProviderLabel(resp, effectiveChat);
             var citationsText = resp.Citations.Count > 0 ? string.Join("  ", resp.Citations) : "";
             var latencyMs = Math.Max(1, (int)sw.ElapsedMilliseconds);
-            Conversation.Add(new ConversationMessageVm
-            {
-                Role = "assistant",
-                Content = resp.ReplyText,
-                ProviderLabel = providerLabel,
-                LatencyMs = latencyMs,
-                CitationsText = citationsText
-            });
+
+            if (!placeholderAdded)
+                Conversation.Add(assistantVm);
+
+            assistantVm.Content = resp.ReplyText;
+            assistantVm.ProviderLabel = providerLabel;
+            assistantVm.LatencyMs = latencyMs;
+            assistantVm.CitationsText = citationsText;
 
             _host.Database.AppendConversationMessage(new ConversationMessageRecord
             {
@@ -815,6 +1004,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
             _legacyChatMemory?.AddMessage(new ChatMessage("assistant", resp.ReplyText));
             _legacyChatMemory?.Save();
             RefreshConversationThreads();
+            RefreshContextBudget(resp.ContextBudget);
 
             if (resp.CreatedApprovalTask != null)
             {
@@ -831,6 +1021,41 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
             IsBusy = false;
             RefreshAll();
         }
+    }
+
+    private string ResolveProviderLabel(AssistantTurnResponse resp, IChatService? effectiveChat)
+    {
+        if (resp.HandledLocally)
+        {
+            if (resp.Citations.Any(c => c.Contains("Ollama", StringComparison.OrdinalIgnoreCase)))
+                return "Local Ollama";
+            if (resp.Citations.Any(c => c.Contains("Loopback", StringComparison.OrdinalIgnoreCase)))
+                return "Local Loopback LLM";
+            return "Local";
+        }
+
+        if (effectiveChat is BackendAgentService)
+            return "Python Sidecar";
+        if (effectiveChat is OllamaChatService)
+            return "Local Ollama";
+        if (effectiveChat is OpenAiCompatibleChatService)
+            return "OpenAI-Compat";
+        if (effectiveChat is GeminiApiService)
+            return "Gemini";
+        if (effectiveChat is ClaudeApiService)
+            return "Claude";
+        if (effectiveChat is ProxyApiService)
+            return "Proxy";
+
+        return _host.Config.Config.AiProvider switch
+        {
+            "gemini" => "Gemini",
+            "claude" => "Claude",
+            "openai_compat" => "OpenAI-Compat",
+            "ollama" => "Local Ollama",
+            "proxy" => "Proxy",
+            _ => "Cloud"
+        };
     }
 
     public void SetStatusNotice(string message) => StatusNotice = message;
@@ -979,6 +1204,22 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         StatusNotice = ok
             ? "Canonical memory updated."
             : "Update blocked by a 'Prevent re-learning' tombstone.";
+        CancelEditMemory();
+        RefreshAll();
+    }
+
+    /// <summary>
+    /// Bi-temporal evolution: archives the older memory with valid_until_utc and records the new active fact.
+    /// </summary>
+    public void EvolveEditMemory()
+    {
+        if (string.IsNullOrEmpty(_editingMemoryId) || string.IsNullOrWhiteSpace(_editingMemoryText))
+            return;
+
+        var evolved = _host.CanonicalMemory.SupersedeMemory(_editingMemoryId, _editingMemoryText);
+        StatusNotice = evolved != null
+            ? $"Memory evolved (bi-temporal history preserved, rev #{evolved.Revision})."
+            : "Memory evolution blocked by a 'Prevent re-learning' tombstone.";
         CancelEditMemory();
         RefreshAll();
     }
@@ -1143,6 +1384,25 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         RefreshAudit();
     }
 
+    public async Task SearchKnowledgeAsync(string? explicitQuery = null)
+    {
+        var q = (explicitQuery ?? KnowledgeQuery).Trim();
+        KnowledgeSearchResults.Clear();
+        if (string.IsNullOrEmpty(q))
+            return;
+
+        var hits = await _host.Knowledge.SearchAsync(q, limit: 8);
+        foreach (var hit in hits)
+            KnowledgeSearchResults.Add(hit);
+
+        var telemetry = _host.Knowledge.LastTelemetry;
+        var suffix = telemetry != null ? $" ({telemetry.SummaryLabel})" : "";
+        StatusNotice = KnowledgeSearchResults.Count > 0
+            ? $"Found {KnowledgeSearchResults.Count} local document match(es) for \"{q}\"{suffix}."
+            : $"No indexed documents matched \"{q}\".";
+        RefreshAudit();
+    }
+
     // --- Read-Only Calendar & Mail Connector Commands ---
 
     public void AddCalendarConnector(string? explicitPath = null)
@@ -1232,12 +1492,24 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
 
     private void ApplyVoiceResultToConversation(VoiceTurnResult result)
     {
+        if (_selectedThread == null)
+            StartNewConversation("General Assistant");
+        var activeThread = _selectedThread!;
+
         if (!string.IsNullOrWhiteSpace(result.Transcript))
         {
+            var userContent = $"[Voice] {result.Transcript}";
             Conversation.Add(new ConversationMessageVm
             {
                 Role = "user",
-                Content = $"[Voice] {result.Transcript}"
+                Content = userContent
+            });
+            _host.Database.AppendConversationMessage(new ConversationMessageRecord
+            {
+                ThreadId = activeThread.Id,
+                Role = "user",
+                Content = userContent,
+                ProviderLabel = "Voice"
             });
         }
 
@@ -1247,7 +1519,16 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
             {
                 Role = "assistant",
                 Content = result.ReplyText,
+                ProviderLabel = result.SpokenOutLoud ? "Voice + TTS" : "Voice",
                 CitationsText = result.Citations.Count > 0 ? string.Join("  ", result.Citations) : ""
+            });
+            _host.Database.AppendConversationMessage(new ConversationMessageRecord
+            {
+                ThreadId = activeThread.Id,
+                Role = "assistant",
+                Content = result.ReplyText,
+                ProviderLabel = result.SpokenOutLoud ? "Voice + TTS" : "Voice",
+                CitationsJson = JsonSerializer.Serialize(result.Citations)
             });
             StatusNotice = result.SpokenOutLoud
                 ? "Voice turn completed and spoken aloud."
@@ -1258,6 +1539,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
             StatusNotice = result.ErrorMessage;
         }
 
+        RefreshConversationThreads();
         RefreshAll();
     }
 
@@ -1382,6 +1664,12 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         VaultSummary = health.IsHealthy
             ? $"Windows DPAPI Vault Healthy — {health.StoredKeyCount} encrypted key(s) stored (zero plaintext in config.json)"
             : $"Vault warning: {health.LastError}";
+
+        var usage = _host.Database.GetLlmUsageSummary(lastDays: 30);
+        var totalTok = usage.TotalPromptTokens + usage.TotalCompletionTokens;
+        var tokLabel = totalTok >= 1000 ? $"{totalTok / 1000.0:F1}k" : $"{totalTok}";
+        var cacheLabel = usage.TotalCachedTokens >= 1000 ? $"{usage.TotalCachedTokens / 1000.0:F1}k" : $"{usage.TotalCachedTokens}";
+        UsageLedgerSummary = $"30d LLM Usage: {usage.TotalCalls} call(s) · {tokLabel} tok ({cacheLabel} cached) · avg {usage.AverageLatencyMs:F0} ms · ~${usage.TotalEstimatedCostUsd:F3}";
 
         var backend = _host.Sidecar.Manager ?? _getBackend();
         if (_host.Config.Config.ResolveExecutionProfile() == ExecutionProfile.LocalOnly)

@@ -99,7 +99,7 @@ public class TrustSpineTests
         try
         {
             // Instance 1: submit a ScratchNote task -> enters durable WaitingApproval (no file created yet)
-            var db1 = new AssistantDatabase(dir);
+            using var db1 = new AssistantDatabase(dir);
             var broker1 = new CapabilityBroker(db1, new PolicyEngine(), () => ExecutionProfile.LocalOnly);
             broker1.Register(new ScratchNoteCapabilityHandler(db1, dir));
 
@@ -128,7 +128,7 @@ public class TrustSpineTests
             Assert.Single(db1.ListTasks(AssistantTaskState.WaitingApproval));
 
             // Instance 2 (simulating full app restart): task is still WaitingApproval -> approve -> executes
-            var db2 = new AssistantDatabase(dir);
+            using var db2 = new AssistantDatabase(dir);
             var broker2 = new CapabilityBroker(db2, new PolicyEngine(), () => ExecutionProfile.LocalOnly);
             broker2.Register(new ScratchNoteCapabilityHandler(db2, dir));
 
@@ -170,7 +170,7 @@ public class TrustSpineTests
         var dir = CreateTempDir();
         try
         {
-            var db = new AssistantDatabase(dir);
+            using var db = new AssistantDatabase(dir);
             var mem = new CanonicalMemoryItem
             {
                 Category = "preference",
@@ -186,7 +186,7 @@ public class TrustSpineTests
             Assert.Empty(db.ListMemoryItems("active"));
 
             // Simulate restart & attempted re-learning of forgotten fact
-            var dbReloaded = new AssistantDatabase(dir);
+            using var dbReloaded = new AssistantDatabase(dir);
             var blockedRev = dbReloaded.UpsertMemoryItem(new CanonicalMemoryItem
             {
                 Category = "preference",

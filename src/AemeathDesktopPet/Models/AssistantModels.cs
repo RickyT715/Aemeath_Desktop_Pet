@@ -90,12 +90,17 @@ public sealed class CanonicalMemoryItem
 {
     public string Id { get; set; } = Guid.NewGuid().ToString("N")[..12];
     public string Category { get; set; } = "fact"; // "profile", "fact", "preference", "event", "episode"
+    public string MemoryType { get; set; } = "semantic"; // CoALA taxonomy: "semantic", "episodic", "procedural"
     public string MemoryKey { get; set; } = "";
     public string Content { get; set; } = "";
     public double Confidence { get; set; } = 0.85;
+    public double Importance { get; set; } = 0.65; // [0.0, 1.0] for Stanford Recency x Importance x Relevance
+    public int AccessCount { get; set; }
+    public DateTime? LastAccessedUtc { get; set; }
+    public string EntitiesJson { get; set; } = "[]";
     public string Provenance { get; set; } = "user"; // "user", "conversation", "proposal"
     public long Revision { get; set; } = 1;
-    public string Status { get; set; } = "active"; // "active", "pending_review", "archived", "forgotten"
+    public string Status { get; set; } = "active"; // "active", "pending_review", "archived", "superseded", "forgotten"
     public bool PreventRelearn { get; set; }
     public DateTime? ExpiresAtUtc { get; set; }
     public DateTime ValidFromUtc { get; set; } = DateTime.UtcNow;
@@ -343,4 +348,93 @@ public sealed class AutomationRuleRecord
     public string StatusSummary => Enabled
         ? $"{TriggerKind} ({ScheduleExpr}) -> {ActionKind}:{ActionPayload}"
         : $"Disabled · {TriggerKind} ({ScheduleExpr})";
+}
+
+// --- Schema v4: Cognitive Memory Links, Anchored Context Compaction & LLM Usage Ledger ---
+
+public sealed class MemoryLinkRecord
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N")[..12];
+    public string SourceMemoryId { get; set; } = "";
+    public string TargetMemoryId { get; set; } = "";
+    public string RelationType { get; set; } = "related_entity"; // "related_entity", "supersedes", "derived_from"
+    public double Weight { get; set; } = 0.5;
+    public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+}
+
+/// <summary>
+/// Factory.ai-inspired 6-slot anchored summary state persisted non-destructively per thread.
+/// </summary>
+public sealed class AnchoredCompactionState
+{
+    public string SessionIntent { get; set; } = "";
+    public List<string> ConfirmedFacts { get; set; } = new();
+    public List<string> ActiveArtifacts { get; set; } = new();
+    public List<string> OpenTasksAndApprovals { get; set; } = new();
+    public List<string> ErrorsAndConstraints { get; set; } = new();
+    public List<string> NextSteps { get; set; } = new();
+}
+
+public sealed class ThreadCompactionRecord
+{
+    public string ThreadId { get; set; } = "";
+    public string CompactedUpToMessageId { get; set; } = "";
+    public string SummaryJson { get; set; } = "{}";
+    public string SummaryMarkdown { get; set; } = "";
+    public int OriginalTokenEstimate { get; set; }
+    public int CompactedTokenEstimate { get; set; }
+    public int CompactionCount { get; set; }
+    public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
+}
+
+public sealed class LlmUsageRecord
+{
+    public long Id { get; set; }
+    public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+    public string Provider { get; set; } = "";
+    public string Model { get; set; } = "";
+    public string Operation { get; set; } = "chat"; // "chat", "compact", "embed", "rerank", "tool_loop"
+    public int PromptTokens { get; set; }
+    public int CompletionTokens { get; set; }
+    public int CachedTokens { get; set; }
+    public int LatencyMs { get; set; }
+    public double EstimatedCostUsd { get; set; }
+}
+
+public sealed record LlmUsageSummary(
+    int TotalCalls,
+    long TotalPromptTokens,
+    long TotalCompletionTokens,
+    long TotalCachedTokens,
+    double TotalEstimatedCostUsd,
+    double AverageLatencyMs);
+
+public sealed record ContextBudgetSnapshot(
+    string Provider,
+    string Model,
+    int EstimatedUsedTokens,
+    int EffectiveBudgetTokens,
+    int ReserveOutputTokens,
+    int MicroCompactedMessages,
+    int OffloadedArtifacts,
+    bool HasAnchoredCompaction,
+    int CompactionCount,
+    string CachePrefixHash)
+{
+    public double UtilizationRatio => EffectiveBudgetTokens <= 0
+        ? 0
+        : Math.Clamp((double)EstimatedUsedTokens / EffectiveBudgetTokens, 0, 1.5);
+
+    public string DisplayLabel
+    {
+        get
+        {
+            var pct = (int)Math.Round(UtilizationRatio * 100);
+            var usedK = EstimatedUsedTokens >= 1000 ? $"{EstimatedUsedTokens / 1000.0:F1}k" : $"{EstimatedUsedTokens}";
+            var budK = EffectiveBudgetTokens >= 1000 ? $"{EffectiveBudgetTokens / 1000.0:F0}k" : $"{EffectiveBudgetTokens}";
+            return HasAnchoredCompaction
+                ? $"Context: {usedK}/{budK} ({pct}% · compacted ×{CompactionCount})"
+                : $"Context: {usedK}/{budK} ({pct}%)";
+        }
+    }
 }

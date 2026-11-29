@@ -189,7 +189,20 @@ public sealed class DataBackupService
             var dbSrc = Path.Combine(extractDir, "assistant.db");
             if (File.Exists(dbSrc))
             {
-                File.Copy(dbSrc, Path.Combine(_dataRoot.DirectoryPath, "assistant.db"), overwrite: true);
+                var dbDst = Path.Combine(_dataRoot.DirectoryPath, "assistant.db");
+                _db.CloseConnections();
+                foreach (var suffix in new[] { "-wal", "-shm" })
+                {
+                    var sidecar = dbDst + suffix;
+                    if (File.Exists(sidecar))
+                    {
+                        try
+                        { File.Delete(sidecar); }
+                        catch { }
+                    }
+                }
+                File.Copy(dbSrc, dbDst, overwrite: true);
+                _db.EnsureWalMode();
                 restored++;
             }
 

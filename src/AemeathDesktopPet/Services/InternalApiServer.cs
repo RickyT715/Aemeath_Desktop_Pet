@@ -16,10 +16,12 @@ public class InternalApiServer : IDisposable
 {
     private int _port;
     private readonly string _authToken;
-    private readonly StatsService _stats;
-    private readonly MusicService _music;
-    private readonly BehaviorEngine _behavior;
-    private readonly PomodoroIntegrationService? _pomodoro;
+    private StatsService? _stats;
+    private MusicService? _music;
+    private BehaviorEngine? _behavior;
+    private PomodoroIntegrationService? _pomodoro;
+    private readonly LocalKnowledgeService? _knowledge;
+    private readonly CanonicalMemoryManager? _memory;
 
     private HttpListener? _listener;
     private CancellationTokenSource? _cts;
@@ -33,17 +35,34 @@ public class InternalApiServer : IDisposable
 
     public int ListeningPort => _port;
     public string AuthToken => _authToken;
+    public bool IsListening => _listener is { IsListening: true };
 
     public InternalApiServer(
         int port,
-        StatsService stats,
-        MusicService music,
-        BehaviorEngine behavior,
+        StatsService? stats,
+        MusicService? music,
+        BehaviorEngine? behavior,
         PomodoroIntegrationService? pomodoro,
-        string? authToken = null)
+        string? authToken = null,
+        LocalKnowledgeService? knowledge = null,
+        CanonicalMemoryManager? memory = null)
     {
         _port = port;
         _authToken = authToken ?? "";
+        _stats = stats;
+        _music = music;
+        _behavior = behavior;
+        _pomodoro = pomodoro;
+        _knowledge = knowledge;
+        _memory = memory;
+    }
+
+    public void AttachPetRuntime(
+        StatsService stats,
+        MusicService music,
+        BehaviorEngine behavior,
+        PomodoroIntegrationService? pomodoro = null)
+    {
         _stats = stats;
         _music = music;
         _behavior = behavior;
@@ -136,6 +155,9 @@ public class InternalApiServer : IDisposable
                 "/internal/screen" when method == "GET" => HandleGetScreen(),
                 "/internal/music/control" when method == "POST" => await HandleMusicControlAsync(request).ConfigureAwait(false),
                 "/internal/pet/state" when method == "GET" => HandleGetPetState(),
+                "/internal/rag/search" when method == "POST" => await HandleRagSearchAsync(request).ConfigureAwait(false),
+                "/internal/memory/search" when method == "POST" => await HandleMemorySearchAsync(request).ConfigureAwait(false),
+                "/internal/mcp" when method == "POST" => await HandleMcpRpcAsync(request).ConfigureAwait(false),
                 _ => throw new InvalidOperationException("Not found")
             };
 
@@ -187,13 +209,26 @@ public class InternalApiServer : IDisposable
 
     private string HandleGetStats()
     {
+        if (_stats == null)
+        {
+            return JsonSerializer.Serialize(new
+            {
+                mood = 80.0,
+                energy = 80.0,
+                affection = 80.0,
+                current_state = _behavior?.CurrentState.ToString() ?? "Idle",
+                days_together = 1,
+                total_chats = 0
+            }, JsonOpts);
+        }
+
         var stats = _stats.Stats;
         var result = new
         {
             mood = stats.Mood,
             energy = stats.Energy,
             affection = stats.Affection,
-            current_state = _behavior.CurrentState.ToString(),
+            current_state = _behavior?.CurrentState.ToString() ?? "Idle",
             days_together = stats.DaysTogether,
             total_chats = stats.TotalChats
         };
@@ -209,6 +244,9 @@ public class InternalApiServer : IDisposable
 
     private async Task<string> HandleMusicControlAsync(HttpListenerRequest request)
     {
+        if (_music == null)
+            return JsonSerializer.Serialize(new { status = "unavailable", message = "Pet music player not attached" }, JsonOpts);
+
         using var reader = new StreamReader(request.InputStream, Encoding.UTF8);
         var body = await reader.ReadToEndAsync().ConfigureAwait(false);
         using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "{}" : body);
@@ -245,12 +283,75 @@ public class InternalApiServer : IDisposable
     {
         return JsonSerializer.Serialize(new
         {
-            state = _behavior.CurrentState.ToString(),
+            state = _behavior?.CurrentState.ToString() ?? "Idle",
             is_pomodoro_work = _pomodoro?.IsWorkMode ?? false,
             is_pomodoro_break = _pomodoro?.IsBreakMode ?? false,
-            is_music_playing = _music.IsPlaying,
-            current_song = _music.CurrentSongName
+            is_music_playing = _music?.IsPlaying ?? false,
+            current_song = _music?.CurrentSongName ?? ""
         }, JsonOpts);
+    }
+
+    private async Task<string> HandleRagSearchAsync(HttpListenerRequest request)
+    {
+        if (_knowledge == null)
+            return JsonSerializer.Serialize(new { hits = Array.Empty<object>() }, JsonOpts);
+
+        using var reader = new StreamReader(request.InputStream, Encoding.UTF8);
+        var body = await reader.ReadToEndAsync().ConfigureAwait(false);
+        using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "{}" : body);
+        var query = doc.RootElement.TryGetProperty("query", out var q) ? q.GetString() ?? "" : "";
+        var limit = doc.RootElement.TryGetProperty("limit", out var l) && l.TryGetInt32(out var lim)
+            ? Math.Clamp(lim, 1, 20)
+            : 5;
+
+        var hits = _knowledge.Search(query, limit);
+        return JsonSerializer.Serialize(new
+        {
+            hits = hits.Select(h => new
+            {
+                document_id = h.DocumentId,
+                relative_path = h.RelativePath,
+                citation = h.CitationLabel,
+                start_line = h.StartLine,
+                end_line = h.EndLine,
+                snippet = h.Snippet,
+                score = h.Score
+            }).ToArray()
+        }, JsonOpts);
+    }
+
+    private async Task<string> HandleMemorySearchAsync(HttpListenerRequest request)
+    {
+        if (_memory == null)
+            return JsonSerializer.Serialize(new { memories = Array.Empty<object>() }, JsonOpts);
+
+        using var reader = new StreamReader(request.InputStream, Encoding.UTF8);
+        var body = await reader.ReadToEndAsync().ConfigureAwait(false);
+        using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "{}" : body);
+        var query = doc.RootElement.TryGetProperty("query", out var q) ? q.GetString() ?? "" : "";
+        var limit = doc.RootElement.TryGetProperty("limit", out var l) && l.TryGetInt32(out var lim)
+            ? Math.Clamp(lim, 1, 20)
+            : 8;
+
+        var items = _memory.RecallForContext(query, limit, includeAssociativeHops: true, recordAccess: true);
+        return JsonSerializer.Serialize(new
+        {
+            memories = items.Select(m => new
+            {
+                id = m.Id,
+                category = m.Category,
+                memory_type = m.MemoryType,
+                content = m.Content,
+                importance = m.Importance
+            }).ToArray()
+        }, JsonOpts);
+    }
+
+    private static async Task<string> HandleMcpRpcAsync(HttpListenerRequest request)
+    {
+        using var reader = new StreamReader(request.InputStream, Encoding.UTF8);
+        var body = await reader.ReadToEndAsync().ConfigureAwait(false);
+        return McpServer.AemeathPetTools.HandleJsonRpcLine(body) ?? "{}";
     }
 
     public void Dispose()

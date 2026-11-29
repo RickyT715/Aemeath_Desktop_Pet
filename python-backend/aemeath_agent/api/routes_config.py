@@ -44,11 +44,13 @@ async def sync_config(request: ConfigSyncRequest) -> dict[str, str]:
     if "wpf_internal_port" in updated_fields or "wpf_internal_token" in updated_fields:
         from aemeath_agent.tools.music_control import configure as configure_music
         from aemeath_agent.tools.pet_stats import configure as configure_stats
+        from aemeath_agent.tools.rag_retrieval import configure_wpf_bridge as configure_rag_bridge
         from aemeath_agent.tools.screen_reader import configure as configure_screen
 
         configure_music(settings.wpf_internal_port, settings.wpf_internal_token)
         configure_stats(settings.wpf_internal_port, settings.wpf_internal_token)
         configure_screen(settings.wpf_internal_port, settings.wpf_internal_token)
+        configure_rag_bridge(settings.wpf_internal_port, settings.wpf_internal_token)
 
     logger.info("Config sync: updated fields %s", updated_fields)
     return {"status": "ok", "updated": ", ".join(updated_fields) if updated_fields else "none"}

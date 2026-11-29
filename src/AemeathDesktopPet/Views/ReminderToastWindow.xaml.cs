@@ -10,6 +10,7 @@ namespace AemeathDesktopPet.Views;
 /// </summary>
 public partial class ReminderToastWindow : Window
 {
+    private static readonly List<ReminderToastWindow> ActiveToasts = new();
     private readonly ReminderItem _reminder;
     private readonly Action<string>? _onComplete;
     private readonly Action<string, int>? _onSnooze;
@@ -29,7 +30,12 @@ public partial class ReminderToastWindow : Window
         ReminderTitleText.Text = reminder.Title;
         ReminderDueText.Text = $"Due: {reminder.DueDisplayLocal}";
 
-        Loaded += (_, _) => PositionBottomRight();
+        Loaded += (_, _) =>
+        {
+            if (!ActiveToasts.Contains(this))
+                ActiveToasts.Add(this);
+            RepositionAllToasts();
+        };
 
         _autoCloseTimer = new DispatcherTimer
         {
@@ -42,14 +48,29 @@ public partial class ReminderToastWindow : Window
         };
         _autoCloseTimer.Start();
 
-        Closed += (_, _) => _autoCloseTimer.Stop();
+        Closed += (_, _) =>
+        {
+            _autoCloseTimer.Stop();
+            ActiveToasts.Remove(this);
+            RepositionAllToasts();
+        };
     }
 
-    private void PositionBottomRight()
+    private static void RepositionAllToasts()
     {
         var workArea = SystemParameters.WorkArea;
-        Left = Math.Max(workArea.Left + 12, workArea.Right - ActualWidth - 16);
-        Top = Math.Max(workArea.Top + 12, workArea.Bottom - ActualHeight - 16);
+        var currentBottom = workArea.Bottom - 16;
+        const double gap = 10;
+
+        for (var i = 0; i < ActiveToasts.Count; i++)
+        {
+            var toast = ActiveToasts[i];
+            var w = toast.ActualWidth > 0 ? toast.ActualWidth : 320;
+            var h = toast.ActualHeight > 0 ? toast.ActualHeight : 112;
+            toast.Left = Math.Max(workArea.Left + 12, workArea.Right - w - 16);
+            toast.Top = Math.Max(workArea.Top + 12, currentBottom - h);
+            currentBottom = toast.Top - gap;
+        }
     }
 
     private void Complete_Click(object sender, RoutedEventArgs e)

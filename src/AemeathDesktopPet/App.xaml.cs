@@ -17,6 +17,14 @@ public partial class App : Application
         var dataDir = AppDataRoot.ResolveDataDirectory();
         Directory.CreateDirectory(dataDir);
 
+        // Headless MCP JSON-RPC 2.0 stdio server mode (`AemeathDesktopPet.exe --mcp-server`)
+        if (e.Args.Any(a => string.Equals(a, "--mcp-server", StringComparison.OrdinalIgnoreCase)))
+        {
+            RunStdioMcpServer(dataDir);
+            Shutdown(0);
+            return;
+        }
+
         var mutexName = AppDataRoot.GetSingleInstanceMutexName(dataDir);
         _instanceMutex = new Mutex(initiallyOwned: true, name: mutexName, createdNew: out var createdNew);
         if (!createdNew)
@@ -72,5 +80,24 @@ public partial class App : Application
         }
 
         base.OnExit(e);
+    }
+
+    private static void RunStdioMcpServer(string dataDir)
+    {
+        using var host = Host.AssistantHost.BuildAndStart(dataDir);
+        using var reader = Console.In;
+        using var writer = Console.Out;
+        string? line;
+        while ((line = reader.ReadLine()) != null)
+        {
+            if (string.IsNullOrWhiteSpace(line))
+                continue;
+            var response = Services.McpServer.AemeathPetTools.HandleJsonRpcLine(line, host);
+            if (!string.IsNullOrEmpty(response))
+            {
+                writer.WriteLine(response);
+                writer.Flush();
+            }
+        }
     }
 }

@@ -415,11 +415,21 @@
                 <TextBlock Text="+ New Chat"/>
               </Button>
               <Button x:Name="DeleteThreadButton" Style="{StaticResource DangerButtonStyle}"
-                      Click="DeleteConversation_Click" Padding="10,4" Margin="0,0,0,4"
+                      Click="DeleteConversation_Click" Padding="10,4" Margin="0,0,8,4"
                       AutomationProperties.AutomationId="DeleteThreadButton"
                       AutomationProperties.Name="Delete Current Conversation">
                 <TextBlock Text="Delete Chat"/>
               </Button>
+              <Button x:Name="CompactContextButton" Style="{StaticResource SecondaryButtonStyle}"
+                      Click="CompactConversation_Click" Padding="10,4" Margin="0,0,8,4"
+                      AutomationProperties.AutomationId="CompactContextButton"
+                      AutomationProperties.Name="Compact Thread Context">
+                <TextBlock Text="Compact"/>
+              </Button>
+              <TextBlock x:Name="ContextBudgetText" Text="{Binding ContextBudgetLabel}"
+                         FontSize="11.5" Foreground="{StaticResource AccentCyanBrush}"
+                         VerticalAlignment="Center" Margin="0,0,0,4"
+                         AutomationProperties.AutomationId="ContextBudgetText"/>
             </WrapPanel>
             <StackPanel Margin="0,0,0,8">
               <TextBlock Text="Explicit Desktop Context (Opt-In Only)"
@@ -950,7 +960,7 @@
           </Border>
 
           <!-- Execution Receipts & Undo -->
-          <Border Style="{StaticResource CardBorderStyle}">
+          <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,16">
             <StackPanel>
               <TextBlock Text="Execution Receipts"
                          FontSize="14" FontWeight="SemiBold"
@@ -988,6 +998,61 @@
               </ItemsControl>
             </StackPanel>
           </Border>
+
+          <!-- Proactive Automations (R1 Proposal Triggers Only) -->
+          <Border Style="{StaticResource CardBorderStyle}">
+            <StackPanel>
+              <TextBlock Text="Proactive Automations (Proposes Reversible R1 Drafts)"
+                         FontSize="14" FontWeight="SemiBold"
+                         Foreground="{StaticResource AccentCyanBrush}" Margin="0,0,0,10"/>
+              <WrapPanel Orientation="Horizontal" Margin="0,0,0,10">
+                <TextBox x:Name="NewAutomationNameBox" Width="220" Margin="0,0,8,4"
+                         Style="{StaticResource ModernTextBoxStyle}"
+                         Tag="Rule name (e.g. Morning Standup)"
+                         Text="{Binding NewAutomationName, UpdateSourceTrigger=PropertyChanged}"
+                         AutomationProperties.AutomationId="NewAutomationNameBox"
+                         AutomationProperties.Name="Automation Rule Name"/>
+                <TextBox x:Name="NewAutomationScheduleBox" Width="90" Margin="0,0,8,4"
+                         Style="{StaticResource ModernTextBoxStyle}"
+                         Tag="60m / 08:30"
+                         Text="{Binding NewAutomationSchedule, UpdateSourceTrigger=PropertyChanged}"
+                         AutomationProperties.AutomationId="NewAutomationScheduleBox"
+                         AutomationProperties.Name="Automation Schedule"/>
+                <Button x:Name="AddAutomationRuleButton" Style="{StaticResource PrimaryButtonStyle}"
+                        Click="AddAutomationRule_Click" Margin="0,0,0,4"
+                        AutomationProperties.AutomationId="AddAutomationRuleButton"
+                        AutomationProperties.Name="Add Proactive Automation Rule">
+                  <TextBlock Text="+ Add Rule"/>
+                </Button>
+              </WrapPanel>
+              <ItemsControl x:Name="AutomationRulesList" ItemsSource="{Binding AutomationRules}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate>
+                    <Border Background="{StaticResource SurfaceElevatedBrush}"
+                            BorderBrush="{StaticResource BorderSubtleBrush}"
+                            BorderThickness="1" CornerRadius="8" Padding="12,8" Margin="0,0,0,8">
+                      <DockPanel>
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                          <Button Style="{StaticResource SecondaryButtonStyle}"
+                                  Content="Toggle" Tag="{Binding Id}" Click="ToggleAutomationRule_Click" Margin="0,0,6,0"
+                                  AutomationProperties.Name="Toggle Automation Rule"/>
+                          <Button Style="{StaticResource DangerButtonStyle}"
+                                  Content="Delete" Tag="{Binding Id}" Click="DeleteAutomationRule_Click"
+                                  AutomationProperties.Name="Delete Automation Rule"/>
+                        </StackPanel>
+                        <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
+                          <TextBlock Text="{Binding Name}" FontSize="13" FontWeight="SemiBold"
+                                     Foreground="{StaticResource TextPrimaryBrush}" TextWrapping="Wrap"/>
+                          <TextBlock Text="{Binding StatusSummary, Mode=OneWay}" FontSize="11.5"
+                                     Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap"/>
+                        </StackPanel>
+                      </DockPanel>
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </Border>
         </StackPanel>
       </ScrollViewer>
 
@@ -999,10 +1064,16 @@
           <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,16">
             <StackPanel>
               <DockPanel Margin="0,0,0,10">
-                <TextBlock DockPanel.Dock="Right" FontSize="12" Foreground="{StaticResource AccentCyanBrush}" VerticalAlignment="Center">
-                  <Run Text="Host SQLite Revision: #"/><Run Text="{Binding MemoryRevision, Mode=OneWay}"/>
-                </TextBlock>
-                <TextBlock Text="Add Canonical Memory" FontSize="14" FontWeight="SemiBold"
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                  <Button x:Name="ConsolidateMemoriesButton" Style="{StaticResource SecondaryButtonStyle}"
+                          Content="Consolidate" Click="ConsolidateMemories_Click" Padding="10,4" Margin="0,0,10,0"
+                          AutomationProperties.AutomationId="ConsolidateMemoriesButton"
+                          AutomationProperties.Name="Run Sleep-Time Memory Consolidation"/>
+                  <TextBlock FontSize="12" Foreground="{StaticResource AccentCyanBrush}" VerticalAlignment="Center">
+                    <Run Text="Host SQLite Revision: #"/><Run Text="{Binding MemoryRevision, Mode=OneWay}"/>
+                  </TextBlock>
+                </StackPanel>
+                <TextBlock Text="Add Canonical Memory" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"
                            Foreground="{StaticResource TextPrimaryBrush}"/>
               </DockPanel>
               <DockPanel>
@@ -1047,6 +1118,9 @@
                     <Button Style="{StaticResource PrimaryButtonStyle}" Content="Save Edit"
                             Click="SaveEditMemory_Click" Margin="0,0,6,0"
                             AutomationProperties.Name="Save Edited Memory"/>
+                    <Button Style="{StaticResource SecondaryButtonStyle}" Content="Evolve (Keep History)"
+                            Click="EvolveEditMemory_Click" Margin="0,0,6,0"
+                            AutomationProperties.Name="Supersede Memory Preserving Temporal History"/>
                     <Button Style="{StaticResource SecondaryButtonStyle}" Content="Cancel"
                             Click="CancelEditMemory_Click"
                             AutomationProperties.Name="Cancel Memory Edit"/>
@@ -1131,8 +1205,11 @@
                          FontSize="13" Foreground="{StaticResource AccentSuccessBrush}" TextWrapping="Wrap" Margin="0,0,0,6"
                          AutomationProperties.AutomationId="VaultSummaryText"/>
               <TextBlock x:Name="SidecarSummaryText" Text="{Binding SidecarSummary}"
-                         FontSize="13" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,0,0,12"
+                         FontSize="13" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,0,0,6"
                          AutomationProperties.AutomationId="SidecarSummaryText"/>
+              <TextBlock x:Name="UsageLedgerSummaryText" Text="{Binding UsageLedgerSummary}"
+                         FontSize="12.5" Foreground="{StaticResource AccentCyanBrush}" TextWrapping="Wrap" Margin="0,0,0,12"
+                         AutomationProperties.AutomationId="UsageLedgerSummaryText"/>
               <WrapPanel Orientation="Horizontal">
                 <Button x:Name="StartSidecarButton" Style="{StaticResource PrimaryButtonStyle}"
                         Click="StartSidecar_Click" Margin="0,0,8,4"

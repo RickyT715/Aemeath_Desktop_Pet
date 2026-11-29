@@ -178,13 +178,34 @@ public sealed partial class ContextCaptureService
             var effectiveWidth = cfg.EnablePrivacyDownscale
                 ? Math.Min(maxWidth, Math.Max(320, cfg.PrivacyDownscaleMaxWidth))
                 : maxWidth;
-            var bytes = explicitImageBytes ?? ScreenCaptureService.CaptureAndDownscale(effectiveWidth);
+
+            // Capture full resolution BEFORE privacy downscaling when offline OCR is requested
+            // so 1080p/4K text remains crisp for Windows.Media.Ocr while stored/sent images stay privacy-downscaled.
+            byte[] ocrInputBytes;
+            byte[] bytes;
+            if (explicitImageBytes != null)
+            {
+                ocrInputBytes = explicitImageBytes;
+                bytes = cfg.EnablePrivacyDownscale
+                    ? ScreenCaptureService.DownscaleImageBytes(explicitImageBytes, effectiveWidth)
+                    : explicitImageBytes;
+            }
+            else if (runOfflineOcr)
+            {
+                ocrInputBytes = ScreenCaptureService.CapturePrimaryScreen();
+                bytes = ScreenCaptureService.DownscaleImageBytes(ocrInputBytes, effectiveWidth);
+            }
+            else
+            {
+                bytes = ScreenCaptureService.CaptureAndDownscale(effectiveWidth);
+                ocrInputBytes = bytes;
+            }
 
             var ocrText = "";
             var redactionCount = 0;
             if (runOfflineOcr)
             {
-                var rawOcr = await _ocrService.RecognizeTextAsync(bytes, ct).ConfigureAwait(false);
+                var rawOcr = await _ocrService.RecognizeTextAsync(ocrInputBytes, ct).ConfigureAwait(false);
                 if (!string.IsNullOrWhiteSpace(rawOcr))
                 {
                     var bounded = Truncate(rawOcr.Trim(), MaxExtractedChars);

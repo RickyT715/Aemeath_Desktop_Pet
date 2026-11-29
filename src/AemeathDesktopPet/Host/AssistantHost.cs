@@ -13,16 +13,25 @@ public sealed class ReminderSchedulerService : BackgroundService
 {
     private readonly ReminderAndBriefService _reminders;
     private readonly ProactiveAutomationService? _automations;
+    private readonly MemoryConsolidationService? _consolidation;
+    private readonly LocalRagResourceGovernor? _ragGovernor;
+    private readonly ILocalEmbeddingProvider? _embedder;
     private readonly HashSet<string> _notifiedKeys = new(StringComparer.Ordinal);
 
     public event Action<ReminderItem>? ReminderDue;
 
     public ReminderSchedulerService(
         ReminderAndBriefService reminders,
-        ProactiveAutomationService? automations = null)
+        ProactiveAutomationService? automations = null,
+        MemoryConsolidationService? consolidation = null,
+        LocalRagResourceGovernor? ragGovernor = null,
+        ILocalEmbeddingProvider? embedder = null)
     {
         _reminders = reminders;
         _automations = automations;
+        _consolidation = consolidation;
+        _ragGovernor = ragGovernor;
+        _embedder = embedder;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -32,9 +41,13 @@ public sealed class ReminderSchedulerService : BackgroundService
         {
             try
             {
-                CheckDueReminders(DateTime.UtcNow);
+                var now = DateTime.UtcNow;
+                CheckDueReminders(now);
                 if (_automations != null)
-                    await _automations.EvaluateDueRulesAsync(DateTime.UtcNow, stoppingToken).ConfigureAwait(false);
+                    await _automations.EvaluateDueRulesAsync(now, stoppingToken).ConfigureAwait(false);
+                _consolidation?.RunIfDue(now);
+                if (_ragGovernor != null)
+                    await _ragGovernor.EvictIfIdleAsync(_embedder, now, stoppingToken).ConfigureAwait(false);
             }
             catch
             {
@@ -97,6 +110,14 @@ public sealed class AssistantHost : IDisposable
     public McpClientService McpClient => Services.GetRequiredService<McpClientService>();
     public ProactiveAutomationService Automations => Services.GetRequiredService<ProactiveAutomationService>();
     public ILocalOcrService Ocr => Services.GetRequiredService<ILocalOcrService>();
+    public ContextWindowManager ContextWindow => Services.GetRequiredService<ContextWindowManager>();
+    public MemoryConsolidationService MemoryConsolidation => Services.GetRequiredService<MemoryConsolidationService>();
+    public LocalRagResourceGovernor RagGovernor => Services.GetRequiredService<LocalRagResourceGovernor>();
+    public ILocalEmbeddingProvider EmbeddingProvider => Services.GetRequiredService<ILocalEmbeddingProvider>();
+    public ILocalRerankerProvider RerankerProvider => Services.GetRequiredService<ILocalRerankerProvider>();
+    public SkillEngineService Skills => Services.GetRequiredService<SkillEngineService>();
+    public AgenticToolOrchestrator AgentOrchestrator => Services.GetRequiredService<AgenticToolOrchestrator>();
+    public InternalApiServer InternalBridge => Services.GetRequiredService<InternalApiServer>();
     public AssistantCoordinator Coordinator => Services.GetRequiredService<AssistantCoordinator>();
     public ReminderSchedulerService Scheduler => Services.GetRequiredService<ReminderSchedulerService>();
 
@@ -146,16 +167,56 @@ public sealed class AssistantHost : IDisposable
                 sp.GetRequiredService<EnvironmentDetector>(),
                 sp.GetRequiredService<AssistantDatabase>(),
                 sp.GetRequiredService<ILocalOcrService>()));
-        builder.Services.AddSingleton<SidecarIntegrationService>();
+        builder.Services.AddSingleton<SidecarIntegrationService>(sp =>
+            new SidecarIntegrationService(
+                sp.GetRequiredService<ConfigService>(),
+                sp.GetRequiredService<AssistantDatabase>(),
+                sp.GetRequiredService<IDataRoot>(),
+                getWpfBridge: () =>
+                {
+                    var bridge = sp.GetRequiredService<InternalApiServer>();
+                    return (bridge.ListeningPort, bridge.AuthToken);
+                }));
         builder.Services.AddSingleton<CanonicalMemoryManager>(sp =>
             new CanonicalMemoryManager(
                 sp.GetRequiredService<AssistantDatabase>(),
                 () => sp.GetRequiredService<SidecarIntegrationService>().Manager));
-        builder.Services.AddSingleton<LocalKnowledgeService>();
+        builder.Services.AddSingleton<LocalRagResourceGovernor>(sp =>
+            new LocalRagResourceGovernor(() => sp.GetRequiredService<ConfigService>().Config.LocalRag));
+        builder.Services.AddSingleton<ILocalEmbeddingProvider>(sp =>
+            new Qwen3EmbeddingProvider(() => sp.GetRequiredService<ConfigService>().Config.LocalRag));
+        builder.Services.AddSingleton<ILocalRerankerProvider>(sp =>
+            new Qwen3RerankerProvider(() => sp.GetRequiredService<ConfigService>().Config.LocalRag));
+        builder.Services.AddSingleton<LocalKnowledgeService>(sp =>
+            new LocalKnowledgeService(
+                sp.GetRequiredService<AssistantDatabase>(),
+                sp.GetRequiredService<ILocalEmbeddingProvider>(),
+                sp.GetRequiredService<ILocalRerankerProvider>(),
+                sp.GetRequiredService<LocalRagResourceGovernor>(),
+                () => sp.GetRequiredService<ConfigService>().Config.LocalRag,
+                sp.GetRequiredService<EnvironmentDetector>()));
+        builder.Services.AddSingleton<InternalApiServer>(sp =>
+            new InternalApiServer(
+                port: 0,
+                stats: null,
+                music: null,
+                behavior: null,
+                pomodoro: null,
+                authToken: InternalApiServer.GenerateEphemeralToken(),
+                knowledge: sp.GetRequiredService<LocalKnowledgeService>(),
+                memory: sp.GetRequiredService<CanonicalMemoryManager>()));
         builder.Services.AddSingleton<LocalConnectorService>();
         builder.Services.AddSingleton<WorkflowRecipeService>();
         builder.Services.AddSingleton<ProactiveAutomationService>();
         builder.Services.AddSingleton<DataBackupService>();
+        builder.Services.AddSingleton<ContextWindowManager>(sp =>
+            new ContextWindowManager(
+                sp.GetRequiredService<AssistantDatabase>(),
+                sp.GetRequiredService<CanonicalMemoryManager>(),
+                dataRoot.DirectoryPath));
+        builder.Services.AddSingleton<SkillEngineService>(_ => new SkillEngineService(dataRoot.DirectoryPath));
+        builder.Services.AddSingleton<AgenticToolOrchestrator>();
+        builder.Services.AddSingleton<MemoryConsolidationService>();
         builder.Services.AddSingleton<AssistantCoordinator>(sp =>
             new AssistantCoordinator(
                 sp.GetRequiredService<ConfigService>(),
@@ -167,7 +228,8 @@ public sealed class AssistantHost : IDisposable
                 sp.GetRequiredService<CanonicalMemoryManager>(),
                 sp.GetRequiredService<LocalKnowledgeService>(),
                 sp.GetRequiredService<LocalConnectorService>(),
-                sp.GetRequiredService<WorkflowRecipeService>()));
+                sp.GetRequiredService<WorkflowRecipeService>(),
+                sp.GetRequiredService<ContextWindowManager>()));
         builder.Services.AddSingleton<VoiceAssistantSessionService>(sp =>
         {
             var cfg = sp.GetRequiredService<ConfigService>();
@@ -196,12 +258,23 @@ public sealed class AssistantHost : IDisposable
         builder.Services.AddSingleton<ReminderSchedulerService>(sp =>
             new ReminderSchedulerService(
                 sp.GetRequiredService<ReminderAndBriefService>(),
-                sp.GetRequiredService<ProactiveAutomationService>()));
+                sp.GetRequiredService<ProactiveAutomationService>(),
+                sp.GetRequiredService<MemoryConsolidationService>(),
+                sp.GetRequiredService<LocalRagResourceGovernor>(),
+                sp.GetRequiredService<ILocalEmbeddingProvider>()));
         builder.Services.AddHostedService(sp => sp.GetRequiredService<ReminderSchedulerService>());
 
         var host = builder.Build();
         host.Start();
         var instance = new AssistantHost(host);
+        try
+        {
+            instance.InternalBridge.StartAsync();
+        }
+        catch
+        {
+            // Ephemeral loopback bridge is best-effort in restricted test sandboxes
+        }
         AemeathDesktopPet.Services.McpServer.AemeathPetTools.InitializeAssistant(instance);
         instance.Knowledge.EnableLiveWatching();
         instance.Automations.RefreshFolderWatchers();

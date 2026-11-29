@@ -125,6 +125,7 @@ public class PetViewModel : INotifyPropertyChanged
     public ActivityMonitorService ActivityMonitor => _activityMonitor;
     public IScreenAwarenessService ScreenAwareness => _screenAwareness;
     public BehaviorEngine Behavior => _behavior;
+    public EnvironmentDetector Environment => _environment;
     public AemeathStats CurrentStats => _stats.Stats;
     public BackendProcessManager? BackendManager => _assistantHost?.Sidecar.Manager;
     public CoreMemoryService CoreMemory => _coreMemory;
@@ -199,6 +200,17 @@ public class PetViewModel : INotifyPropertyChanged
         // Initialize music folder from config
         if (!string.IsNullOrEmpty(_config.Config.MusicFolderPath))
             _music.SetMusicFolder(_config.Config.MusicFolderPath);
+
+        // Attach live pet runtime, TTS voice, and MCP pet tools onto AssistantHost
+        if (_assistantHost != null)
+        {
+            _assistantHost.InternalBridge.AttachPetRuntime(_stats, _music, _behavior, _pomodoroIntegration);
+            _assistantHost.VoiceSession.AttachTtsProvider(() => _tts);
+        }
+        Services.McpServer.AemeathPetTools.Initialize(
+            _stats,
+            _behavior,
+            msg => _chat.SendMessageAsync(msg, Array.Empty<ChatMessage>()));
 
         WireUpEvents();
     }

@@ -110,11 +110,12 @@ public class GeminiApiService : IChatService
             {
                 var config = _getConfig();
                 string payload = BuildPayload(userMessage, history, screenshot, memoryContext);
-                var url = $"/v1beta/models/{Model}:streamGenerateContent?alt=sse&key={config.GeminiApiKey}";
+                var url = $"/v1beta/models/{Model}:streamGenerateContent?alt=sse";
                 var request = new HttpRequestMessage(HttpMethod.Post, url)
                 {
                     Content = new StringContent(payload, Encoding.UTF8, "application/json")
                 };
+                request.Headers.Add("x-goog-api-key", config.GeminiApiKey);
 
                 httpResponse = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
                 httpResponse.EnsureSuccessStatusCode();
@@ -200,7 +201,7 @@ public class GeminiApiService : IChatService
             {
                 inlineData = new
                 {
-                    mimeType = "image/jpeg",
+                    mimeType = ScreenCaptureService.DetectImageMimeType(screenshot),
                     data = Convert.ToBase64String(screenshot)
                 }
             });
@@ -215,8 +216,8 @@ public class GeminiApiService : IChatService
             contents,
             generationConfig = new
             {
-                maxOutputTokens = 300,
-                temperature = 0.8,
+                maxOutputTokens = 2048,
+                temperature = 0.7,
             }
         };
 
@@ -227,13 +228,14 @@ public class GeminiApiService : IChatService
     {
         var config = _getConfig();
         var endpoint = stream
-            ? $"/v1beta/models/{Model}:streamGenerateContent?alt=sse&key={config.GeminiApiKey}"
-            : $"/v1beta/models/{Model}:generateContent?key={config.GeminiApiKey}";
+            ? $"/v1beta/models/{Model}:streamGenerateContent?alt=sse"
+            : $"/v1beta/models/{Model}:generateContent";
 
         var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
         {
             Content = new StringContent(payload, Encoding.UTF8, "application/json")
         };
+        request.Headers.Add("x-goog-api-key", config.GeminiApiKey);
 
         var response = await _http.SendAsync(request);
         response.EnsureSuccessStatusCode();
