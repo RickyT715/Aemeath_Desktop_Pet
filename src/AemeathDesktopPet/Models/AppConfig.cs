@@ -18,13 +18,23 @@ public class AppConfig
     public bool CloseToTray { get; set; } = true;
     public string Theme { get; set; } = "default";
 
-    // AI Provider: "claude", "gemini", or "proxy"
+    // AI Provider: "claude", "gemini", "proxy", "ollama", or "openai_compat"
     public string AiProvider { get; set; } = "claude";
     public string GeminiApiKey { get; set; } = "";
 
     // Claude Code Proxy
     public string ProxyBaseUrl { get; set; } = "http://localhost:42069";
     public string ProxyModel { get; set; } = "claude-sonnet-4-5-20250929";
+
+    // Local Loopback LLM (Ollama / LM Studio — allowed inside LocalOnly profile)
+    public string OllamaChatBaseUrl { get; set; } = "http://127.0.0.1:11434";
+    public string OllamaChatModel { get; set; } = "qwen2.5:7b";
+    public string OllamaEmbeddingModel { get; set; } = "nomic-embed-text";
+
+    // OpenAI-Compatible Provider (OpenAI / DeepSeek / OpenRouter / vLLM)
+    public string OpenAiCompatBaseUrl { get; set; } = "https://api.openai.com";
+    public string OpenAiCompatModel { get; set; } = "gpt-4o-mini";
+    public string OpenAiCompatApiKey { get; set; } = "";
 
     // Music
     public string MusicFolderPath { get; set; } = "";
@@ -79,6 +89,8 @@ public class TtsConfig
     public string OpenAiTtsModel { get; set; } = "tts-1";
     public string OpenAiTtsVoice { get; set; } = "alloy";
     public double OpenAiTtsSpeed { get; set; } = 1.0;
+    public string LocalTtsUrl { get; set; } = "http://127.0.0.1:8880";
+    public string LocalTtsVoice { get; set; } = "af_bella";
     public double Volume { get; set; } = 0.7;
     public bool SpeakChatResponses { get; set; } = true;
     public bool SpeakIdleChatter { get; set; } = false;
@@ -100,8 +112,9 @@ public class GptSovitsProfile
 public class VoiceInputConfig
 {
     public bool Enabled { get; set; } = false;
-    public string SttProvider { get; set; } = "whisper"; // "whisper" or "gemini"
+    public string SttProvider { get; set; } = "whisper"; // "whisper", "gemini", or "local_whisper"
     public string SttApiKey { get; set; } = ""; // Whisper (OpenAI) API key; Gemini reuses GeminiApiKey
+    public string LocalWhisperUrl { get; set; } = "http://127.0.0.1:8178"; // Local whisper.cpp / sherpa-onnx loopback endpoint
     public string Language { get; set; } = "en";
     public bool IncludeScreenshot { get; set; } = false;
     public string Hotkey { get; set; } = "Ctrl+F2";

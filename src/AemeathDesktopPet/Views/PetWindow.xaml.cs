@@ -151,7 +151,7 @@ public partial class PetWindow : Window
         UpdateScreenWatchBadge();
         UpdateAssistantStatusVisuals();
 
-        // Surface local due reminders as Aemeath speech bubbles
+        // Surface local due reminders as both Aemeath speech bubble and interactive desktop toast
         if (_vm.AssistantHost != null)
         {
             _vm.AssistantHost.Scheduler.ReminderDue += reminder =>
@@ -159,6 +159,26 @@ public partial class PetWindow : Window
                 Dispatcher.BeginInvoke(() =>
                 {
                     SpeechBubbleControl.ShowMessage($"Reminder: {reminder.Title}", 8.0);
+                    try
+                    {
+                        var toast = new ReminderToastWindow(
+                            reminder,
+                            onComplete: id =>
+                            {
+                                _vm.AssistantHost?.Reminders.CompleteReminder(id);
+                                _vm.RefreshAssistantStatus();
+                            },
+                            onSnooze: (id, mins) =>
+                            {
+                                _vm.AssistantHost?.Reminders.SnoozeReminder(id, TimeSpan.FromMinutes(mins));
+                                _vm.RefreshAssistantStatus();
+                            });
+                        toast.Show();
+                    }
+                    catch
+                    {
+                        // Best-effort desktop toast
+                    }
                     _vm.RefreshAssistantStatus();
                 });
             };

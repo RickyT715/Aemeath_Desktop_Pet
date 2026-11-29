@@ -216,7 +216,11 @@ public class BackendProcessManager : IDisposable
         }
     }
 
-    public async Task<bool> SyncConfigAsync(Models.AppConfig cfg, CancellationToken ct = default)
+    public async Task<bool> SyncConfigAsync(
+        Models.AppConfig cfg,
+        CancellationToken ct = default,
+        int? wpfBridgePort = null,
+        string? wpfBridgeToken = null)
     {
         if (!IsReady && !IsLive)
             return false;
@@ -234,7 +238,9 @@ public class BackendProcessManager : IDisposable
                 vision_provider = cfg.ScreenAwareness.VisionProvider,
                 ollama_base_url = cfg.ScreenAwareness.OllamaBaseUrl,
                 ollama_model_name = cfg.ScreenAwareness.OllamaModelName,
-                proxy_base_url = cfg.ProxyBaseUrl
+                proxy_base_url = cfg.ProxyBaseUrl,
+                wpf_internal_port = wpfBridgePort,
+                wpf_internal_token = wpfBridgeToken
             };
             var json = JsonSerializer.Serialize(payload);
             using var req = new HttpRequestMessage(

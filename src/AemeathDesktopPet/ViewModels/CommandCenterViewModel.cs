@@ -24,10 +24,17 @@ public sealed class ConversationMessageVm
     public string Role { get; init; } = "assistant";
     public string Content { get; init; } = "";
     public string TimestampLabel { get; init; } = DateTime.Now.ToString("HH:mm", CultureInfo.InvariantCulture);
+    public string ProviderLabel { get; init; } = "";
+    public int LatencyMs { get; init; }
     public string CitationsText { get; init; } = "";
     public bool IsUser => Role == "user";
     public bool IsAssistant => Role != "user";
     public bool HasCitations => !string.IsNullOrWhiteSpace(CitationsText);
+    public string MetadataLine => string.IsNullOrWhiteSpace(ProviderLabel)
+        ? TimestampLabel
+        : LatencyMs > 0
+            ? $"{ProviderLabel} · {LatencyMs} ms · {TimestampLabel}"
+            : $"{ProviderLabel} · {TimestampLabel}";
 }
 
 /// <summary>
@@ -94,6 +101,23 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
     public ObservableCollection<ConnectorSourceRecord> ConnectorSources { get; } = new();
     public ObservableCollection<ConnectorItemRecord> CalendarEvents { get; } = new();
     public ObservableCollection<ConnectorItemRecord> MailMessages { get; } = new();
+    public ObservableCollection<ConversationThreadRecord> ConversationThreads { get; } = new();
+    public ObservableCollection<AutomationRuleRecord> AutomationRules { get; } = new();
+
+    private ConversationThreadRecord? _selectedThread;
+    public ConversationThreadRecord? SelectedThread
+    {
+        get => _selectedThread;
+        set
+        {
+            if (ReferenceEquals(_selectedThread, value) || (value != null && _selectedThread?.Id == value.Id))
+                return;
+            _selectedThread = value;
+            OnPropertyChanged();
+            if (value != null)
+                LoadThreadMessages(value.Id);
+        }
+    }
 
     public CommandCenterSection SelectedSection
     {
@@ -538,19 +562,115 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
 
     private void LoadInitialConversation()
     {
-        Conversation.Clear();
+        RefreshConversationThreads();
+        if (ConversationThreads.Count > 0)
+        {
+            _selectedThread = ConversationThreads[0];
+            OnPropertyChanged(nameof(SelectedThread));
+            LoadThreadMessages(_selectedThread.Id);
+            return;
+        }
+
+        // Bootstrap first durable thread in SQLite assistant.db (migrating legacy chat memory if present)
+        var initialThread = new ConversationThreadRecord { Title = "General Assistant" };
+        _host.Database.UpsertConversationThread(initialThread);
         if (_legacyChatMemory != null)
         {
             _legacyChatMemory.Load();
             foreach (var msg in _legacyChatMemory.Messages.TakeLast(40))
             {
-                Conversation.Add(new ConversationMessageVm
+                _host.Database.AppendConversationMessage(new ConversationMessageRecord
                 {
+                    ThreadId = initialThread.Id,
                     Role = msg.Role,
                     Content = msg.Content,
-                    TimestampLabel = msg.Timestamp.ToLocalTime().ToString("HH:mm")
+                    ProviderLabel = msg.Role == "user" ? "" : "History",
+                    CreatedAtUtc = msg.Timestamp.ToUniversalTime()
                 });
             }
+        }
+
+        RefreshConversationThreads();
+        _selectedThread = ConversationThreads.FirstOrDefault(t => t.Id == initialThread.Id) ?? initialThread;
+        OnPropertyChanged(nameof(SelectedThread));
+        LoadThreadMessages(_selectedThread.Id);
+    }
+
+    public void RefreshConversationThreads(string? searchQuery = null)
+    {
+        if (_disposed || _host.IsDisposed)
+            return;
+        var currentId = _selectedThread?.Id;
+        var threads = _host.Database.ListConversationThreads(searchQuery);
+        ConversationThreads.Clear();
+        foreach (var t in threads)
+            ConversationThreads.Add(t);
+        if (currentId != null)
+        {
+            _selectedThread = ConversationThreads.FirstOrDefault(t => t.Id == currentId) ?? ConversationThreads.FirstOrDefault();
+            OnPropertyChanged(nameof(SelectedThread));
+        }
+    }
+
+    public ConversationThreadRecord StartNewConversation(string? title = null)
+    {
+        var thread = new ConversationThreadRecord
+        {
+            Title = string.IsNullOrWhiteSpace(title) ? $"Session {DateTime.Now:MM-dd HH:mm}" : title.Trim()
+        };
+        _host.Database.UpsertConversationThread(thread);
+        RefreshConversationThreads();
+        _selectedThread = ConversationThreads.FirstOrDefault(t => t.Id == thread.Id) ?? thread;
+        OnPropertyChanged(nameof(SelectedThread));
+        LoadThreadMessages(_selectedThread.Id);
+        StatusNotice = $"Started new conversation \"{thread.Title}\".";
+        return thread;
+    }
+
+    public bool DeleteCurrentConversation()
+    {
+        if (_selectedThread == null)
+            return false;
+        var removedId = _selectedThread.Id;
+        var removedTitle = _selectedThread.Title;
+        var ok = _host.Database.DeleteConversationThread(removedId);
+        if (!ok)
+            return false;
+
+        _selectedThread = null;
+        RefreshConversationThreads();
+        if (ConversationThreads.Count == 0)
+            StartNewConversation("General Assistant");
+        else
+            SelectedThread = ConversationThreads[0];
+        StatusNotice = $"Deleted conversation \"{removedTitle}\".";
+        return true;
+    }
+
+    private void LoadThreadMessages(string threadId)
+    {
+        Conversation.Clear();
+        var records = _host.Database.ListConversationMessages(threadId);
+        foreach (var m in records)
+        {
+            var citations = "";
+            try
+            {
+                var list = JsonSerializer.Deserialize<List<string>>(m.CitationsJson);
+                if (list is { Count: > 0 })
+                    citations = string.Join("  ", list);
+            }
+            catch { }
+
+            Conversation.Add(new ConversationMessageVm
+            {
+                Role = m.Role,
+                Content = m.Content,
+                ProviderLabel = m.ProviderLabel,
+                LatencyMs = m.LatencyMs,
+                CitationsText = citations,
+                TimestampLabel = m.CreatedAtUtc.ToLocalTime().ToString("HH:mm", CultureInfo.InvariantCulture)
+            });
         }
 
         if (Conversation.Count == 0)
@@ -558,6 +678,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
             Conversation.Add(new ConversationMessageVm
             {
                 Role = "assistant",
+                ProviderLabel = "Local",
                 Content = "Welcome to Aemeath Command Center~ Ask for your daily brief, schedule a reminder (e.g. 'remind me in 20m to stretch'), attach explicit desktop context, or draft a reversible scratch note."
             });
         }
@@ -622,13 +743,34 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
             ChatInput = "";
 
         // Capture prior history BEFORE adding current turn so cloud APIs never receive duplicate user turns
-        var priorHistory = _legacyChatMemory?.GetContextWindow();
+        if (_selectedThread == null)
+            StartNewConversation("General Assistant");
+        var activeThread = _selectedThread!;
+        var priorHistory = _host.Database.ListConversationMessages(activeThread.Id, limit: 20)
+            .Select(m => new ChatMessage(m.Role, m.Content))
+            .ToList();
+
+        // Auto-title fresh threads from the first user prompt
+        if (priorHistory.Count == 0 && (activeThread.Title.StartsWith("Session ", StringComparison.Ordinal) || activeThread.Title == "General Assistant"))
+        {
+            activeThread.Title = text.Length <= 36 ? text : text[..36] + "...";
+            _host.Database.UpsertConversationThread(activeThread);
+        }
+
         Conversation.Add(new ConversationMessageVm { Role = "user", Content = text });
+        _host.Database.AppendConversationMessage(new ConversationMessageRecord
+        {
+            ThreadId = activeThread.Id,
+            Role = "user",
+            Content = text,
+            ProviderLabel = ""
+        });
         _legacyChatMemory?.AddMessage(new ChatMessage("user", text));
 
         IsBusy = true;
         RefreshStatus(isThinking: true);
         _suppressHostRefresh = true;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         try
         {
             var effectiveChat = _host.Sidecar.CreateLiveChatService() ?? _getChatService();
@@ -636,17 +778,43 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
                 text,
                 effectiveChat,
                 priorHistory);
+            sw.Stop();
+
+            var providerLabel = resp.HandledLocally
+                ? (resp.Citations.Any(c => c.Contains("Ollama", StringComparison.OrdinalIgnoreCase)) ? "Local Ollama" : "Local")
+                : (_host.Config.Config.AiProvider switch
+                {
+                    "gemini" => "Gemini",
+                    "openai_compat" => "OpenAI-Compat",
+                    "ollama" => "Local Ollama",
+                    "proxy" => "Proxy",
+                    _ => "Cloud"
+                });
 
             var citationsText = resp.Citations.Count > 0 ? string.Join("  ", resp.Citations) : "";
+            var latencyMs = Math.Max(1, (int)sw.ElapsedMilliseconds);
             Conversation.Add(new ConversationMessageVm
             {
                 Role = "assistant",
                 Content = resp.ReplyText,
+                ProviderLabel = providerLabel,
+                LatencyMs = latencyMs,
                 CitationsText = citationsText
+            });
+
+            _host.Database.AppendConversationMessage(new ConversationMessageRecord
+            {
+                ThreadId = activeThread.Id,
+                Role = "assistant",
+                Content = resp.ReplyText,
+                ProviderLabel = providerLabel,
+                LatencyMs = latencyMs,
+                CitationsJson = JsonSerializer.Serialize(resp.Citations)
             });
 
             _legacyChatMemory?.AddMessage(new ChatMessage("assistant", resp.ReplyText));
             _legacyChatMemory?.Save();
+            RefreshConversationThreads();
 
             if (resp.CreatedApprovalTask != null)
             {
@@ -665,6 +833,8 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         }
     }
 
+    public void SetStatusNotice(string message) => StatusNotice = message;
+
     public void CaptureActiveWindow(IntPtr excludeHwnd)
     {
         var res = _host.ContextCapture.CaptureActiveWindowUiaText(excludeHwnd);
@@ -675,6 +845,13 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
     public void CaptureScreenshot()
     {
         var res = _host.ContextCapture.CaptureExplicitScreenshot();
+        StatusNotice = res.Message;
+        RefreshContextAndStatus();
+    }
+
+    public async Task CaptureScreenshotAsync()
+    {
+        var res = await Task.Run(() => _host.ContextCapture.CaptureExplicitScreenshotAsync(runOfflineOcr: true));
         StatusNotice = res.Message;
         RefreshContextAndStatus();
     }

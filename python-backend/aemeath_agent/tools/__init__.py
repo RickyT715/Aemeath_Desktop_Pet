@@ -35,9 +35,20 @@ def get_all_tools(settings: Settings) -> list[Any]:
     configure_search(api_key=settings.tavily_api_key)
     configure_weather(api_key=settings.openweather_api_key)
     configure_todo(db_path=settings.todos_db_path)
-    configure_screen(wpf_port=settings.wpf_internal_port)
-    configure_music(wpf_port=settings.wpf_internal_port)
-    configure_stats(wpf_port=settings.wpf_internal_port)
+    if settings.wpf_internal_token:
+        configure_screen(
+            wpf_port=settings.wpf_internal_port, auth_token=settings.wpf_internal_token
+        )
+        configure_music(
+            wpf_port=settings.wpf_internal_port, auth_token=settings.wpf_internal_token
+        )
+        configure_stats(
+            wpf_port=settings.wpf_internal_port, auth_token=settings.wpf_internal_token
+        )
+    else:
+        configure_screen(wpf_port=settings.wpf_internal_port)
+        configure_music(wpf_port=settings.wpf_internal_port)
+        configure_stats(wpf_port=settings.wpf_internal_port)
 
     return [
         search_web,

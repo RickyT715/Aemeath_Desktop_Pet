@@ -1,9 +1,12 @@
-"""Save memory tool — persists facts about the user to LangGraph Store + ChromaDB."""
+"""Save memory tool — respects C# assistant.db tombstones and syncs canonical memory."""
 
 import json
 import logging
+import os
+import sqlite3
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 
 from langchain_core.tools import tool
 
@@ -15,6 +18,66 @@ from aemeath_agent.agent.memory_store import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_assistant_db() -> Path | None:
+    data_dir = os.environ.get("AEMEATH_DATA_DIR", "").strip()
+    if not data_dir:
+        return None
+    candidate = Path(data_dir).expanduser().resolve() / "assistant.db"
+    return candidate if candidate.exists() else None
+
+
+def _sync_to_canonical_db(content: str, category: str) -> tuple[bool, str]:
+    """Check prevent_relearn tombstones and upsert into C# canonical memory_items.
+
+    Returns (allowed, reason).
+    """
+    db_path = _resolve_assistant_db()
+    if db_path is None:
+        return True, ""
+
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+
+        row = conn.execute(
+            """
+            SELECT COUNT(1) FROM memory_items
+            WHERE status = 'forgotten' AND prevent_relearn = 1
+              AND LOWER(TRIM(content)) = LOWER(TRIM(?))
+            """,
+            (content,),
+        ).fetchone()
+        if row and row[0] > 0:
+            return False, "Blocked by Memory Center prevent-relearn tombstone."
+
+        rev_row = conn.execute("SELECT COALESCE(MAX(revision), 0) + 1 FROM memory_items").fetchone()
+        next_rev = int(rev_row[0]) if rev_row else 1
+        cat_map = {"facts": "fact", "preferences": "preference", "episodes": "episode"}
+        canonical_cat = cat_map.get(category, category)
+        now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        mem_id = uuid.uuid4().hex[:12]
+
+        conn.execute(
+            """
+            INSERT INTO memory_items(
+                id, category, memory_key, content, confidence, provenance,
+                revision, status, prevent_relearn, expires_at_utc,
+                created_at_utc, updated_at_utc
+            )
+            VALUES(?, ?, '', ?, 0.80, 'python_agent', ?, 'active', 0, NULL, ?, ?)
+            """,
+            (mem_id, canonical_cat, content, next_rev, now_iso, now_iso),
+        )
+        conn.commit()
+        return True, mem_id
+    except Exception:
+        logger.exception("Canonical SQLite memory sync failed (non-fatal)")
+        return True, ""
+    finally:
+        conn.close()
 
 
 @tool
@@ -30,6 +93,10 @@ def save_memory(content: str, category: str = "facts", tags: str = "") -> str:
         tags: Comma-separated topic tags for easier retrieval (e.g. "name,personal").
     """
     try:
+        allowed, reason = _sync_to_canonical_db(content, category)
+        if not allowed:
+            return json.dumps({"status": "blocked", "message": reason})
+
         store = get_memory_store()
 
         namespace_map = {

@@ -1,7 +1,13 @@
+using System.Collections.Concurrent;
 using System.IO;
+using System.IO.Compression;
+using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
+using System.Xml.Linq;
 using AemeathDesktopPet.Models;
+using UglyToad.PdfPig;
 
 namespace AemeathDesktopPet.Services;
 
@@ -14,20 +20,31 @@ public sealed record KnowledgeIndexReport(
     string Message);
 
 /// <summary>
-/// Local-first, host-authoritative Knowledge Base & RAG indexing engine backed by SQLite FTS5.
-/// Enforces explicit allowlisted folders (no silent full-disk scanning), blocks symlinks/traversal
-/// outside allowed roots, redacts sensitive tokens before storing snippets, and returns exact
-/// file + line-range citations.
+/// Local-first, host-authoritative Hybrid RAG indexing engine backed by SQLite FTS5 + local
+/// character/token semantic vectors fused with Reciprocal Rank Fusion (RRF).
+/// Supports plain text, code, HTML, PDF (PdfPig), DOCX, PPTX, and XLSX strictly inside
+/// allowlisted folders, with debounced FileSystemWatcher live auto-reindexing.
 /// </summary>
-public sealed class LocalKnowledgeService
+public sealed partial class LocalKnowledgeService : IDisposable
 {
-    private const long MaxFileSizeBytes = 1024 * 1024; // 1 MB per text file
+    private const long MaxTextFileSizeBytes = 1024 * 1024; // 1 MB for plain text/code
+    private const long MaxBinaryDocSizeBytes = 10 * 1024 * 1024; // 10 MB for PDF/Office docs
+    private const int MaxExtractedDocChars = 400_000;
     private const int ChunkLines = 24;
     private const int ChunkOverlap = 4;
+    private const int VectorDimensions = 128;
+    private const string LocalVectorModel = "local-trigram-128";
 
     private static readonly HashSet<string> SupportedExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".md", ".txt", ".cs", ".py", ".json", ".yaml", ".yml", ".xml", ".csv", ".log", ".toml", ".ini", ".html", ".ts", ".js"
+        ".md", ".txt", ".cs", ".py", ".json", ".yaml", ".yml", ".xml", ".csv", ".log",
+        ".toml", ".ini", ".html", ".htm", ".ts", ".js", ".rst", ".sql",
+        ".pdf", ".docx", ".pptx", ".xlsx"
+    };
+
+    private static readonly HashSet<string> BinaryDocExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".pdf", ".docx", ".pptx", ".xlsx"
     };
 
     private static readonly HashSet<string> IgnoredDirectoryNames = new(StringComparer.OrdinalIgnoreCase)
@@ -36,6 +53,10 @@ public sealed class LocalKnowledgeService
     };
 
     private readonly AssistantDatabase _db;
+    private readonly ConcurrentDictionary<string, FileSystemWatcher> _watchers = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, CancellationTokenSource> _debounceTimers = new(StringComparer.Ordinal);
+    private bool _liveWatchingEnabled;
+    private bool _disposed;
 
     public event Action? KnowledgeChanged;
 
@@ -45,20 +66,27 @@ public sealed class LocalKnowledgeService
     }
 
     public List<KnowledgeRootRecord> ListRoots() => _db.ListKnowledgeRoots();
-
     public int GetTotalDocumentCount() => _db.GetTotalKnowledgeDocumentCount();
+
+    public void EnableLiveWatching()
+    {
+        if (_disposed)
+            return;
+        _liveWatchingEnabled = true;
+        SyncWatchers();
+    }
 
     public KnowledgeIndexReport AddAndIndexFolder(string folderPath, string? displayName = null)
     {
         if (string.IsNullOrWhiteSpace(folderPath))
-            return new KnowledgeIndexReport(false, 0, 0, 0, 0, "Folder path is empty.");
+            return new KnowledgeIndexReport(false, 0, 0, 0, 0, "Folder path cannot be empty.");
 
         var normalized = NormalizeSafeFolderPath(folderPath);
         if (normalized == null)
         {
             _db.AppendAudit("knowledge", "add_folder", "blocked", $"Rejected unsafe or missing folder: {folderPath}");
             return new KnowledgeIndexReport(false, 0, 0, 0, 0,
-                "Blocked: folder does not exist or points to a protected system/root directory.");
+                "Blocked: folder must exist locally and cannot be a system root, symlink, or network share.");
         }
 
         var existing = _db.ListKnowledgeRoots()
@@ -68,14 +96,15 @@ public sealed class LocalKnowledgeService
         {
             FolderPath = normalized,
             DisplayName = string.IsNullOrWhiteSpace(displayName)
-                ? Path.GetFileName(normalized.TrimEnd(Path.DirectorySeparatorChar))
-                : displayName.Trim(),
-            AddedAtUtc = DateTime.UtcNow,
-            LastIndexedUtc = DateTime.UtcNow
+                ? Path.GetFileName(normalized.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
+                : displayName.Trim()
         };
-        _db.UpsertKnowledgeRoot(root);
 
-        return ReindexRoot(root);
+        _db.UpsertKnowledgeRoot(root);
+        var report = ReindexRoot(root);
+        if (_liveWatchingEnabled)
+            SyncWatchers();
+        return report;
     }
 
     public KnowledgeIndexReport ReindexAll()
@@ -109,20 +138,92 @@ public sealed class LocalKnowledgeService
         var ok = _db.RemoveKnowledgeRoot(rootId);
         if (ok)
         {
+            RemoveWatcher(rootId);
             _db.AppendAudit("knowledge", "remove_folder", "completed", rootId);
             KnowledgeChanged?.Invoke();
         }
         return ok;
     }
 
+    /// <summary>
+    /// Hybrid RAG retrieval combining SQLite FTS5 lexical BM25 hits and local semantic
+    /// n-gram/token cosine similarity hits via Reciprocal Rank Fusion (RRF).
+    /// </summary>
     public List<KnowledgeSearchHit> Search(string query, int limit = 6)
     {
-        var hits = _db.SearchKnowledgeChunks(query, limit);
-        if (!string.IsNullOrWhiteSpace(query))
+        if (string.IsNullOrWhiteSpace(query))
+            return new List<KnowledgeSearchHit>();
+
+        var clampedLimit = Math.Clamp(limit, 1, 20);
+        var lexicalHits = _db.SearchKnowledgeChunks(query, clampedLimit * 2);
+
+        // Compute hybrid semantic recall when needed (or fuse top lexical + semantic via RRF)
+        var semanticHits = SearchSemanticVectors(query, clampedLimit * 2);
+        var fused = FuseWithRrf(lexicalHits, semanticHits, clampedLimit);
+
+        _db.AppendAudit("knowledge", "search", "completed", $"query='{Truncate(query, 48)}' hits={fused.Count}");
+        return fused;
+    }
+
+    private List<KnowledgeSearchHit> SearchSemanticVectors(string query, int limit)
+    {
+        var queryVec = ComputeLocalSemanticVector(query);
+        var hasSignal = queryVec.Any(v => v > 0f);
+        if (!hasSignal)
+            return new List<KnowledgeSearchHit>();
+
+        var stored = _db.ListKnowledgeChunkVectors(LocalVectorModel, maxChunks: 2000);
+        if (stored.Count == 0)
+            return new List<KnowledgeSearchHit>();
+
+        var scored = new List<KnowledgeSearchHit>(stored.Count);
+        foreach (var (chunk, vec) in stored)
         {
-            _db.AppendAudit("knowledge", "search", "completed", $"query='{Truncate(query, 48)}' hits={hits.Count}");
+            var sim = CosineSimilarity(queryVec, vec);
+            if (sim >= 0.16)
+            {
+                scored.Add(chunk with { Score = sim });
+            }
         }
-        return hits;
+
+        return scored
+            .OrderByDescending(h => h.Score)
+            .Take(limit)
+            .ToList();
+    }
+
+    private static List<KnowledgeSearchHit> FuseWithRrf(
+        IReadOnlyList<KnowledgeSearchHit> lexical,
+        IReadOnlyList<KnowledgeSearchHit> semantic,
+        int limit)
+    {
+        const double k = 60.0;
+        var map = new Dictionary<string, (KnowledgeSearchHit Hit, double RrfScore)>(StringComparer.Ordinal);
+
+        for (var i = 0; i < lexical.Count; i++)
+        {
+            var hit = lexical[i];
+            var key = $"{hit.DocumentId}:{hit.StartLine}:{hit.EndLine}";
+            var contrib = 1.25 / (k + i + 1); // Slight weight favoring exact lexical match
+            map[key] = (hit, contrib);
+        }
+
+        for (var i = 0; i < semantic.Count; i++)
+        {
+            var hit = semantic[i];
+            var key = $"{hit.DocumentId}:{hit.StartLine}:{hit.EndLine}";
+            var contrib = 1.0 / (k + i + 1);
+            if (map.TryGetValue(key, out var existing))
+                map[key] = (existing.Hit, existing.RrfScore + contrib);
+            else
+                map[key] = (hit, contrib);
+        }
+
+        return map.Values
+            .OrderByDescending(x => x.RrfScore)
+            .Take(limit)
+            .Select(x => x.Hit with { Score = x.RrfScore })
+            .ToList();
     }
 
     private KnowledgeIndexReport ReindexRoot(KnowledgeRootRecord root)
@@ -135,6 +236,7 @@ public sealed class LocalKnowledgeService
         var existingHashes = _db.GetDocumentHashesForRoot(root.Id);
         var validPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var pendingBatch = new List<(string DocId, string RootId, string RelativePath, string FullPath, string ContentHash, int LineCount, IReadOnlyList<(string ChunkId, int StartLine, int EndLine, string Content, int RedactedCount)> Chunks)>();
+        var pendingVectors = new List<(string ChunkId, string Model, float[] Vector)>();
 
         var indexed = 0;
         var skipped = 0;
@@ -142,11 +244,15 @@ public sealed class LocalKnowledgeService
 
         foreach (var filePath in EnumerateSafeFiles(root.FolderPath))
         {
+            var ext = Path.GetExtension(filePath);
+            var isBinaryDoc = BinaryDocExtensions.Contains(ext);
+            var maxSize = isBinaryDoc ? MaxBinaryDocSizeBytes : MaxTextFileSizeBytes;
+
             FileInfo fi;
             try
             {
                 fi = new FileInfo(filePath);
-                if (!fi.Exists || fi.Length == 0 || fi.Length > MaxFileSizeBytes)
+                if (!fi.Exists || fi.Length == 0 || fi.Length > maxSize)
                     continue;
                 if (fi.Attributes.HasFlag(FileAttributes.ReparsePoint))
                     continue;
@@ -156,20 +262,13 @@ public sealed class LocalKnowledgeService
                 continue;
             }
 
-            string rawText;
-            try
-            {
-                rawText = File.ReadAllText(filePath, Encoding.UTF8);
-            }
-            catch
-            {
+            var rawText = ExtractDocumentText(filePath, ext);
+            if (string.IsNullOrWhiteSpace(rawText))
                 continue;
-            }
 
-            if (rawText.Contains('\0'))
-                continue; // skip binary files
+            if (rawText.Length > MaxExtractedDocChars)
+                rawText = rawText[..MaxExtractedDocChars];
 
-            // Count ONLY valid, readable text files toward root DocumentCount
             validPaths.Add(filePath);
 
             var hash = ComputeSha256(rawText);
@@ -195,7 +294,9 @@ public sealed class LocalKnowledgeService
 
                 var (clean, redCount) = ContextCaptureService.RedactSensitiveText(slice);
                 redactedTotal += redCount;
-                chunks.Add((Guid.NewGuid().ToString("N")[..12], start + 1, end, clean, redCount));
+                var chunkId = Guid.NewGuid().ToString("N")[..12];
+                chunks.Add((chunkId, start + 1, end, clean, redCount));
+                pendingVectors.Add((chunkId, LocalVectorModel, ComputeLocalSemanticVector(clean)));
 
                 if (end >= lines.Length)
                     break;
@@ -205,9 +306,13 @@ public sealed class LocalKnowledgeService
             indexed++;
         }
 
-        // Single atomic WAL transaction for all updated documents (10x-30x faster under scale!)
+        // Single atomic WAL transaction for all updated documents + vectors
         if (pendingBatch.Count > 0)
+        {
             _db.ReplaceKnowledgeDocumentsBatch(pendingBatch);
+            if (pendingVectors.Count > 0)
+                _db.UpsertChunkVectorsBatch(pendingVectors);
+        }
 
         // Prune deleted files
         var removed = 0;
@@ -231,6 +336,312 @@ public sealed class LocalKnowledgeService
         return new KnowledgeIndexReport(true, indexed, skipped, removed, redactedTotal, msg);
     }
 
+    public static string? ExtractDocumentText(string filePath, string extension)
+    {
+        try
+        {
+            switch (extension.ToLowerInvariant())
+            {
+                case ".pdf":
+                    return ExtractPdfText(filePath);
+                case ".docx":
+                    return ExtractOpenXmlText(filePath, "word/document.xml");
+                case ".pptx":
+                    return ExtractPptxText(filePath);
+                case ".xlsx":
+                    return ExtractOpenXmlText(filePath, "xl/sharedStrings.xml");
+                case ".html":
+                case ".htm":
+                    {
+                        var html = File.ReadAllText(filePath, Encoding.UTF8);
+                        if (html.Contains('\0'))
+                            return null;
+                        return StripHtml(html);
+                    }
+                default:
+                    {
+                        var raw = File.ReadAllText(filePath, Encoding.UTF8);
+                        return raw.Contains('\0') ? null : raw;
+                    }
+            }
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string ExtractPdfText(string filePath)
+    {
+        using var doc = PdfDocument.Open(filePath);
+        var sb = new StringBuilder();
+        var pageNum = 0;
+        foreach (var page in doc.GetPages())
+        {
+            pageNum++;
+            var text = page.Text;
+            if (!string.IsNullOrWhiteSpace(text))
+            {
+                sb.AppendLine($"[Page {pageNum}]");
+                sb.AppendLine(text.Trim());
+            }
+            if (sb.Length >= MaxExtractedDocChars)
+                break;
+        }
+        return sb.ToString();
+    }
+
+    private static string ExtractOpenXmlText(string filePath, string entryPath)
+    {
+        using var zip = ZipFile.OpenRead(filePath);
+        var entry = zip.GetEntry(entryPath);
+        if (entry == null || entry.Length > 8 * 1024 * 1024)
+            return "";
+
+        using var stream = entry.Open();
+        var doc = XDocument.Load(stream);
+        var sb = new StringBuilder();
+        foreach (var para in doc.Descendants().Where(e => e.Name.LocalName is "p" or "si"))
+        {
+            var text = string.Concat(para.Descendants().Where(e => e.Name.LocalName == "t").Select(e => e.Value));
+            if (!string.IsNullOrWhiteSpace(text))
+                sb.AppendLine(text.Trim());
+            if (sb.Length >= MaxExtractedDocChars)
+                break;
+        }
+        return sb.ToString();
+    }
+
+    private static string ExtractPptxText(string filePath)
+    {
+        using var zip = ZipFile.OpenRead(filePath);
+        var slides = zip.Entries
+            .Where(e => e.FullName.StartsWith("ppt/slides/slide", StringComparison.OrdinalIgnoreCase) &&
+                        e.FullName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase))
+            .OrderBy(e => e.FullName, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var sb = new StringBuilder();
+        var idx = 0;
+        foreach (var slide in slides)
+        {
+            if (slide.Length > 4 * 1024 * 1024)
+                continue;
+            idx++;
+            using var stream = slide.Open();
+            var doc = XDocument.Load(stream);
+            var lines = doc.Descendants()
+                .Where(e => e.Name.LocalName == "t" && !string.IsNullOrWhiteSpace(e.Value))
+                .Select(e => e.Value.Trim())
+                .ToList();
+            if (lines.Count > 0)
+            {
+                sb.AppendLine($"[Slide {idx}]");
+                sb.AppendLine(string.Join(" ", lines));
+            }
+            if (sb.Length >= MaxExtractedDocChars)
+                break;
+        }
+        return sb.ToString();
+    }
+
+    private static string StripHtml(string html)
+    {
+        var noScripts = HtmlScriptStyleRegex().Replace(html, " ");
+        var noTags = HtmlTagRegex().Replace(noScripts, "\n");
+        var decoded = WebUtility.HtmlDecode(noTags);
+        var lines = decoded.Split('\n')
+            .Select(l => l.Trim())
+            .Where(l => l.Length > 0);
+        return string.Join('\n', lines);
+    }
+
+    /// <summary>
+    /// Deterministic, zero-dependency 128-dim L2-normalized semantic vector using word tokens
+    /// plus character 2-grams/3-grams (works natively for English, code identifiers, and Chinese CJK).
+    /// </summary>
+    public static float[] ComputeLocalSemanticVector(string text)
+    {
+        var vec = new float[VectorDimensions];
+        if (string.IsNullOrWhiteSpace(text))
+            return vec;
+
+        var lower = text.ToLowerInvariant();
+        var tokens = TokenRegex().Matches(lower);
+        foreach (Match m in tokens)
+        {
+            var tok = m.Value;
+            AddHashedFeature(vec, $"w:{tok}", 2.0f);
+            if (tok.Length >= 3)
+            {
+                for (var i = 0; i <= tok.Length - 3; i++)
+                    AddHashedFeature(vec, $"g:{tok.AsSpan(i, 3)}", 1.0f);
+            }
+        }
+
+        // Character bigrams for CJK characters so Chinese semantic phrases match robustly
+        var cjkChars = new List<char>();
+        foreach (var ch in lower)
+        {
+            if (ch >= 0x4E00 && ch <= 0x9FFF)
+            {
+                cjkChars.Add(ch);
+                AddHashedFeature(vec, $"c:{ch}", 1.2f);
+            }
+            else if (cjkChars.Count > 0)
+            {
+                EmitCjkBigrams(vec, cjkChars);
+                cjkChars.Clear();
+            }
+        }
+        if (cjkChars.Count > 0)
+            EmitCjkBigrams(vec, cjkChars);
+
+        // L2 normalize
+        double normSq = 0;
+        for (var i = 0; i < vec.Length; i++)
+            normSq += vec[i] * vec[i];
+        if (normSq > 1e-9)
+        {
+            var invNorm = (float)(1.0 / Math.Sqrt(normSq));
+            for (var i = 0; i < vec.Length; i++)
+                vec[i] *= invNorm;
+        }
+
+        return vec;
+    }
+
+    private static void EmitCjkBigrams(float[] vec, List<char> cjk)
+    {
+        for (var i = 0; i < cjk.Count - 1; i++)
+            AddHashedFeature(vec, $"cb:{cjk[i]}{cjk[i + 1]}", 2.2f);
+    }
+
+    private static void AddHashedFeature(float[] vec, string feature, float weight)
+    {
+        // FNV-1a 32-bit hash (deterministic across processes & .NET versions)
+        uint hash = 2166136261u;
+        foreach (var ch in feature)
+        {
+            hash ^= ch;
+            hash *= 16777619u;
+        }
+        var bucket = (int)(hash % (uint)vec.Length);
+        var sign = ((hash >> 31) == 0) ? 1.0f : -1.0f;
+        vec[bucket] += sign * weight;
+    }
+
+    private static double CosineSimilarity(float[] a, float[] b)
+    {
+        var len = Math.Min(a.Length, b.Length);
+        double dot = 0;
+        for (var i = 0; i < len; i++)
+            dot += a[i] * b[i];
+        return dot;
+    }
+
+    private void SyncWatchers()
+    {
+        if (_disposed)
+            return;
+
+        var roots = _db.ListKnowledgeRoots();
+        var activeIds = new HashSet<string>(roots.Select(r => r.Id), StringComparer.Ordinal);
+        foreach (var existingId in _watchers.Keys.ToList())
+        {
+            if (!activeIds.Contains(existingId))
+                RemoveWatcher(existingId);
+        }
+
+        foreach (var root in roots)
+        {
+            if (_watchers.ContainsKey(root.Id) || !Directory.Exists(root.FolderPath))
+                continue;
+
+            try
+            {
+                var watcher = new FileSystemWatcher(root.FolderPath)
+                {
+                    IncludeSubdirectories = true,
+                    NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.CreationTime,
+                    EnableRaisingEvents = true
+                };
+                var capturedRoot = root;
+                FileSystemEventHandler onChange = (_, e) =>
+                {
+                    if (SupportedExtensions.Contains(Path.GetExtension(e.FullPath)))
+                        ScheduleDebouncedReindex(capturedRoot);
+                };
+                RenamedEventHandler onRename = (_, e) =>
+                {
+                    if (SupportedExtensions.Contains(Path.GetExtension(e.FullPath)) ||
+                        SupportedExtensions.Contains(Path.GetExtension(e.OldFullPath)))
+                    {
+                        ScheduleDebouncedReindex(capturedRoot);
+                    }
+                };
+                watcher.Created += onChange;
+                watcher.Changed += onChange;
+                watcher.Deleted += onChange;
+                watcher.Renamed += onRename;
+                _watchers[root.Id] = watcher;
+            }
+            catch
+            {
+                // Ignore watch errors on restricted folders
+            }
+        }
+    }
+
+    private void ScheduleDebouncedReindex(KnowledgeRootRecord root)
+    {
+        if (_disposed)
+            return;
+
+        var cts = new CancellationTokenSource();
+        var prev = _debounceTimers.AddOrUpdate(root.Id, cts, (_, old) =>
+        {
+            try
+            { old.Cancel(); old.Dispose(); }
+            catch { }
+            return cts;
+        });
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(1200, cts.Token).ConfigureAwait(false);
+                if (!_disposed && !cts.Token.IsCancellationRequested)
+                    ReindexRoot(root);
+            }
+            catch (OperationCanceledException)
+            {
+                // Debounced by newer event
+            }
+            catch
+            {
+                // Best-effort live reindex
+            }
+        });
+    }
+
+    private void RemoveWatcher(string rootId)
+    {
+        if (_watchers.TryRemove(rootId, out var watcher))
+        {
+            try
+            { watcher.EnableRaisingEvents = false; watcher.Dispose(); }
+            catch { }
+        }
+        if (_debounceTimers.TryRemove(rootId, out var cts))
+        {
+            try
+            { cts.Cancel(); cts.Dispose(); }
+            catch { }
+        }
+    }
+
     private static IEnumerable<string> EnumerateSafeFiles(string rootDir)
     {
         var stack = new Stack<string>();
@@ -244,13 +655,8 @@ public sealed class LocalKnowledgeService
             var current = stack.Pop();
             IEnumerable<string> subdirs;
             try
-            {
-                subdirs = Directory.EnumerateDirectories(current);
-            }
-            catch
-            {
-                continue;
-            }
+            { subdirs = Directory.EnumerateDirectories(current); }
+            catch { continue; }
 
             foreach (var sub in subdirs)
             {
@@ -264,21 +670,13 @@ public sealed class LocalKnowledgeService
                         continue;
                     stack.Push(fullSub);
                 }
-                catch
-                {
-                    // Skip unreadable subdir
-                }
+                catch { }
             }
 
             IEnumerable<string> files;
             try
-            {
-                files = Directory.EnumerateFiles(current);
-            }
-            catch
-            {
-                continue;
-            }
+            { files = Directory.EnumerateFiles(current); }
+            catch { continue; }
 
             foreach (var f in files)
             {
@@ -297,7 +695,7 @@ public sealed class LocalKnowledgeService
         try
         {
             if (path.StartsWith(@"\\", StringComparison.Ordinal))
-                return null; // Reject UNC network paths
+                return null;
 
             var full = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
             if (!Directory.Exists(full))
@@ -307,7 +705,6 @@ public sealed class LocalKnowledgeService
             if (di.Attributes.HasFlag(FileAttributes.ReparsePoint))
                 return null;
 
-            // Block root drives (e.g. C:) and sensitive OS folders
             var root = Path.GetPathRoot(full)?.TrimEnd(Path.DirectorySeparatorChar);
             if (string.Equals(full, root, StringComparison.OrdinalIgnoreCase))
                 return null;
@@ -338,4 +735,25 @@ public sealed class LocalKnowledgeService
     }
 
     private static string Truncate(string s, int max) => s.Length <= max ? s : s[..max] + "...";
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+        foreach (var id in _watchers.Keys.ToList())
+            RemoveWatcher(id);
+        foreach (var id in _debounceTimers.Keys.ToList())
+            RemoveWatcher(id);
+        GC.SuppressFinalize(this);
+    }
+
+    [GeneratedRegex(@"<(script|style)[^>]*>[\s\S]*?</\1>", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    private static partial Regex HtmlScriptStyleRegex();
+
+    [GeneratedRegex(@"<[^>]+>", RegexOptions.Compiled)]
+    private static partial Regex HtmlTagRegex();
+
+    [GeneratedRegex(@"[a-z0-9_]{2,}", RegexOptions.Compiled)]
+    private static partial Regex TokenRegex();
 }

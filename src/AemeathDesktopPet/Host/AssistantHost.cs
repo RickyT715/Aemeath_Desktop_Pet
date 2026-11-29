@@ -12,13 +12,17 @@ namespace AemeathDesktopPet.Host;
 public sealed class ReminderSchedulerService : BackgroundService
 {
     private readonly ReminderAndBriefService _reminders;
+    private readonly ProactiveAutomationService? _automations;
     private readonly HashSet<string> _notifiedKeys = new(StringComparer.Ordinal);
 
     public event Action<ReminderItem>? ReminderDue;
 
-    public ReminderSchedulerService(ReminderAndBriefService reminders)
+    public ReminderSchedulerService(
+        ReminderAndBriefService reminders,
+        ProactiveAutomationService? automations = null)
     {
         _reminders = reminders;
+        _automations = automations;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -29,6 +33,8 @@ public sealed class ReminderSchedulerService : BackgroundService
             try
             {
                 CheckDueReminders(DateTime.UtcNow);
+                if (_automations != null)
+                    await _automations.EvaluateDueRulesAsync(DateTime.UtcNow, stoppingToken).ConfigureAwait(false);
             }
             catch
             {
@@ -88,6 +94,9 @@ public sealed class AssistantHost : IDisposable
     public VoiceAssistantSessionService VoiceSession => Services.GetRequiredService<VoiceAssistantSessionService>();
     public WorkflowRecipeService Recipes => Services.GetRequiredService<WorkflowRecipeService>();
     public DataBackupService Backup => Services.GetRequiredService<DataBackupService>();
+    public McpClientService McpClient => Services.GetRequiredService<McpClientService>();
+    public ProactiveAutomationService Automations => Services.GetRequiredService<ProactiveAutomationService>();
+    public ILocalOcrService Ocr => Services.GetRequiredService<ILocalOcrService>();
     public AssistantCoordinator Coordinator => Services.GetRequiredService<AssistantCoordinator>();
     public ReminderSchedulerService Scheduler => Services.GetRequiredService<ReminderSchedulerService>();
 
@@ -111,7 +120,10 @@ public sealed class AssistantHost : IDisposable
         });
         builder.Services.AddSingleton<AssistantDatabase>(_ => new AssistantDatabase(dataRoot.DirectoryPath));
         builder.Services.AddSingleton<EnvironmentDetector>();
+        builder.Services.AddSingleton<ILocalOcrService>(_ => new WindowsNativeOcrService());
         builder.Services.AddSingleton<PolicyEngine>();
+        builder.Services.AddSingleton<McpClientService>();
+        builder.Services.AddSingleton<ReminderAndBriefService>();
         builder.Services.AddSingleton<CapabilityBroker>(sp =>
         {
             var db = sp.GetRequiredService<AssistantDatabase>();
@@ -119,14 +131,21 @@ public sealed class AssistantHost : IDisposable
             var cfg = sp.GetRequiredService<ConfigService>();
             var broker = new CapabilityBroker(db, policy, () => cfg.Config.ResolveExecutionProfile());
             broker.Register(new ScratchNoteCapabilityHandler(db, dataRoot.DirectoryPath));
+            broker.Register(new PatchNoteCapabilityHandler(dataRoot.DirectoryPath));
+            broker.Register(new FileOrganizeCapabilityHandler(db, dataRoot.DirectoryPath));
+            broker.Register(new CalendarEventExportCapabilityHandler(
+                sp.GetRequiredService<ReminderAndBriefService>(), dataRoot.DirectoryPath));
+            broker.Register(new EmailDraftCapabilityHandler(dataRoot.DirectoryPath));
+            broker.Register(new AppLaunchCapabilityHandler(db, dataRoot.DirectoryPath));
+            broker.Register(new McpToolCapabilityHandler(sp.GetRequiredService<McpClientService>(), db));
             return broker;
         });
-        builder.Services.AddSingleton<ReminderAndBriefService>();
         builder.Services.AddSingleton<ContextCaptureService>(sp =>
             new ContextCaptureService(
                 () => sp.GetRequiredService<ConfigService>().Config.ScreenAwareness,
                 sp.GetRequiredService<EnvironmentDetector>(),
-                sp.GetRequiredService<AssistantDatabase>()));
+                sp.GetRequiredService<AssistantDatabase>(),
+                sp.GetRequiredService<ILocalOcrService>()));
         builder.Services.AddSingleton<SidecarIntegrationService>();
         builder.Services.AddSingleton<CanonicalMemoryManager>(sp =>
             new CanonicalMemoryManager(
@@ -135,6 +154,7 @@ public sealed class AssistantHost : IDisposable
         builder.Services.AddSingleton<LocalKnowledgeService>();
         builder.Services.AddSingleton<LocalConnectorService>();
         builder.Services.AddSingleton<WorkflowRecipeService>();
+        builder.Services.AddSingleton<ProactiveAutomationService>();
         builder.Services.AddSingleton<DataBackupService>();
         builder.Services.AddSingleton<AssistantCoordinator>(sp =>
             new AssistantCoordinator(
@@ -159,10 +179,12 @@ public sealed class AssistantHost : IDisposable
                 cfg,
                 getStt: () =>
                 {
+                    var vi = cfg.Config.VoiceInput;
+                    if (string.Equals(vi.SttProvider, "local_whisper", StringComparison.OrdinalIgnoreCase))
+                        return new LocalWhisperSttService(() => cfg.Config.VoiceInput.LocalWhisperUrl);
                     var liveStt = sidecar.CreateLiveSttService();
                     if (liveStt != null)
                         return liveStt;
-                    var vi = cfg.Config.VoiceInput;
                     if (!vi.Enabled)
                         return null;
                     return vi.SttProvider == "gemini"
@@ -171,12 +193,19 @@ public sealed class AssistantHost : IDisposable
                 },
                 getChat: () => sidecar.CreateLiveChatService());
         });
-        builder.Services.AddSingleton<ReminderSchedulerService>();
+        builder.Services.AddSingleton<ReminderSchedulerService>(sp =>
+            new ReminderSchedulerService(
+                sp.GetRequiredService<ReminderAndBriefService>(),
+                sp.GetRequiredService<ProactiveAutomationService>()));
         builder.Services.AddHostedService(sp => sp.GetRequiredService<ReminderSchedulerService>());
 
         var host = builder.Build();
         host.Start();
-        return new AssistantHost(host);
+        var instance = new AssistantHost(host);
+        AemeathDesktopPet.Services.McpServer.AemeathPetTools.InitializeAssistant(instance);
+        instance.Knowledge.EnableLiveWatching();
+        instance.Automations.RefreshFolderWatchers();
+        return instance;
     }
 
     public void Dispose()
@@ -184,6 +213,7 @@ public sealed class AssistantHost : IDisposable
         if (_disposed)
             return;
         _disposed = true;
+        AemeathDesktopPet.Services.McpServer.AemeathPetTools.ClearAssistantIfSame(this);
         try
         {
             // Run StopAsync on ThreadPool so WPF DispatcherSynchronizationContext never deadlocks

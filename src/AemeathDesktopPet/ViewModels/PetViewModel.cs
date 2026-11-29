@@ -391,21 +391,40 @@ public class PetViewModel : INotifyPropertyChanged
     {
         var profile = _config.Config.ResolveExecutionProfile();
 
-        // Enforce LocalOnly zero-cloud egress: permit ONLY loopback Ollama or offline responses
+        // Enforce LocalOnly zero-cloud egress: permit ONLY loopback Ollama / loopback OpenAI-Compat or offline responses
         if (profile == ExecutionProfile.LocalOnly)
         {
-            if (string.Equals(_config.Config.AiProvider, "ollama", StringComparison.OrdinalIgnoreCase) &&
-                OllamaChatService.IsLoopbackEndpoint(_config.Config.ScreenAwareness.OllamaBaseUrl))
+            if (string.Equals(_config.Config.AiProvider, "ollama", StringComparison.OrdinalIgnoreCase))
             {
-                return new OllamaChatService(
-                    () => _config.Config.ScreenAwareness.OllamaBaseUrl,
-                    () => _config.Config.ScreenAwareness.OllamaModelName);
+                var ollamaUrl = string.IsNullOrWhiteSpace(_config.Config.OllamaChatBaseUrl)
+                    ? _config.Config.ScreenAwareness.OllamaBaseUrl
+                    : _config.Config.OllamaChatBaseUrl;
+                if (OllamaChatService.IsLoopbackEndpoint(ollamaUrl))
+                {
+                    return new OllamaChatService(
+                        () => string.IsNullOrWhiteSpace(_config.Config.OllamaChatBaseUrl)
+                            ? _config.Config.ScreenAwareness.OllamaBaseUrl
+                            : _config.Config.OllamaChatBaseUrl,
+                        () => string.IsNullOrWhiteSpace(_config.Config.OllamaChatModel)
+                            ? _config.Config.ScreenAwareness.OllamaModelName
+                            : _config.Config.OllamaChatModel);
+                }
+            }
+
+            if (string.Equals(_config.Config.AiProvider, "openai_compat", StringComparison.OrdinalIgnoreCase) &&
+                OllamaChatService.IsLoopbackEndpoint(_config.Config.OpenAiCompatBaseUrl))
+            {
+                return new OpenAiCompatibleChatService(
+                    () => _config.Config.OpenAiCompatBaseUrl,
+                    () => _config.Config.OpenAiCompatModel,
+                    () => _config.Config.OpenAiCompatApiKey,
+                    () => _config.Config.ResolveExecutionProfile());
             }
 
             return new LocalOnlyOfflineChatService(() => _stats.Stats);
         }
 
-        // Hybrid / Cloud fallback: Unified Sidecar > Loopback Ollama > Cloud API
+        // Hybrid / Cloud fallback: Unified Sidecar > Loopback Ollama > OpenAI-Compat > Cloud API
         var sidecarChat = _assistantHost?.Sidecar.CreateLiveChatService(() => _stats.Stats);
         if (sidecarChat != null)
             return sidecarChat;
@@ -413,8 +432,17 @@ public class PetViewModel : INotifyPropertyChanged
         return _config.Config.AiProvider switch
         {
             "ollama" => new OllamaChatService(
-                () => _config.Config.ScreenAwareness.OllamaBaseUrl,
-                () => _config.Config.ScreenAwareness.OllamaModelName),
+                () => string.IsNullOrWhiteSpace(_config.Config.OllamaChatBaseUrl)
+                    ? _config.Config.ScreenAwareness.OllamaBaseUrl
+                    : _config.Config.OllamaChatBaseUrl,
+                () => string.IsNullOrWhiteSpace(_config.Config.OllamaChatModel)
+                    ? _config.Config.ScreenAwareness.OllamaModelName
+                    : _config.Config.OllamaChatModel),
+            "openai_compat" => new OpenAiCompatibleChatService(
+                () => _config.Config.OpenAiCompatBaseUrl,
+                () => _config.Config.OpenAiCompatModel,
+                () => _config.Config.OpenAiCompatApiKey,
+                () => _config.Config.ResolveExecutionProfile()),
             "gemini" => new GeminiApiService(() => _config.Config, () => _stats.Stats),
             "proxy" => new ProxyApiService(() => _config.Config, () => _stats.Stats),
             _ => new ClaudeApiService(() => _config.Config, () => _stats.Stats),
@@ -440,6 +468,9 @@ public class PetViewModel : INotifyPropertyChanged
         var vi = _config.Config.VoiceInput;
         if (!vi.Enabled)
             return null;
+
+        if (string.Equals(vi.SttProvider, "local_whisper", StringComparison.OrdinalIgnoreCase))
+            return new LocalWhisperSttService(() => _config.Config.VoiceInput.LocalWhisperUrl);
 
         var liveStt = _assistantHost?.Sidecar.CreateLiveSttService();
         if (liveStt != null)

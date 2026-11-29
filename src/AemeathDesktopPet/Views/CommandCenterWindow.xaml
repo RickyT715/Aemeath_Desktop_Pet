@@ -395,10 +395,33 @@
           <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <!-- Explicit Opt-In Context Capture Toolbar + Active Chips -->
+        <!-- Explicit Opt-In Context Capture Toolbar + Thread Bar + Active Chips -->
         <Border Grid.Row="0" Style="{StaticResource CardBorderStyle}" Padding="14,12" Margin="0,0,0,12">
           <StackPanel>
-            <StackPanel Margin="0,0,0,10">
+            <WrapPanel Orientation="Horizontal" Margin="0,0,0,10">
+              <TextBlock Text="Thread:" FontSize="12" FontWeight="SemiBold"
+                         Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,8,4"/>
+              <ComboBox x:Name="ConversationThreadCombo" Width="190" Margin="0,0,8,4"
+                        Style="{StaticResource ModernComboBoxStyle}"
+                        ItemsSource="{Binding ConversationThreads}"
+                        SelectedItem="{Binding SelectedThread, Mode=TwoWay}"
+                        DisplayMemberPath="Title"
+                        AutomationProperties.AutomationId="ConversationThreadCombo"
+                        AutomationProperties.Name="Switch Conversation Thread"/>
+              <Button x:Name="NewThreadButton" Style="{StaticResource SecondaryButtonStyle}"
+                      Click="NewConversation_Click" Padding="10,4" Margin="0,0,6,4"
+                      AutomationProperties.AutomationId="NewThreadButton"
+                      AutomationProperties.Name="Start New Conversation">
+                <TextBlock Text="+ New Chat"/>
+              </Button>
+              <Button x:Name="DeleteThreadButton" Style="{StaticResource DangerButtonStyle}"
+                      Click="DeleteConversation_Click" Padding="10,4" Margin="0,0,0,4"
+                      AutomationProperties.AutomationId="DeleteThreadButton"
+                      AutomationProperties.Name="Delete Current Conversation">
+                <TextBlock Text="Delete Chat"/>
+              </Button>
+            </WrapPanel>
+            <StackPanel Margin="0,0,0,8">
               <TextBlock Text="Explicit Desktop Context (Opt-In Only)"
                          FontSize="13" FontWeight="SemiBold"
                          Foreground="{StaticResource TextPrimaryBrush}"/>
@@ -514,8 +537,17 @@
                              FontFamily="{StaticResource MonoFontFamily}"
                              Foreground="{StaticResource AccentCyanBrush}" TextWrapping="Wrap"
                              Visibility="{Binding HasCitations, Converter={StaticResource BoolToVis}}"/>
-                  <TextBlock Text="{Binding TimestampLabel}" FontSize="10.5" Margin="0,4,0,0"
-                             Foreground="{StaticResource TextMutedBrush}" HorizontalAlignment="Right"/>
+                  <DockPanel Margin="0,6,0,0">
+                    <Button DockPanel.Dock="Right" Content="Copy" Tag="{Binding Content}"
+                            Click="CopyMessage_Click" Margin="10,0,0,0"
+                            Background="Transparent" BorderThickness="0" Padding="4,0"
+                            FontSize="11" Foreground="{StaticResource AccentCyanBrush}" Cursor="Hand"
+                            Visibility="{Binding IsAssistant, Converter={StaticResource BoolToVis}}"
+                            AutomationProperties.Name="Copy Message"/>
+                    <TextBlock Text="{Binding MetadataLine}" FontSize="10.5"
+                               Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center"
+                               HorizontalAlignment="Right"/>
+                  </DockPanel>
                 </StackPanel>
               </Border>
               <DataTemplate.Triggers>

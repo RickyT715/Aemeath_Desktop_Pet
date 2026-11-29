@@ -85,7 +85,14 @@ public partial class SettingsWindow : Window
         UpdateSongCount();
 
         // AI
+        SelectComboByTag(ExecutionProfileCombo, c.ExecutionProfile);
+        VaultStatusLabel.Text = $"Windows DPAPI Vault Active ({c.VaultSecretKeys.Count} encrypted key(s), zero plaintext in config.json)";
         SelectComboByTag(AiProviderCombo, c.AiProvider);
+        OllamaChatBaseUrlBox.Text = c.OllamaChatBaseUrl;
+        OllamaChatModelBox.Text = c.OllamaChatModel;
+        OpenAiCompatBaseUrlBox.Text = c.OpenAiCompatBaseUrl;
+        OpenAiCompatModelBox.Text = c.OpenAiCompatModel;
+        OpenAiCompatApiKeyBox.Password = c.OpenAiCompatApiKey;
         ApiKeyBox.Password = c.ApiKey;
         GeminiApiKeyBox.Password = c.GeminiApiKey;
         ProxyBaseUrlBox.Text = c.ProxyBaseUrl;
@@ -96,6 +103,7 @@ public partial class SettingsWindow : Window
         // Voice Input (STT)
         EnableVoiceInputCheck.IsChecked = c.VoiceInput.Enabled;
         SelectComboByTag(SttProviderCombo, c.VoiceInput.SttProvider);
+        LocalWhisperUrlBox.Text = c.VoiceInput.LocalWhisperUrl;
         WhisperApiKeyBox.Password = c.VoiceInput.SttApiKey;
         SelectComboByTag(SttLanguageCombo, c.VoiceInput.Language);
         VoiceIncludeScreenshotCheck.IsChecked = c.VoiceInput.IncludeScreenshot;
@@ -127,6 +135,8 @@ public partial class SettingsWindow : Window
         // Voice (TTS)
         EnableTtsCheck.IsChecked = c.Tts.Enabled;
         SelectComboByTag(TtsProviderCombo, c.Tts.Provider);
+        LocalTtsUrlBox.Text = c.Tts.LocalTtsUrl;
+        LocalTtsVoiceBox.Text = c.Tts.LocalTtsVoice;
         EdgeTtsVoiceBox.Text = c.Tts.EdgeTtsVoice;
         SovitsUrlBox.Text = c.Tts.GptsovitsUrl;
         _sovitsProfiles = c.Tts.GptsovitsProfiles
@@ -306,6 +316,10 @@ public partial class SettingsWindow : Window
 
         var provider = GetComboTag(AiProviderCombo, "claude");
 
+        if (OllamaChatPanel != null)
+            OllamaChatPanel.Opacity = provider == "ollama" ? 1.0 : 0.6;
+        if (OpenAiCompatPanel != null)
+            OpenAiCompatPanel.Opacity = provider == "openai_compat" ? 1.0 : 0.6;
         ClaudeKeyPanel.Opacity = provider == "claude" ? 1.0 : 0.6;
         GeminiKeyPanel.Opacity = provider == "gemini" ? 1.0 : 0.6;
         ProxyPanel.Opacity = provider == "proxy" ? 1.0 : 0.6;
@@ -335,9 +349,10 @@ public partial class SettingsWindow : Window
         if (WhisperKeyPanel == null || GeminiSttNote == null)
             return;
         var provider = GetComboTag(SttProviderCombo, "whisper");
-        bool isWhisper = provider == "whisper";
-        WhisperKeyPanel.Visibility = isWhisper ? Visibility.Visible : Visibility.Collapsed;
-        GeminiSttNote.Visibility = isWhisper ? Visibility.Collapsed : Visibility.Visible;
+        if (LocalWhisperPanel != null)
+            LocalWhisperPanel.Visibility = provider == "local_whisper" ? Visibility.Visible : Visibility.Collapsed;
+        WhisperKeyPanel.Visibility = provider == "whisper" ? Visibility.Visible : Visibility.Collapsed;
+        GeminiSttNote.Visibility = provider == "gemini" ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void TtsToggled(object sender, RoutedEventArgs e)
@@ -366,6 +381,8 @@ public partial class SettingsWindow : Window
             return;
 
         var provider = GetComboTag(TtsProviderCombo, "edgetts");
+        if (LocalTtsPanel != null)
+            LocalTtsPanel.Visibility = provider == "local_tts" ? Visibility.Visible : Visibility.Collapsed;
         EdgeTtsPanel.Visibility = provider == "edgetts" ? Visibility.Visible : Visibility.Collapsed;
         SovitsPanel.Visibility = provider == "gptsovits" ? Visibility.Visible : Visibility.Collapsed;
         ElevenLabsPanel.Visibility = provider == "elevenlabs" ? Visibility.Visible : Visibility.Collapsed;
@@ -470,7 +487,13 @@ public partial class SettingsWindow : Window
         c.MusicFolderPath = MusicFolderBox.Text;
 
         // AI
+        c.ExecutionProfile = GetComboTag(ExecutionProfileCombo, "local");
         c.AiProvider = GetComboTag(AiProviderCombo, "claude");
+        c.OllamaChatBaseUrl = OllamaChatBaseUrlBox.Text;
+        c.OllamaChatModel = OllamaChatModelBox.Text;
+        c.OpenAiCompatBaseUrl = OpenAiCompatBaseUrlBox.Text;
+        c.OpenAiCompatModel = OpenAiCompatModelBox.Text;
+        c.OpenAiCompatApiKey = OpenAiCompatApiKeyBox.Password;
         c.ApiKey = ReadSecret(ApiKeyBox, ApiKeyPlainBox, _apiKeyVisible);
         c.GeminiApiKey = ReadSecret(GeminiApiKeyBox, GeminiApiKeyPlainBox, _geminiApiKeyVisible);
         c.ProxyBaseUrl = ProxyBaseUrlBox.Text;
@@ -505,6 +528,8 @@ public partial class SettingsWindow : Window
         // TTS
         c.Tts.Enabled = EnableTtsCheck.IsChecked == true;
         c.Tts.Provider = GetComboTag(TtsProviderCombo, "edgetts");
+        c.Tts.LocalTtsUrl = LocalTtsUrlBox.Text;
+        c.Tts.LocalTtsVoice = LocalTtsVoiceBox.Text;
         c.Tts.EdgeTtsVoice = EdgeTtsVoiceBox.Text;
         c.Tts.GptsovitsUrl = SovitsUrlBox.Text;
         SaveCurrentProfileEdits();
@@ -527,6 +552,7 @@ public partial class SettingsWindow : Window
         // Voice Input
         c.VoiceInput.Enabled = EnableVoiceInputCheck.IsChecked == true;
         c.VoiceInput.SttProvider = GetComboTag(SttProviderCombo, "whisper");
+        c.VoiceInput.LocalWhisperUrl = LocalWhisperUrlBox.Text;
         c.VoiceInput.SttApiKey = WhisperApiKeyBox.Password;
         c.VoiceInput.Language = GetComboTag(SttLanguageCombo, "en");
         c.VoiceInput.IncludeScreenshot = VoiceIncludeScreenshotCheck.IsChecked == true;

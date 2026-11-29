@@ -266,6 +266,44 @@ public sealed partial class AssistantCoordinator
                 CreatedApprovalTask: run.QueuedApprovalTask);
         }
 
+        // 4a-2. Reversible Email Draft (R1 approval, never auto-sends)
+        var emailMatch = EmailDraftRegex().Match(text);
+        if (emailMatch.Success)
+        {
+            var to = emailMatch.Groups["to"].Value.Trim();
+            var subject = emailMatch.Groups["subject"].Value.Trim();
+            var body = emailMatch.Groups["body"].Value.Trim();
+            var payload = JsonSerializer.Serialize(new EmailDraftPayload(to, subject, body));
+            var submitted = await _broker.SubmitAsync(
+                EmailDraftCapabilityHandler.Id,
+                $"Email draft: {subject}",
+                payload,
+                ct: ct).ConfigureAwait(false);
+            return new AssistantTurnResponse(
+                $"Prepared a local .eml email draft to \"{to}\" (Subject: \"{subject}\"). Approve it in Tasks & Approvals to write the reversible draft.",
+                HandledLocally: true,
+                Citations: Array.Empty<string>(),
+                CreatedApprovalTask: submitted.Task);
+        }
+
+        // 4a-3. Allowlisted URL / Local Target Opener (R1 approval)
+        var openMatch = OpenTargetRegex().Match(text);
+        if (openMatch.Success)
+        {
+            var target = openMatch.Groups["target"].Value.Trim();
+            var payload = JsonSerializer.Serialize(new AppLaunchPayload(target, "Requested via assistant input"));
+            var submitted = await _broker.SubmitAsync(
+                AppLaunchCapabilityHandler.Id,
+                $"Open target: {TruncateText(target, 48)}",
+                payload,
+                ct: ct).ConfigureAwait(false);
+            return new AssistantTurnResponse(
+                $"Queued allowlisted open-target action for \"{target}\" in Tasks & Approvals.",
+                HandledLocally: true,
+                Citations: Array.Empty<string>(),
+                CreatedApprovalTask: submitted.Task);
+        }
+
         // 4b. Local Knowledge Base (RAG) explicit search
         var kbMatch = KnowledgeSearchRegex().Match(text);
         if (kbMatch.Success && _knowledge != null)
@@ -368,7 +406,7 @@ public sealed partial class AssistantCoordinator
             return new AssistantTurnResponse(citedReply, HandledLocally: false, Citations: citations);
         }
 
-        // 6. Enforce LocalOnly profile (ZERO silent fallback to cloud; strictly loopback Ollama permitted!)
+        // 6. Enforce LocalOnly profile (ZERO silent fallback to cloud; strictly loopback local LLM permitted!)
         if (!_policy.IsCloudEgressAllowed(profile))
         {
             if (chatService is OllamaChatService { IsAvailable: true } localOllama)
@@ -376,6 +414,12 @@ public sealed partial class AssistantCoordinator
                 var promptWithMemory = AppendCanonicalMemoryPrompt(text);
                 var ollamaReply = await localOllama.SendMessageAsync(promptWithMemory, history ?? Array.Empty<ChatMessage>()).ConfigureAwait(false);
                 return new AssistantTurnResponse(ollamaReply, HandledLocally: true, Citations: new[] { "[Source: Local Ollama LLM]" });
+            }
+            if (chatService is OpenAiCompatibleChatService { IsAvailable: true } localOpenAiCompat)
+            {
+                var promptWithMemory = AppendCanonicalMemoryPrompt(text);
+                var localReply = await localOpenAiCompat.SendMessageAsync(promptWithMemory, history ?? Array.Empty<ChatMessage>()).ConfigureAwait(false);
+                return new AssistantTurnResponse(localReply, HandledLocally: true, Citations: new[] { "[Source: Local Loopback LLM]" });
             }
 
             if (_knowledge != null)
@@ -571,6 +615,12 @@ public sealed partial class AssistantCoordinator
         var memBlock = _memory.FormatForPrompt(maxItems: 8);
         return string.IsNullOrWhiteSpace(memBlock) ? prompt : $"{memBlock}\n\n{prompt}";
     }
+
+    [GeneratedRegex(@"^(?:draft\s+(?:email|mail)|写邮件草稿)\s+(?:to\s+)?(?<to>[^\s:：]+)\s+(?<subject>[^:：]+)[:：]\s*(?<body>.+)$", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled)]
+    private static partial Regex EmailDraftRegex();
+
+    [GeneratedRegex(@"^(?:open\s+(?:url|link|folder|file)|打开链接|打开目录)\s+(?<target>.+)$", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    private static partial Regex OpenTargetRegex();
 
     [GeneratedRegex(@"^(?:run\s+recipe|recipe|workflow|执行工作流|运行工作流)\s+(?<recipe>.+)$", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
     private static partial Regex WorkflowRecipeRegex();

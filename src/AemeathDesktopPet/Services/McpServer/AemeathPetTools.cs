@@ -1,23 +1,22 @@
 using System.Text.Json;
 using AemeathDesktopPet.Engine;
+using AemeathDesktopPet.Host;
 using AemeathDesktopPet.Models;
 
 namespace AemeathDesktopPet.Services.McpServer;
 
 /// <summary>
-/// MCP server tools that expose Aemeath's pet data and actions.
-/// Static references are set during initialization from the main app.
-/// Provides tool definitions and execution via the MCP JSON-RPC protocol.
+/// MCP server tools exposing both Aemeath's personal assistant capabilities
+/// (read-only brief, KB search, canonical memory search, reversible note proposals)
+/// and pet companion interactions via standard MCP JSON-RPC 2.0.
 /// </summary>
 public static class AemeathPetTools
 {
     private static StatsService? _stats;
     private static BehaviorEngine? _behavior;
     private static Action<string>? _sendChat;
+    private static AssistantHost? _host;
 
-    /// <summary>
-    /// Initializes tool dependencies. Must be called before any tool invocations.
-    /// </summary>
     public static void Initialize(StatsService stats, BehaviorEngine behavior, Action<string>? sendChat = null)
     {
         _stats = stats;
@@ -25,9 +24,17 @@ public static class AemeathPetTools
         _sendChat = sendChat;
     }
 
-    /// <summary>
-    /// Returns the MCP tool definitions for the tools/list response.
-    /// </summary>
+    public static void InitializeAssistant(AssistantHost? host)
+    {
+        _host = host;
+    }
+
+    public static void ClearAssistantIfSame(AssistantHost host)
+    {
+        if (ReferenceEquals(_host, host))
+            _host = null;
+    }
+
     public static List<object> GetToolDefinitions() => new()
     {
         new
@@ -76,22 +83,235 @@ public static class AemeathPetTools
                 },
                 required = new[] { "message" }
             }
+        },
+        new
+        {
+            name = "get_daily_brief",
+            description = "Read-only: Get Aemeath's offline daily brief (overdue & today's reminders, calendar feed, counts)",
+            inputSchema = new { type = "object", properties = new { } }
+        },
+        new
+        {
+            name = "search_knowledge_base",
+            description = "Read-only: Search indexed allowlisted local knowledge documents with line-range citations",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    query = new { type = "string", description = "Search query" },
+                    limit = new { type = "integer", description = "Maximum hits (1-10)", @default = 5 }
+                },
+                required = new[] { "query" }
+            }
+        },
+        new
+        {
+            name = "search_memories",
+            description = "Read-only: Search Aemeath's canonical SQLite personal memory center",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    query = new { type = "string", description = "Search keywords (empty for latest active memories)" }
+                }
+            }
+        },
+        new
+        {
+            name = "propose_scratch_note",
+            description = "Propose a reversible local scratch note into Tasks & Approvals (never writes without explicit human approval)",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    title = new { type = "string", description = "Note title" },
+                    content = new { type = "string", description = "Markdown body" }
+                },
+                required = new[] { "title", "content" }
+            }
         }
     };
 
-    /// <summary>
-    /// Executes a tool by name and returns the result as a JSON string.
-    /// </summary>
-    public static string ExecuteTool(string toolName, JsonElement? arguments)
+    public static string ExecuteTool(string toolName, JsonElement? arguments, AssistantHost? hostOverride = null)
     {
+        var activeHost = hostOverride ?? _host;
         return toolName switch
         {
             "get_pet_status" => GetPetStatus(),
             "feed_pet" => FeedPet(arguments),
             "play_animation" => PlayAnimation(arguments),
             "send_message" => SendMessage(arguments),
+            "get_daily_brief" => GetDailyBrief(activeHost),
+            "search_knowledge_base" => SearchKnowledgeBase(arguments, activeHost),
+            "search_memories" => SearchMemories(arguments, activeHost),
+            "propose_scratch_note" => ProposeScratchNote(arguments, activeHost),
             _ => JsonSerializer.Serialize(new { error = $"Unknown tool: {toolName}" })
         };
+    }
+
+    /// <summary>
+    /// Handles a single MCP JSON-RPC 2.0 request line (initialize, tools/list, tools/call).
+    /// Returns null for notifications that do not require a response.
+    /// </summary>
+    public static string? HandleJsonRpcLine(string jsonLine, AssistantHost? hostOverride = null)
+    {
+        if (string.IsNullOrWhiteSpace(jsonLine))
+            return null;
+
+        using var doc = JsonDocument.Parse(jsonLine);
+        var root = doc.RootElement;
+        var method = root.TryGetProperty("method", out var m) ? m.GetString() ?? "" : "";
+        if (!root.TryGetProperty("id", out var idElem))
+            return null; // Notification
+
+        object idVal = idElem.ValueKind == JsonValueKind.Number && idElem.TryGetInt64(out var l)
+            ? l
+            : idElem.ToString();
+
+        switch (method)
+        {
+            case "initialize":
+                return JsonSerializer.Serialize(new
+                {
+                    jsonrpc = "2.0",
+                    id = idVal,
+                    result = new
+                    {
+                        protocolVersion = "2024-11-05",
+                        capabilities = new { tools = new { } },
+                        serverInfo = new { name = "AemeathPersonalAssistant", version = "2.0.0" }
+                    }
+                });
+
+            case "tools/list":
+                return JsonSerializer.Serialize(new
+                {
+                    jsonrpc = "2.0",
+                    id = idVal,
+                    result = new { tools = GetToolDefinitions() }
+                });
+
+            case "tools/call":
+                {
+                    var @params = root.TryGetProperty("params", out var p) ? p : default;
+                    var toolName = @params.ValueKind == JsonValueKind.Object && @params.TryGetProperty("name", out var n)
+                        ? n.GetString() ?? ""
+                        : "";
+                    JsonElement? args = @params.ValueKind == JsonValueKind.Object && @params.TryGetProperty("arguments", out var a)
+                        ? a.Clone()
+                        : null;
+                    var output = ExecuteTool(toolName, args, hostOverride);
+                    return JsonSerializer.Serialize(new
+                    {
+                        jsonrpc = "2.0",
+                        id = idVal,
+                        result = new
+                        {
+                            content = new[] { new { type = "text", text = output } }
+                        }
+                    });
+                }
+
+            default:
+                return JsonSerializer.Serialize(new
+                {
+                    jsonrpc = "2.0",
+                    id = idVal,
+                    error = new { code = -32601, message = $"Method not found: {method}" }
+                });
+        }
+    }
+
+    private static string GetDailyBrief(AssistantHost? host)
+    {
+        if (host == null || host.IsDisposed)
+            return JsonSerializer.Serialize(new { error = "AssistantHost not initialized" });
+
+        var brief = host.Reminders.BuildDailyBrief();
+        return JsonSerializer.Serialize(new
+        {
+            status = "ok",
+            greeting = brief.Greeting,
+            summary = brief.ToMarkdownSummary(),
+            overdue_count = brief.OverdueReminders.Count,
+            today_count = brief.TodayReminders.Count,
+            pending_approvals = brief.PendingApprovalsCount
+        });
+    }
+
+    private static string SearchKnowledgeBase(JsonElement? arguments, AssistantHost? host)
+    {
+        if (host == null || host.IsDisposed)
+            return JsonSerializer.Serialize(new { error = "AssistantHost not initialized" });
+
+        var query = arguments?.TryGetProperty("query", out var q) == true ? q.GetString() ?? "" : "";
+        var limit = arguments?.TryGetProperty("limit", out var l) == true && l.TryGetInt32(out var lim)
+            ? Math.Clamp(lim, 1, 10)
+            : 5;
+
+        var hits = host.Knowledge.Search(query, limit);
+        return JsonSerializer.Serialize(new
+        {
+            status = "ok",
+            query,
+            hits = hits.Select(h => new
+            {
+                citation = h.CitationLabel,
+                relative_path = h.RelativePath,
+                start_line = h.StartLine,
+                end_line = h.EndLine,
+                snippet = h.Snippet,
+                score = h.Score
+            })
+        });
+    }
+
+    private static string SearchMemories(JsonElement? arguments, AssistantHost? host)
+    {
+        if (host == null || host.IsDisposed)
+            return JsonSerializer.Serialize(new { error = "AssistantHost not initialized" });
+
+        var query = arguments?.TryGetProperty("query", out var q) == true ? q.GetString() ?? "" : "";
+        var items = host.CanonicalMemory.Search(query, "active").Take(15);
+        return JsonSerializer.Serialize(new
+        {
+            status = "ok",
+            memories = items.Select(m => new
+            {
+                id = m.Id,
+                category = m.Category,
+                content = m.Content,
+                revision = m.Revision
+            })
+        });
+    }
+
+    private static string ProposeScratchNote(JsonElement? arguments, AssistantHost? host)
+    {
+        if (host == null || host.IsDisposed)
+            return JsonSerializer.Serialize(new { error = "AssistantHost not initialized" });
+
+        var title = arguments?.TryGetProperty("title", out var t) == true ? t.GetString() ?? "" : "";
+        var content = arguments?.TryGetProperty("content", out var c) == true ? c.GetString() ?? "" : "";
+        if (string.IsNullOrWhiteSpace(title))
+            return JsonSerializer.Serialize(new { error = "Note title is required" });
+
+        var payload = JsonSerializer.Serialize(new ScratchNotePayload(title.Trim(), content));
+        var submitted = Task.Run(async () => await host.Broker.SubmitAsync(
+            ScratchNoteCapabilityHandler.Id,
+            $"MCP Proposed Note: {title.Trim()}",
+            payload).ConfigureAwait(false)).GetAwaiter().GetResult();
+
+        return JsonSerializer.Serialize(new
+        {
+            status = "pending_approval",
+            task_id = submitted.Task.Id,
+            state = submitted.Task.State.ToString(),
+            message = "Queued in Aemeath Tasks & Approvals. User must approve before any file is written."
+        });
     }
 
     private static string GetPetStatus()

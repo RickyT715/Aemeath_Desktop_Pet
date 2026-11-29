@@ -52,8 +52,9 @@ class Settings(BaseSettings):
     # Per-launch shared secret issued by the WPF host (empty disables auth in isolated unit tests)
     auth_token: str = ""
 
-    # WPF internal API (legacy compatibility port)
+    # WPF internal API (ephemeral authenticated loopback bridge)
     wpf_internal_port: int = 18901
+    wpf_internal_token: str = ""
 
     # Isolated data root and persistence paths
     data_dir: str = Field(default_factory=lambda: str(_resolve_data_dir()))

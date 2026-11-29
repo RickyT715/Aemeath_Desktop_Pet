@@ -222,11 +222,96 @@ public sealed class AssistantDatabase
 
                 INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc)
                 VALUES (2, @now);
+
+                -- Schema v3: Multi-thread conversations, MCP security pins, proactive automations, hybrid RAG vectors
+                CREATE TABLE IF NOT EXISTS conversation_threads (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    is_pinned INTEGER NOT NULL DEFAULT 0,
+                    created_at_utc TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_conv_threads_updated ON conversation_threads(is_pinned DESC, updated_at_utc DESC);
+
+                CREATE TABLE IF NOT EXISTS conversation_messages (
+                    id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    provider_label TEXT NOT NULL DEFAULT 'Local',
+                    latency_ms INTEGER NOT NULL DEFAULT 0,
+                    citations_json TEXT NOT NULL DEFAULT '[]',
+                    created_at_utc TEXT NOT NULL,
+                    FOREIGN KEY(thread_id) REFERENCES conversation_threads(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_conv_msgs_thread ON conversation_messages(thread_id, created_at_utc ASC);
+
+                CREATE TABLE IF NOT EXISTS mcp_tool_pins (
+                    server_id TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    schema_sha256 TEXT NOT NULL,
+                    policy_mode TEXT NOT NULL DEFAULT 'ask',
+                    pinned_at_utc TEXT NOT NULL,
+                    PRIMARY KEY(server_id, tool_name)
+                );
+
+                CREATE TABLE IF NOT EXISTS automation_rules (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    trigger_kind TEXT NOT NULL,
+                    schedule_expr TEXT NOT NULL,
+                    target_path TEXT NOT NULL DEFAULT '',
+                    action_kind TEXT NOT NULL,
+                    action_payload TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    last_run_utc TEXT NULL,
+                    created_at_utc TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS knowledge_chunk_vectors (
+                    chunk_id TEXT PRIMARY KEY,
+                    model TEXT NOT NULL,
+                    dimensions INTEGER NOT NULL,
+                    vector_blob BLOB NOT NULL,
+                    FOREIGN KEY(chunk_id) REFERENCES knowledge_chunks(id) ON DELETE CASCADE
+                );
+
+                INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc)
+                VALUES (3, @now);
                 """;
             cmd.Parameters.AddWithValue("@now", FormatIso(DateTime.UtcNow));
             cmd.ExecuteNonQuery();
+
+            EnsureColumnExists(conn, tx, "memory_items", "valid_from_utc", "TEXT NOT NULL DEFAULT ''");
+            EnsureColumnExists(conn, tx, "memory_items", "valid_until_utc", "TEXT NULL");
+            EnsureColumnExists(conn, tx, "memory_items", "superseded_by_id", "TEXT NOT NULL DEFAULT ''");
+
             tx.Commit();
         }
+    }
+
+    private static void EnsureColumnExists(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        string tableName,
+        string columnName,
+        string columnDefinition)
+    {
+        using var check = conn.CreateCommand();
+        check.Transaction = tx;
+        check.CommandText = $"PRAGMA table_info({tableName});";
+        using var reader = check.ExecuteReader();
+        while (reader.Read())
+        {
+            if (string.Equals(reader.GetString(1), columnName, StringComparison.OrdinalIgnoreCase))
+                return;
+        }
+        reader.Close();
+
+        using var alter = conn.CreateCommand();
+        alter.Transaction = tx;
+        alter.CommandText = $"ALTER TABLE {tableName} ADD COLUMN {columnName} {columnDefinition};";
+        alter.ExecuteNonQuery();
     }
 
     // --- Reminders ---
@@ -1535,5 +1620,407 @@ public sealed class AssistantDatabase
             RedactedCount = reader.GetInt32(9),
             UpdatedAtUtc = ParseIso(reader.GetString(10))
         };
+    }
+
+    // --- Schema v3: Temporal Memory Evolution ---
+
+    public bool SupersedeMemoryItem(string oldMemoryId, string newMemoryId)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                UPDATE memory_items
+                SET status = 'archived',
+                    valid_until_utc = @now,
+                    superseded_by_id = @newId,
+                    updated_at_utc = @now
+                WHERE id = @oldId AND status = 'active';
+                """;
+            cmd.Parameters.AddWithValue("@oldId", oldMemoryId);
+            cmd.Parameters.AddWithValue("@newId", newMemoryId);
+            cmd.Parameters.AddWithValue("@now", FormatIso(DateTime.UtcNow));
+            return cmd.ExecuteNonQuery() > 0;
+        }
+    }
+
+    // --- Schema v3: Multi-Thread Conversations ---
+
+    public void UpsertConversationThread(ConversationThreadRecord thread)
+    {
+        lock (_writeLock)
+        {
+            thread.UpdatedAtUtc = DateTime.UtcNow;
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO conversation_threads(id, title, is_pinned, created_at_utc, updated_at_utc)
+                VALUES(@id, @title, @pinned, @created, @updated)
+                ON CONFLICT(id) DO UPDATE SET
+                    title = excluded.title,
+                    is_pinned = excluded.is_pinned,
+                    updated_at_utc = excluded.updated_at_utc;
+                """;
+            cmd.Parameters.AddWithValue("@id", thread.Id);
+            cmd.Parameters.AddWithValue("@title", thread.Title);
+            cmd.Parameters.AddWithValue("@pinned", thread.IsPinned ? 1 : 0);
+            cmd.Parameters.AddWithValue("@created", FormatIso(thread.CreatedAtUtc));
+            cmd.Parameters.AddWithValue("@updated", FormatIso(thread.UpdatedAtUtc));
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public List<ConversationThreadRecord> ListConversationThreads(string? searchQuery = null, int limit = 50)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        if (string.IsNullOrWhiteSpace(searchQuery))
+        {
+            cmd.CommandText = """
+                SELECT id, title, is_pinned, created_at_utc, updated_at_utc
+                FROM conversation_threads
+                ORDER BY is_pinned DESC, updated_at_utc DESC
+                LIMIT @lim;
+                """;
+        }
+        else
+        {
+            cmd.CommandText = """
+                SELECT DISTINCT t.id, t.title, t.is_pinned, t.created_at_utc, t.updated_at_utc
+                FROM conversation_threads t
+                LEFT JOIN conversation_messages m ON m.thread_id = t.id
+                WHERE LOWER(t.title) LIKE LOWER(@q) OR LOWER(COALESCE(m.content, '')) LIKE LOWER(@q)
+                ORDER BY t.is_pinned DESC, t.updated_at_utc DESC
+                LIMIT @lim;
+                """;
+            cmd.Parameters.AddWithValue("@q", $"%{searchQuery.Trim()}%");
+        }
+        cmd.Parameters.AddWithValue("@lim", limit);
+        var list = new List<ConversationThreadRecord>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(new ConversationThreadRecord
+            {
+                Id = reader.GetString(0),
+                Title = reader.GetString(1),
+                IsPinned = reader.GetInt32(2) != 0,
+                CreatedAtUtc = ParseIso(reader.GetString(3)),
+                UpdatedAtUtc = ParseIso(reader.GetString(4))
+            });
+        }
+        return list;
+    }
+
+    public bool DeleteConversationThread(string threadId)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM conversation_threads WHERE id = @id;";
+            cmd.Parameters.AddWithValue("@id", threadId);
+            return cmd.ExecuteNonQuery() > 0;
+        }
+    }
+
+    public void AppendConversationMessage(ConversationMessageRecord msg)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO conversation_messages(id, thread_id, role, content, provider_label, latency_ms, citations_json, created_at_utc)
+                VALUES(@id, @tid, @role, @content, @prov, @lat, @cit, @created);
+                """;
+            cmd.Parameters.AddWithValue("@id", msg.Id);
+            cmd.Parameters.AddWithValue("@tid", msg.ThreadId);
+            cmd.Parameters.AddWithValue("@role", msg.Role);
+            cmd.Parameters.AddWithValue("@content", msg.Content);
+            cmd.Parameters.AddWithValue("@prov", msg.ProviderLabel);
+            cmd.Parameters.AddWithValue("@lat", msg.LatencyMs);
+            cmd.Parameters.AddWithValue("@cit", msg.CitationsJson);
+            cmd.Parameters.AddWithValue("@created", FormatIso(msg.CreatedAtUtc));
+            cmd.ExecuteNonQuery();
+
+            using var touch = conn.CreateCommand();
+            touch.Transaction = tx;
+            touch.CommandText = "UPDATE conversation_threads SET updated_at_utc = @now WHERE id = @tid;";
+            touch.Parameters.AddWithValue("@now", FormatIso(DateTime.UtcNow));
+            touch.Parameters.AddWithValue("@tid", msg.ThreadId);
+            touch.ExecuteNonQuery();
+            tx.Commit();
+        }
+    }
+
+    public List<ConversationMessageRecord> ListConversationMessages(string threadId, int limit = 200)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, thread_id, role, content, provider_label, latency_ms, citations_json, created_at_utc
+            FROM conversation_messages
+            WHERE thread_id = @tid
+            ORDER BY created_at_utc ASC
+            LIMIT @lim;
+            """;
+        cmd.Parameters.AddWithValue("@tid", threadId);
+        cmd.Parameters.AddWithValue("@lim", limit);
+        var list = new List<ConversationMessageRecord>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(new ConversationMessageRecord
+            {
+                Id = reader.GetString(0),
+                ThreadId = reader.GetString(1),
+                Role = reader.GetString(2),
+                Content = reader.GetString(3),
+                ProviderLabel = reader.GetString(4),
+                LatencyMs = reader.GetInt32(5),
+                CitationsJson = reader.GetString(6),
+                CreatedAtUtc = ParseIso(reader.GetString(7))
+            });
+        }
+        return list;
+    }
+
+    // --- Schema v3: MCP Tool Security Pins (Anti-Rug-Pull) ---
+
+    public void UpsertMcpToolPin(McpToolPinRecord pin)
+    {
+        lock (_writeLock)
+        {
+            pin.PinnedAtUtc = DateTime.UtcNow;
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO mcp_tool_pins(server_id, tool_name, schema_sha256, policy_mode, pinned_at_utc)
+                VALUES(@sid, @tool, @sha, @mode, @at)
+                ON CONFLICT(server_id, tool_name) DO UPDATE SET
+                    schema_sha256 = excluded.schema_sha256,
+                    policy_mode = excluded.policy_mode,
+                    pinned_at_utc = excluded.pinned_at_utc;
+                """;
+            cmd.Parameters.AddWithValue("@sid", pin.ServerId);
+            cmd.Parameters.AddWithValue("@tool", pin.ToolName);
+            cmd.Parameters.AddWithValue("@sha", pin.SchemaSha256);
+            cmd.Parameters.AddWithValue("@mode", pin.PolicyMode);
+            cmd.Parameters.AddWithValue("@at", FormatIso(pin.PinnedAtUtc));
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public McpToolPinRecord? GetMcpToolPin(string serverId, string toolName)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT server_id, tool_name, schema_sha256, policy_mode, pinned_at_utc
+            FROM mcp_tool_pins
+            WHERE server_id = @sid AND tool_name = @tool
+            LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("@sid", serverId);
+        cmd.Parameters.AddWithValue("@tool", toolName);
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read())
+            return null;
+        return new McpToolPinRecord
+        {
+            ServerId = reader.GetString(0),
+            ToolName = reader.GetString(1),
+            SchemaSha256 = reader.GetString(2),
+            PolicyMode = reader.GetString(3),
+            PinnedAtUtc = ParseIso(reader.GetString(4))
+        };
+    }
+
+    public List<McpToolPinRecord> ListMcpToolPins(string? serverId = null)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        if (string.IsNullOrWhiteSpace(serverId))
+        {
+            cmd.CommandText = "SELECT server_id, tool_name, schema_sha256, policy_mode, pinned_at_utc FROM mcp_tool_pins ORDER BY server_id, tool_name;";
+        }
+        else
+        {
+            cmd.CommandText = "SELECT server_id, tool_name, schema_sha256, policy_mode, pinned_at_utc FROM mcp_tool_pins WHERE server_id = @sid ORDER BY tool_name;";
+            cmd.Parameters.AddWithValue("@sid", serverId);
+        }
+        var list = new List<McpToolPinRecord>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(new McpToolPinRecord
+            {
+                ServerId = reader.GetString(0),
+                ToolName = reader.GetString(1),
+                SchemaSha256 = reader.GetString(2),
+                PolicyMode = reader.GetString(3),
+                PinnedAtUtc = ParseIso(reader.GetString(4))
+            });
+        }
+        return list;
+    }
+
+    // --- Schema v3: Proactive Automation Rules ---
+
+    public void UpsertAutomationRule(AutomationRuleRecord rule)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO automation_rules(id, name, trigger_kind, schedule_expr, target_path, action_kind, action_payload, enabled, last_run_utc, created_at_utc)
+                VALUES(@id, @name, @trig, @sched, @path, @act, @payload, @en, @last, @created)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    trigger_kind = excluded.trigger_kind,
+                    schedule_expr = excluded.schedule_expr,
+                    target_path = excluded.target_path,
+                    action_kind = excluded.action_kind,
+                    action_payload = excluded.action_payload,
+                    enabled = excluded.enabled,
+                    last_run_utc = excluded.last_run_utc;
+                """;
+            cmd.Parameters.AddWithValue("@id", rule.Id);
+            cmd.Parameters.AddWithValue("@name", rule.Name);
+            cmd.Parameters.AddWithValue("@trig", rule.TriggerKind);
+            cmd.Parameters.AddWithValue("@sched", rule.ScheduleExpr);
+            cmd.Parameters.AddWithValue("@path", rule.TargetPath);
+            cmd.Parameters.AddWithValue("@act", rule.ActionKind);
+            cmd.Parameters.AddWithValue("@payload", rule.ActionPayload);
+            cmd.Parameters.AddWithValue("@en", rule.Enabled ? 1 : 0);
+            cmd.Parameters.AddWithValue("@last", rule.LastRunUtc.HasValue ? FormatIso(rule.LastRunUtc.Value) : DBNull.Value);
+            cmd.Parameters.AddWithValue("@created", FormatIso(rule.CreatedAtUtc));
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public List<AutomationRuleRecord> ListAutomationRules(bool enabledOnly = false)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = enabledOnly
+            ? "SELECT id, name, trigger_kind, schedule_expr, target_path, action_kind, action_payload, enabled, last_run_utc, created_at_utc FROM automation_rules WHERE enabled = 1 ORDER BY created_at_utc ASC;"
+            : "SELECT id, name, trigger_kind, schedule_expr, target_path, action_kind, action_payload, enabled, last_run_utc, created_at_utc FROM automation_rules ORDER BY created_at_utc ASC;";
+        var list = new List<AutomationRuleRecord>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(new AutomationRuleRecord
+            {
+                Id = reader.GetString(0),
+                Name = reader.GetString(1),
+                TriggerKind = reader.GetString(2),
+                ScheduleExpr = reader.GetString(3),
+                TargetPath = reader.GetString(4),
+                ActionKind = reader.GetString(5),
+                ActionPayload = reader.GetString(6),
+                Enabled = reader.GetInt32(7) != 0,
+                LastRunUtc = reader.IsDBNull(8) ? null : ParseIso(reader.GetString(8)),
+                CreatedAtUtc = ParseIso(reader.GetString(9))
+            });
+        }
+        return list;
+    }
+
+    public bool DeleteAutomationRule(string id)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM automation_rules WHERE id = @id;";
+            cmd.Parameters.AddWithValue("@id", id);
+            return cmd.ExecuteNonQuery() > 0;
+        }
+    }
+
+    // --- Schema v3: Hybrid RAG Chunk Embeddings ---
+
+    public void UpsertChunkVectorsBatch(IEnumerable<(string ChunkId, string Model, float[] Vector)> vectors)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+            foreach (var (chunkId, model, vec) in vectors)
+            {
+                if (vec.Length == 0)
+                    continue;
+                var blob = new byte[vec.Length * sizeof(float)];
+                Buffer.BlockCopy(vec, 0, blob, 0, blob.Length);
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT INTO knowledge_chunk_vectors(chunk_id, model, dimensions, vector_blob)
+                    VALUES(@cid, @model, @dim, @blob)
+                    ON CONFLICT(chunk_id) DO UPDATE SET
+                        model = excluded.model,
+                        dimensions = excluded.dimensions,
+                        vector_blob = excluded.vector_blob;
+                    """;
+                cmd.Parameters.AddWithValue("@cid", chunkId);
+                cmd.Parameters.AddWithValue("@model", model);
+                cmd.Parameters.AddWithValue("@dim", vec.Length);
+                cmd.Parameters.AddWithValue("@blob", blob);
+                cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
+        }
+    }
+
+    public List<(KnowledgeSearchHit Chunk, float[] Vector)> ListKnowledgeChunkVectors(string? model = null, int maxChunks = 1500)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = string.IsNullOrWhiteSpace(model)
+            ? """
+              SELECT c.doc_id, d.relative_path, d.full_path, c.start_line, c.end_line, c.content, v.vector_blob
+              FROM knowledge_chunk_vectors v
+              JOIN knowledge_chunks c ON c.id = v.chunk_id
+              JOIN knowledge_documents d ON d.id = c.doc_id
+              LIMIT @lim;
+              """
+            : """
+              SELECT c.doc_id, d.relative_path, d.full_path, c.start_line, c.end_line, c.content, v.vector_blob
+              FROM knowledge_chunk_vectors v
+              JOIN knowledge_chunks c ON c.id = v.chunk_id
+              JOIN knowledge_documents d ON d.id = c.doc_id
+              WHERE v.model = @model
+              LIMIT @lim;
+              """;
+        if (!string.IsNullOrWhiteSpace(model))
+            cmd.Parameters.AddWithValue("@model", model);
+        cmd.Parameters.AddWithValue("@lim", maxChunks);
+
+        var results = new List<(KnowledgeSearchHit, float[])>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            var blob = (byte[])reader.GetValue(6);
+            if (blob.Length == 0 || blob.Length % sizeof(float) != 0)
+                continue;
+            var vec = new float[blob.Length / sizeof(float)];
+            Buffer.BlockCopy(blob, 0, vec, 0, blob.Length);
+            var hit = new KnowledgeSearchHit(
+                DocumentId: reader.GetString(0),
+                RelativePath: reader.GetString(1),
+                FullPath: reader.GetString(2),
+                StartLine: reader.GetInt32(3),
+                EndLine: reader.GetInt32(4),
+                Snippet: reader.GetString(5),
+                Score: 0);
+            results.Add((hit, vec));
+        }
+        return results;
     }
 }
