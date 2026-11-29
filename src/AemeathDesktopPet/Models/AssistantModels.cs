@@ -98,6 +98,9 @@ public sealed class CanonicalMemoryItem
     public string Status { get; set; } = "active"; // "active", "pending_review", "archived", "forgotten"
     public bool PreventRelearn { get; set; }
     public DateTime? ExpiresAtUtc { get; set; }
+    public DateTime ValidFromUtc { get; set; } = DateTime.UtcNow;
+    public DateTime? ValidUntilUtc { get; set; }
+    public string SupersededById { get; set; } = "";
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
     public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
 }
@@ -288,3 +291,56 @@ public sealed record SidecarHealthSnapshot(
     int Port,
     bool AuthActive,
     string StatusSummary);
+
+// --- Schema v3: Multi-Thread Conversations, MCP Security Pins & Proactive Automations ---
+
+public sealed class ConversationThreadRecord
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N")[..12];
+    public string Title { get; set; } = "New Conversation";
+    public bool IsPinned { get; set; }
+    public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+    public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
+
+    public string UpdatedDisplayLocal => UpdatedAtUtc.ToLocalTime().ToString("MM-dd HH:mm");
+    public override string ToString() => Title;
+}
+
+public sealed class ConversationMessageRecord
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N")[..12];
+    public string ThreadId { get; set; } = "";
+    public string Role { get; set; } = "assistant";
+    public string Content { get; set; } = "";
+    public string ProviderLabel { get; set; } = "Local";
+    public int LatencyMs { get; set; }
+    public string CitationsJson { get; set; } = "[]";
+    public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+}
+
+public sealed class McpToolPinRecord
+{
+    public string ServerId { get; set; } = "";
+    public string ToolName { get; set; } = "";
+    public string SchemaSha256 { get; set; } = "";
+    public string PolicyMode { get; set; } = "ask"; // "allow", "ask", "deny"
+    public DateTime PinnedAtUtc { get; set; } = DateTime.UtcNow;
+}
+
+public sealed class AutomationRuleRecord
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N")[..12];
+    public string Name { get; set; } = "";
+    public string TriggerKind { get; set; } = "interval"; // "interval", "daily_time", "folder_watch"
+    public string ScheduleExpr { get; set; } = "60m"; // e.g. "30m", "08:30", or "*.pdf"
+    public string TargetPath { get; set; } = "";
+    public string ActionKind { get; set; } = "recipe"; // "recipe", "daily_brief", "propose_note"
+    public string ActionPayload { get; set; } = "morning-standup";
+    public bool Enabled { get; set; } = true;
+    public DateTime? LastRunUtc { get; set; }
+    public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+
+    public string StatusSummary => Enabled
+        ? $"{TriggerKind} ({ScheduleExpr}) -> {ActionKind}:{ActionPayload}"
+        : $"Disabled · {TriggerKind} ({ScheduleExpr})";
+}

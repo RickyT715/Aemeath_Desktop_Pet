@@ -1,8 +1,4 @@
-"""HTTP client for the C# WPF internal API.
-
-The WPF desktop pet app runs an internal HTTP server on a configurable port
-(default 18901). This client provides async methods for all internal endpoints.
-"""
+"""HTTP client for the C# WPF authenticated loopback bridge API."""
 
 import logging
 from typing import Any
@@ -13,21 +9,34 @@ logger = logging.getLogger(__name__)
 
 
 class WpfBridgeClient:
-    """Async HTTP client for the WPF internal API."""
+    """Async HTTP client for the WPF loopback bridge API."""
 
-    def __init__(self, base_url: str = "http://localhost:18901", timeout: float = 10.0):
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:18901",
+        timeout: float = 10.0,
+        auth_token: str = "",
+    ):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.auth_token = auth_token
+
+    def _headers(self) -> dict[str, str]:
+        if self.auth_token:
+            return {"Authorization": f"Bearer {self.auth_token}"}
+        return {}
 
     async def _get(self, path: str) -> dict[str, Any]:
         async with httpx.AsyncClient(timeout=self.timeout) as client:
-            response = await client.get(f"{self.base_url}{path}")
+            response = await client.get(f"{self.base_url}{path}", headers=self._headers())
             response.raise_for_status()
             return response.json()
 
     async def _post(self, path: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
         async with httpx.AsyncClient(timeout=self.timeout) as client:
-            response = await client.post(f"{self.base_url}{path}", json=data or {})
+            response = await client.post(
+                f"{self.base_url}{path}", json=data or {}, headers=self._headers()
+            )
             response.raise_for_status()
             return response.json()
 

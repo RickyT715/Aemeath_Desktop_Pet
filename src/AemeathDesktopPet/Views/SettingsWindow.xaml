@@ -299,11 +299,25 @@
                         <TextBlock Text="AI Chat" FontWeight="Bold" FontSize="16"
                                    Foreground="{StaticResource LemonYellowBrush}" Margin="0,0,0,12"/>
 
+                        <!-- Execution Profile & Vault Status -->
+                        <StackPanel Margin="0,0,0,12">
+                            <TextBlock Text="Execution Profile (Explicit Egress Control)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                            <ComboBox x:Name="ExecutionProfileCombo" Width="220" HorizontalAlignment="Left">
+                                <ComboBoxItem Content="Local-Only (Zero Cloud Egress)" Tag="local"/>
+                                <ComboBoxItem Content="Hybrid (Local + Opt-in Cloud)" Tag="hybrid"/>
+                                <ComboBoxItem Content="Cloud (Full Cloud + Sidecar)" Tag="cloud"/>
+                            </ComboBox>
+                            <TextBlock x:Name="VaultStatusLabel" Text="Secrets encrypted via Windows DPAPI Vault"
+                                       Foreground="#7AD99E" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                        </StackPanel>
+
                         <!-- Provider selector -->
                         <StackPanel Margin="0,0,0,12">
                             <TextBlock Text="AI Provider" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <ComboBox x:Name="AiProviderCombo" Width="180" HorizontalAlignment="Left"
+                            <ComboBox x:Name="AiProviderCombo" Width="240" HorizontalAlignment="Left"
                                       SelectionChanged="AiProviderCombo_SelectionChanged">
+                                <ComboBoxItem Content="Ollama (Local Loopback)" Tag="ollama"/>
+                                <ComboBoxItem Content="OpenAI-Compatible (OpenAI/DeepSeek/LM Studio)" Tag="openai_compat"/>
                                 <ComboBoxItem Content="Claude (Anthropic)" Tag="claude"/>
                                 <ComboBoxItem Content="Gemini (Google)" Tag="gemini"/>
                                 <ComboBoxItem Content="Claude Code Proxy" Tag="proxy"/>
@@ -311,6 +325,36 @@
                         </StackPanel>
 
                         <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,0,0,12"/>
+
+                        <!-- Ollama Local Loopback LLM -->
+                        <StackPanel x:Name="OllamaChatPanel" Margin="0,0,0,10">
+                            <TextBlock Text="Ollama Local Endpoint (Permitted in Local-Only)" Foreground="{StaticResource DigitalBlueBrush}" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                            <TextBox x:Name="OllamaChatBaseUrlBox"
+                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
+                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
+                            <TextBlock Text="Ollama Chat Model" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                            <TextBox x:Name="OllamaChatModelBox"
+                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
+                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
+                            <TextBlock Text="Default: http://127.0.0.1:11434 · e.g. qwen2.5:7b, llama3.1:8b (strictly loopback-only)."
+                                       Foreground="#9A9AB2" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                        </StackPanel>
+
+                        <!-- OpenAI-Compatible Provider -->
+                        <StackPanel x:Name="OpenAiCompatPanel" Margin="0,0,0,10">
+                            <TextBlock Text="OpenAI-Compatible Base URL" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                            <TextBox x:Name="OpenAiCompatBaseUrlBox"
+                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
+                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
+                            <TextBlock Text="Model Name" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                            <TextBox x:Name="OpenAiCompatModelBox"
+                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
+                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
+                            <TextBlock Text="API Key (DPAPI encrypted, optional for local LM Studio/vLLM)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                            <PasswordBox x:Name="OpenAiCompatApiKeyBox"
+                                         Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
+                                         BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
+                        </StackPanel>
 
                         <!-- Claude API Key -->
                         <StackPanel x:Name="ClaudeKeyPanel" Margin="0,0,0,10">
@@ -394,11 +438,21 @@
 
                         <StackPanel x:Name="VoiceInputPanel" Margin="20,0,0,0">
                             <TextBlock Text="STT Provider" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <ComboBox x:Name="SttProviderCombo" Width="180" HorizontalAlignment="Left"
+                            <ComboBox x:Name="SttProviderCombo" Width="230" HorizontalAlignment="Left"
                                       SelectionChanged="SttProviderCombo_SelectionChanged">
+                                <ComboBoxItem Content="Local Whisper (whisper.cpp — Offline)" Tag="local_whisper"/>
                                 <ComboBoxItem Content="Whisper (OpenAI)" Tag="whisper"/>
                                 <ComboBoxItem Content="Gemini (Google)" Tag="gemini"/>
                             </ComboBox>
+
+                            <StackPanel x:Name="LocalWhisperPanel" Margin="0,8,0,0" Visibility="Collapsed">
+                                <TextBlock Text="Local Whisper Loopback URL (Permitted in Local-Only)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                                <TextBox x:Name="LocalWhisperUrlBox"
+                                         Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
+                                         BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
+                                <TextBlock Text="Compatible with whisper.cpp server or faster-whisper-server (e.g. http://127.0.0.1:8178)."
+                                           Foreground="#888" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                            </StackPanel>
 
                             <StackPanel x:Name="WhisperKeyPanel" Margin="0,8,0,0">
                                 <TextBlock Text="Whisper (OpenAI) API Key" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
@@ -455,14 +509,27 @@
 
                         <StackPanel x:Name="TtsPanel" Margin="20,0,0,10">
                             <TextBlock Text="Provider" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <ComboBox x:Name="TtsProviderCombo" Width="200" HorizontalAlignment="Left"
+                            <ComboBox x:Name="TtsProviderCombo" Width="230" HorizontalAlignment="Left"
                                       SelectionChanged="TtsProviderCombo_SelectionChanged">
+                                <ComboBoxItem Content="Local Neural TTS (Kokoro — Offline)" Tag="local_tts"/>
                                 <ComboBoxItem Content="Edge TTS (Free)" Tag="edgetts"/>
                                 <ComboBoxItem Content="GPT-SoVITS (Local)" Tag="gptsovits"/>
                                 <ComboBoxItem Content="ElevenLabs (Cloud)" Tag="elevenlabs"/>
                                 <ComboBoxItem Content="Fish Audio (Cloud)" Tag="fishaudio"/>
                                 <ComboBoxItem Content="OpenAI TTS (Cloud)" Tag="openaitts"/>
                             </ComboBox>
+
+                            <!-- Local Neural TTS (Kokoro / sherpa-onnx) -->
+                            <StackPanel x:Name="LocalTtsPanel" Margin="0,8,0,0" Visibility="Collapsed">
+                                <TextBlock Text="Local TTS Loopback URL (Permitted in Local-Only)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                                <TextBox x:Name="LocalTtsUrlBox"
+                                         Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
+                                         BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
+                                <TextBlock Text="Voice ID (e.g. af_bella, zf_xiaobei)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                                <TextBox x:Name="LocalTtsVoiceBox"
+                                         Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
+                                         BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
+                            </StackPanel>
 
                             <!-- Edge TTS settings -->
                             <StackPanel x:Name="EdgeTtsPanel" Margin="0,8,0,0">
@@ -859,14 +926,14 @@
                 </ScrollViewer>
             </TabItem>
 
-            <!-- MCP Tab (quarantined/hidden until host-governed MCP transport is wired) -->
-            <TabItem Header="MCP" Visibility="Collapsed">
+            <!-- MCP Tab (Host-governed MCP Client + Server with Tool-Poisoning & Anti-Rug-Pull Pinning) -->
+            <TabItem Header="MCP">
                 <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="16">
                     <StackPanel>
                         <TextBlock Text="MCP (Model Context Protocol)" FontWeight="Bold" FontSize="16"
-                                   Foreground="{StaticResource PrimaryPinkBrush}" Margin="0,0,0,12"/>
-                        <TextBlock Text="Connect to external MCP servers for additional tools and expose Aemeath as an MCP server."
-                                   Foreground="#888" FontSize="11" Margin="0,0,0,12" TextWrapping="Wrap"/>
+                                   Foreground="{StaticResource PrimaryPinkBrush}" Margin="0,0,0,8"/>
+                        <TextBlock Text="Host-governed MCP: all external tool calls route through CapabilityBroker approvals, static tool-poisoning scans, and SHA-256 schema pinning against rug-pull mutations."
+                                   Foreground="#7AD99E" FontSize="11" Margin="0,0,0,12" TextWrapping="Wrap"/>
 
                         <CheckBox x:Name="EnableMcpClientCheck"
                                   Content="Enable MCP client (connect to external servers)"

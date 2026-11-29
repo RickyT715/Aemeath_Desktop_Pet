@@ -202,13 +202,33 @@ public partial class CommandCenterWindow : Window
         }
     }
 
+    private void NewConversation_Click(object sender, RoutedEventArgs e) => _vm.StartNewConversation();
+    private void DeleteConversation_Click(object sender, RoutedEventArgs e) => _vm.DeleteCurrentConversation();
+
+    private void CopyMessage_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string text } && !string.IsNullOrEmpty(text))
+        {
+            try
+            {
+                Clipboard.SetText(text);
+                _vm.SetStatusNotice("Copied assistant message to clipboard.");
+            }
+            catch
+            {
+                // Clipboard temporarily locked
+            }
+        }
+    }
+
     private void CaptureWindow_Click(object sender, RoutedEventArgs e)
     {
         var hwnd = new WindowInteropHelper(this).Handle;
         _vm.CaptureActiveWindow(hwnd);
     }
 
-    private void CaptureScreenshot_Click(object sender, RoutedEventArgs e) => _vm.CaptureScreenshot();
+    private async void CaptureScreenshot_Click(object sender, RoutedEventArgs e) =>
+        await RunSafeAsync(() => _vm.CaptureScreenshotAsync());
     private void AttachClipboard_Click(object sender, RoutedEventArgs e) => _vm.AttachClipboard();
 
     private void AttachFile_Click(object sender, RoutedEventArgs e)

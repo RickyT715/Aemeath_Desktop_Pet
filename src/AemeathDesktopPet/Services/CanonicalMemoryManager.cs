@@ -104,6 +104,30 @@ public sealed class CanonicalMemoryManager
         return true;
     }
 
+    /// <summary>
+    /// Temporal memory evolution (Zep/Graphiti-lite): archives an outdated active fact with
+    /// valid_until_utc + superseded_by_id and records the new active fact cleanly.
+    /// </summary>
+    public CanonicalMemoryItem? SupersedeMemory(string oldId, string newContent, string? newCategory = null)
+    {
+        var existing = _db.GetMemoryItem(oldId);
+        if (existing == null || string.IsNullOrWhiteSpace(newContent))
+            return null;
+
+        var replacement = AddMemory(
+            newContent,
+            category: string.IsNullOrWhiteSpace(newCategory) ? existing.Category : newCategory,
+            memoryKey: existing.MemoryKey,
+            provenance: "temporal_supersede");
+        if (replacement == null)
+            return null;
+
+        _db.SupersedeMemoryItem(oldId, replacement.Id);
+        _db.AppendAudit("memory", "supersede", "completed", $"{oldId} -> {replacement.Id}");
+        MemoriesChanged?.Invoke();
+        return replacement;
+    }
+
     public bool ConfirmProposal(string id)
     {
         var existing = _db.GetMemoryItem(id);

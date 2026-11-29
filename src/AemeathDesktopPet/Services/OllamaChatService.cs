@@ -36,20 +36,24 @@ public sealed class OllamaChatService : IChatService, IDisposable
     /// <summary>
     /// Enforces strictly loopback-only hostnames (127.0.0.1, localhost, ::1) over HTTP.
     /// </summary>
+    public static bool IsLoopbackUri(Uri? uri)
+    {
+        if (uri == null || uri.Scheme is not ("http" or "https"))
+            return false;
+        var host = uri.Host;
+        return host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+            || host.Equals("127.0.0.1", StringComparison.Ordinal)
+            || host.Equals("::1", StringComparison.Ordinal)
+            || host.Equals("[::1]", StringComparison.Ordinal);
+    }
+
     public static bool IsLoopbackEndpoint(string? url)
     {
         if (string.IsNullOrWhiteSpace(url))
             return false;
         if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri))
             return false;
-        if (uri.Scheme is not ("http" or "https"))
-            return false;
-
-        var host = uri.Host;
-        return host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
-            || host.Equals("127.0.0.1", StringComparison.Ordinal)
-            || host.Equals("::1", StringComparison.Ordinal)
-            || host.Equals("[::1]", StringComparison.Ordinal);
+        return IsLoopbackUri(uri);
     }
 
     public async Task<bool> CheckServerReachableAsync(CancellationToken ct = default)

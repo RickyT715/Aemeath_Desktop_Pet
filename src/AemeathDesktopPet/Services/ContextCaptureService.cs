@@ -28,6 +28,7 @@ public sealed partial class ContextCaptureService
     private readonly Func<ScreenAwarenessConfig> _getScreenConfig;
     private readonly EnvironmentDetector _environment;
     private readonly AssistantDatabase _db;
+    private readonly ILocalOcrService _ocrService;
     private readonly List<ContextAttachment> _attachments = new();
     private readonly object _lock = new();
 
@@ -49,11 +50,13 @@ public sealed partial class ContextCaptureService
     public ContextCaptureService(
         Func<ScreenAwarenessConfig> getScreenConfig,
         EnvironmentDetector environment,
-        AssistantDatabase db)
+        AssistantDatabase db,
+        ILocalOcrService? ocrService = null)
     {
         _getScreenConfig = getScreenConfig;
         _environment = environment;
         _db = db;
+        _ocrService = ocrService ?? new WindowsNativeOcrService();
     }
 
     public IReadOnlyList<ContextAttachment> GetActiveAttachments()
@@ -147,16 +150,23 @@ public sealed partial class ContextCaptureService
     }
 
     public ContextCaptureResult CaptureExplicitScreenshot(int maxWidth = 1280)
+        => CaptureExplicitScreenshotAsync(maxWidth, runOfflineOcr: false).GetAwaiter().GetResult();
+
+    public async Task<ContextCaptureResult> CaptureExplicitScreenshotAsync(
+        int maxWidth = 1280,
+        bool runOfflineOcr = true,
+        byte[]? explicitImageBytes = null,
+        CancellationToken ct = default)
     {
         var cfg = _getScreenConfig();
-        if (cfg.EnableProtectedWindowCheck && _environment.HasProtectedWindowVisible())
+        if (explicitImageBytes == null && cfg.EnableProtectedWindowCheck && _environment.HasProtectedWindowVisible())
         {
             _db.AppendAudit("context_capture", "screenshot", "blocked", "DRM-protected window visible");
             return new ContextCaptureResult(false, null, "Blocked: a DRM-protected window is currently visible.");
         }
 
         var (processName, title) = _environment.GetForegroundAppInfo();
-        if (IsAppBlacklisted(processName, title, cfg.BlacklistedApps))
+        if (explicitImageBytes == null && IsAppBlacklisted(processName, title, cfg.BlacklistedApps))
         {
             _db.AppendAudit("context_capture", "screenshot", "blocked", $"Blacklisted app: {processName}");
             return new ContextCaptureResult(false, null, $"Blocked by privacy blacklist ({processName}).");
@@ -168,20 +178,46 @@ public sealed partial class ContextCaptureService
             var effectiveWidth = cfg.EnablePrivacyDownscale
                 ? Math.Min(maxWidth, Math.Max(320, cfg.PrivacyDownscaleMaxWidth))
                 : maxWidth;
-            var bytes = ScreenCaptureService.CaptureAndDownscale(effectiveWidth);
+            var bytes = explicitImageBytes ?? ScreenCaptureService.CaptureAndDownscale(effectiveWidth);
+
+            var ocrText = "";
+            var redactionCount = 0;
+            if (runOfflineOcr)
+            {
+                var rawOcr = await _ocrService.RecognizeTextAsync(bytes, ct).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(rawOcr))
+                {
+                    var bounded = Truncate(rawOcr.Trim(), MaxExtractedChars);
+                    (ocrText, redactionCount) = RedactSensitiveText(bounded);
+                }
+            }
+
+            var contentText = string.IsNullOrWhiteSpace(ocrText)
+                ? $"Explicit screenshot attached ({bytes.Length / 1024} KB, foreground: {processName})."
+                : $"[Offline Windows OCR]\n{ocrText}";
+
             var attachment = new ContextAttachment
             {
                 Kind = "screenshot",
-                SourceLabel = $"Screen snapshot ({effectiveWidth}px)",
+                SourceLabel = string.IsNullOrWhiteSpace(ocrText)
+                    ? $"Screen snapshot ({effectiveWidth}px)"
+                    : $"Screen snapshot + Offline OCR ({effectiveWidth}px)",
                 ImageBytes = bytes,
-                TextContent = $"Explicit screenshot attached ({bytes.Length / 1024} KB, foreground: {processName}).",
+                TextContent = contentText,
+                WasRedacted = redactionCount > 0,
+                RedactionCount = redactionCount,
                 CapturedAtUtc = DateTime.UtcNow,
                 ExpiresAtUtc = DateTime.UtcNow.AddMinutes(10)
             };
 
             AddAttachment(attachment);
-            _db.AppendAudit("context_capture", "screenshot", "captured", $"{bytes.Length} bytes");
-            return new ContextCaptureResult(true, attachment, $"Attached screenshot ({bytes.Length / 1024} KB)");
+            _db.AppendAudit("context_capture", "screenshot", "captured",
+                $"{bytes.Length} bytes, ocr_chars={ocrText.Length}, redacted={redactionCount}");
+            var summary = string.IsNullOrWhiteSpace(ocrText)
+                ? $"Attached screenshot ({bytes.Length / 1024} KB)"
+                : $"Attached screenshot with offline OCR ({ocrText.Length} chars" +
+                  (redactionCount > 0 ? $", {redactionCount} redacted)" : ")");
+            return new ContextCaptureResult(true, attachment, summary);
         }
         catch (Exception ex)
         {

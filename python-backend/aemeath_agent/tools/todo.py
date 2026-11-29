@@ -1,8 +1,17 @@
-"""Todo list management tool with SQLite persistence."""
+"""Todo list management tool unified with C# assistant.db (reminders table).
+
+When the host's canonical `assistant.db` exists in AEMEATH_DATA_DIR (or when configured
+directly), reads/writes go straight to the canonical `reminders` table in WAL mode so
+Python agent tasks appear immediately in Aemeath Command Center. Standalone unit tests
+configuring an explicit legacy `todos.db` path continue to work transparently.
+"""
 
 import json
 import logging
+import os
 import sqlite3
+import uuid
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from langchain_core.tools import tool
@@ -10,12 +19,35 @@ from langchain_core.tools import tool
 logger = logging.getLogger(__name__)
 
 _db_path: str = "data/todos.db"
+_explicit_override: bool = False
 
 
 def configure(db_path: str = "data/todos.db") -> None:
     """Set the todo database path."""
-    global _db_path
+    global _db_path, _explicit_override
     _db_path = db_path
+    _explicit_override = db_path != "data/todos.db" and not db_path.endswith("assistant.db")
+
+
+def _resolve_assistant_db() -> Path | None:
+    if _db_path.endswith("assistant.db"):
+        return Path(_db_path)
+    if _explicit_override:
+        return None
+    data_dir = os.environ.get("AEMEATH_DATA_DIR", "").strip()
+    if data_dir:
+        candidate = Path(data_dir).expanduser().resolve() / "assistant.db"
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _open_assistant_conn(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(path), timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=5000;")
+    return conn
 
 
 def _get_connection() -> sqlite3.Connection:
@@ -35,6 +67,89 @@ def _get_connection() -> sqlite3.Connection:
     return conn
 
 
+def _parse_due_utc(due_date: str) -> str:
+    now = datetime.now(UTC)
+    if due_date:
+        for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d"):
+            try:
+                parsed = datetime.strptime(due_date.strip(), fmt).replace(tzinfo=UTC)
+                return parsed.isoformat().replace("+00:00", "Z")
+            except ValueError:
+                continue
+    return (now + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+
+
+def _handle_canonical_assistant_db(
+    db_path: Path, action: str, task: str, task_id: int, due_date: str
+) -> str:
+    conn = _open_assistant_conn(db_path)
+    try:
+        now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        if action == "add":
+            if not task:
+                return json.dumps({"status": "error", "message": "Task description is required."})
+            rid = uuid.uuid4().hex[:12]
+            due_iso = _parse_due_utc(due_date)
+            conn.execute(
+                """
+                INSERT INTO reminders(
+                    id, title, notes, due_at_utc, recurrence, status,
+                    snoozed_until_utc, source, created_at_utc, updated_at_utc
+                )
+                VALUES(?, ?, '', ?, '', 'pending', NULL, 'python_agent', ?, ?)
+                """,
+                (rid, task, due_iso, now_iso, now_iso),
+            )
+            conn.commit()
+            return json.dumps({"status": "success", "id": rid, "message": f"Added task: {task}"})
+
+        if action == "list":
+            rows = conn.execute(
+                """
+                SELECT rowid, id, title, due_at_utc, status, created_at_utc
+                FROM reminders
+                ORDER BY CASE WHEN status = 'completed' THEN 1 ELSE 0 END, due_at_utc ASC
+                """
+            ).fetchall()
+            tasks = [
+                {
+                    "id": r["rowid"],
+                    "reminder_id": r["id"],
+                    "task": r["title"],
+                    "due_date": r["due_at_utc"],
+                    "completed": r["status"] == "completed",
+                    "created_at": r["created_at_utc"],
+                }
+                for r in rows
+            ]
+            return json.dumps({"status": "success", "tasks": tasks})
+
+        if action == "complete":
+            if task_id <= 0:
+                return json.dumps({"status": "error", "message": "Valid task_id is required."})
+            cur = conn.execute(
+                "UPDATE reminders SET status = 'completed', updated_at_utc = ? WHERE rowid = ?",
+                (now_iso, task_id),
+            )
+            conn.commit()
+            if cur.rowcount == 0:
+                return json.dumps({"status": "error", "message": f"Task {task_id} not found."})
+            return json.dumps({"status": "success", "message": f"Completed task {task_id}."})
+
+        if action == "delete":
+            if task_id <= 0:
+                return json.dumps({"status": "error", "message": "Valid task_id is required."})
+            cur = conn.execute("DELETE FROM reminders WHERE rowid = ?", (task_id,))
+            conn.commit()
+            if cur.rowcount == 0:
+                return json.dumps({"status": "error", "message": f"Task {task_id} not found."})
+            return json.dumps({"status": "success", "message": f"Deleted task {task_id}."})
+
+        return json.dumps({"status": "error", "message": f"Unknown action: {action}"})
+    finally:
+        conn.close()
+
+
 @tool
 def manage_todo(action: str, task: str = "", task_id: int = 0, due_date: str = "") -> str:
     """Manage the user's todo list. Actions: 'add', 'complete', 'delete', 'list'.
@@ -48,6 +163,10 @@ def manage_todo(action: str, task: str = "", task_id: int = 0, due_date: str = "
         due_date: Optional due date in YYYY-MM-DD format (for 'add').
     """
     try:
+        canonical_db = _resolve_assistant_db()
+        if canonical_db is not None:
+            return _handle_canonical_assistant_db(canonical_db, action, task, task_id, due_date)
+
         conn = _get_connection()
 
         if action == "add":
@@ -63,9 +182,7 @@ def manage_todo(action: str, task: str = "", task_id: int = 0, due_date: str = "
         elif action == "complete":
             if task_id <= 0:
                 return json.dumps({"status": "error", "message": "Valid task_id is required."})
-            cursor = conn.execute(
-                "UPDATE todos SET completed = 1 WHERE id = ?", (task_id,)
-            )
+            cursor = conn.execute("UPDATE todos SET completed = 1 WHERE id = ?", (task_id,))
             conn.commit()
             if cursor.rowcount == 0:
                 return json.dumps({"status": "error", "message": f"Task {task_id} not found."})

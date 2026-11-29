@@ -16,7 +16,7 @@ public class AemeathPetToolsDefinitionTests
     public void GetToolDefinitions_ReturnsFourTools()
     {
         var tools = AemeathPetTools.GetToolDefinitions();
-        Assert.Equal(4, tools.Count);
+        Assert.Equal(8, tools.Count);
     }
 
     [Fact]

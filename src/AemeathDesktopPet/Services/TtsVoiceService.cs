@@ -60,6 +60,7 @@ public class TtsVoiceService : ITtsService, IDisposable
             "elevenlabs" => new ElevenLabsTtsProvider(() => _getConfig()),
             "fishaudio" => new FishAudioTtsProvider(() => _getConfig()),
             "openaitts" => new OpenAiTtsProvider(() => _getConfig()),
+            "local_tts" => new LocalTtsProvider(() => _getConfig()),
             _ => new EdgeTtsProvider(() => _getConfig()),
         };
     }

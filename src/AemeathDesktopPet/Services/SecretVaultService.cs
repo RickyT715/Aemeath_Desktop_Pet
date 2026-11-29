@@ -18,6 +18,7 @@ public static class SecretKeys
     public const string TtsOpenAiApiKey = "tts.openai_api_key";
     public const string BackendTavilyApiKey = "backend.tavily_api_key";
     public const string BackendOpenWeatherApiKey = "backend.openweather_api_key";
+    public const string OpenAiCompatApiKey = "ai.openai_compat_api_key";
 }
 
 public sealed record VaultHealthStatus(
@@ -211,6 +212,7 @@ public static class SecretMigrationHelper
         migratedAny |= MigrateField(config.Tts.OpenAiTtsApiKey, SecretKeys.TtsOpenAiApiKey, v => config.Tts.OpenAiTtsApiKey = v, vault);
         migratedAny |= MigrateField(config.Backend.TavilyApiKey, SecretKeys.BackendTavilyApiKey, v => config.Backend.TavilyApiKey = v, vault);
         migratedAny |= MigrateField(config.Backend.OpenWeatherMapApiKey, SecretKeys.BackendOpenWeatherApiKey, v => config.Backend.OpenWeatherMapApiKey = v, vault);
+        migratedAny |= MigrateField(config.OpenAiCompatApiKey, SecretKeys.OpenAiCompatApiKey, v => config.OpenAiCompatApiKey = v, vault);
 
         config.SecretsStoredInVault = true;
         config.VaultSecretKeys = vault.ListKeys().ToList();
@@ -229,6 +231,7 @@ public static class SecretMigrationHelper
         vault.SetSecret(SecretKeys.TtsOpenAiApiKey, config.Tts.OpenAiTtsApiKey);
         vault.SetSecret(SecretKeys.BackendTavilyApiKey, config.Backend.TavilyApiKey);
         vault.SetSecret(SecretKeys.BackendOpenWeatherApiKey, config.Backend.OpenWeatherMapApiKey);
+        vault.SetSecret(SecretKeys.OpenAiCompatApiKey, config.OpenAiCompatApiKey);
 
         config.SecretsStoredInVault = true;
         config.VaultSecretKeys = vault.ListKeys().ToList();
@@ -240,6 +243,7 @@ public static class SecretMigrationHelper
         var clone = JsonSerializer.Deserialize<AppConfig>(json, options) ?? new AppConfig();
         clone.ApiKey = "";
         clone.GeminiApiKey = "";
+        clone.OpenAiCompatApiKey = "";
         clone.VoiceInput.SttApiKey = "";
         clone.ScreenAwareness.VisionApiKey = "";
         clone.ScreenAwareness.HybridCloudApiKey = "";
