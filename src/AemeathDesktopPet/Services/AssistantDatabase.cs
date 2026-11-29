@@ -1336,7 +1336,7 @@ public sealed class AssistantDatabase : IDisposable
                         insFts.Transaction = tx;
                         insFts.CommandText = "INSERT INTO knowledge_chunks_fts(chunk_id, content) VALUES(@cid, @content);";
                         insFts.Parameters.AddWithValue("@cid", chunkId);
-                        insFts.Parameters.AddWithValue("@content", content);
+                        insFts.Parameters.AddWithValue("@content", $"{relativePath}\n{content}");
                         insFts.ExecuteNonQuery();
                     }
                 }
@@ -1346,24 +1346,80 @@ public sealed class AssistantDatabase : IDisposable
         }
     }
 
+    private static readonly char[] KnowledgeQueryDelimiters =
+    {
+        ' ', '\t', '\r', '\n', ',', '.', '?', '!', ':', ';', '"', '\'', '(', ')', '[', ']', '/', '\\', '-', '_',
+        '、', '，', '。', '：', '；', '？', '！', '（', '）', '【', '】', '“', '”', '《', '》', '—'
+    };
+
+    private static readonly char[] FilenameStemDelimiters =
+    {
+        ' ', '\t', '\r', '\n', ',', '?', '!', ':', ';', '"', '\'', '(', ')', '[', ']', '/', '\\',
+        '、', '，', '。', '：', '；', '？', '！', '（', '）', '【', '】', '“', '”', '《', '》', '—'
+    };
+
     public List<KnowledgeSearchHit> SearchKnowledgeChunks(string query, int limit = 6)
     {
         if (string.IsNullOrWhiteSpace(query))
             return new List<KnowledgeSearchHit>();
 
         var hits = new List<KnowledgeSearchHit>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+
+        // Preserve filename/identifier stems like `meeting_nov28` or `q3_financials.md`
+        var filenameCandidates = query
+            .Split(FilenameStemDelimiters, StringSplitOptions.RemoveEmptyEntries)
+            .Where(t => t.Length >= 4 && t.All(ch => ch < 128 && (char.IsLetterOrDigit(ch) || ch is '_' or '.' or '-')))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(6)
+            .ToArray();
+
         var tokens = query
-            .Split(new[] { ' ', '\t', '\r', '\n', ',', '.', '?', '!', ':', ';', '"', '\'', '(', ')', '[', ']', '/', '\\', '-', '_' },
-                StringSplitOptions.RemoveEmptyEntries)
+            .Split(KnowledgeQueryDelimiters, StringSplitOptions.RemoveEmptyEntries)
             .Where(t => t.Length >= 2)
             .Distinct(StringComparer.OrdinalIgnoreCase)
-            .Take(8)
+            .Take(10)
             .ToArray();
 
         using var conn = OpenConnection();
 
-        // 1. Try fast FTS5 BM25 search first when ASCII/alphanumeric terms exist
-        if (tokens.Length > 0)
+        // 0. Priority filename / relative_path match so explicitly referenced docs always rank first
+        foreach (var stem in filenameCandidates)
+        {
+            if (hits.Count >= limit)
+                break;
+            using var pathCmd = conn.CreateCommand();
+            pathCmd.CommandText = """
+                SELECT d.id, d.relative_path, d.full_path, c.start_line, c.end_line, c.content
+                FROM knowledge_chunks c
+                INNER JOIN knowledge_documents d ON d.id = c.doc_id
+                WHERE LOWER(d.relative_path) LIKE @stem
+                ORDER BY c.start_line ASC
+                LIMIT @lim;
+                """;
+            pathCmd.Parameters.AddWithValue("@stem", $"%{stem.ToLowerInvariant()}%");
+            pathCmd.Parameters.AddWithValue("@lim", Math.Max(1, limit - hits.Count));
+            using var reader = pathCmd.ExecuteReader();
+            while (reader.Read())
+            {
+                var docId = reader.GetString(0);
+                var startLine = reader.GetInt32(3);
+                var endLine = reader.GetInt32(4);
+                if (!seen.Add($"{docId}:{startLine}:{endLine}"))
+                    continue;
+                hits.Add(new KnowledgeSearchHit(
+                    docId,
+                    reader.GetString(1),
+                    reader.GetString(2),
+                    startLine,
+                    endLine,
+                    reader.GetString(5),
+                    25.0));
+            }
+        }
+
+        // 1. Try fast FTS5 BM25 search when terms exist
+        if (tokens.Length > 0 && hits.Count < limit)
         {
             var ftsExpr = string.Join(" OR ", tokens.Select(t => $"\"{t.Replace("\"", "", StringComparison.Ordinal)}\"*"));
             try
@@ -1381,14 +1437,19 @@ public sealed class AssistantDatabase : IDisposable
                 cmd.Parameters.AddWithValue("@expr", ftsExpr);
                 cmd.Parameters.AddWithValue("@lim", limit);
                 using var reader = cmd.ExecuteReader();
-                while (reader.Read())
+                while (reader.Read() && hits.Count < limit)
                 {
+                    var docId = reader.GetString(0);
+                    var startLine = reader.GetInt32(3);
+                    var endLine = reader.GetInt32(4);
+                    if (!seen.Add($"{docId}:{startLine}:{endLine}"))
+                        continue;
                     hits.Add(new KnowledgeSearchHit(
-                        reader.GetString(0),
+                        docId,
                         reader.GetString(1),
                         reader.GetString(2),
-                        reader.GetInt32(3),
-                        reader.GetInt32(4),
+                        startLine,
+                        endLine,
                         reader.GetString(5),
                         Math.Max(0.1, reader.GetDouble(6))));
                 }

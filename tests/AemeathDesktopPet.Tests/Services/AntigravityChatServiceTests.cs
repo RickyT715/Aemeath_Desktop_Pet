@@ -383,6 +383,47 @@ public sealed class AntigravityChatServiceTests : IDisposable
         Assert.True(usage.TotalPromptTokens > 50);
     }
 
+    [Fact]
+    public void ContextCapture_AttachLocalFile_PreservesHeadAndTailOnOversizedLog()
+    {
+        var dataDir = Path.Combine(_tempDir, "headtail_data");
+        using var db = new AssistantDatabase(dataDir);
+        var capture = new ContextCaptureService(() => new ScreenAwarenessConfig(), new AemeathDesktopPet.Engine.EnvironmentDetector(), db);
+
+        var logPath = Path.Combine(_tempDir, "huge_crash.log");
+        var huge = "START_MARKER_8KB_TEST\n" +
+                   string.Join("\n", Enumerable.Range(1, 200).Select(i => $"[INFO] worker-{i % 4} processed item #{i} status=OK")) +
+                   "\n[FATAL] FINAL_ERROR_CODE_9981: OutOfMemoryException\nEND_MARKER_8KB_TEST";
+        File.WriteAllText(logPath, huge, Encoding.UTF8);
+
+        var res = capture.AttachLocalFile(logPath);
+        Assert.True(res.Succeeded);
+        Assert.NotNull(res.Attachment);
+        Assert.Contains("START_MARKER_8KB_TEST", res.Attachment!.TextContent);
+        Assert.Contains("FINAL_ERROR_CODE_9981", res.Attachment.TextContent);
+        Assert.Contains("END_MARKER_8KB_TEST", res.Attachment.TextContent);
+        Assert.Contains("truncated", res.Attachment.TextContent);
+    }
+
+    [Fact]
+    public async Task LocalKnowledge_MixedChineseQueryWithFilenameStem_RecallsNamedDocumentFirst()
+    {
+        var dataDir = Path.Combine(_tempDir, "kb_stem_data");
+        var kbDir = Path.Combine(_tempDir, "kb_stem_docs");
+        Directory.CreateDirectory(kbDir);
+        File.WriteAllText(Path.Combine(kbDir, "troubleshooting_faq.md"), "# FAQ\nError E-4092 means Ollama is down.\n");
+        File.WriteAllText(Path.Combine(kbDir, "meeting_nov28.md"), "# Sprint Sync Notes\nNext milestone deadline: 2026-12-05.\n");
+
+        using var db = new AssistantDatabase(dataDir);
+        using var kb = new LocalKnowledgeService(db);
+        kb.AddAndIndexFolder(kbDir, "Docs");
+
+        var hits = await kb.SearchAsync("结合我的深度工作偏好、到期提醒和 meeting_nov28 的截止日期，给出今日与本周工作安排建议。", limit: 3);
+        Assert.NotEmpty(hits);
+        Assert.Equal("meeting_nov28.md", hits[0].RelativePath);
+        Assert.Contains("2026-12-05", hits[0].Snippet);
+    }
+
     private static HttpResponseMessage JsonOk(object payload) => new(HttpStatusCode.OK)
     {
         Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
