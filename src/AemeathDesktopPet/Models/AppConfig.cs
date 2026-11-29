@@ -18,9 +18,12 @@ public class AppConfig
     public bool CloseToTray { get; set; } = true;
     public string Theme { get; set; } = "default";
 
-    // AI Provider: "claude", "gemini", "proxy", "ollama", or "openai_compat"
+    // AI Provider: "claude", "gemini", "proxy", "ollama", "openai_compat", or "antigravity"
     public string AiProvider { get; set; } = "claude";
     public string GeminiApiKey { get; set; } = "";
+
+    // Official Antigravity Integration (agy CLI headless stream-json + local ConversationService HTTP+JSON)
+    public AntigravityConfig Antigravity { get; set; } = new();
 
     // Claude Code Proxy
     public string ProxyBaseUrl { get; set; } = "http://localhost:42069";
@@ -291,4 +294,13 @@ public class LocalRagConfig
     public int RerankerTopN { get; set; } = 15;
     public int IdleEvictionMinutes { get; set; } = 4;
     public bool PauseIndexingOnFullscreen { get; set; } = true;
+}
+
+public class AntigravityConfig
+{
+    public string CliPath { get; set; } = "agy";
+    public string Model { get; set; } = "flash"; // "flash_lite", "flash", "pro", or explicit Gemini model ID
+    public int TimeoutSeconds { get; set; } = 120;
+    public bool AllowConversationService { get; set; } = true;
+    public List<string> DefaultTags { get; set; } = new() { "aemeath" };
 }

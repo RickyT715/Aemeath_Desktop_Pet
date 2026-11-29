@@ -667,9 +667,12 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         }
         var profile = ContextWindowManager.ResolveProfile(
             _host.Config.Config.AiProvider,
-            _host.Config.Config.AiProvider == "ollama"
-                ? _host.Config.Config.OllamaChatModel
-                : _host.Config.Config.OpenAiCompatModel);
+            _host.Config.Config.AiProvider switch
+            {
+                "ollama" => _host.Config.Config.OllamaChatModel,
+                "antigravity" => _host.Config.Config.Antigravity.Model,
+                _ => _host.Config.Config.OpenAiCompatModel
+            });
         var snap = _host.ContextWindow.InspectThreadBudget(_selectedThread?.Id, profile);
         ContextBudgetLabel = snap.DisplayLabel;
     }
@@ -1023,8 +1026,23 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         }
     }
 
+    public async Task SendToAntigravityAsync(string? overrideMessage = null)
+    {
+        var raw = (overrideMessage ?? ChatInput).Trim();
+        if (string.IsNullOrEmpty(raw))
+        {
+            raw = "Summarize my current Aemeath context, memories, and open tasks, and propose next steps.";
+        }
+        await SendChatAsync($"/antigravity {raw}");
+        if (overrideMessage == null)
+            ChatInput = "";
+    }
+
     private string ResolveProviderLabel(AssistantTurnResponse resp, IChatService? effectiveChat)
     {
+        if (resp.Citations.Any(c => c.Contains("Antigravity", StringComparison.OrdinalIgnoreCase)))
+            return "Antigravity";
+
         if (resp.HandledLocally)
         {
             if (resp.Citations.Any(c => c.Contains("Ollama", StringComparison.OrdinalIgnoreCase)))
@@ -1036,6 +1054,8 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
 
         if (effectiveChat is BackendAgentService)
             return "Python Sidecar";
+        if (effectiveChat is AntigravityChatService)
+            return "Antigravity";
         if (effectiveChat is OllamaChatService)
             return "Local Ollama";
         if (effectiveChat is OpenAiCompatibleChatService)
@@ -1049,6 +1069,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
 
         return _host.Config.Config.AiProvider switch
         {
+            "antigravity" => "Antigravity",
             "gemini" => "Gemini",
             "claude" => "Claude",
             "openai_compat" => "OpenAI-Compat",

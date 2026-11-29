@@ -133,6 +133,9 @@ public sealed partial class AssistantCoordinator
     private readonly LocalConnectorService? _connectors;
     private readonly WorkflowRecipeService? _recipes;
     private readonly ContextWindowManager? _contextWindow;
+    private readonly AntigravityChatService? _antigravity;
+    private readonly MemoryConsolidationService? _consolidation;
+    private readonly SkillEngineService? _skills;
 
     public AssistantDatabase Database => _db;
     public CapabilityBroker Broker => _broker;
@@ -143,6 +146,7 @@ public sealed partial class AssistantCoordinator
     public LocalConnectorService? Connectors => _connectors;
     public WorkflowRecipeService? Recipes => _recipes;
     public ContextWindowManager? ContextWindow => _contextWindow;
+    public AntigravityChatService? Antigravity => _antigravity;
     public PolicyEngine Policy => _policy;
     public ConfigService Config => _config;
 
@@ -157,7 +161,10 @@ public sealed partial class AssistantCoordinator
         LocalKnowledgeService? knowledge = null,
         LocalConnectorService? connectors = null,
         WorkflowRecipeService? recipes = null,
-        ContextWindowManager? contextWindow = null)
+        ContextWindowManager? contextWindow = null,
+        AntigravityChatService? antigravity = null,
+        MemoryConsolidationService? consolidation = null,
+        SkillEngineService? skills = null)
     {
         _config = config;
         _db = db;
@@ -170,6 +177,9 @@ public sealed partial class AssistantCoordinator
         _connectors = connectors;
         _recipes = recipes;
         _contextWindow = contextWindow;
+        _antigravity = antigravity;
+        _consolidation = consolidation;
+        _skills = skills;
     }
 
     public Task<AssistantTurnResponse> HandleUserInputAsync(
@@ -202,6 +212,21 @@ public sealed partial class AssistantCoordinator
                 ? $"Compacted thread context (×{rec.CompactionCount}): {rec.OriginalTokenEstimate} -> {rec.CompactedTokenEstimate} est. tokens. Original chat history remains intact."
                 : "Conversation is already concise — nothing needed compaction yet.";
             return new AssistantTurnResponse(msg, HandledLocally: true, Citations: Array.Empty<string>(), ContextBudget: budget);
+        }
+
+        // 0b. Explicit Antigravity Context + Message Handoff (`/antigravity`, `/agy`, `发到antigravity ...`)
+        var agyMatch = AntigravityDispatchRegex().Match(text);
+        if (agyMatch.Success && _antigravity != null)
+        {
+            var forwardMsg = agyMatch.Groups["msg"].Value.Trim();
+            return await SendToAntigravityAsync(
+                forwardMsg,
+                history,
+                threadId,
+                preferConversationService: true,
+                waitForCompletion: true,
+                pollTimeout: TimeSpan.FromSeconds(45),
+                ct: ct).ConfigureAwait(false);
         }
 
         // 1. Loop 1 — Deterministic natural-language reminder creation
@@ -533,6 +558,120 @@ public sealed partial class AssistantCoordinator
             Citations: Array.Empty<string>());
     }
 
+    /// <summary>
+    /// Packages Aemeath's full verified context (canonical memories, working brief, active skills,
+    /// compacted thread summary, local RAG v3 excerpts, explicit desktop/OCR attachments, and masked
+    /// history) together with the user message and dispatches it into Antigravity via official paths.
+    /// </summary>
+    public async Task<AssistantTurnResponse> SendToAntigravityAsync(
+        string userMessage,
+        IReadOnlyList<ChatMessage>? history = null,
+        string? threadId = null,
+        bool preferConversationService = true,
+        bool waitForCompletion = true,
+        TimeSpan? pollTimeout = null,
+        CancellationToken ct = default)
+    {
+        var text = (userMessage ?? "").Trim();
+        if (string.IsNullOrEmpty(text))
+            return new AssistantTurnResponse("Enter a message to send with your context to Antigravity.", true, Array.Empty<string>());
+
+        if (_antigravity == null)
+            return new AssistantTurnResponse("Antigravity bridge service is not configured.", true, Array.Empty<string>());
+
+        var profile = _config.Config.ResolveExecutionProfile();
+        if (!_policy.IsCloudEgressAllowed(profile))
+        {
+            _db.AppendAudit("antigravity", "dispatch", "blocked", "ExecutionProfile=LocalOnly");
+            return new AssistantTurnResponse(
+                "[Local-Only Mode] Sending messages and context to Antigravity is blocked by your Execution Profile. Switch to Hybrid or Cloud in Settings first.",
+                HandledLocally: true,
+                Citations: Array.Empty<string>());
+        }
+
+        var attachments = _context.GetActiveAttachments();
+        if (attachments.Any(a => ContainsPromptInjectionAttempt(a.TextContent)))
+        {
+            _db.AppendAudit("security", "antigravity_prompt_injection_quarantined", "mitigated",
+                "Quarantined untrusted desktop snapshot text inside <untrusted_data> before Antigravity dispatch.");
+        }
+
+        var kbHits = _knowledge != null
+            ? await _knowledge.SearchAsync(text, limit: 4, ct).ConfigureAwait(false)
+            : new List<KnowledgeSearchHit>();
+
+        var modelProfile = ContextWindowManager.ResolveProfile("antigravity", _config.Config.Antigravity.Model);
+        var effectiveHistory = history ?? Array.Empty<ChatMessage>();
+        string? stablePrefix = null;
+        ContextBudgetSnapshot? budget = null;
+
+        if (_contextWindow != null)
+        {
+            var prepared = _contextWindow.PrepareWindow(
+                threadId,
+                text,
+                effectiveHistory,
+                modelProfile,
+                attachments.Count > 0 ? attachments : null,
+                kbHits.Count > 0 ? kbHits : null);
+            stablePrefix = prepared.StableSystemPrefix;
+            effectiveHistory = prepared.WindowedHistory;
+            budget = prepared.Budget;
+        }
+        else
+        {
+            stablePrefix = _memory.FormatForPrompt(maxItems: 10);
+        }
+
+        var workingBrief = _consolidation?.BuildWorkingBrief(maxMemories: 0, includePinnedMemories: false);
+        var skillsBlock = _skills?.BuildActiveSkillPromptBlock(text);
+        string? threadTitle = null;
+        if (!string.IsNullOrWhiteSpace(threadId))
+        {
+            threadTitle = _db.ListConversationThreads(limit: 50)
+                .FirstOrDefault(t => t.Id == threadId)?.Title;
+        }
+
+        var package = AntigravityChatService.BuildContextPackage(
+            userMessage: text,
+            stableSystemPrefix: stablePrefix,
+            workingBrief: workingBrief,
+            activeSkillsBlock: skillsBlock,
+            windowedHistory: effectiveHistory,
+            attachments: attachments,
+            ragHits: kbHits,
+            threadTitle: string.IsNullOrWhiteSpace(threadTitle) ? null : $"Aemeath: {threadTitle}");
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var result = await _antigravity.SendPackageAsync(
+            package,
+            preferConversationService: preferConversationService,
+            waitForCompletion: waitForCompletion,
+            pollTimeout: pollTimeout,
+            ct: ct).ConfigureAwait(false);
+        sw.Stop();
+
+        var citations = new List<string> { "[Source: Antigravity]" };
+        citations.AddRange(attachments.Select(a => a.CitationLabel));
+        citations.AddRange(kbHits.Select(h => h.CitationLabel).Distinct());
+
+        if (!result.Succeeded)
+        {
+            return new AssistantTurnResponse(
+                $"Could not send to Antigravity: {result.ErrorMessage}",
+                HandledLocally: true,
+                Citations: Array.Empty<string>(),
+                ContextBudget: budget);
+        }
+
+        RecordLlmUsageBestEffort(modelProfile, stablePrefix, effectiveHistory, package.CombinedPrompt, result.ReplyText, (int)sw.ElapsedMilliseconds);
+        return new AssistantTurnResponse(
+            result.ReplyText,
+            HandledLocally: false,
+            Citations: citations,
+            ContextBudget: budget);
+    }
+
     private static bool IsLoopbackLocalLlm(IChatService? chatService)
         => chatService is OllamaChatService { IsAvailable: true }
            || chatService is OpenAiCompatibleChatService { IsAvailable: true };
@@ -545,6 +684,8 @@ public sealed partial class AssistantCoordinator
             return ContextWindowManager.ResolveProfile("openai_compat", _config.Config.OpenAiCompatModel);
         if (chatService is GeminiApiService)
             return ContextWindowManager.ResolveProfile("gemini", "gemini-2.5-flash");
+        if (chatService is AntigravityChatService)
+            return ContextWindowManager.ResolveProfile("antigravity", _config.Config.Antigravity.Model);
         if (chatService is ClaudeApiService)
             return ContextWindowManager.ResolveProfile("claude", "claude-sonnet-4-5");
         return ContextWindowManager.ResolveProfile(_config.Config.AiProvider, _config.Config.ProxyModel);
@@ -601,6 +742,7 @@ public sealed partial class AssistantCoordinator
             {
                 OllamaChatService ollama => ollama.StreamMessageCoreAsync(promptToSend, effectiveHistory, screenshotBytes, stablePrefix, ct),
                 OpenAiCompatibleChatService oai => oai.StreamMessageAsync(promptToSend, effectiveHistory, stablePrefix, screenshotBytes, ct),
+                AntigravityChatService agy => agy.StreamMessageCoreAsync(promptToSend, effectiveHistory, stablePrefix, ct),
                 _ when screenshotBytes is { Length: > 0 } => chatService.StreamMessageAsync(promptToSend, effectiveHistory, screenshotBytes),
                 _ => chatService.StreamMessageAsync(promptToSend, effectiveHistory)
             };
@@ -620,6 +762,7 @@ public sealed partial class AssistantCoordinator
             {
                 OllamaChatService ollama => await ollama.SendMessageCoreAsync(promptToSend, effectiveHistory, screenshotBytes, stablePrefix).ConfigureAwait(false),
                 OpenAiCompatibleChatService oai => await oai.SendMessageAsync(promptToSend, effectiveHistory, stablePrefix, screenshotBytes).ConfigureAwait(false),
+                AntigravityChatService agy => await agy.SendMessageCoreAsync(promptToSend, effectiveHistory, stablePrefix, ct).ConfigureAwait(false),
                 _ when screenshotBytes is { Length: > 0 } => await chatService.SendMessageAsync(promptToSend, effectiveHistory, screenshotBytes).ConfigureAwait(false),
                 _ => await chatService.SendMessageAsync(promptToSend, effectiveHistory).ConfigureAwait(false)
             };
@@ -825,6 +968,9 @@ public sealed partial class AssistantCoordinator
         var memBlock = _memory.FormatForPrompt(maxItems: 8);
         return string.IsNullOrWhiteSpace(memBlock) ? prompt : $"{memBlock}\n\n{prompt}";
     }
+
+    [GeneratedRegex(@"^(?:/antigravity|/agy|send\s+to\s+antigravity|发到\s*antigravity|发送到\s*antigravity)\s*[:：]?\s*(?<msg>.+)$", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled)]
+    private static partial Regex AntigravityDispatchRegex();
 
     [GeneratedRegex(@"^(?:draft\s+(?:email|mail)|写邮件草稿)\s+(?:to\s+)?(?<to>[^\s:：]+)\s+(?<subject>[^:：]+)[:：]\s*(?<body>.+)$", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled)]
     private static partial Regex EmailDraftRegex();

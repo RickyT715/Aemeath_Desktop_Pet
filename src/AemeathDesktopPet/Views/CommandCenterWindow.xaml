@@ -421,10 +421,17 @@
                 <TextBlock Text="Delete Chat"/>
               </Button>
               <Button x:Name="CompactContextButton" Style="{StaticResource SecondaryButtonStyle}"
-                      Click="CompactConversation_Click" Padding="10,4" Margin="0,0,8,4"
+                      Click="CompactConversation_Click" Padding="10,4" Margin="0,0,6,4"
                       AutomationProperties.AutomationId="CompactContextButton"
                       AutomationProperties.Name="Compact Thread Context">
                 <TextBlock Text="Compact"/>
+              </Button>
+              <Button x:Name="SendToAntigravityButton" Style="{StaticResource SecondaryButtonStyle}"
+                      Click="SendToAntigravity_Click" Padding="10,4" Margin="0,0,8,4"
+                      ToolTip="Send current message and full Aemeath context (memories, RAG, history, screen chips) to Antigravity"
+                      AutomationProperties.AutomationId="SendToAntigravityButton"
+                      AutomationProperties.Name="Send Context and Message to Antigravity">
+                <TextBlock Text="→ Antigravity"/>
               </Button>
               <TextBlock x:Name="ContextBudgetText" Text="{Binding ContextBudgetLabel}"
                          FontSize="11.5" Foreground="{StaticResource AccentCyanBrush}"
