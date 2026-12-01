@@ -1,8 +1,9 @@
-# Default repository ownership
-* @RickyT715
+# Targeted ownership for CI/CD contracts and security-critical boundaries only.
+# Intentionally excludes manifest files (*.csproj, pyproject.toml) so automated
+# Dependabot dependency bumps do not spam review-request emails.
 
-# CI/CD workflows, delivery contracts, and verification harnesses
-/.github/ @RickyT715
+/.github/workflows/ @RickyT715
+/.github/ci/ @RickyT715
 /tools/ci/ @RickyT715
 /tools/verification/ @RickyT715
 
