@@ -1,0 +1,16 @@
+# Default repository ownership
+* @RickyT715
+
+# CI/CD workflows, delivery contracts, and verification harnesses
+/.github/ @RickyT715
+/tools/ci/ @RickyT715
+/tools/verification/ @RickyT715
+
+# Security-critical capability broker, redaction, and MCP guards
+/src/AemeathDesktopPet/Services/PolicyEngine.cs @RickyT715
+/src/AemeathDesktopPet/Services/CapabilityBroker.cs @RickyT715
+/src/AemeathDesktopPet/Services/AssistantCapabilities.cs @RickyT715
+/src/AemeathDesktopPet/Services/ContextCaptureService.cs @RickyT715
+/src/AemeathDesktopPet/Services/McpClientService.cs @RickyT715
+/src/AemeathDesktopPet/Services/AgenticToolOrchestrator.cs @RickyT715
+/python-backend/aemeath_agent/api/auth.py @RickyT715

@@ -1,0 +1,26 @@
+name: Feature Request
+description: Propose a new assistant capability, memory/RAG improvement, or CI/CD governance enhancement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or user workflow
+      description: Describe the workflow gap or user need this feature solves.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: Outline architecture, privacy/ExecutionProfile constraints, and expected behavior.
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy & Local-First Compatibility
+      options:
+        - label: Works offline or degrades gracefully under LocalOnly ExecutionProfile
+        - label: State-mutating actions route through CapabilityBroker approval gates

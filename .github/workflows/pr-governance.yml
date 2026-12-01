@@ -1,0 +1,171 @@
+name: PR Governance
+
+on:
+  pull_request:
+    branches:
+      - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - edited
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-hygiene-and-labels:
+    name: PR Policy, Commit Hygiene & Auto-Labeler
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+
+    steps:
+      - name: Audit commit messages, auto-label changed areas & check sensitive paths
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const prNumber = context.payload.pull_request.number;
+
+            const commits = await github.paginate(github.rest.pulls.listCommits, {
+              owner,
+              repo,
+              pull_number: prNumber,
+              per_page: 100
+            });
+
+            const forbiddenPattern = /(?:co-authored-by:|generated\s+with\s+codex|codex\s+attribution)/i;
+            const badCommits = [];
+            for (const c of commits) {
+              const msg = c.commit?.message || '';
+              if (forbiddenPattern.test(msg)) {
+                badCommits.push({ sha: c.sha.slice(0, 7), subject: msg.split('\n')[0] });
+              }
+            }
+
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner,
+              repo,
+              pull_number: prNumber,
+              per_page: 100
+            });
+
+            let additions = 0;
+            let deletions = 0;
+            const desiredLabels = new Set();
+            const sensitiveHits = [];
+
+            const sensitiveMatchers = [
+              /^\.github\/workflows\//,
+              /^\.github\/ci\/required-checks\.json$/,
+              /^tools\/ci\//,
+              /^tools\/verification\//,
+              /AssistantCapabilities\.cs$/,
+              /PolicyEngine\.cs$/,
+              /ContextCaptureService\.cs$/,
+              /McpClientService\.cs$/,
+              /AgenticToolOrchestrator\.cs$/,
+              /auth\.py$/
+            ];
+
+            for (const f of files) {
+              const name = f.filename;
+              additions += f.additions || 0;
+              deletions += f.deletions || 0;
+
+              if (name.startsWith('src/AemeathDesktopPet/')) desiredLabels.add('csharp');
+              if (name.startsWith('src/AemeathDesktopPet/Views/') || name.endsWith('.xaml')) desiredLabels.add('ui-wpf');
+              if (name.startsWith('python-backend/')) desiredLabels.add('python');
+              if (name.startsWith('.github/') || name.startsWith('tools/ci/') || name.startsWith('tools/verification/')) desiredLabels.add('ci-cd');
+              if (name.startsWith('tests/') || name.startsWith('python-backend/tests/')) desiredLabels.add('tests');
+              if (name.endsWith('.md') || name.startsWith('docs/')) desiredLabels.add('docs');
+              if (sensitiveMatchers.some((re) => re.test(name))) {
+                desiredLabels.add('security-review');
+                sensitiveHits.push(name);
+              }
+            }
+
+            const totalLines = additions + deletions;
+            const sizeLabel =
+              totalLines <= 100 ? 'size/S' :
+              totalLines <= 500 ? 'size/M' :
+              totalLines <= 1500 ? 'size/L' : 'size/XL';
+            desiredLabels.add(sizeLabel);
+
+            const labelColors = {
+              'csharp': '178600',
+              'python': '3572a5',
+              'ci-cd': '5319e7',
+              'ui-wpf': 'fbca04',
+              'tests': '0e8a16',
+              'docs': '0075ca',
+              'security-review': 'd93f0b',
+              'size/S': 'c2e0c6',
+              'size/M': 'fef2c0',
+              'size/L': 'f9d0c4',
+              'size/XL': 'e99695'
+            };
+
+            // Apply labels best-effort (fork PRs receive read-only tokens and gracefully skip label mutations)
+            try {
+              const prData = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+              const existingNames = new Set((prData.data.labels || []).map((l) => l.name));
+              const staleSizeLabels = [...existingNames].filter((n) => n.startsWith('size/') && n !== sizeLabel);
+
+              for (const lbl of desiredLabels) {
+                try {
+                  await github.rest.issues.createLabel({
+                    owner,
+                    repo,
+                    name: lbl,
+                    color: labelColors[lbl] || 'ededed'
+                  });
+                } catch (_) {
+                  // Already exists
+                }
+              }
+
+              for (const stale of staleSizeLabels) {
+                try {
+                  await github.rest.issues.removeLabel({ owner, repo, issue_number: prNumber, name: stale });
+                } catch (_) {}
+              }
+
+              await github.rest.issues.addLabels({
+                owner,
+                repo,
+                issue_number: prNumber,
+                labels: [...desiredLabels]
+              });
+            } catch (err) {
+              core.info(`Skipping label sync (likely read-only fork token): ${err.message}`);
+            }
+
+            const summary = [
+              `### PR #${prNumber} Governance Summary`,
+              '',
+              `- **Changed Files**: ${files.length} (+${additions} / -${deletions}, \`${sizeLabel}\`)`,
+              `- **Labels**: ${[...desiredLabels].map((l) => '`' + l + '`').join(', ')}`,
+              `- **Commit Policy (\`AGENTS.md\`)**: ${badCommits.length === 0 ? 'PASS (zero forbidden trailers)' : `FAIL (${badCommits.length} violation(s))`}`
+            ];
+            if (sensitiveHits.length > 0) {
+              summary.push('', '#### Security / Contract-Sensitive Files Touched');
+              for (const s of sensitiveHits) summary.push(`- \`${s}\``);
+            }
+            if (badCommits.length > 0) {
+              summary.push('', '#### Commit Policy Violations');
+              for (const b of badCommits) summary.push(`- \`${b.sha}\`: ${b.subject}`);
+            }
+            await core.summary.addRaw(summary.join('\n')).write();
+
+            if (badCommits.length > 0) {
+              core.setFailed(`AGENTS.md commit hygiene violated: remove Co-Authored-By / Codex attribution from commits: ${badCommits.map((b) => b.sha).join(', ')}`);
+            }

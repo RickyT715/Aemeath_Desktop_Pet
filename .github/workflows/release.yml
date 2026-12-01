@@ -1,46 +1,109 @@
-name: Release (Interlocked Dry-Run)
+name: Release & Packaging
 
 on:
   workflow_dispatch:
+  push:
+    tags:
+      - 'v*.*.*'
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  release-dry-run:
-    name: Build & Verify Release Package
+  build-and-package:
+    name: Build, Verify & Package win-x64 Release
     runs-on: windows-latest
     timeout-minutes: 30
 
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup .NET 8
-        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 8.0.x
 
       - name: Restore dependencies
+        shell: pwsh
         run: dotnet restore AemeathDesktopPet.sln
 
-      - name: Build
+      - name: Build Release solution
+        shell: pwsh
         run: dotnet build AemeathDesktopPet.sln --no-restore --configuration Release
 
-      - name: Run unit tests
-        run: dotnet test tests/AemeathDesktopPet.Tests/AemeathDesktopPet.Tests.csproj --no-build --configuration Release --filter "Category!=LiveSidecar"
-
-      - name: Publish self-contained verification package
+      - name: Run unit, security & stress tests
+        shell: pwsh
         run: >
-          dotnet publish src/AemeathDesktopPet/AemeathDesktopPet.csproj
-          -c Release -r win-x64 --self-contained true
-          -p:PublishSingleFile=true
-          -p:IncludeNativeLibrariesForSelfExtract=true
-          -p:EnableCompressionInSingleFile=true
-          -o ./publish/win-x64
+          dotnet test tests/AemeathDesktopPet.Tests/AemeathDesktopPet.Tests.csproj
+          --no-build --configuration Release --filter "Category!=LiveSidecar"
 
-      - name: Upload package artifact (read-only interlock)
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - name: Publish self-contained win-x64 package & checksums
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "dry-run-$($env:GITHUB_SHA.Substring(0, 8))" }
+          $outDir = Join-Path (Get-Location) "publish/win-x64"
+          $distDir = Join-Path (Get-Location) "dist"
+          New-Item -ItemType Directory -Force $distDir | Out-Null
+
+          dotnet publish src/AemeathDesktopPet/AemeathDesktopPet.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -o $outDir
+
+          $zipName = "AemeathDesktopPet-$tag-win-x64.zip"
+          $zipPath = Join-Path $distDir $zipName
+          Compress-Archive -Path "$outDir\*" -DestinationPath $zipPath -Force
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sizeMb = [math]::Round(((Get-Item $zipPath).Length / 1MB), 2)
+          "$hash  $zipName" | Set-Content -Path (Join-Path $distDir "SHA256SUMS.txt") -Encoding ascii
+
+          @(
+            "### Release Package Verification ($tag)",
+            "",
+            "| Artifact | Size (MB) | SHA-256 |",
+            "| --- | --- | --- |",
+            "| ``$zipName`` | $sizeMb MB | ``$hash`` |"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: aemeath-win-x64-dry-run-${{ github.sha }}
-          path: ./publish/win-x64/
-          retention-days: 14
+          name: aemeath-win-x64-release-${{ github.ref_name }}-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  publish-draft-release:
+    name: Create Draft GitHub Release
+    needs: build-and-package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Publish Draft Release with SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+          RUN_ID: ${{ github.run_id }}
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          gh run download "$RUN_ID" --name "aemeath-win-x64-release-${TAG_NAME}-${GITHUB_SHA}" --dir release-assets
+          gh release create "$TAG_NAME" release-assets/* \
+            --draft \
+            --generate-notes \
+            --title "Aemeath Desktop Pet ${TAG_NAME}"
