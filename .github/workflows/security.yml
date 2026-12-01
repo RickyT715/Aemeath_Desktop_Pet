@@ -1,0 +1,220 @@
+name: Security & Supply Chain
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  codeql-csharp:
+    name: CodeQL (C#)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Initialize CodeQL (C#)
+        uses: github/codeql-action/init@38112626f97ac1fd7acf3df7ebca51f4677c1b38 # codeql-bundle-v2.27.6
+        with:
+          languages: csharp
+          build-mode: manual
+
+      - name: Build solution for CodeQL analysis
+        shell: pwsh
+        run: |
+          dotnet restore AemeathDesktopPet.sln
+          dotnet build AemeathDesktopPet.sln --configuration Release --no-restore
+
+      - name: Perform CodeQL analysis (C#)
+        uses: github/codeql-action/analyze@38112626f97ac1fd7acf3df7ebca51f4677c1b38 # codeql-bundle-v2.27.6
+        with:
+          category: "/language:csharp"
+
+  codeql-python:
+    name: CodeQL (Python)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Initialize CodeQL (Python)
+        uses: github/codeql-action/init@38112626f97ac1fd7acf3df7ebca51f4677c1b38 # codeql-bundle-v2.27.6
+        with:
+          languages: python
+          build-mode: none
+
+      - name: Perform CodeQL analysis (Python)
+        uses: github/codeql-action/analyze@38112626f97ac1fd7acf3df7ebca51f4677c1b38 # codeql-bundle-v2.27.6
+        with:
+          category: "/language:python"
+
+  dependency-and-secret-audit:
+    name: Dependency CVE, SBOM & Secret Hygiene Audit
+    runs-on: windows-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Audit .NET packages & generate NuGet inventory
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force artifacts/security | Out-Null
+          dotnet restore AemeathDesktopPet.sln
+          dotnet list AemeathDesktopPet.sln package --include-transitive --format json > artifacts/security/dotnet-packages-sbom.json
+          dotnet list AemeathDesktopPet.sln package --vulnerable --include-transitive --format json > artifacts/security/dotnet-vulnerable.json
+
+          $vuln = Get-Content -Raw artifacts/security/dotnet-vulnerable.json | ConvertFrom-Json
+          $findings = @()
+          foreach ($proj in @($vuln.projects)) {
+            foreach ($fw in @($proj.frameworks)) {
+              foreach ($pkg in @($fw.topLevelPackages) + @($fw.transitivePackages)) {
+                if ($pkg -and $pkg.vulnerabilities) {
+                  foreach ($v in @($pkg.vulnerabilities)) {
+                    $findings += [PSCustomObject]@{
+                      Project  = Split-Path -Leaf $proj.path
+                      Package  = $pkg.id
+                      Version  = $pkg.resolvedVersion
+                      Severity = $v.severity
+                      Advisory = $v.advisoryurl
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          $summary = @("### .NET Dependency Vulnerability Audit", "")
+          if ($findings.Count -eq 0) {
+            $summary += "No known vulnerable NuGet packages detected across direct or transitive dependencies."
+          } else {
+            $summary += "| Project | Package | Version | Severity | Advisory |"
+            $summary += "| --- | --- | --- | --- | --- |"
+            foreach ($f in $findings) {
+              $summary += "| $($f.Project) | $($f.Package) | $($f.Version) | $($f.Severity) | $($f.Advisory) |"
+            }
+          }
+          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+          $blocking = @($findings | Where-Object { $_.Severity -in @('Critical', 'High') })
+          if ($blocking.Count -gt 0) {
+            throw "Found $($blocking.Count) Critical/High .NET package vulnerability(ies)."
+          }
+
+      - name: Audit Python packages with pip-audit & Ruff security rules
+        working-directory: python-backend
+        shell: pwsh
+        run: |
+          python -m venv .venv-audit
+          .\.venv-audit\Scripts\python.exe -m pip install --upgrade pip
+          .\.venv-audit\Scripts\python.exe -m pip install -e ".[dev]" pip-audit
+          .\.venv-audit\Scripts\python.exe -m pip freeze > ..\artifacts\security\python-packages-sbom.txt
+
+          $ErrorActionPreference = 'Continue'
+          .\.venv-audit\Scripts\python.exe -m pip_audit --format json --output ..\artifacts\security\python-pip-audit.json
+          $auditExit = $LASTEXITCODE
+          .\.venv-audit\Scripts\python.exe -m ruff check --select S aemeath_agent --output-format concise > ..\artifacts\security\python-ruff-security.txt 2>&1
+          $ErrorActionPreference = 'Stop'
+
+          $summary = @("", "### Python Dependency & Static Security Audit", "")
+          if (Test-Path ..\artifacts\security\python-pip-audit.json) {
+            $pa = Get-Content -Raw ..\artifacts\security\python-pip-audit.json | ConvertFrom-Json
+            $vulnDeps = @($pa.dependencies | Where-Object { $_.vulns -and $_.vulns.Count -gt 0 })
+            $summary += "- Audited Python packages: **$($pa.dependencies.Count)**"
+            $summary += "- Packages with advisories: **$($vulnDeps.Count)** (pip-audit exit: $auditExit)"
+            foreach ($d in $vulnDeps) {
+              foreach ($v in $d.vulns) {
+                $summary += "  - ``$($d.name)==$($d.version)``: **$($v.id)** (fix: $($v.fix_versions -join ', '))"
+              }
+            }
+          }
+          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Scan git-tracked repository files for leaked live secrets
+        shell: pwsh
+        run: |
+          $patterns = @(
+            @{ Name = 'AWS Access Key';      Regex = '\b(?:AKIA|ASIA)[0-9A-Z]{16}\b' },
+            @{ Name = 'GitHub Token';        Regex = '\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b' },
+            @{ Name = 'GitHub Fine-Grained'; Regex = '\bgithub_pat_[A-Za-z0-9_]{22,}\b' },
+            @{ Name = 'Anthropic Key';       Regex = '\bsk-ant-[A-Za-z0-9\-_]{24,}\b' },
+            @{ Name = 'OpenAI Key';          Regex = '\bsk-proj-[A-Za-z0-9\-_]{24,}\b' },
+            @{ Name = 'Google API Key';      Regex = '\bAIza[0-9A-Za-z\-_]{35}\b' },
+            @{ Name = 'Stripe Live Key';     Regex = '\bsk_live_[A-Za-z0-9]{20,}\b' },
+            @{ Name = 'Slack Token';         Regex = '\bxox[baprs]-[0-9A-Za-z\-]{18,}\b' },
+            @{ Name = 'PEM Private Key';     Regex = '-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----' }
+          )
+
+          $hits = @()
+          foreach ($file in (git ls-files)) {
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
+            if ($file -match '^(tests/|python-backend/tests/|docs/verification/)') { continue }
+            if ($file -match '\.(png|jpg|jpeg|gif|ico|bmp|exe|dll|zip|db|pdf|docx|pptx|xlsx)$') { continue }
+            $content = Get-Content -Raw -LiteralPath $file -ErrorAction SilentlyContinue
+            if ([string]::IsNullOrEmpty($content)) { continue }
+            foreach ($p in $patterns) {
+              if ([regex]::IsMatch($content, $p.Regex)) {
+                $hits += "$file -> $($p.Name)"
+              }
+            }
+          }
+
+          $summary = @("", "### Repository Secret-Hygiene Scan", "")
+          if ($hits.Count -eq 0) {
+            $summary += "Zero leaked secret patterns found across production source & config files."
+          } else {
+            foreach ($h in $hits) { $summary += "- **LEAK CANDIDATE**: ``$h``" }
+          }
+          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+          if ($hits.Count -gt 0) {
+            throw "Potential live secret(s) detected: $($hits -join '; ')"
+          }
+
+      - name: Upload security & SBOM audit bundle
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-audit-${{ github.sha }}
+          path: artifacts/security/
+          if-no-files-found: ignore
+          retention-days: 30

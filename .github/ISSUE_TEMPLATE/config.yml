@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Policy & Vulnerability Reporting
+    url: https://github.com/RickyT715/Aemeath_Desktop_Pet/blob/main/SECURITY.md
+    about: Please review SECURITY.md before reporting security-sensitive issues.

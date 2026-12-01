@@ -1,0 +1,163 @@
+name: Nightly Soak, Eval & Compatibility
+
+on:
+  schedule:
+    - cron: '0 19 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  nightly-eval-and-stress-soak:
+    name: Nightly AI Eval, CaMeL Security & 2x Stress Soak
+    runs-on: windows-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Restore & Build Release solution
+        shell: pwsh
+        run: |
+          dotnet restore AemeathDesktopPet.sln
+          dotnet build AemeathDesktopPet.sln --configuration Release --no-restore
+
+      - name: Run 2x consecutive AI Eval, Red-Team & Stress soak rounds
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force artifacts/nightly | Out-Null
+          $filter = "FullyQualifiedName~AiEvaluationAndRedTeamTests|FullyQualifiedName~V5HardeningAndSecurityTests|FullyQualifiedName~StressAndPerformanceTests|FullyQualifiedName~AntigravityChatServiceTests"
+          for ($round = 1; $round -le 2; $round++) {
+            Write-Host "=== Nightly Soak Round $round / 2 ==="
+            dotnet test tests/AemeathDesktopPet.Tests/AemeathDesktopPet.Tests.csproj `
+              --configuration Release --no-build `
+              --filter $filter `
+              --blame-hang-timeout 180s `
+              --results-directory artifacts/nightly `
+              --logger "trx;LogFileName=nightly-soak-round-$round.trx"
+            if ($LASTEXITCODE -ne 0) {
+              throw "Nightly soak round $round failed with exit code $LASTEXITCODE."
+            }
+          }
+
+      - name: Publish Nightly Soak scorecard
+        if: always()
+        shell: pwsh
+        run: |
+          $lines = @("### Nightly Eval, CaMeL Red-Team & 2x Stress Soak", "", "| Round | Total | Passed | Failed |", "| --- | --- | --- | --- |")
+          foreach ($trx in Get-ChildItem -Path artifacts/nightly -Filter "nightly-soak-round-*.trx" | Sort-Object Name) {
+            [xml]$doc = Get-Content -Raw $trx.FullName
+            $c = $doc.TestRun.ResultSummary.Counters
+            $lines += "| $($trx.BaseName) | $($c.total) | $($c.passed) | $($c.failed) |"
+          }
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Upload nightly soak results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-soak-${{ github.sha }}
+          path: artifacts/nightly/
+          if-no-files-found: ignore
+          retention-days: 30
+
+  nightly-python-matrix:
+    name: Nightly Python ${{ matrix.python-version }} Compatibility
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.12']
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Clean venv install, pip check, ruff & pytest
+        working-directory: python-backend
+        shell: pwsh
+        run: |
+          python -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install --upgrade pip
+          .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+          .\.venv\Scripts\python.exe -m pip check
+          .\.venv\Scripts\python.exe -m ruff check .
+          .\.venv\Scripts\python.exe -m pytest -v
+
+  nightly-failure-tracker:
+    name: Track Nightly Regression Issue
+    needs:
+      - nightly-eval-and-stress-soak
+      - nightly-python-matrix
+    if: always() && (needs.nightly-eval-and-stress-soak.result == 'failure' || needs.nightly-python-matrix.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+
+    steps:
+      - name: Open or update nightly-failure issue
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const label = 'nightly-failure';
+            try {
+              await github.rest.issues.createLabel({
+                owner,
+                repo,
+                name: label,
+                color: 'd93f0b',
+                description: 'Automated tracker for Nightly soak/eval/matrix failures'
+              });
+            } catch (e) {
+              // Label already exists
+            }
+            const existing = await github.rest.issues.listForRepo({
+              owner,
+              repo,
+              state: 'open',
+              labels: label,
+              per_page: 5
+            });
+            const body = [
+              `Nightly verification failed on \`${context.sha}\`.`,
+              '',
+              `- **Workflow Run**: ${runUrl}`,
+              `- **Eval & Stress Soak**: \`${{ needs.nightly-eval-and-stress-soak.result }}\``,
+              `- **Python 3.11/3.12 Matrix**: \`${{ needs.nightly-python-matrix.result }}\``
+            ].join('\n');
+            if (existing.data.length > 0) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: existing.data[0].number,
+                body
+              });
+            } else {
+              await github.rest.issues.create({
+                owner,
+                repo,
+                title: '[Nightly] Regression detected in soak/eval or Python matrix',
+                body,
+                labels: [label]
+              });
+            }
