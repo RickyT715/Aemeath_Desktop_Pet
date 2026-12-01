@@ -20,7 +20,6 @@ public class AnimationEngine
     private BitmapSource[]? _currentFrames;
     private int _currentFrameIndex;
     private bool _loop;
-    private bool _isDirty;
 
     public event Action<BitmapSource>? FrameChanged;
     public event Action? AnimationCompleted;
@@ -100,7 +99,6 @@ public class AnimationEngine
         _currentFrames = frames;
         _currentFrameIndex = 0;
         _loop = anim.Loop;
-        _isDirty = true;
 
         _timer.Interval = TimeSpan.FromMilliseconds(1000.0 / anim.Fps);
         _timer.Start();
@@ -139,7 +137,6 @@ public class AnimationEngine
             }
         }
 
-        _isDirty = true;
         FrameChanged?.Invoke(_currentFrames[_currentFrameIndex]);
     }
 

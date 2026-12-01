@@ -13,7 +13,7 @@ The optional FastAPI/LangGraph sidecar is in `python-backend/aemeath_agent/`, or
 - `dotnet build AemeathDesktopPet.sln -c Release` validates the full .NET solution.
 - `dotnet test tests/AemeathDesktopPet.Tests/` runs the xUnit suite.
 - `dotnet format --verify-no-changes` checks C# and project-file formatting as CI does.
-- From `python-backend/`, run `pip install -e ".[dev]"`. The current manifest omits the imported `langgraph-checkpoint-sqlite` package, so also run `pip install langgraph-checkpoint-sqlite` until the manifest is corrected, then use `python -m aemeath_agent.main` to start the sidecar.
+- From `python-backend/`, run `pip install -e ".[dev]"` (includes `langgraph-checkpoint-sqlite`), then use `python -m aemeath_agent.main` to start the sidecar.
 - From `python-backend/`, run `pytest -v --cov=aemeath_agent` and `ruff check .` for Python validation.
 - Do not use `/health` alone to validate agent startup: FastAPI can report healthy while the agent is running in degraded mode. Exercise `/agent/invoke` or the relevant agent tests as well.
 

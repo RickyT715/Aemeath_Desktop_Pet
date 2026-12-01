@@ -45,7 +45,7 @@ public class UserPersonality
 public class RelationshipState
 {
     public string Stage { get; set; } = "new";
-    public int DaysTogether { get; set; } = 0;
+    public int DaysTogether { get; set; }
     public string TrustLevel { get; set; } = "initial";
     public List<string> InsideJokes { get; set; } = new();
     public List<string> Milestones { get; set; } = new();

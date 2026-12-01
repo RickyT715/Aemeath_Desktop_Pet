@@ -72,7 +72,7 @@ python -m pip install -e ".[dev]"
 python -m aemeath_agent.main
 ```
 
-The current manifests omit the imported `langgraph-checkpoint-sqlite` package. As a result, the command above installs the declared environment but does not guarantee that the LangGraph agent initializes; FastAPI can continue in degraded mode and `/health` can still report healthy. Until the manifest is corrected, install that missing dependency separately when developing the agent and verify an agent route, not only `/health`.
+`python-backend/pyproject.toml` includes `langgraph-checkpoint-sqlite`, so `python -m pip install -e ".[dev]"` installs the full LangGraph agent environment. Because FastAPI can still run in degraded mode if no LLM credentials are configured, verify `/agent/invoke` or the agent test suite rather than relying on `/health` alone.
 
 For a provider-backed agent, set sidecar environment variables before starting it. For example:
 

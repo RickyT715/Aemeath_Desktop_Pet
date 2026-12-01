@@ -11,7 +11,7 @@ namespace AemeathDesktopPet.Services;
 /// Claude API chat service with streaming support.
 /// Falls back to OfflineResponses when no API key is configured.
 /// </summary>
-public class ClaudeApiService : IChatService
+public class ClaudeApiService : IChatService, IDisposable
 {
     private readonly HttpClient _http;
     private readonly Func<AppConfig> _getConfig;
@@ -324,5 +324,11 @@ public class ClaudeApiService : IChatService
         {
             yield return chunk;
         }
+    }
+
+    public void Dispose()
+    {
+        _http.Dispose();
+        GC.SuppressFinalize(this);
     }
 }

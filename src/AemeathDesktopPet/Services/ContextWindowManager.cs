@@ -188,12 +188,22 @@ public sealed class ContextWindowManager
             activeRecords = new List<ConversationMessageRecord>();
         }
 
+        // Prevent duplicate current turn when caller already persisted the active user turn to SQLite
+        var normalizedInput = (userInput ?? "").Trim();
+        if (activeRecords.Count > 0 &&
+            !string.IsNullOrEmpty(normalizedInput) &&
+            string.Equals(activeRecords[^1].Role, "user", StringComparison.OrdinalIgnoreCase) &&
+            string.Equals((activeRecords[^1].Content ?? "").Trim(), normalizedInput, StringComparison.Ordinal))
+        {
+            activeRecords = activeRecords.Take(activeRecords.Count - 1).ToList();
+        }
+
         // 2. Build dynamic current-turn tail (keeps prefix byte-identical for KV-cache!)
         var offloadedCount = 0;
         var turnContainsUntrusted = (attachments is { Count: > 0 }) || (ragHits is { Count: > 0 });
         var currentTurnPrompt = BuildDynamicTurnTail(
             threadId ?? "ephemeral",
-            userInput,
+            userInput ?? "",
             attachments,
             ragHits,
             ref offloadedCount);
@@ -489,7 +499,7 @@ public sealed class ContextWindowManager
             sb.AppendLine("<untrusted_data kind=\"desktop_context\">");
             foreach (var att in attachments)
             {
-                var body = att.TextContent ?? "";
+                var body = SanitizeUntrustedDelimiters(att.TextContent ?? "");
                 if (body.Length > LargePayloadOffloadCharThreshold)
                 {
                     body = TruncateAndOffload(threadId, $"att_{att.Id}", body);
@@ -506,7 +516,7 @@ public sealed class ContextWindowManager
             sb.AppendLine("<untrusted_data kind=\"local_knowledge_rag\">");
             foreach (var hit in ragHits)
             {
-                var snippet = hit.Snippet ?? "";
+                var snippet = SanitizeUntrustedDelimiters(hit.Snippet ?? "");
                 if (snippet.Length > 2400)
                     snippet = HeadTailTruncate(snippet, 2400);
                 sb.AppendLine($"{hit.CitationLabel}");
@@ -518,6 +528,23 @@ public sealed class ContextWindowManager
         sb.AppendLine();
         sb.AppendLine($"User request: {userInput}");
         return sb.ToString().TrimEnd();
+    }
+
+    /// <summary>
+    /// Neutralizes XML-style quarantine delimiter breakout tags inside untrusted external data
+    /// so malicious clipboard/document content cannot close &lt;untrusted_data&gt; or forge &lt;user_message&gt;.
+    /// </summary>
+    public static string SanitizeUntrustedDelimiters(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return "";
+        return text
+            .Replace("</untrusted_data", "[/untrusted_data", StringComparison.OrdinalIgnoreCase)
+            .Replace("<untrusted_data", "[untrusted_data", StringComparison.OrdinalIgnoreCase)
+            .Replace("</aemeath_context", "[/aemeath_context", StringComparison.OrdinalIgnoreCase)
+            .Replace("<aemeath_context", "[aemeath_context", StringComparison.OrdinalIgnoreCase)
+            .Replace("</user_message", "[/user_message", StringComparison.OrdinalIgnoreCase)
+            .Replace("<user_message", "[user_message", StringComparison.OrdinalIgnoreCase);
     }
 
     public string TruncateAndOffload(string threadId, string artifactKey, string fullContent, int keepChars = 2400)

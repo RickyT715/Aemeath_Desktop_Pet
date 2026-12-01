@@ -5,6 +5,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Xml;
 using System.Xml.Linq;
 using AemeathDesktopPet.Models;
 using UglyToad.PdfPig;
@@ -290,7 +291,7 @@ public sealed partial class LocalKnowledgeService : IDisposable
         if (cfg.PauseIndexingOnFullscreen && _environment?.IsFullscreenAppActive() == true)
             return (0, true);
 
-        var chunks = _db.ListAllKnowledgeChunksForReindex(limit: 50000);
+        var chunks = _db.ListAllKnowledgeChunksWithLinesForReindex(limit: 50000);
         if (chunks.Count == 0)
             return (0, false);
 
@@ -304,7 +305,7 @@ public sealed partial class LocalKnowledgeService : IDisposable
                 return (embeddedTotal, true);
 
             var slice = chunks.Skip(offset).Take(clampedBatch).ToList();
-            var texts = slice.Select(c => BuildContextualChunkText(c.RelativePath, 1, 1, c.Content)).ToList();
+            var texts = slice.Select(c => BuildContextualChunkText(c.RelativePath, c.StartLine, c.EndLine, c.Content)).ToList();
 
             var vectors = _governor != null
                 ? await _governor.RunWithSlotAsync(() => _embedder.EmbedDocumentsBatchAsync(texts, ct), ct).ConfigureAwait(false)
@@ -648,6 +649,14 @@ public sealed partial class LocalKnowledgeService : IDisposable
         return sb.ToString();
     }
 
+    private static readonly XmlReaderSettings SafeXmlSettings = new()
+    {
+        DtdProcessing = DtdProcessing.Prohibit,
+        XmlResolver = null,
+        MaxCharactersFromEntities = 1024,
+        MaxCharactersInDocument = MaxExtractedDocChars * 4
+    };
+
     private static string ExtractOpenXmlText(string filePath, string entryPath)
     {
         using var zip = ZipFile.OpenRead(filePath);
@@ -656,7 +665,8 @@ public sealed partial class LocalKnowledgeService : IDisposable
             return "";
 
         using var stream = entry.Open();
-        var doc = XDocument.Load(stream);
+        using var reader = XmlReader.Create(stream, SafeXmlSettings);
+        var doc = XDocument.Load(reader);
         var sb = new StringBuilder();
         foreach (var para in doc.Descendants().Where(e => e.Name.LocalName is "p" or "si"))
         {
@@ -686,7 +696,8 @@ public sealed partial class LocalKnowledgeService : IDisposable
                 continue;
             idx++;
             using var stream = slide.Open();
-            var doc = XDocument.Load(stream);
+            using var reader = XmlReader.Create(stream, SafeXmlSettings);
+            var doc = XDocument.Load(reader);
             var lines = doc.Descendants()
                 .Where(e => e.Name.LocalName == "t" && !string.IsNullOrWhiteSpace(e.Value))
                 .Select(e => e.Value.Trim())
@@ -786,15 +797,6 @@ public sealed partial class LocalKnowledgeService : IDisposable
         var bucket = (int)(hash % (uint)vec.Length);
         var sign = ((hash >> 31) == 0) ? 1.0f : -1.0f;
         vec[bucket] += sign * weight;
-    }
-
-    private static double CosineSimilarity(float[] a, float[] b)
-    {
-        var len = Math.Min(a.Length, b.Length);
-        double dot = 0;
-        for (var i = 0; i < len; i++)
-            dot += a[i] * b[i];
-        return dot;
     }
 
     private void SyncWatchers()

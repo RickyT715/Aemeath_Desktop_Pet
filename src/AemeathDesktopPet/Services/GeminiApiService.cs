@@ -11,7 +11,7 @@ namespace AemeathDesktopPet.Services;
 /// Google Gemini API chat service with streaming support.
 /// Falls back to OfflineResponses when no API key is configured.
 /// </summary>
-public class GeminiApiService : IChatService
+public class GeminiApiService : IChatService, IDisposable
 {
     private readonly HttpClient _http;
     private readonly Func<AppConfig> _getConfig;
@@ -260,5 +260,11 @@ public class GeminiApiService : IChatService
         }
         catch { }
         return "";
+    }
+
+    public void Dispose()
+    {
+        _http.Dispose();
+        GC.SuppressFinalize(this);
     }
 }

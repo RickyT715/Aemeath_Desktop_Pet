@@ -430,7 +430,8 @@ public sealed class AppLaunchCapabilityHandler : ICapabilityHandler
 
     private static readonly HashSet<string> BlockedExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".exe", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".jse", ".wsf", ".msi", ".scr", ".com", ".pif", ".hta", ".reg"
+        ".exe", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".jse", ".wsf", ".msi", ".scr", ".com", ".pif", ".hta", ".reg",
+        ".lnk", ".url", ".jar", ".py", ".pyw", ".sh", ".cpl", ".chm", ".docm", ".xlsm", ".iso"
     };
 
     private readonly AssistantDatabase _db;
@@ -504,6 +505,8 @@ public sealed class AppLaunchCapabilityHandler : ICapabilityHandler
             throw new InvalidOperationException($"Local path '{trimmed}' is outside allowlisted folders.");
         if (!File.Exists(full) && !Directory.Exists(full))
             throw new FileNotFoundException($"Target does not exist: {full}");
+        if ((File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0)
+            throw new InvalidOperationException($"Blocked symlink/reparse point target '{trimmed}'.");
         return full;
     }
 }
@@ -522,8 +525,8 @@ public sealed class McpToolCapabilityHandler : ICapabilityHandler
     private readonly AssistantDatabase _db;
 
     public string CapabilityId => Id;
-    public RiskClass RiskClass => RiskClass.R1_WriteLocalReversible;
-    public bool RequiresNetwork => false;
+    public RiskClass RiskClass => RiskClass.R3_MutateExternal;
+    public bool RequiresNetwork => true;
 
     public McpToolCapabilityHandler(McpClientService mcpClient, AssistantDatabase db)
     {

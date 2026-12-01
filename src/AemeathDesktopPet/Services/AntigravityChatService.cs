@@ -124,7 +124,8 @@ public sealed class AntigravityChatService : IChatService, IDisposable
         IReadOnlyList<KnowledgeSearchHit>? ragHits = null,
         string? threadTitle = null)
     {
-        var (safeUserMessage, userRedacted) = ContextCaptureService.RedactSensitiveText((userMessage ?? "").Trim());
+        var (safeUserMessageRaw, userRedacted) = ContextCaptureService.RedactSensitiveText((userMessage ?? "").Trim());
+        var safeUserMessage = ContextWindowManager.SanitizeUntrustedDelimiters(safeUserMessageRaw);
         var totalRedacted = userRedacted;
         var hasUntrusted = false;
 
@@ -162,8 +163,8 @@ public sealed class AntigravityChatService : IChatService, IDisposable
             {
                 var (safeAtt, count) = ContextCaptureService.RedactSensitiveText(att.TextContent ?? "");
                 totalRedacted += count;
-                ctx.AppendLine(att.CitationLabel);
-                ctx.AppendLine(safeAtt);
+                ctx.AppendLine(ContextWindowManager.SanitizeUntrustedDelimiters(att.CitationLabel));
+                ctx.AppendLine(ContextWindowManager.SanitizeUntrustedDelimiters(safeAtt));
                 ctx.AppendLine("---");
                 attCount++;
             }
@@ -181,8 +182,8 @@ public sealed class AntigravityChatService : IChatService, IDisposable
             {
                 var (safeHit, count) = ContextCaptureService.RedactSensitiveText(hit.Snippet ?? "");
                 totalRedacted += count;
-                ctx.AppendLine(hit.CitationLabel);
-                ctx.AppendLine(safeHit);
+                ctx.AppendLine(ContextWindowManager.SanitizeUntrustedDelimiters(hit.CitationLabel));
+                ctx.AppendLine(ContextWindowManager.SanitizeUntrustedDelimiters(safeHit));
                 ctx.AppendLine("---");
                 ragCount++;
             }
@@ -201,7 +202,7 @@ public sealed class AntigravityChatService : IChatService, IDisposable
                 var (safeContent, count) = ContextCaptureService.RedactSensitiveText(msg.Content);
                 totalRedacted += count;
                 var role = string.IsNullOrWhiteSpace(msg.Role) ? "user" : msg.Role.Trim().ToLowerInvariant();
-                ctx.AppendLine($"[{role}]: {safeContent}");
+                ctx.AppendLine($"[{role}]: {ContextWindowManager.SanitizeUntrustedDelimiters(safeContent)}");
                 historyCount++;
             }
             ctx.AppendLine();
@@ -380,7 +381,7 @@ public sealed class AntigravityChatService : IChatService, IDisposable
         }
 
         var cfg = _getConfig();
-        var model = string.IsNullOrWhiteSpace(cfg.Model) ? "flash" : cfg.Model.Trim();
+        var model = ResolveEffectiveModel(cfg, package);
         var tags = (cfg.DefaultTags is { Count: > 0 } ? cfg.DefaultTags : new List<string> { "aemeath" })
             .Where(t => !string.IsNullOrWhiteSpace(t))
             .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -594,11 +595,12 @@ public sealed class AntigravityChatService : IChatService, IDisposable
                     ErrorMessage: "Antigravity CLI exited without producing a response.");
             }
 
+            var resolvedModel = ResolveEffectiveModel(_getConfig(), package);
             _db?.AppendAudit(
                 "antigravity",
                 "cli_chat",
                 "completed",
-                $"model={_getConfig().Model}, est_tokens={package.EstimatedTokens}, chars={text.Length}");
+                $"model={resolvedModel}, est_tokens={package.EstimatedTokens}, chars={text.Length}");
 
             return new AntigravityDispatchResult(
                 Succeeded: true,
@@ -664,10 +666,11 @@ public sealed class AntigravityChatService : IChatService, IDisposable
         psi.ArgumentList.Add("--output-format");
         psi.ArgumentList.Add("stream-json");
         psi.ArgumentList.Add("--disable-slash-commands");
-        if (!string.IsNullOrWhiteSpace(cfg.Model))
+        var resolvedModel = ResolveEffectiveModel(cfg, package);
+        if (!string.IsNullOrWhiteSpace(resolvedModel))
         {
             psi.ArgumentList.Add("--model");
-            psi.ArgumentList.Add(cfg.Model.Trim());
+            psi.ArgumentList.Add(resolvedModel);
         }
 
         using var proc = new Process { StartInfo = psi };
@@ -686,11 +689,18 @@ public sealed class AntigravityChatService : IChatService, IDisposable
                 proc.StandardInput.Close();
 
                 var emittedAnyDelta = false;
+                var seenStructuredJson = false;
                 while (!timeoutCts.IsCancellationRequested)
                 {
                     var line = await proc.StandardOutput.ReadLineAsync(timeoutCts.Token).ConfigureAwait(false);
                     if (line == null)
                         break;
+                    var trimmed = line.Trim();
+                    if (trimmed.StartsWith('{'))
+                        seenStructuredJson = true;
+                    else if (seenStructuredJson)
+                        continue;
+
                     var parsed = ParseStreamJsonLine(line, emittedAnyDelta);
                     if (parsed != null)
                     {
@@ -701,6 +711,27 @@ public sealed class AntigravityChatService : IChatService, IDisposable
                 }
 
                 await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+                if (proc.ExitCode != 0 && !emittedAnyDelta)
+                {
+                    var errText = "";
+                    try
+                    {
+                        errText = (await stderrTask.ConfigureAwait(false)).Trim();
+                    }
+                    catch
+                    {
+                        // Ignore stderr read failures
+                    }
+                    var (safeErr, _) = ContextCaptureService.RedactSensitiveText(errText);
+                    if (safeErr.Length > 320)
+                        safeErr = safeErr[..320] + "...";
+                    var msg = string.IsNullOrWhiteSpace(safeErr)
+                        ? $"Antigravity CLI exited with code {proc.ExitCode}."
+                        : $"Antigravity CLI exited with code {proc.ExitCode}: {safeErr}";
+                    channel.Writer.TryComplete(new InvalidOperationException(msg));
+                    return;
+                }
+
                 channel.Writer.TryComplete();
             }
             catch (Exception ex)
@@ -791,9 +822,59 @@ public sealed class AntigravityChatService : IChatService, IDisposable
         }
     }
 
+    /// <summary>
+    /// Selects the optimal Antigravity model tier for a packaged turn.
+    /// When configured to "auto", routes short/low-context turns to `flash_lite` (~3x faster)
+    /// and escalates heavy RAG, desktop-attachment, or deep-reasoning turns to `flash`.
+    /// </summary>
+    public static string ResolveEffectiveModel(AntigravityConfig? config, AntigravityContextPackage package)
+    {
+        var configured = (config?.Model ?? "flash").Trim();
+        if (string.IsNullOrEmpty(configured))
+            return "flash";
+
+        if (!string.Equals(configured, "auto", StringComparison.OrdinalIgnoreCase))
+            return configured;
+
+        var isLightweight =
+            package.EstimatedTokens <= 1500 &&
+            package.AttachmentCount == 0 &&
+            package.RagHitCount <= 2 &&
+            (package.UserMessage?.Length ?? 0) <= 220 &&
+            !ContainsDeepReasoningCue(package.UserMessage);
+
+        return isLightweight ? "flash_lite" : "flash";
+    }
+
+    private static readonly string[] DeepReasoningCues =
+    {
+        "architect", "architecture", "refactor", "debug", "compare", "analyze", "analysis",
+        "proof", "algorithm", "design", "security audit", "tradeoff", "trade-off",
+        "深度", "架构", "重构", "对比", "分析", "原理", "审计", "推导", "排查"
+    };
+
+    private static bool ContainsDeepReasoningCue(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return false;
+        foreach (var cue in DeepReasoningCues)
+        {
+            if (text.Contains(cue, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
     private bool TryResolveConversationServiceEndpoint(out string address, out string csrfToken, out string? projectId)
     {
-        address = (_getEnv("ANTIGRAVITY_LS_ADDRESS") ?? "").Trim();
+        var rawAddress = (_getEnv("ANTIGRAVITY_LS_ADDRESS") ?? "").Trim().TrimEnd('/');
+        if (rawAddress.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+            address = rawAddress["http://".Length..];
+        else if (rawAddress.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            address = rawAddress["https://".Length..];
+        else
+            address = rawAddress;
+
         csrfToken = (_getEnv("ANTIGRAVITY_CSRF_TOKEN") ?? "").Trim();
         projectId = (_getEnv("ANTIGRAVITY_PROJECT_ID") ?? "").Trim();
         if (string.IsNullOrEmpty(projectId))

@@ -9,7 +9,7 @@ namespace AemeathDesktopPet.Services;
 /// Vision analysis service that delegates to the Python FastAPI backend's /vision/analyze endpoint.
 /// Posts a base64 screenshot with a prompt and returns the analysis text.
 /// </summary>
-public class BackendVisionService
+public class BackendVisionService : IDisposable
 {
     private readonly BackendProcessManager _backend;
     private readonly HttpClient _http;
@@ -64,5 +64,11 @@ public class BackendVisionService
         var json = await response.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(json);
         return doc.RootElement.GetProperty("analysis").GetString() ?? "";
+    }
+
+    public void Dispose()
+    {
+        _http.Dispose();
+        GC.SuppressFinalize(this);
     }
 }

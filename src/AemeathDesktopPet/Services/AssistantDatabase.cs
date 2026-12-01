@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.IO;
+using System.Text;
 using AemeathDesktopPet.Models;
 using Microsoft.Data.Sqlite;
 
@@ -293,10 +294,13 @@ public sealed class AssistantDatabase : IDisposable
                 );
 
                 CREATE TABLE IF NOT EXISTS knowledge_chunk_vectors (
-                    chunk_id TEXT PRIMARY KEY,
+                    chunk_id TEXT NOT NULL,
                     model TEXT NOT NULL,
                     dimensions INTEGER NOT NULL,
                     vector_blob BLOB NOT NULL,
+                    quantization TEXT NOT NULL DEFAULT 'f32',
+                    scale REAL NOT NULL DEFAULT 1.0,
+                    PRIMARY KEY(chunk_id, model),
                     FOREIGN KEY(chunk_id) REFERENCES knowledge_chunks(id) ON DELETE CASCADE
                 );
 
@@ -361,8 +365,66 @@ public sealed class AssistantDatabase : IDisposable
             EnsureColumnExists(conn, tx, "knowledge_chunk_vectors", "quantization", "TEXT NOT NULL DEFAULT 'f32'");
             EnsureColumnExists(conn, tx, "knowledge_chunk_vectors", "scale", "REAL NOT NULL DEFAULT 1.0");
 
+            // Schema v5: Composite vector PK (chunk_id, model) + performance indexes
+            EnsureKnowledgeChunkVectorsCompositePk(conn, tx);
+            using (var v5Cmd = conn.CreateCommand())
+            {
+                v5Cmd.Transaction = tx;
+                v5Cmd.CommandText = """
+                    CREATE INDEX IF NOT EXISTS idx_kb_vec_model ON knowledge_chunk_vectors(model);
+                    CREATE INDEX IF NOT EXISTS idx_memory_status_updated ON memory_items(status, updated_at_utc DESC);
+                    CREATE INDEX IF NOT EXISTS idx_receipts_task ON execution_receipts(task_id, executed_at_utc DESC);
+                    CREATE INDEX IF NOT EXISTS idx_approvals_task ON approval_decisions(task_id);
+                    CREATE INDEX IF NOT EXISTS idx_note_vers ON scratch_note_versions(note_id, version DESC);
+                    INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc)
+                    VALUES (5, @now);
+                    """;
+                v5Cmd.Parameters.AddWithValue("@now", FormatIso(DateTime.UtcNow));
+                v5Cmd.ExecuteNonQuery();
+            }
+
             tx.Commit();
         }
+    }
+
+    private static void EnsureKnowledgeChunkVectorsCompositePk(SqliteConnection conn, SqliteTransaction tx)
+    {
+        var pkColumns = 0;
+        using (var info = conn.CreateCommand())
+        {
+            info.Transaction = tx;
+            info.CommandText = "PRAGMA table_info(knowledge_chunk_vectors);";
+            using var reader = info.ExecuteReader();
+            while (reader.Read())
+            {
+                if (reader.GetInt32(5) > 0)
+                    pkColumns++;
+            }
+        }
+
+        if (pkColumns >= 2)
+            return;
+
+        using var migrate = conn.CreateCommand();
+        migrate.Transaction = tx;
+        migrate.CommandText = """
+            CREATE TABLE knowledge_chunk_vectors_v5 (
+                chunk_id TEXT NOT NULL,
+                model TEXT NOT NULL,
+                dimensions INTEGER NOT NULL,
+                vector_blob BLOB NOT NULL,
+                quantization TEXT NOT NULL DEFAULT 'f32',
+                scale REAL NOT NULL DEFAULT 1.0,
+                PRIMARY KEY(chunk_id, model),
+                FOREIGN KEY(chunk_id) REFERENCES knowledge_chunks(id) ON DELETE CASCADE
+            );
+            INSERT OR REPLACE INTO knowledge_chunk_vectors_v5(chunk_id, model, dimensions, vector_blob, quantization, scale)
+            SELECT chunk_id, model, dimensions, vector_blob, COALESCE(quantization, 'f32'), COALESCE(scale, 1.0)
+            FROM knowledge_chunk_vectors;
+            DROP TABLE knowledge_chunk_vectors;
+            ALTER TABLE knowledge_chunk_vectors_v5 RENAME TO knowledge_chunk_vectors;
+            """;
+        migrate.ExecuteNonQuery();
     }
 
     private static void EnsureColumnExists(
@@ -1074,6 +1136,24 @@ public sealed class AssistantDatabase : IDisposable
         return list;
     }
 
+    public int PruneAuditLog(int keepLatest = 10000)
+    {
+        var keep = Math.Max(100, keepLatest);
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                DELETE FROM audit_log
+                WHERE id NOT IN (
+                    SELECT id FROM audit_log ORDER BY id DESC LIMIT @keep
+                );
+                """;
+            cmd.Parameters.AddWithValue("@keep", keep);
+            return cmd.ExecuteNonQuery();
+        }
+    }
+
     private static AssistantTaskRecord ReadTask(SqliteDataReader reader) => new()
     {
         Id = reader.GetString(0),
@@ -1336,7 +1416,7 @@ public sealed class AssistantDatabase : IDisposable
                         insFts.Transaction = tx;
                         insFts.CommandText = "INSERT INTO knowledge_chunks_fts(chunk_id, content) VALUES(@cid, @content);";
                         insFts.Parameters.AddWithValue("@cid", chunkId);
-                        insFts.Parameters.AddWithValue("@content", $"{relativePath}\n{content}");
+                        insFts.Parameters.AddWithValue("@content", BuildFtsIndexableText(relativePath, content));
                         insFts.ExecuteNonQuery();
                     }
                 }
@@ -1344,6 +1424,52 @@ public sealed class AssistantDatabase : IDisposable
 
             tx.Commit();
         }
+    }
+
+    internal static string BuildFtsIndexableText(string relativePath, string content)
+    {
+        var baseText = $"{relativePath}\n{content}";
+        var bigrams = ExtractCjkBigrams(baseText, maxBigrams: 2000);
+        return bigrams.Count == 0 ? baseText : $"{baseText}\n{string.Join(' ', bigrams)}";
+    }
+
+    private static List<string> ExtractCjkBigrams(string text, int maxBigrams)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var list = new List<string>();
+        var run = new StringBuilder();
+
+        void FlushRun()
+        {
+            if (run.Length >= 2)
+            {
+                for (var i = 0; i < run.Length - 1 && list.Count < maxBigrams; i++)
+                {
+                    var bg = run.ToString(i, 2);
+                    if (seen.Add(bg))
+                        list.Add(bg);
+                }
+            }
+            run.Clear();
+        }
+
+        foreach (var ch in text)
+        {
+            if (ch >= 0x4E00 && ch <= 0x9FFF)
+            {
+                run.Append(ch);
+            }
+            else if (run.Length > 0)
+            {
+                FlushRun();
+                if (list.Count >= maxBigrams)
+                    break;
+            }
+        }
+        if (run.Length > 0 && list.Count < maxBigrams)
+            FlushRun();
+
+        return list;
     }
 
     private static readonly char[] KnowledgeQueryDelimiters =
@@ -1374,19 +1500,37 @@ public sealed class AssistantDatabase : IDisposable
             .Take(6)
             .ToArray();
 
-        var tokens = query
+        var rawTokens = query
             .Split(KnowledgeQueryDelimiters, StringSplitOptions.RemoveEmptyEntries)
             .Where(t => t.Length >= 2)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .Take(10)
-            .ToArray();
+            .ToList();
+
+        // Expand CJK runs into overlapping bigrams so FTS5 unicode61 matches Chinese infix phrases cleanly
+        var ftsTerms = new List<string>();
+        var seenTerm = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var tok in rawTokens)
+        {
+            if (seenTerm.Add(tok))
+                ftsTerms.Add(tok);
+            foreach (var bg in ExtractCjkBigrams(tok, maxBigrams: 8))
+            {
+                if (seenTerm.Add(bg))
+                    ftsTerms.Add(bg);
+            }
+            if (ftsTerms.Count >= 18)
+                break;
+        }
+        var tokens = ftsTerms.ToArray();
 
         using var conn = OpenConnection();
 
-        // 0. Priority filename / relative_path match so explicitly referenced docs always rank first
+        // 0. Priority filename / relative_path match (capped so large files never starve FTS5 content chunks)
+        var pathCap = limit > 1 ? Math.Max(1, limit / 2) : 1;
         foreach (var stem in filenameCandidates)
         {
-            if (hits.Count >= limit)
+            if (hits.Count >= pathCap)
                 break;
             using var pathCmd = conn.CreateCommand();
             pathCmd.CommandText = """
@@ -1398,7 +1542,7 @@ public sealed class AssistantDatabase : IDisposable
                 LIMIT @lim;
                 """;
             pathCmd.Parameters.AddWithValue("@stem", $"%{stem.ToLowerInvariant()}%");
-            pathCmd.Parameters.AddWithValue("@lim", Math.Max(1, limit - hits.Count));
+            pathCmd.Parameters.AddWithValue("@lim", Math.Max(1, pathCap - hits.Count));
             using var reader = pathCmd.ExecuteReader();
             while (reader.Read())
             {
@@ -1956,15 +2100,20 @@ public sealed class AssistantDatabase : IDisposable
     {
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
+        // Select the LATEST @lim messages, then return them in chronological ASC order
         cmd.CommandText = """
             SELECT id, thread_id, role, content, provider_label, latency_ms, citations_json, created_at_utc
-            FROM conversation_messages
-            WHERE thread_id = @tid
-            ORDER BY created_at_utc ASC
-            LIMIT @lim;
+            FROM (
+                SELECT id, thread_id, role, content, provider_label, latency_ms, citations_json, created_at_utc, rowid
+                FROM conversation_messages
+                WHERE thread_id = @tid
+                ORDER BY created_at_utc DESC, rowid DESC
+                LIMIT @lim
+            )
+            ORDER BY created_at_utc ASC, rowid ASC;
             """;
         cmd.Parameters.AddWithValue("@tid", threadId);
-        cmd.Parameters.AddWithValue("@lim", limit);
+        cmd.Parameters.AddWithValue("@lim", Math.Max(1, limit));
         var list = new List<ConversationMessageRecord>();
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
@@ -2156,12 +2305,13 @@ public sealed class AssistantDatabase : IDisposable
                 using var cmd = conn.CreateCommand();
                 cmd.Transaction = tx;
                 cmd.CommandText = """
-                    INSERT INTO knowledge_chunk_vectors(chunk_id, model, dimensions, vector_blob)
-                    VALUES(@cid, @model, @dim, @blob)
-                    ON CONFLICT(chunk_id) DO UPDATE SET
-                        model = excluded.model,
+                    INSERT INTO knowledge_chunk_vectors(chunk_id, model, dimensions, vector_blob, quantization, scale)
+                    VALUES(@cid, @model, @dim, @blob, 'f32', 1.0)
+                    ON CONFLICT(chunk_id, model) DO UPDATE SET
                         dimensions = excluded.dimensions,
-                        vector_blob = excluded.vector_blob;
+                        vector_blob = excluded.vector_blob,
+                        quantization = 'f32',
+                        scale = 1.0;
                     """;
                 cmd.Parameters.AddWithValue("@cid", chunkId);
                 cmd.Parameters.AddWithValue("@model", model);
@@ -2237,8 +2387,7 @@ public sealed class AssistantDatabase : IDisposable
                 cmd.CommandText = """
                     INSERT INTO knowledge_chunk_vectors(chunk_id, model, dimensions, vector_blob, quantization, scale)
                     VALUES(@cid, @model, @dim, @blob, @quant, @scale)
-                    ON CONFLICT(chunk_id) DO UPDATE SET
-                        model = excluded.model,
+                    ON CONFLICT(chunk_id, model) DO UPDATE SET
                         dimensions = excluded.dimensions,
                         vector_blob = excluded.vector_blob,
                         quantization = excluded.quantization,
@@ -2306,19 +2455,26 @@ public sealed class AssistantDatabase : IDisposable
 
     public List<(string ChunkId, string RelativePath, string Content)> ListAllKnowledgeChunksForReindex(int limit = 50000)
     {
+        return ListAllKnowledgeChunksWithLinesForReindex(limit)
+            .Select(c => (c.ChunkId, c.RelativePath, c.Content))
+            .ToList();
+    }
+
+    public List<(string ChunkId, string RelativePath, int StartLine, int EndLine, string Content)> ListAllKnowledgeChunksWithLinesForReindex(int limit = 50000)
+    {
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT c.id, d.relative_path, c.content
+            SELECT c.id, d.relative_path, c.start_line, c.end_line, c.content
             FROM knowledge_chunks c
             JOIN knowledge_documents d ON d.id = c.doc_id
             LIMIT @lim;
             """;
         cmd.Parameters.AddWithValue("@lim", limit);
-        var list = new List<(string, string, string)>();
+        var list = new List<(string, string, int, int, string)>();
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
-            list.Add((reader.GetString(0), reader.GetString(1), reader.GetString(2)));
+            list.Add((reader.GetString(0), reader.GetString(1), reader.GetInt32(2), reader.GetInt32(3), reader.GetString(4)));
         return list;
     }
 

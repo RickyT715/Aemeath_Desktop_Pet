@@ -161,16 +161,40 @@ public static class AemeathPetTools
         if (string.IsNullOrWhiteSpace(jsonLine))
             return null;
 
-        using var doc = JsonDocument.Parse(jsonLine);
-        var root = doc.RootElement;
-        var method = root.TryGetProperty("method", out var m) ? m.GetString() ?? "" : "";
-        if (!root.TryGetProperty("id", out var idElem))
-            return null; // Notification
+        JsonDocument doc;
+        try
+        {
+            doc = JsonDocument.Parse(jsonLine);
+        }
+        catch (JsonException ex)
+        {
+            return JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id = (object?)null,
+                error = new { code = -32700, message = $"Parse error: {ex.Message}" }
+            });
+        }
 
-        object idVal = idElem.ValueKind == JsonValueKind.Number && idElem.TryGetInt64(out var l)
-            ? l
-            : idElem.ToString();
+        using (doc)
+        {
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                return null;
+            var method = root.TryGetProperty("method", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString() ?? "" : "";
+            if (!root.TryGetProperty("id", out var idElem))
+                return null; // Notification
 
+            object idVal = idElem.ValueKind == JsonValueKind.Number && idElem.TryGetInt64(out var l)
+                ? l
+                : idElem.ToString();
+
+            return DispatchJsonRpcMethod(root, method, idVal, hostOverride);
+        }
+    }
+
+    private static string? DispatchJsonRpcMethod(JsonElement root, string method, object idVal, AssistantHost? hostOverride)
+    {
         switch (method)
         {
             case "initialize":
@@ -338,8 +362,12 @@ public static class AemeathPetTools
             return JsonSerializer.Serialize(new { error = "Not initialized" });
 
         int amount = 10;
-        if (arguments?.TryGetProperty("amount", out var amountProp) == true)
-            amount = amountProp.GetInt32();
+        if (arguments?.TryGetProperty("amount", out var amountProp) == true &&
+            amountProp.ValueKind == JsonValueKind.Number &&
+            amountProp.TryGetInt32(out var parsedAmount))
+        {
+            amount = parsedAmount;
+        }
 
         amount = Math.Clamp(amount, 1, 100);
         _stats.Stats.Adjust(StatType.Mood, amount);
@@ -359,7 +387,9 @@ public static class AemeathPetTools
         if (_behavior == null)
             return JsonSerializer.Serialize(new { error = "Not initialized" });
 
-        var animation = arguments?.GetProperty("animation").GetString() ?? "";
+        var animation = arguments?.TryGetProperty("animation", out var animProp) == true && animProp.ValueKind == JsonValueKind.String
+            ? animProp.GetString() ?? ""
+            : "";
 
         var state = animation.ToLowerInvariant() switch
         {
@@ -386,7 +416,9 @@ public static class AemeathPetTools
         if (_sendChat == null)
             return JsonSerializer.Serialize(new { error = "Chat not available" });
 
-        var message = arguments?.GetProperty("message").GetString() ?? "";
+        var message = arguments?.TryGetProperty("message", out var msgProp) == true && msgProp.ValueKind == JsonValueKind.String
+            ? msgProp.GetString() ?? ""
+            : "";
         _sendChat(message);
         return JsonSerializer.Serialize(new { status = "ok", message_sent = message });
     }

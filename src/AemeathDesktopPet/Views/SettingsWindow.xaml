@@ -331,7 +331,8 @@
                         <StackPanel x:Name="AntigravityPanel" Margin="0,0,0,10">
                             <TextBlock Text="Antigravity (Official agy CLI &amp; Local ConversationService)" Foreground="{StaticResource DigitalBlueBrush}" FontWeight="SemiBold" Margin="0,0,0,4"/>
                             <TextBlock Text="Model Tier / ID" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <ComboBox x:Name="AntigravityModelCombo" Width="220" HorizontalAlignment="Left" Margin="0,0,0,6">
+                            <ComboBox x:Name="AntigravityModelCombo" Width="240" HorizontalAlignment="Left" Margin="0,0,0,6">
+                                <ComboBoxItem Content="Auto (Flash Lite / Flash)" Tag="auto"/>
                                 <ComboBoxItem Content="Flash (Default)" Tag="flash"/>
                                 <ComboBoxItem Content="Flash Lite (Fast)" Tag="flash_lite"/>
                                 <ComboBoxItem Content="Pro (Deep Reasoning)" Tag="pro"/>

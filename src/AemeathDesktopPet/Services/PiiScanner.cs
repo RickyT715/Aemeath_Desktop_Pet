@@ -53,6 +53,11 @@ internal static class PiiScanner
         if (PhoneRegex.IsMatch(text))
             return true;
 
+        // Check unified ContextCaptureService secret/PII redaction (API keys, AWS/Slack/GitHub/JWT/PEM/CN passwords)
+        var (_, redactedCount) = ContextCaptureService.RedactSensitiveText(text);
+        if (redactedCount > 0)
+            return true;
+
         // Check credit card (with Luhn validation to reduce false positives)
         foreach (Match match in CreditCardRegex.Matches(text))
         {

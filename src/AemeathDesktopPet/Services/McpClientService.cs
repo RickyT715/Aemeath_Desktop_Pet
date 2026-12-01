@@ -291,7 +291,12 @@ public partial class McpClientService : IDisposable
             return new McpToolSecurityCheck(true, false, false, discovered.SchemaSha256, "Pinned schema verified.");
         }
 
-        return new McpToolSecurityCheck(true, false, false, pin?.SchemaSha256 ?? "", "Tool not yet cached; proceeding under policy gate.");
+        return new McpToolSecurityCheck(
+            false,
+            IsPoisoned: false,
+            SchemaDrifted: pin != null,
+            pin?.SchemaSha256 ?? "",
+            $"Blocked unverified MCP tool '{serverId}/{toolName}': call ListToolsAsync to scan metadata and verify schema SHA-256 before execution.");
     }
 
     public static string ComputeToolSchemaSha256(string name, string description, string inputSchemaJson)

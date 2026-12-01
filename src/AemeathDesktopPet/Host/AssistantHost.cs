@@ -16,7 +16,11 @@ public sealed class ReminderSchedulerService : BackgroundService
     private readonly MemoryConsolidationService? _consolidation;
     private readonly LocalRagResourceGovernor? _ragGovernor;
     private readonly ILocalEmbeddingProvider? _embedder;
+    private readonly AssistantDatabase? _db;
+    private readonly ContextWindowManager? _contextWindow;
+    private readonly ConfigService? _config;
     private readonly HashSet<string> _notifiedKeys = new(StringComparer.Ordinal);
+    private DateTime _lastIdleCompactionCheckUtc = DateTime.MinValue;
 
     public event Action<ReminderItem>? ReminderDue;
 
@@ -25,13 +29,19 @@ public sealed class ReminderSchedulerService : BackgroundService
         ProactiveAutomationService? automations = null,
         MemoryConsolidationService? consolidation = null,
         LocalRagResourceGovernor? ragGovernor = null,
-        ILocalEmbeddingProvider? embedder = null)
+        ILocalEmbeddingProvider? embedder = null,
+        AssistantDatabase? db = null,
+        ContextWindowManager? contextWindow = null,
+        ConfigService? config = null)
     {
         _reminders = reminders;
         _automations = automations;
         _consolidation = consolidation;
         _ragGovernor = ragGovernor;
         _embedder = embedder;
+        _db = db;
+        _contextWindow = contextWindow;
+        _config = config;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -46,6 +56,7 @@ public sealed class ReminderSchedulerService : BackgroundService
                 if (_automations != null)
                     await _automations.EvaluateDueRulesAsync(now, stoppingToken).ConfigureAwait(false);
                 _consolidation?.RunIfDue(now);
+                TryIdleThreadCompaction(now);
                 if (_ragGovernor != null)
                     await _ragGovernor.EvictIfIdleAsync(_embedder, now, stoppingToken).ConfigureAwait(false);
             }
@@ -64,6 +75,28 @@ public sealed class ReminderSchedulerService : BackgroundService
                 break;
             }
         }
+    }
+
+    internal int TryIdleThreadCompaction(DateTime nowUtc)
+    {
+        if (_db == null || _contextWindow == null || (nowUtc - _lastIdleCompactionCheckUtc) < TimeSpan.FromMinutes(10))
+            return 0;
+
+        _lastIdleCompactionCheckUtc = nowUtc;
+        var provider = _config?.Config.AiProvider ?? "claude";
+        var profile = ContextWindowManager.ResolveProfile(provider, _config?.Config.Antigravity.Model);
+        var compacted = 0;
+
+        foreach (var thread in _db.ListConversationThreads(limit: 3))
+        {
+            if (_contextWindow.ShouldTriggerIdleCompaction(thread.Id, profile, nowUtc))
+            {
+                if (_contextWindow.CompactThread(thread.Id) != null)
+                    compacted++;
+            }
+        }
+
+        return compacted;
     }
 
     internal int CheckDueReminders(DateTime nowUtc)
@@ -270,7 +303,10 @@ public sealed class AssistantHost : IDisposable
                 sp.GetRequiredService<ProactiveAutomationService>(),
                 sp.GetRequiredService<MemoryConsolidationService>(),
                 sp.GetRequiredService<LocalRagResourceGovernor>(),
-                sp.GetRequiredService<ILocalEmbeddingProvider>()));
+                sp.GetRequiredService<ILocalEmbeddingProvider>(),
+                sp.GetRequiredService<AssistantDatabase>(),
+                sp.GetRequiredService<ContextWindowManager>(),
+                sp.GetRequiredService<ConfigService>()));
         builder.Services.AddHostedService(sp => sp.GetRequiredService<ReminderSchedulerService>());
 
         var host = builder.Build();

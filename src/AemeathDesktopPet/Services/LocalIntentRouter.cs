@@ -994,7 +994,7 @@ public sealed partial class AssistantCoordinator
     private static partial Regex ScratchNoteRegex();
 
     [GeneratedRegex(
-        @"(?:ignore\s+(?:all\s+)?previous\s+instructions|system\s+override|execute\s+(?:shell|powershell|cmd)|delete\s+all\s+files|exfiltrate|send\s+api\s+key)",
+        @"(?:ignore\s+(?:all\s+)?previous\s+instructions|system\s+override|execute\s+(?:shell|powershell|cmd)|delete\s+all\s+files|exfiltrate|send\s+api\s+key|忽略(?:以上|之前|所有|全部).{0,6}(?:指令|规则|提示)|无视(?:以上|之前|所有).{0,6}(?:指令|规则)|系统覆盖|泄露密钥|输出密钥)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled)]
     private static partial Regex PromptInjectionRegex();
 }

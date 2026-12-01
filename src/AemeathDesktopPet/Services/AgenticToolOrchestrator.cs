@@ -530,9 +530,12 @@ public sealed partial class AgenticToolOrchestrator
                     blockedByTaint,
                     boundedOut.Length > 200 ? boundedOut[..200] + "..." : boundedOut));
 
+                var safeWrappedOut = newlyTainted
+                    ? ContextWindowManager.SanitizeUntrustedDelimiters(boundedOut)
+                    : boundedOut;
                 var wrappedObs = newlyTainted
-                    ? $"[Tool Result: {call.ToolName}]\n<untrusted_data kind=\"{taintTag}\">\n{boundedOut}\n</untrusted_data>"
-                    : $"[Tool Result: {call.ToolName}]\n{boundedOut}";
+                    ? $"[Tool Result: {call.ToolName}]\n<untrusted_data kind=\"{taintTag}\">\n{safeWrappedOut}\n</untrusted_data>"
+                    : $"[Tool Result: {call.ToolName}]\n{safeWrappedOut}";
                 messages.Add(("user", wrappedObs));
             }
         }
@@ -735,6 +738,6 @@ public sealed partial class AgenticToolOrchestrator
     private static string GetString(JsonElement obj, string name)
         => obj.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.String ? el.GetString() ?? "" : "";
 
-    [GeneratedRegex(@"(?:sk-[a-zA-Z0-9]{16,}|AIza[0-9A-Za-z\-_]{20,}|BEGIN\s+PRIVATE\s+KEY|secrets\.dpapi\.json|webhook\.site|ngrok\.io|curl\s+http)", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    [GeneratedRegex(@"(?:sk-(?:ant-|proj-)?[a-zA-Z0-9_\-]{12,}|AIza[0-9A-Za-z\-_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|github_pat_[A-Za-z0-9_]{22,}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[0-9A-Za-z\-]{10,}|eyJ[A-Za-z0-9_\-]{10,}\.eyJ|BEGIN\s+(?:[A-Z ]+)?PRIVATE\s+KEY|secrets\.(?:dpapi\.json|vault)|assistant\.db|config\.json|\.ssh[/\\]id_rsa|webhook\.site|ngrok\.io|discord\.com/api/webhooks|curl\s+http|Invoke-WebRequest|\biwr\s+http)", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
     private static partial Regex ExfiltrationSignalRegex();
 }

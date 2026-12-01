@@ -180,22 +180,27 @@ async def extract_memories(request: MemoryExtractRequest) -> MemoryExtractRespon
 
         filtered_facts: list[ExtractedFact] = []
         for f in facts:
-            if _sync_to_canonical_db(f.fact, f.category) != "blocked":
+            allowed, _ = _sync_to_canonical_db(f.fact, f.category)
+            if allowed:
                 filtered_facts.append(f)
         facts = filtered_facts
 
         filtered_prefs = []
         for p in preferences:
             pref_text = p.get("preference", "")
-            if pref_text and _sync_to_canonical_db(pref_text, "preference") != "blocked":
-                filtered_prefs.append(p)
+            if pref_text:
+                allowed, _ = _sync_to_canonical_db(pref_text, "preference")
+                if allowed:
+                    filtered_prefs.append(p)
         preferences = filtered_prefs
 
         filtered_events = []
         for e in events:
             ev_text = e.get("event", "")
-            if ev_text and _sync_to_canonical_db(ev_text, "event") != "blocked":
-                filtered_events.append(e)
+            if ev_text:
+                allowed, _ = _sync_to_canonical_db(ev_text, "event")
+                if allowed:
+                    filtered_events.append(e)
         events = filtered_events
     except Exception:
         logger.debug("Canonical assistant.db sync skipped during extraction")
@@ -374,6 +379,19 @@ async def distill_observations(request: MemoryDistillRequest) -> MemoryDistillRe
     ]
     patterns = parsed.get("patterns", [])
 
+    # Enforce host canonical assistant.db prevent_relearn tombstones on distilled observations
+    try:
+        from aemeath_agent.tools.save_memory import _sync_to_canonical_db
+
+        allowed_distilled: list[DistilledMemory] = []
+        for item in distilled:
+            allowed, _ = _sync_to_canonical_db(item.content, item.type or "episode")
+            if allowed:
+                allowed_distilled.append(item)
+        distilled = allowed_distilled
+    except Exception:
+        logger.debug("Canonical assistant.db sync skipped during distillation")
+
     # Store distilled memories in ChromaDB
     try:
         from aemeath_agent.rag.memory_vectorstore import get_memory_vectorstore
@@ -422,6 +440,7 @@ async def update_core_memory(request: MemoryCoreUpdateRequest) -> MemoryCoreUpda
             NAMESPACE_PREFERENCES,
             get_memory_store,
         )
+        from aemeath_agent.tools.save_memory import _sync_to_canonical_db
 
         store = get_memory_store()
 
@@ -430,6 +449,10 @@ async def update_core_memory(request: MemoryCoreUpdateRequest) -> MemoryCoreUpda
             if not fact_text:
                 continue
             category = fact_dict.get("category", "general")
+            allowed, _ = _sync_to_canonical_db(fact_text, category)
+            if not allowed:
+                conflicts.append(f"blocked_relearn:{fact_text}")
+                continue
             store.put(
                 NAMESPACE_FACTS,
                 str(uuid.uuid4()),
@@ -440,6 +463,10 @@ async def update_core_memory(request: MemoryCoreUpdateRequest) -> MemoryCoreUpda
         for pref_dict in request.preferences:
             pref_text = pref_dict.get("preference", "")
             if not pref_text:
+                continue
+            allowed, _ = _sync_to_canonical_db(pref_text, "preference")
+            if not allowed:
+                conflicts.append(f"blocked_relearn:{pref_text}")
                 continue
             store.put(NAMESPACE_PREFERENCES, str(uuid.uuid4()), {"content": pref_text})
             updated.append(pref_text)

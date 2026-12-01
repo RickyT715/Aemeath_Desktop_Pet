@@ -1,5 +1,6 @@
 """Configuration sync endpoint — accepts runtime config updates from WPF app."""
 
+import asyncio
 import logging
 import os
 
@@ -11,6 +12,15 @@ from aemeath_agent.config import get_settings
 
 router = APIRouter(prefix="/config", tags=["config"], dependencies=[Depends(require_auth)])
 logger = logging.getLogger(__name__)
+_rebuild_lock = asyncio.Lock()
+
+_AGENT_REBUILD_FIELDS = {
+    "ai_provider",
+    "anthropic_api_key",
+    "google_api_key",
+    "openai_api_key",
+    "proxy_base_url",
+}
 
 
 @router.post("/sync")
@@ -52,5 +62,26 @@ async def sync_config(request: ConfigSyncRequest) -> dict[str, str]:
         configure_screen(settings.wpf_internal_port, settings.wpf_internal_token)
         configure_rag_bridge(settings.wpf_internal_port, settings.wpf_internal_token)
 
-    logger.info("Config sync: updated fields %s", updated_fields)
-    return {"status": "ok", "updated": ", ".join(updated_fields) if updated_fields else "none"}
+    agent_rebuilt = "unchanged"
+    if _AGENT_REBUILD_FIELDS.intersection(updated_fields):
+        async with _rebuild_lock:
+            try:
+                from aemeath_agent.agent.graph import create_aemeath_agent
+                from aemeath_agent.api.routes_agent import set_agent
+
+                rebuilt = await create_aemeath_agent(settings)
+                set_agent(rebuilt, init_error="")
+                agent_rebuilt = "rebuilt"
+            except Exception as exc:
+                from aemeath_agent.api.routes_agent import set_agent
+
+                set_agent(None, init_error=str(exc))
+                agent_rebuilt = f"degraded:{type(exc).__name__}"
+                logger.warning("Agent rebuild after config sync failed: %s", exc)
+
+    logger.info("Config sync: updated fields %s (agent=%s)", updated_fields, agent_rebuilt)
+    return {
+        "status": "ok",
+        "updated": ", ".join(updated_fields) if updated_fields else "none",
+        "agent": agent_rebuilt,
+    }

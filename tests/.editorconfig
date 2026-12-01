@@ -1,0 +1,7 @@
+# Test-specific analyzer relaxations: xUnit naming uses underscores (Method_Scenario_Expected)
+# Production code under src/ remains governed by the repository root .editorconfig.
+[*.cs]
+dotnet_diagnostic.CA1707.severity = none
+dotnet_diagnostic.CA1305.severity = suggestion
+dotnet_diagnostic.CA1861.severity = suggestion
+dotnet_diagnostic.CA2007.severity = none

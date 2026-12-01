@@ -8,7 +8,7 @@ namespace AemeathDesktopPet.Services;
 /// Gemini multimodal speech-to-text: sends audio as inlineData with a transcription prompt.
 /// Reuses the user's Gemini API key.
 /// </summary>
-public class GeminiSttService : ISpeechToTextService
+public class GeminiSttService : ISpeechToTextService, IDisposable
 {
     private readonly HttpClient _http;
     private readonly Func<string> _getApiKey;
@@ -67,13 +67,14 @@ public class GeminiSttService : ISpeechToTextService
         };
 
         var json = JsonSerializer.Serialize(payload);
-        var url = $"/v1beta/models/{Model}:generateContent?key={apiKey}";
-        var request = new HttpRequestMessage(HttpMethod.Post, url)
+        var url = $"/v1beta/models/{Model}:generateContent";
+        using var request = new HttpRequestMessage(HttpMethod.Post, url)
         {
             Content = new StringContent(json, Encoding.UTF8, "application/json")
         };
+        request.Headers.Add("x-goog-api-key", apiKey);
 
-        var response = await _http.SendAsync(request);
+        using var response = await _http.SendAsync(request);
         response.EnsureSuccessStatusCode();
 
         var responseJson = await response.Content.ReadAsStringAsync();
@@ -90,5 +91,11 @@ public class GeminiSttService : ISpeechToTextService
         }
 
         return "";
+    }
+
+    public void Dispose()
+    {
+        _http.Dispose();
+        GC.SuppressFinalize(this);
     }
 }
