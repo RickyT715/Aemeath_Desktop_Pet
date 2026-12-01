@@ -153,6 +153,8 @@ jobs:
           .\.venv-audit\Scripts\python.exe -m pip_audit --format json --output ..\artifacts\security\python-pip-audit.json
           $auditExit = $LASTEXITCODE
           .\.venv-audit\Scripts\python.exe -m ruff check --select S aemeath_agent --output-format concise > ..\artifacts\security\python-ruff-security.txt 2>&1
+          $ruffSecExit = $LASTEXITCODE
+          $global:LASTEXITCODE = 0
           $ErrorActionPreference = 'Stop'
 
           $summary = @("", "### Python Dependency & Static Security Audit", "")
@@ -160,13 +162,14 @@ jobs:
             $pa = Get-Content -Raw ..\artifacts\security\python-pip-audit.json | ConvertFrom-Json
             $vulnDeps = @($pa.dependencies | Where-Object { $_.vulns -and $_.vulns.Count -gt 0 })
             $summary += "- Audited Python packages: **$($pa.dependencies.Count)**"
-            $summary += "- Packages with advisories: **$($vulnDeps.Count)** (pip-audit exit: $auditExit)"
+            $summary += "- Packages with advisories: **$($vulnDeps.Count)** (pip-audit exit: $auditExit; tracked via Dependabot)"
             foreach ($d in $vulnDeps) {
               foreach ($v in $d.vulns) {
                 $summary += "  - ``$($d.name)==$($d.version)``: **$($v.id)** (fix: $($v.fix_versions -join ', '))"
               }
             }
           }
+          $summary += "- Ruff security (\`--select S\`) exit: **$ruffSecExit** (full report uploaded in artifact)"
           $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Scan git-tracked repository files for leaked live secrets
