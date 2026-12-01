@@ -7,7 +7,7 @@ public class AppConfig
     public string ApiKey { get; set; } = "";
     public int PetSize { get; set; } = 200;
     public double Opacity { get; set; } = 1.0;
-    public bool StartWithWindows { get; set; } = false;
+    public bool StartWithWindows { get; set; }
     public bool EnableGlitchEffect { get; set; } = true;
     public bool EnableSinging { get; set; } = true;
     public bool EnableBlackCat { get; set; } = true;
@@ -65,8 +65,8 @@ public class AppConfig
     // V2 Personal AI Assistant settings
     public string ExecutionProfile { get; set; } = "local"; // "local", "hybrid", "cloud"
     public string QuickInputHotkey { get; set; } = "Alt+Space";
-    public bool ReduceMotion { get; set; } = false;
-    public bool SecretsStoredInVault { get; set; } = false;
+    public bool ReduceMotion { get; set; }
+    public bool SecretsStoredInVault { get; set; }
     public List<string> VaultSecretKeys { get; set; } = new();
 
     public ExecutionProfile ResolveExecutionProfile() => ExecutionProfile.ToLowerInvariant() switch
@@ -79,7 +79,7 @@ public class AppConfig
 
 public class TtsConfig
 {
-    public bool Enabled { get; set; } = false;
+    public bool Enabled { get; set; }
     public string Provider { get; set; } = "edgetts";
     public string GptsovitsUrl { get; set; } = "http://localhost:9880";
     public List<GptSovitsProfile> GptsovitsProfiles { get; set; } = new();
@@ -99,7 +99,7 @@ public class TtsConfig
     public string LocalTtsVoice { get; set; } = "af_bella";
     public double Volume { get; set; } = 0.7;
     public bool SpeakChatResponses { get; set; } = true;
-    public bool SpeakIdleChatter { get; set; } = false;
+    public bool SpeakIdleChatter { get; set; }
     public bool AutoMuteFullscreen { get; set; } = true;
 }
 
@@ -117,12 +117,12 @@ public class GptSovitsProfile
 
 public class VoiceInputConfig
 {
-    public bool Enabled { get; set; } = false;
+    public bool Enabled { get; set; }
     public string SttProvider { get; set; } = "whisper"; // "whisper", "gemini", or "local_whisper"
     public string SttApiKey { get; set; } = ""; // Whisper (OpenAI) API key; Gemini reuses GeminiApiKey
     public string LocalWhisperUrl { get; set; } = "http://127.0.0.1:8178"; // Local whisper.cpp / sherpa-onnx loopback endpoint
     public string Language { get; set; } = "en";
-    public bool IncludeScreenshot { get; set; } = false;
+    public bool IncludeScreenshot { get; set; }
     public string Hotkey { get; set; } = "Ctrl+F2";
 }
 
@@ -145,12 +145,12 @@ public class PomodoroIntegrationConfig
 
 public class ScreenAwarenessConfig
 {
-    public bool Enabled { get; set; } = false;
+    public bool Enabled { get; set; }
     public int IntervalSeconds { get; set; } = 60;
     public int PrivacyTier { get; set; } = 1;
     public string VisionProvider { get; set; } = "gemini";
     public string VisionApiKey { get; set; } = "";
-    public bool UseLocalPreFilter { get; set; } = false;
+    public bool UseLocalPreFilter { get; set; }
     public string LocalModelName { get; set; } = "phi3-vision";
     public List<string> BlacklistedApps { get; set; } = new()
     {
@@ -185,7 +185,7 @@ public class ScreenAwarenessConfig
 
 public class ActivityMonitorConfig
 {
-    public bool Enabled { get; set; } = false;
+    public bool Enabled { get; set; }
     public string DatabasePath { get; set; } = @"D:\Study\Project\Computer_and_Chrome_Monitor_with_AI_Analysis\data\monitor.db";
 }
 
@@ -245,9 +245,9 @@ public class SpeechFrequencyConfig
 
 public class CompanionAppsConfig
 {
-    public bool LaunchMonitor { get; set; } = false;
+    public bool LaunchMonitor { get; set; }
     public string MonitorPath { get; set; } = @"D:\Study\Project\Computer_and_Chrome_Monitor_with_AI_Analysis\run.bat";
-    public bool LaunchTodoList { get; set; } = false;
+    public bool LaunchTodoList { get; set; }
     public string TodoListPath { get; set; } = @"D:\Study\Project\To_Do_List\run.bat";
 }
 
@@ -265,8 +265,8 @@ public class BackendConfig
 
 public class McpConfig
 {
-    public bool Enabled { get; set; } = false;
-    public bool ExposeAsServer { get; set; } = false;
+    public bool Enabled { get; set; }
+    public bool ExposeAsServer { get; set; }
     public List<McpServerDefinition> Servers { get; set; } = new();
 }
 
@@ -299,7 +299,7 @@ public class LocalRagConfig
 public class AntigravityConfig
 {
     public string CliPath { get; set; } = "agy";
-    public string Model { get; set; } = "flash"; // "flash_lite", "flash", "pro", or explicit Gemini model ID
+    public string Model { get; set; } = "flash"; // "auto", "flash_lite", "flash", "pro", or explicit Gemini model ID
     public int TimeoutSeconds { get; set; } = 120;
     public bool AllowConversationService { get; set; } = true;
     public List<string> DefaultTags { get; set; } = new() { "aemeath" };

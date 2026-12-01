@@ -100,11 +100,32 @@ public sealed class MemoryConsolidationService
             }
         }
 
-        // 2. Backfill entities & Zettelkasten links for surviving active items
+        // 2. Synaptic decay: archive stale, low-importance, never-accessed episodic items (> 30 days)
+        // Run BEFORE entity backfilling so UpsertMemoryItem never refreshes UpdatedAtUtc on stale episodes
+        // and we avoid linking memories that are being retired.
         var surviving = active.Where(m => !retiredIds.Contains(m.Id)).ToList();
+        var decayedIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in surviving)
+        {
+            if (!string.Equals(item.MemoryType, "episodic", StringComparison.OrdinalIgnoreCase))
+                continue;
+            var lastTouch = item.LastAccessedUtc ?? item.UpdatedAtUtc;
+            var ageDays = (now - lastTouch).TotalDays;
+            if (ageDays > 30 && item.Importance <= 0.45 && item.AccessCount == 0)
+            {
+                item.Status = "archived";
+                item.ValidUntilUtc = now;
+                _db.UpsertMemoryItem(item);
+                decayedIds.Add(item.Id);
+                decayedArchived++;
+            }
+        }
+
+        // 3. Backfill entities & Zettelkasten links for surviving active items
+        var activeSurviving = surviving.Where(m => !decayedIds.Contains(m.Id)).ToList();
         var entityLookup = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var item in surviving)
+        foreach (var item in activeSurviving)
         {
             var entities = CanonicalMemoryManager.ExtractEntities(item.Content);
             var serialized = JsonSerializer.Serialize(entities);
@@ -151,23 +172,10 @@ public sealed class MemoryConsolidationService
             linksCreated += pendingLinks.Count;
         }
 
-        // 3. Synaptic decay: archive stale, low-importance, never-accessed episodic items (> 30 days)
-        foreach (var item in surviving)
-        {
-            if (!string.Equals(item.MemoryType, "episodic", StringComparison.OrdinalIgnoreCase))
-                continue;
-            var lastTouch = item.LastAccessedUtc ?? item.UpdatedAtUtc;
-            var ageDays = (now - lastTouch).TotalDays;
-            if (ageDays > 30 && item.Importance < 0.45 && item.AccessCount == 0)
-            {
-                item.Status = "archived";
-                item.ValidUntilUtc = now;
-                _db.UpsertMemoryItem(item);
-                decayedArchived++;
-            }
-        }
+        // 4. Prune old audit log entries so local SQLite stays bounded over long runs
+        _db.PruneAuditLog(keepLatest: 10000);
 
-        // 4. Count current Open Loops (overdue/due reminders + waiting approvals)
+        // 5. Count current Open Loops (overdue/due reminders + waiting approvals)
         var openLoops = _reminders.GetDueReminders(now).Count + _db.CountPendingTasks();
 
         var report = new MemoryConsolidationReport(

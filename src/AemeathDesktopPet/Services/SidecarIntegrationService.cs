@@ -176,7 +176,7 @@ public sealed class SidecarIntegrationService : IDisposable
     public IChatService? CreateLiveChatService(Func<AemeathStats>? statsProvider = null)
     {
         var mgr = _manager;
-        if (mgr is not { IsReady: true })
+        if (mgr is not { IsReady: true, IsDegraded: false })
             return null;
         if (_config.Config.ResolveExecutionProfile() == ExecutionProfile.LocalOnly)
             return null;

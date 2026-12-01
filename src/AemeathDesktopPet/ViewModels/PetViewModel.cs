@@ -292,9 +292,31 @@ public class PetViewModel : INotifyPropertyChanged
 
     private void OnSidecarHealthChanged(SidecarHealthSnapshot snap)
     {
-        _chat = CreateChatService();
-        _stt = CreateSttService();
+        ReplaceChatService(CreateChatService());
+        ReplaceSttService(CreateSttService());
         RefreshAssistantStatus();
+    }
+
+    private void ReplaceChatService(IChatService next)
+    {
+        var previous = _chat;
+        _chat = next;
+        if (previous is IDisposable disposable &&
+            !ReferenceEquals(previous, next) &&
+            !ReferenceEquals(previous, _assistantHost?.Antigravity))
+        {
+            disposable.Dispose();
+        }
+    }
+
+    private void ReplaceSttService(ISpeechToTextService? next)
+    {
+        var previous = _stt;
+        _stt = next;
+        if (previous is IDisposable disposable && !ReferenceEquals(previous, next))
+        {
+            disposable.Dispose();
+        }
     }
 
     public void RefreshAssistantStatus(bool isThinking = false)
@@ -326,6 +348,10 @@ public class PetViewModel : INotifyPropertyChanged
         _screenAwareness.Stop();
         _screenAwareness.Dispose();
         _memoryBridge?.Dispose();
+        if (_chat is IDisposable disposableChat && !ReferenceEquals(_chat, _assistantHost?.Antigravity))
+            disposableChat.Dispose();
+        if (_stt is IDisposable disposableStt)
+            disposableStt.Dispose();
         _tts.Stop();
         if (_tts is IDisposable disposableTts)
             disposableTts.Dispose();
@@ -358,7 +384,7 @@ public class PetViewModel : INotifyPropertyChanged
         _paperPlanes.EnableAmbient = _config.Config.EnableAmbientPaperPlanes;
 
         // Recreate chat service if provider changed
-        _chat = CreateChatService();
+        ReplaceChatService(CreateChatService());
 
         // Recreate TTS provider if provider changed
         if (_tts is TtsVoiceService ttsVoice)
@@ -366,7 +392,7 @@ public class PetViewModel : INotifyPropertyChanged
         _tts.SetVolume(_config.Config.Tts.Volume);
 
         // Recreate STT service
-        _stt = CreateSttService();
+        ReplaceSttService(CreateSttService());
 
         // Restart screen awareness only if enabled AND execution profile permits cloud/external vision
         _screenAwareness.Stop();

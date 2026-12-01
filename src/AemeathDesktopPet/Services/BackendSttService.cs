@@ -9,7 +9,7 @@ namespace AemeathDesktopPet.Services;
 /// Speech-to-text service that delegates to the Python FastAPI backend's /stt/transcribe endpoint.
 /// Sends JSON payload matching the backend SttRequest contract with Bearer authentication.
 /// </summary>
-public class BackendSttService : ISpeechToTextService
+public class BackendSttService : ISpeechToTextService, IDisposable
 {
     private readonly BackendProcessManager _backend;
     private readonly HttpClient _http;
@@ -52,5 +52,11 @@ public class BackendSttService : ISpeechToTextService
         var json = await response.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(json);
         return doc.RootElement.GetProperty("text").GetString() ?? "";
+    }
+
+    public void Dispose()
+    {
+        _http.Dispose();
+        GC.SuppressFinalize(this);
     }
 }

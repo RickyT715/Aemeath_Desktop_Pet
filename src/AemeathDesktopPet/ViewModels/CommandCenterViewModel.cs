@@ -485,6 +485,9 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         _statusSnapshot = AssistantPresentationReducer.Reduce(
             _host.Config.Config.ResolveExecutionProfile(), false, false, false, 0, 0);
 
+        LoadInitialConversation();
+        RefreshAll();
+
         _reminders.RemindersChanged += OnHostRefreshAll;
         _broker.StateChanged += OnHostRefreshAll;
         _canonicalMemory.MemoriesChanged += OnHostRefreshAll;
@@ -493,9 +496,6 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         _contextCapture.AttachmentsChanged += OnHostRefreshContext;
         _voiceSession.StateChanged += OnVoiceStateChanged;
         _sidecar.HealthChanged += OnSidecarHealthChanged;
-
-        LoadInitialConversation();
-        RefreshAll();
     }
 
     private void DispatchUi(Action action)
@@ -634,6 +634,23 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
     {
         if (_disposed || _host.IsDisposed)
             return;
+
+        if (_uiDispatcher == null)
+        {
+            lock (_refreshSync)
+            {
+                if (_disposed || _host.IsDisposed)
+                    return;
+                RefreshAllCore();
+            }
+            return;
+        }
+
+        RefreshAllCore();
+    }
+
+    private void RefreshAllCore()
+    {
         RefreshToday();
         RefreshContext();
         RefreshKnowledge();

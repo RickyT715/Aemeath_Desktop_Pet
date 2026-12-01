@@ -12,7 +12,7 @@ namespace AemeathDesktopPet.Services;
 /// No API key needed; the proxy authenticates via Claude MAX subscription tokens.
 /// Falls back to OfflineResponses when the proxy URL is not configured.
 /// </summary>
-public class ProxyApiService : IChatService
+public class ProxyApiService : IChatService, IDisposable
 {
     private readonly HttpClient _http;
     private readonly Func<AppConfig> _getConfig;
@@ -317,5 +317,11 @@ public class ProxyApiService : IChatService
         }
         catch { }
         return "";
+    }
+
+    public void Dispose()
+    {
+        _http.Dispose();
+        GC.SuppressFinalize(this);
     }
 }

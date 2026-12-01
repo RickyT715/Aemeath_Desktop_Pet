@@ -12,12 +12,14 @@ namespace AemeathDesktopPet.Services;
 /// Chat service that delegates to the Python FastAPI backend agent.
 /// Supports both invoke (single response) and streaming (SSE) modes.
 /// </summary>
-public class BackendAgentService : IChatService
+public class BackendAgentService : IChatService, IDisposable
 {
     private readonly BackendProcessManager _backend;
     private readonly HttpClient _http;
+    private readonly bool _ownsHttp;
     private readonly Func<AemeathStats> _getStats;
     private readonly string _threadId;
+    private bool _disposed;
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -33,12 +35,23 @@ public class BackendAgentService : IChatService
         _backend = backend;
         _getStats = getStats;
         _threadId = threadId;
+        _ownsHttp = httpHandler == null;
         _http = httpHandler != null
             ? new HttpClient(httpHandler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(60) }
             : new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
     }
 
-    public bool IsAvailable => _backend.IsReady;
+    public bool IsAvailable => _backend.IsReady && !_backend.IsDegraded;
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+        if (_ownsHttp)
+            _http.Dispose();
+        GC.SuppressFinalize(this);
+    }
 
     public async Task<string> SendMessageAsync(string userMessage, IReadOnlyList<ChatMessage> history)
     {
@@ -174,6 +187,12 @@ public class BackendAgentService : IChatService
                                     toolName = tcName.GetString()!;
                                 await channel.Writer.WriteAsync($"\n[Using tool: {toolName}...]\n");
                                 break;
+                            case "error":
+                                var errText = root.TryGetProperty("content", out var errProp)
+                                    ? errProp.GetString() ?? "Sidecar agent error."
+                                    : "Sidecar agent error.";
+                                await channel.Writer.WriteAsync($"[Sidecar Error] {errText}");
+                                goto done;
                             case "done":
                                 goto done;
                         }

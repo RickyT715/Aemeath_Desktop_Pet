@@ -8,7 +8,7 @@ namespace AemeathDesktopPet.Services;
 /// OpenAI Whisper API speech-to-text service.
 /// POST multipart to api.openai.com/v1/audio/transcriptions.
 /// </summary>
-public class WhisperSttService : ISpeechToTextService
+public class WhisperSttService : ISpeechToTextService, IDisposable
 {
     private readonly HttpClient _http;
     private readonly Func<string> _getApiKey;
@@ -40,17 +40,23 @@ public class WhisperSttService : ISpeechToTextService
         content.Add(new StringContent("whisper-1"), "model");
         content.Add(new StringContent(language), "language");
 
-        var request = new HttpRequestMessage(HttpMethod.Post, "/v1/audio/transcriptions")
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/v1/audio/transcriptions")
         {
             Content = content
         };
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
-        var response = await _http.SendAsync(request);
+        using var response = await _http.SendAsync(request);
         response.EnsureSuccessStatusCode();
 
         var json = await response.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(json);
         return doc.RootElement.GetProperty("text").GetString() ?? "";
+    }
+
+    public void Dispose()
+    {
+        _http.Dispose();
+        GC.SuppressFinalize(this);
     }
 }

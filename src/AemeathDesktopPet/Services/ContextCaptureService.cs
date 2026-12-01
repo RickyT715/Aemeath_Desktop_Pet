@@ -208,8 +208,9 @@ public sealed partial class ContextCaptureService
                 var rawOcr = await _ocrService.RecognizeTextAsync(ocrInputBytes, ct).ConfigureAwait(false);
                 if (!string.IsNullOrWhiteSpace(rawOcr))
                 {
-                    var bounded = TruncateHeadAndTail(rawOcr.Trim(), MaxExtractedChars);
-                    (ocrText, redactionCount) = RedactSensitiveText(bounded);
+                    var (redactedOcr, redCount) = RedactSensitiveText(rawOcr.Trim());
+                    ocrText = TruncateHeadAndTail(redactedOcr, MaxExtractedChars);
+                    redactionCount = redCount;
                 }
             }
 
@@ -275,8 +276,8 @@ public sealed partial class ContextCaptureService
         if (string.IsNullOrWhiteSpace(raw))
             return new ContextCaptureResult(false, null, "Clipboard text is empty.");
 
-        var bounded = TruncateHeadAndTail(raw.Trim(), MaxExtractedChars);
-        var (redacted, redactionCount) = RedactSensitiveText(bounded);
+        var (redactedFull, redactionCount) = RedactSensitiveText(raw.Trim());
+        var redacted = TruncateHeadAndTail(redactedFull, MaxExtractedChars);
         var attachment = new ContextAttachment
         {
             Kind = "clipboard",
@@ -326,8 +327,8 @@ public sealed partial class ContextCaptureService
             return new ContextCaptureResult(false, null, $"Unable to read file: {ex.Message}");
         }
 
-        var bounded = TruncateHeadAndTail(raw, MaxExtractedChars);
-        var (redacted, redactionCount) = RedactSensitiveText(bounded);
+        var (redactedFull, redactionCount) = RedactSensitiveText(raw);
+        var redacted = TruncateHeadAndTail(redactedFull, MaxExtractedChars);
         var attachment = new ContextAttachment
         {
             Kind = "file",
@@ -366,11 +367,16 @@ public sealed partial class ContextCaptureService
         }
 
         var output = text;
+        output = ReplaceCounted(output, PemPrivateKeyRegex(), "[REDACTED_PRIVATE_KEY]");
+        output = ReplaceCounted(output, DbCredentialUrlRegex(), "$1://[REDACTED_CREDENTIALS]@");
         output = ReplaceCounted(output, SecretTokenRegex(), "[REDACTED_SECRET]");
+        output = ReplaceCounted(output, JsonSecretAssignRegex(), "\"$1\": \"[REDACTED_SECRET]\"");
         output = ReplaceCounted(output, PasswordAssignRegex(), "[REDACTED_PASSWORD]");
+        output = ReplaceCounted(output, ChineseSecretAssignRegex(), "[REDACTED_SECRET]");
         output = ReplaceCounted(output, SsnRegex(), "[REDACTED_SSN]");
         output = ReplaceCounted(output, EmailRegex(), "[REDACTED_EMAIL]");
         output = ReplaceCounted(output, PhoneRegex(), "[REDACTED_PHONE]");
+        output = ReplaceCounted(output, ChinaMobileRegex(), "[REDACTED_PHONE]");
         return (output, count);
     }
 
@@ -565,14 +571,34 @@ public sealed partial class ContextCaptureService
     }
 
     [GeneratedRegex(
-        @"\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_\-]{12,}|AIza[0-9A-Za-z_\-]{20,}|ghp_[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9\._\-]{16,}|AEMEATH_CANARY_[A-Za-z0-9_\-]+)\b",
+        @"-----BEGIN\s+(?:RSA\s+|EC\s+|DSA\s+|OPENSSH\s+|PGP\s+|ENCRYPTED\s+)?PRIVATE\s+KEY-----[\s\S]*?-----END\s+[A-Z ]*PRIVATE\s+KEY-----",
+        RegexOptions.Compiled)]
+    private static partial Regex PemPrivateKeyRegex();
+
+    [GeneratedRegex(
+        @"\b(postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://[^:\s/@]+:[^@\s]+@",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    private static partial Regex DbCredentialUrlRegex();
+
+    [GeneratedRegex(
+        @"(?:\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_\-]{12,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|rk_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_\-]{20,}|ghp_[A-Za-z0-9]{20,}|gh[ousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z\-]{10,}|hf_[A-Za-z0-9]{20,}|ya29\.[0-9A-Za-z\-_]{20,}|eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}|Bearer\s+[A-Za-z0-9\._\-]{16,}|AEMEATH_CANARY_[A-Za-z0-9_\-]+)\b|https://hooks\.slack\.com/services/[A-Za-z0-9/]+|\bAccountKey=[A-Za-z0-9+/=]{32,}|\bsig=[A-Za-z0-9%+/=]{24,})",
         RegexOptions.Compiled)]
     private static partial Regex SecretTokenRegex();
 
     [GeneratedRegex(
-        @"\b(?:password|passwd|pwd|api[_\s-]?key|secret|token)\s*(?:is|:|=)\s*\S+",
+        @"""(password|passwd|secret|api_?key|access_token|refresh_token|client_secret|private_key)""\s*:\s*""[^""]{4,}""",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    private static partial Regex JsonSecretAssignRegex();
+
+    [GeneratedRegex(
+        @"\b(?:password|passwd|pwd|api[_\s-]?key|aws_secret_access_key|secret|token)\s*(?:is|:|=)\s*\S+",
         RegexOptions.IgnoreCase | RegexOptions.Compiled)]
     private static partial Regex PasswordAssignRegex();
+
+    [GeneratedRegex(
+        @"(?:密码|口令|密钥|秘钥|私钥|令牌|验证码)\s*[:：=是为]\s*\S+",
+        RegexOptions.Compiled)]
+    private static partial Regex ChineseSecretAssignRegex();
 
     [GeneratedRegex(@"\b\d{3}[ \-]\d{2}[ \-]\d{4}\b", RegexOptions.Compiled)]
     private static partial Regex SsnRegex();
@@ -582,4 +608,7 @@ public sealed partial class ContextCaptureService
 
     [GeneratedRegex(@"(?:\+?1[ \-]?)?\(?\d{3}\)?[ \-.]?\d{3}[ \-.]?\d{4}\b", RegexOptions.Compiled)]
     private static partial Regex PhoneRegex();
+
+    [GeneratedRegex(@"(?<!\d)(?:\+?86[\s\-]?)?1[3-9]\d{9}(?!\d)", RegexOptions.Compiled)]
+    private static partial Regex ChinaMobileRegex();
 }
