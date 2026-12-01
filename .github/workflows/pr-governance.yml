@@ -154,7 +154,7 @@ jobs:
               '',
               `- **Changed Files**: ${files.length} (+${additions} / -${deletions}, \`${sizeLabel}\`)`,
               `- **Labels**: ${[...desiredLabels].map((l) => '`' + l + '`').join(', ')}`,
-              `- **Commit Policy (`AGENTS.md`)**: ${badCommits.length === 0 ? 'PASS (zero forbidden trailers)' : `FAIL (${badCommits.length} violation(s))`}`
+              `- **Commit Policy (\`AGENTS.md\`)**: ${badCommits.length === 0 ? 'PASS (zero forbidden trailers)' : `FAIL (${badCommits.length} violation(s))`}`
             ];
             if (sensitiveHits.length > 0) {
               summary.push('', '#### Security / Contract-Sensitive Files Touched');
