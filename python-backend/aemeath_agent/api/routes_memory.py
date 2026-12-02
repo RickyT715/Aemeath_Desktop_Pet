@@ -174,13 +174,13 @@ async def extract_memories(request: MemoryExtractRequest) -> MemoryExtractRespon
     events = parsed.get("events", [])
     preferences = parsed.get("preferences", [])
 
-    # Enforce host canonical assistant.db prevent_relearn tombstones & write through canonically
+    # Enforce host canonical assistant.db prevent_relearn tombstones & V7 Option A L2 routing
     try:
         from aemeath_agent.tools.save_memory import _sync_to_canonical_db
 
         filtered_facts: list[ExtractedFact] = []
         for f in facts:
-            allowed, _ = _sync_to_canonical_db(f.fact, f.category)
+            allowed, _ = _sync_to_canonical_db(f.fact, f.category, source="extract")
             if allowed:
                 filtered_facts.append(f)
         facts = filtered_facts
@@ -189,7 +189,7 @@ async def extract_memories(request: MemoryExtractRequest) -> MemoryExtractRespon
         for p in preferences:
             pref_text = p.get("preference", "")
             if pref_text:
-                allowed, _ = _sync_to_canonical_db(pref_text, "preference")
+                allowed, _ = _sync_to_canonical_db(pref_text, "preference", source="extract")
                 if allowed:
                     filtered_prefs.append(p)
         preferences = filtered_prefs
@@ -198,7 +198,7 @@ async def extract_memories(request: MemoryExtractRequest) -> MemoryExtractRespon
         for e in events:
             ev_text = e.get("event", "")
             if ev_text:
-                allowed, _ = _sync_to_canonical_db(ev_text, "event")
+                allowed, _ = _sync_to_canonical_db(ev_text, "event", source="extract")
                 if allowed:
                     filtered_events.append(e)
         events = filtered_events
@@ -303,14 +303,27 @@ async def extract_memories(request: MemoryExtractRequest) -> MemoryExtractRespon
 
 @router.get("/retrieve", response_model=MemoryRetrieveResponse)
 async def retrieve_memories(q: str, top_k: int = 3) -> MemoryRetrieveResponse:
-    """Search episodic memories by semantic similarity.
-
-    Used by the C# frontend to inject relevant past memories into the prompt.
-    """
+    """Search memories via canonical SQLite assistant.db first, falling back to ChromaDB."""
     if not q.strip():
         return MemoryRetrieveResponse()
 
     try:
+        from aemeath_agent.tools.retrieve_memory import _search_canonical_db
+
+        canonical_hits = _search_canonical_db(q, category="all", limit=top_k)
+        if canonical_hits:
+            return MemoryRetrieveResponse(
+                memories=[
+                    MemoryRetrieveResult(
+                        content=h["content"],
+                        type=h.get("type", ""),
+                        created_at=h.get("created_at", ""),
+                        importance=0.8,
+                    )
+                    for h in canonical_hits
+                ]
+            )
+
         from aemeath_agent.rag.memory_vectorstore import get_memory_vectorstore
 
         vs = get_memory_vectorstore()

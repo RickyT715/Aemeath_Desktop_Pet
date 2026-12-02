@@ -62,6 +62,7 @@ public sealed class CrossDeviceSyncService
     private readonly AssistantDatabase _db;
     private readonly ConfigService _config;
     private readonly DeviceProfileService _deviceProfile;
+    private readonly MemoryCryptoService? _memoryCrypto;
     private readonly string _dataDir;
     private readonly object _syncLock = new();
 
@@ -74,11 +75,13 @@ public sealed class CrossDeviceSyncService
         AssistantDatabase db,
         ConfigService config,
         DeviceProfileService deviceProfile,
-        string? dataDirectory = null)
+        string? dataDirectory = null,
+        MemoryCryptoService? memoryCrypto = null)
     {
         _db = db;
         _config = config;
         _deviceProfile = deviceProfile;
+        _memoryCrypto = memoryCrypto;
         _dataDir = AppDataRoot.ResolveDataDirectory(dataDirectory);
     }
 
@@ -152,7 +155,7 @@ public sealed class CrossDeviceSyncService
 
                     peersRead++;
                     if (sc.SyncMemories)
-                        impMem += MergeMemories(payload.Memories);
+                        impMem += MergeMemories(payload.Memories, sourceWasEncrypted: envelope.Encrypted);
                     if (sc.SyncReminders)
                         impRem += MergeReminders(payload.Reminders);
                     if (sc.SyncThreads)
@@ -215,7 +218,43 @@ public sealed class CrossDeviceSyncService
     {
         var payload = new SyncSnapshotPayload();
         if (sc.SyncMemories)
-            payload.Memories = _db.ListMemoryItems(statusFilter: null);
+        {
+            var destination = sc.EncryptPayload
+                ? MemoryEgressDestination.CrossDeviceSyncEncrypted
+                : MemoryEgressDestination.CrossDeviceSyncPlain;
+
+            foreach (var item in _db.ListMemoryItems(statusFilter: null))
+            {
+                var tier = MemorySensitivityHelper.Parse(item.SensitivityTier);
+                // L3 Vault secrets NEVER leave the local device
+                if (tier == MemorySensitivityTier.L3_VaultSecret)
+                    continue;
+
+                // Always propagate forgotten / prevent_relearn tombstones (zero ciphertext, ContentHash only)
+                if (string.Equals(item.Status, "forgotten", StringComparison.OrdinalIgnoreCase) || item.PreventRelearn)
+                {
+                    payload.Memories.Add(CloneForSync(item, item.IsEncrypted ? MemoryCryptoService.EncryptedDiskPlaceholder : item.Content, clearLocalCipher: true));
+                    continue;
+                }
+
+                var decision = ContextualIntegrityGate.Evaluate(item, destination);
+                if (decision.Action == EgressDecisionKind.Block)
+                    continue;
+
+                if (item.IsEncrypted)
+                {
+                    // Inside E2EE AES-256-GCM envelope: unwrap machine-local DPAPI ciphertext so peer re-encrypts with its own DEK
+                    var plaintext = _memoryCrypto?.ResolvePlaintextContent(item);
+                    if (string.IsNullOrWhiteSpace(plaintext) || plaintext == MemoryCryptoService.EncryptedDiskPlaceholder)
+                        continue;
+                    payload.Memories.Add(CloneForSync(item, plaintext, clearLocalCipher: true));
+                }
+                else
+                {
+                    payload.Memories.Add(item);
+                }
+            }
+        }
         if (sc.SyncReminders)
             payload.Reminders = _db.ListReminders(includeCompleted: true);
         if (sc.SyncThreads)
@@ -242,31 +281,89 @@ public sealed class CrossDeviceSyncService
         return payload;
     }
 
-    private int MergeMemories(List<CanonicalMemoryItem>? incoming)
+    private static CanonicalMemoryItem CloneForSync(CanonicalMemoryItem src, string content, bool clearLocalCipher) => new()
+    {
+        Id = src.Id,
+        Category = src.Category,
+        MemoryType = src.MemoryType,
+        MemoryKey = src.MemoryKey,
+        Content = content,
+        Confidence = src.Confidence,
+        Importance = src.Importance,
+        AccessCount = src.AccessCount,
+        LastAccessedUtc = src.LastAccessedUtc,
+        EntitiesJson = src.EntitiesJson,
+        Provenance = src.Provenance,
+        Revision = src.Revision,
+        Status = src.Status,
+        PreventRelearn = src.PreventRelearn,
+        ExpiresAtUtc = src.ExpiresAtUtc,
+        ValidFromUtc = src.ValidFromUtc,
+        ValidUntilUtc = src.ValidUntilUtc,
+        SupersededById = src.SupersededById,
+        SensitivityTier = src.SensitivityTier,
+        ScopeTagsJson = src.ScopeTagsJson,
+        SceneKey = src.SceneKey,
+        IsEncrypted = clearLocalCipher ? false : src.IsEncrypted,
+        CiphertextBlob = clearLocalCipher ? null : src.CiphertextBlob,
+        NonceB64 = clearLocalCipher ? "" : src.NonceB64,
+        TagB64 = clearLocalCipher ? "" : src.TagB64,
+        SearchSummary = src.SearchSummary,
+        EvidenceQuote = "",
+        ContentHash = src.ContentHash,
+        TtlDays = src.TtlDays,
+        CreatedAtUtc = src.CreatedAtUtc,
+        UpdatedAtUtc = src.UpdatedAtUtc
+    };
+
+    private int MergeMemories(List<CanonicalMemoryItem>? incoming, bool sourceWasEncrypted)
     {
         if (incoming == null || incoming.Count == 0)
             return 0;
 
         var changed = 0;
-        var localById = _db.ListMemoryItems(statusFilter: null)
-            .ToDictionary(m => m.Id, StringComparer.Ordinal);
+        var allLocal = _db.ListMemoryItems(statusFilter: null);
+        var localById = allLocal.ToDictionary(m => m.Id, StringComparer.Ordinal);
+        var localTombstoneHashes = new HashSet<string>(
+            allLocal
+                .Where(m => (m.PreventRelearn || string.Equals(m.Status, "forgotten", StringComparison.OrdinalIgnoreCase))
+                            && !string.IsNullOrWhiteSpace(m.ContentHash))
+                .Select(m => m.ContentHash),
+            StringComparer.OrdinalIgnoreCase);
 
         foreach (var remote in incoming)
         {
             if (string.IsNullOrWhiteSpace(remote.Id))
                 continue;
 
+            var tier = MemorySensitivityHelper.Parse(remote.SensitivityTier);
+            if (tier == MemorySensitivityTier.L3_VaultSecret)
+                continue;
+
+            var remoteTombstone = remote.PreventRelearn || string.Equals(remote.Status, "forgotten", StringComparison.OrdinalIgnoreCase);
+
+            // Defense in depth: reject active L2 items arriving outside AES-256-GCM E2EE envelope
+            if (!remoteTombstone && tier == MemorySensitivityTier.L2_SensitivePrivate && !sourceWasEncrypted)
+                continue;
+
+            // Cross-device tombstone-wins by ContentHash (prevents resurrecting forgotten L2 items under new IDs)
+            if (!remoteTombstone && !string.IsNullOrWhiteSpace(remote.ContentHash) && localTombstoneHashes.Contains(remote.ContentHash))
+                continue;
+
+            var preparedRemote = PrepareRemoteForLocalStorage(remote, remoteTombstone);
+
             if (!localById.TryGetValue(remote.Id, out var local))
             {
-                _db.UpsertMemoryItem(remote);
-                localById[remote.Id] = remote;
+                _db.UpsertMemoryItem(preparedRemote);
+                localById[remote.Id] = preparedRemote;
+                if (remoteTombstone && !string.IsNullOrWhiteSpace(remote.ContentHash))
+                    localTombstoneHashes.Add(remote.ContentHash);
                 changed++;
                 continue;
             }
 
             // Security invariant: PreventRelearn / forgotten tombstones ALWAYS win across devices!
             var localTombstone = local.PreventRelearn || string.Equals(local.Status, "forgotten", StringComparison.OrdinalIgnoreCase);
-            var remoteTombstone = remote.PreventRelearn || string.Equals(remote.Status, "forgotten", StringComparison.OrdinalIgnoreCase);
 
             if (localTombstone && !remoteTombstone)
                 continue;
@@ -274,18 +371,38 @@ public sealed class CrossDeviceSyncService
             if (remoteTombstone && !localTombstone)
             {
                 _db.ForgetMemoryItem(remote.Id, preventRelearn: remote.PreventRelearn);
+                if (!string.IsNullOrWhiteSpace(remote.ContentHash))
+                    localTombstoneHashes.Add(remote.ContentHash);
                 changed++;
                 continue;
             }
 
             if (remote.UpdatedAtUtc > local.UpdatedAtUtc || remote.Revision > local.Revision)
             {
-                _db.UpsertMemoryItem(remote);
+                _db.UpsertMemoryItem(preparedRemote);
                 changed++;
             }
         }
 
         return changed;
+    }
+
+    private CanonicalMemoryItem PrepareRemoteForLocalStorage(CanonicalMemoryItem remote, bool isTombstone)
+    {
+        if (isTombstone)
+            return remote;
+
+        var tier = MemorySensitivityHelper.Parse(remote.SensitivityTier);
+        if (tier == MemorySensitivityTier.L2_SensitivePrivate && _memoryCrypto != null && !remote.IsEncrypted)
+        {
+            var scopes = PrivacySensitivityClassifier.ParseScopeTags(remote.ScopeTagsJson);
+            var summary = string.IsNullOrWhiteSpace(remote.SearchSummary)
+                ? ReversiblePseudonymizer.BuildSafeSearchSummary(remote.Content, scopes)
+                : remote.SearchSummary;
+            return _memoryCrypto.PrepareForEncryptedStorage(remote, summary);
+        }
+
+        return remote;
     }
 
     private int MergeReminders(List<ReminderItem>? incoming)

@@ -266,9 +266,15 @@ public class PetViewModel : INotifyPropertyChanged
         if (ShouldRunScreenAwareness())
             _screenAwareness.Start();
 
-        // Memory bridge reads the active Sidecar manager dynamically (always uses current Bearer token)
+        // Memory bridge unified onto single-track V7 CanonicalMemoryManager + Option A PreferenceExtractor
         _memoryBridge = MemoryBridgeService.CreateDynamic(
-            _coreMemory, _proceduralMemory, _observationBuffer, () => _assistantHost?.Sidecar.Manager);
+            _coreMemory,
+            _proceduralMemory,
+            _observationBuffer,
+            () => _assistantHost?.Sidecar.Manager,
+            httpHandler: null,
+            canonicalMemory: _assistantHost?.CanonicalMemory,
+            preferenceExtractor: _assistantHost?.PreferenceExtractor);
 
         // Start unified host-governed sidecar ONLY when explicitly enabled AND profile permits it
         var allowBackend = _config.Config.Backend.Enabled &&

@@ -151,7 +151,8 @@ public sealed class ContextWindowManager
         ModelContextProfile profile,
         IReadOnlyList<ContextAttachment>? attachments = null,
         IReadOnlyList<KnowledgeSearchHit>? ragHits = null,
-        string? toolCatalogSummary = null)
+        string? toolCatalogSummary = null,
+        string? dynamicMemoryBlock = null)
     {
         var (stablePrefix, prefixHash) = BuildStableSystemPrefix(toolCatalogSummary: toolCatalogSummary);
         var prefixTokens = EstimateTokens(stablePrefix);
@@ -217,6 +218,7 @@ public sealed class ContextWindowManager
             userInput ?? "",
             attachments,
             ragHits,
+            dynamicMemoryBlock,
             ref offloadedCount);
 
         // 3. Tier-1 Condenser: Observation Masking + Head/Tail offloading on older messages
@@ -496,14 +498,21 @@ public sealed class ContextWindowManager
         string userInput,
         IReadOnlyList<ContextAttachment>? attachments,
         IReadOnlyList<KnowledgeSearchHit>? ragHits,
+        string? dynamicMemoryBlock,
         ref int offloadedCount)
     {
-        var hasExtras = (attachments is { Count: > 0 }) || (ragHits is { Count: > 0 });
+        var hasMemory = !string.IsNullOrWhiteSpace(dynamicMemoryBlock);
+        var hasExtras = (attachments is { Count: > 0 }) || (ragHits is { Count: > 0 }) || hasMemory;
         if (!hasExtras)
             return userInput;
 
         var sb = new StringBuilder();
         sb.AppendLine($"[Local Time: {DateTime.Now:yyyy-MM-dd HH:mm}]");
+
+        if (hasMemory)
+        {
+            sb.AppendLine(dynamicMemoryBlock!.Trim());
+        }
 
         if (attachments is { Count: > 0 })
         {

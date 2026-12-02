@@ -22,6 +22,8 @@ public class MemoryBridgeService : IDisposable
     private readonly ProceduralMemoryService _proceduralMemory;
     private readonly ObservationBufferService _observationBuffer;
     private readonly Func<BackendProcessManager?> _getBackend;
+    private readonly CanonicalMemoryManager? _canonicalMemory;
+    private readonly PreferenceExtractionService? _preferenceExtractor;
     private readonly HttpMessageHandler? _httpHandler;
     private readonly HttpClient _http;
     private bool _disposed;
@@ -35,7 +37,7 @@ public class MemoryBridgeService : IDisposable
         ObservationBufferService observationBuffer,
         BackendProcessManager? backend,
         HttpMessageHandler? httpHandler = null)
-        : this(coreMemory, proceduralMemory, observationBuffer, () => backend, httpHandler)
+        : this(coreMemory, proceduralMemory, observationBuffer, () => backend, httpHandler, null, null)
     {
     }
 
@@ -44,21 +46,27 @@ public class MemoryBridgeService : IDisposable
         ProceduralMemoryService proceduralMemory,
         ObservationBufferService observationBuffer,
         Func<BackendProcessManager?> getBackend,
-        HttpMessageHandler? httpHandler = null)
-        => new(coreMemory, proceduralMemory, observationBuffer, getBackend, httpHandler);
+        HttpMessageHandler? httpHandler = null,
+        CanonicalMemoryManager? canonicalMemory = null,
+        PreferenceExtractionService? preferenceExtractor = null)
+        => new(coreMemory, proceduralMemory, observationBuffer, getBackend, httpHandler, canonicalMemory, preferenceExtractor);
 
     private MemoryBridgeService(
         CoreMemoryService coreMemory,
         ProceduralMemoryService proceduralMemory,
         ObservationBufferService observationBuffer,
         Func<BackendProcessManager?> getBackend,
-        HttpMessageHandler? httpHandler = null)
+        HttpMessageHandler? httpHandler = null,
+        CanonicalMemoryManager? canonicalMemory = null,
+        PreferenceExtractionService? preferenceExtractor = null)
     {
         _coreMemory = coreMemory;
         _proceduralMemory = proceduralMemory;
         _observationBuffer = observationBuffer;
         _getBackend = getBackend;
         _httpHandler = httpHandler;
+        _canonicalMemory = canonicalMemory;
+        _preferenceExtractor = preferenceExtractor;
         _http = CreateHttpClient(TimeSpan.FromMilliseconds(500));
     }
 
@@ -89,7 +97,45 @@ public class MemoryBridgeService : IDisposable
     {
         var context = new MemoryContext();
 
-        // 1. Always: load core memory (local, instant)
+        // Single-track V7 mode: read directly from canonical SQLite assistant.db (with Vector + FTS5 + Contextual Integrity)
+        if (_canonicalMemory != null)
+        {
+            var prepared = await _canonicalMemory.PreparePromptBlockAsync(
+                userMessage,
+                MemoryEgressDestination.CloudLlm,
+                isWorkMode: false,
+                maxItems: 10).ConfigureAwait(false);
+
+            var canonicalFacts = new List<string>();
+            var prefs = new List<string>();
+            var topics = new List<string>();
+            var events = new List<string>();
+
+            foreach (var item in prepared.IncludedMemories)
+            {
+                var tier = MemorySensitivityHelper.Parse(item.SensitivityTier);
+                var text = tier == MemorySensitivityTier.L2_SensitivePrivate
+                    ? ReversiblePseudonymizer.Pseudonymize(item.Content, prepared.PseudonymMap)
+                    : item.Content;
+
+                if (item.Category is "preference" or "belief" || item.MemoryType == "belief")
+                    prefs.Add(text);
+                else if (item.Category == "event")
+                    events.Add(text);
+                else if (item.Category == "episode" || item.MemoryType == "episodic")
+                    topics.Add(text);
+                else
+                    canonicalFacts.Add(text);
+            }
+
+            context.UserFacts = canonicalFacts;
+            context.Preferences = prefs;
+            context.UpcomingEvents = events;
+            context.RecentTopics = topics;
+            return context;
+        }
+
+        // Legacy fallback mode (only when no CanonicalMemoryManager is injected in isolated unit tests)
         var core = _coreMemory.Current;
         context.UserName = core.UserProfile.Name;
         context.CommunicationStyle = core.Personality.CommunicationStyle;
@@ -171,6 +217,23 @@ public class MemoryBridgeService : IDisposable
     /// </summary>
     public async Task SubmitForExtraction(string userMessage, string assistantResponse)
     {
+        // Single-track V7 mode: route Pet Chat extraction through Option A PreferenceExtractionService -> assistant.db
+        if (_preferenceExtractor != null)
+        {
+            try
+            {
+                await _preferenceExtractor.IngestTurnAsync(
+                    userMessage,
+                    assistantResponse,
+                    turnHadUntrustedData: false).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Non-critical
+            }
+            return;
+        }
+
         var backend = _getBackend();
         if (backend is not { IsReady: true })
             return;

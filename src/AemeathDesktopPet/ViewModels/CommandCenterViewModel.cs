@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Globalization;
+using System.IO;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using AemeathDesktopPet.Host;
@@ -134,6 +135,11 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
     private string _memorySearchQuery = "";
     private string _newMemoryInput = "";
     private string _newMemoryCategory = "fact";
+    private string _newMemoryTier = "Auto";
+    private string _newVaultTitle = "";
+    private string _newVaultSecret = "";
+    private string _unlockedVaultPreview = "";
+    private string _memoryVectorSummary = "Vectors: 0 indexed";
     private string _scratchNoteTitle = "";
     private string _scratchNoteContent = "";
     private string _statusNotice = "";
@@ -158,6 +164,8 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
     public ObservableCollection<AssistantTaskRecord> PendingApprovals { get; } = new();
     public ObservableCollection<ExecutionReceiptRecord> Receipts { get; } = new();
     public ObservableCollection<CanonicalMemoryItem> Memories { get; } = new();
+    public ObservableCollection<PendingMemoryProposal> PendingMemoryProposals { get; } = new();
+    public ObservableCollection<KnowledgeVaultEntry> VaultEntries { get; } = new();
     public ObservableCollection<AuditLogEntry> AuditEntries { get; } = new();
     public ObservableCollection<KnowledgeRootRecord> KnowledgeRoots { get; } = new();
     public ObservableCollection<KnowledgeSearchHit> KnowledgeSearchResults { get; } = new();
@@ -452,6 +460,67 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
     }
 
     public IReadOnlyList<string> MemoryCategories { get; } = new[] { "fact", "preference", "profile", "event" };
+    public IReadOnlyList<string> MemorySensitivityTiers { get; } = new[] { "Auto", "L0", "L1", "L2" };
+
+    public string NewMemoryTier
+    {
+        get => _newMemoryTier;
+        set
+        {
+            _newMemoryTier = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(MemoryTierButtonLabel));
+        }
+    }
+
+    public string MemoryTierButtonLabel => $"Tier: {_newMemoryTier}";
+
+    public void CycleMemoryTier()
+    {
+        var idx = -1;
+        for (var i = 0; i < MemorySensitivityTiers.Count; i++)
+        {
+            if (string.Equals(MemorySensitivityTiers[i], _newMemoryTier, StringComparison.OrdinalIgnoreCase))
+            {
+                idx = i;
+                break;
+            }
+        }
+        NewMemoryTier = MemorySensitivityTiers[(idx + 1) % MemorySensitivityTiers.Count];
+    }
+
+    public bool HasPendingMemoryProposals => PendingMemoryProposals.Count > 0;
+
+    public string MemoryVectorSummary
+    {
+        get => _memoryVectorSummary;
+        private set { _memoryVectorSummary = value; OnPropertyChanged(); }
+    }
+
+    public string NewVaultTitle
+    {
+        get => _newVaultTitle;
+        set { _newVaultTitle = value; OnPropertyChanged(); }
+    }
+
+    public string NewVaultSecret
+    {
+        get => _newVaultSecret;
+        set { _newVaultSecret = value; OnPropertyChanged(); }
+    }
+
+    public string UnlockedVaultPreview
+    {
+        get => _unlockedVaultPreview;
+        private set
+        {
+            _unlockedVaultPreview = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(HasUnlockedVaultPreview));
+        }
+    }
+
+    public bool HasUnlockedVaultPreview => !string.IsNullOrEmpty(_unlockedVaultPreview);
 
     public bool IsEditingMemory => !string.IsNullOrEmpty(_editingMemoryId);
 
@@ -1217,12 +1286,105 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         if (string.IsNullOrEmpty(text))
             return;
 
-        var saved = _host.CanonicalMemory.AddMemory(text, NewMemoryCategory, provenance: "user");
+        var explicitTier = string.Equals(NewMemoryTier, "Auto", StringComparison.OrdinalIgnoreCase)
+            ? null
+            : NewMemoryTier;
+        var saved = _host.CanonicalMemory.AddMemory(
+            text,
+            NewMemoryCategory,
+            provenance: "user",
+            sensitivityTier: explicitTier);
         NewMemoryInput = "";
         StatusNotice = saved != null
-            ? $"Saved canonical memory (rev {saved.Revision})."
-            : "Blocked by an existing 'Prevent re-learning' tombstone.";
+            ? $"Saved canonical memory ({saved.TierBadge}, rev {saved.Revision})."
+            : "Item was either isolated into L3 Knowledge Vault or blocked by a 'Prevent re-learning' tombstone.";
         RefreshAll();
+    }
+
+    public async Task ApproveMemoryProposalAsync(string proposalId)
+    {
+        var saved = await _host.CanonicalMemory.ApprovePendingProposalAsync(proposalId);
+        StatusNotice = saved != null
+            ? $"Confirmed & encrypted L2 private memory (rev {saved.Revision})."
+            : "Could not approve memory proposal.";
+        RefreshAll();
+    }
+
+    public void RejectMemoryProposal(string proposalId, bool preventRelearn = true)
+    {
+        if (_host.CanonicalMemory.RejectPendingProposal(proposalId, preventRelearn))
+        {
+            StatusNotice = preventRelearn
+                ? "Private memory proposal rejected and blocked from re-learning."
+                : "Private memory proposal dismissed.";
+        }
+        RefreshAll();
+    }
+
+    public async Task ReindexMemoryVectorsAsync()
+    {
+        var count = await _host.CanonicalMemory.ReindexVectorsAsync();
+        StatusNotice = $"Indexed {count} active memory vector(s) ({_host.MemoryVectorIndex.ActiveModelId}).";
+        RefreshMemories();
+        RefreshAudit();
+    }
+
+    public void ExportMemoryMarkdown(string filePath)
+    {
+        var md = _host.CanonicalMemory.ExportReadableMarkdown(includeDecryptedL2: false);
+        File.WriteAllText(filePath, md, System.Text.Encoding.UTF8);
+        StatusNotice = $"Exported readable MEMORY.md to {filePath} (L2 masked, L3 vault excluded).";
+        RefreshAudit();
+    }
+
+    public void AddVaultSecret()
+    {
+        var title = NewVaultTitle.Trim();
+        var secret = NewVaultSecret.Trim();
+        if (string.IsNullOrEmpty(title) || string.IsNullOrEmpty(secret))
+        {
+            StatusNotice = "Enter both a title and secret content for the L3 Knowledge Vault.";
+            return;
+        }
+
+        var entry = _host.CanonicalMemory.AddVaultEntry(title, "private_note", secret);
+        NewVaultTitle = "";
+        NewVaultSecret = "";
+        StatusNotice = entry != null
+            ? $"Encrypted & stored \"{entry.Title}\" in L3 Knowledge Vault (zero vector, zero auto-recall)."
+            : "Unable to store L3 Vault entry.";
+        RefreshMemories();
+        RefreshAudit();
+    }
+
+    public void UnlockVaultSecret(string id)
+    {
+        var entry = VaultEntries.FirstOrDefault(v => v.Id == id);
+        var plain = _host.CanonicalMemory.UnlockVaultEntry(id);
+        UnlockedVaultPreview = plain != null
+            ? $"[{entry?.Title ?? id}] {plain}"
+            : "";
+        StatusNotice = plain != null
+            ? $"Unlocked L3 Vault entry \"{entry?.Title ?? id}\" locally in RAM."
+            : "Failed to decrypt L3 Vault entry.";
+        RefreshAudit();
+    }
+
+    public void LockVaultSecrets()
+    {
+        UnlockedVaultPreview = "";
+        StatusNotice = "Locked L3 Knowledge Vault preview.";
+    }
+
+    public void DeleteVaultSecret(string id)
+    {
+        if (_host.CanonicalMemory.DeleteVaultEntry(id))
+        {
+            UnlockedVaultPreview = "";
+            StatusNotice = "Deleted L3 Knowledge Vault entry.";
+        }
+        RefreshMemories();
+        RefreshAudit();
     }
 
     public void UpdateCanonicalMemory(string id, string newContent)
@@ -1779,7 +1941,21 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         Memories.Clear();
         foreach (var item in _host.CanonicalMemory.Search(_memorySearchQuery, "active"))
             Memories.Add(item);
+
+        PendingMemoryProposals.Clear();
+        foreach (var prop in _host.CanonicalMemory.ListPendingProposals("pending"))
+            PendingMemoryProposals.Add(prop);
+
+        VaultEntries.Clear();
+        foreach (var entry in _host.CanonicalMemory.ListVaultEntries())
+            VaultEntries.Add(entry);
+
+        var vecCount = _host.Database.CountMemoryVectors();
+        var model = _host.MemoryVectorIndex.ActiveModelId;
+        MemoryVectorSummary = $"Vectors: {vecCount} ({model})";
+
         OnPropertyChanged(nameof(MemoryRevision));
+        OnPropertyChanged(nameof(HasPendingMemoryProposals));
     }
 
     private void RefreshDiagnostics()

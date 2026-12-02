@@ -1094,30 +1094,48 @@
         <StackPanel>
           <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,16">
             <StackPanel>
-              <DockPanel Margin="0,0,0,10">
-                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                  <Button x:Name="ConsolidateMemoriesButton" Style="{StaticResource SecondaryButtonStyle}"
-                          Content="Consolidate" Click="ConsolidateMemories_Click" Padding="10,4" Margin="0,0,10,0"
-                          AutomationProperties.AutomationId="ConsolidateMemoriesButton"
-                          AutomationProperties.Name="Run Sleep-Time Memory Consolidation"/>
-                  <TextBlock FontSize="12" Foreground="{StaticResource AccentCyanBrush}" VerticalAlignment="Center">
-                    <Run Text="Host SQLite Revision: #"/><Run Text="{Binding MemoryRevision, Mode=OneWay}"/>
-                  </TextBlock>
-                </StackPanel>
-                <TextBlock Text="Add Canonical Memory" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"
+              <DockPanel Margin="0,0,0,8">
+                <TextBlock DockPanel.Dock="Right" FontSize="12" Foreground="{StaticResource AccentCyanBrush}" VerticalAlignment="Center">
+                  <Run Text="Rev #"/><Run Text="{Binding MemoryRevision, Mode=OneWay}"/>
+                  <Run Text="  •  "/><Run Text="{Binding MemoryVectorSummary, Mode=OneWay}"/>
+                </TextBlock>
+                <TextBlock Text="Add Canonical Memory (V7 Vector + Privacy)" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"
                            Foreground="{StaticResource TextPrimaryBrush}"/>
               </DockPanel>
+              <WrapPanel Orientation="Horizontal" Margin="0,0,0,10">
+                <Button x:Name="ReindexMemoryVectorsButton" Style="{StaticResource SecondaryButtonStyle}"
+                        Content="Reindex Vectors" Click="ReindexMemoryVectors_Click" Padding="10,4" Margin="0,0,8,4"
+                        AutomationProperties.AutomationId="ReindexMemoryVectorsButton"
+                        AutomationProperties.Name="Reindex Memory Vector Database"/>
+                <Button x:Name="ExportMemoryMarkdownButton" Style="{StaticResource SecondaryButtonStyle}"
+                        Content="Export MEMORY.md" Click="ExportMemoryMarkdown_Click" Padding="10,4" Margin="0,0,8,4"
+                        AutomationProperties.AutomationId="ExportMemoryMarkdownButton"
+                        AutomationProperties.Name="Export Readable Memory Markdown"/>
+                <Button x:Name="ConsolidateMemoriesButton" Style="{StaticResource SecondaryButtonStyle}"
+                        Content="Consolidate" Click="ConsolidateMemories_Click" Padding="10,4" Margin="0,0,0,4"
+                        AutomationProperties.AutomationId="ConsolidateMemoriesButton"
+                        AutomationProperties.Name="Run Sleep-Time Memory Consolidation"/>
+              </WrapPanel>
               <DockPanel>
-                <Button DockPanel.Dock="Right" x:Name="AddMemoryButton"
-                        Style="{StaticResource PrimaryButtonStyle}"
-                        Click="AddMemory_Click" Margin="10,0,0,0"
-                        AutomationProperties.AutomationId="AddMemoryButton"
-                        AutomationProperties.Name="Save Memory Item">
-                  <TextBlock Text="Save Memory"/>
-                </Button>
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="10,0,0,0">
+                  <Button x:Name="MemoryTierButton"
+                          Style="{StaticResource SecondaryButtonStyle}"
+                          Content="{Binding MemoryTierButtonLabel}"
+                          Click="CycleMemoryTier_Click" Margin="0,0,8,0"
+                          ToolTip="Click to cycle privacy tier: Auto, L0 General, L1 Preference, L2 AES-256-GCM Private"
+                          AutomationProperties.AutomationId="MemoryTierButton"
+                          AutomationProperties.Name="Cycle Memory Privacy Sensitivity Tier"/>
+                  <Button x:Name="AddMemoryButton"
+                          Style="{StaticResource PrimaryButtonStyle}"
+                          Click="AddMemory_Click"
+                          AutomationProperties.AutomationId="AddMemoryButton"
+                          AutomationProperties.Name="Save Memory Item">
+                    <TextBlock Text="Save Memory"/>
+                  </Button>
+                </StackPanel>
                 <TextBox x:Name="NewMemoryInputBox"
                          Style="{StaticResource ModernTextBoxStyle}"
-                         Tag="Add a durable preference or fact (stored in local SQLite)..."
+                         Tag="Add a durable preference or fact (L2 auto-encrypted with AES-256-GCM)..."
                          Text="{Binding NewMemoryInput, UpdateSourceTrigger=PropertyChanged}"
                          KeyDown="NewMemoryBox_KeyDown"
                          AutomationProperties.AutomationId="NewMemoryInputBox"
@@ -1126,7 +1144,50 @@
             </StackPanel>
           </Border>
 
-          <Border Style="{StaticResource CardBorderStyle}">
+          <!-- Option A: Pending L2 Private Memory Proposals Confirmation Card -->
+          <Border Style="{StaticResource CardBorderStyle}"
+                  Visibility="{Binding HasPendingMemoryProposals, Converter={StaticResource BoolToVis}}"
+                  BorderBrush="{StaticResource AccentAmberBrush}" Margin="0,0,0,16">
+            <StackPanel>
+              <TextBlock Text="Pending Sensitive Private Memories (L2 · Confirmation Required)"
+                         FontSize="14" FontWeight="SemiBold"
+                         Foreground="{StaticResource AccentAmberBrush}" Margin="0,0,0,4"/>
+              <TextBlock Text="Automatically detected L2 sensitive facts wait here encrypted at rest until you approve (stored with AES-256-GCM + Option B cloud pseudonymization) or reject &amp; block re-learning."
+                         FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,0,0,10"/>
+              <ItemsControl x:Name="PendingProposalsList" ItemsSource="{Binding PendingMemoryProposals}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate>
+                    <Border Background="{StaticResource SurfaceElevatedBrush}"
+                            BorderBrush="{StaticResource AccentAmberBrush}"
+                            BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,0,0,8">
+                      <DockPanel>
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                          <Button Style="{StaticResource PrimaryButtonStyle}"
+                                  Content="Approve (L2 🔒)" Tag="{Binding Id}" Click="ApproveMemoryProposal_Click"
+                                  Margin="0,0,6,0"
+                                  AutomationProperties.Name="Approve Pending L2 Private Memory"/>
+                          <Button Style="{StaticResource DangerButtonStyle}"
+                                  Content="Reject &amp; Block" Tag="{Binding Id}" Click="RejectMemoryProposal_Click"
+                                  AutomationProperties.Name="Reject and Block Pending Private Memory"/>
+                        </StackPanel>
+                        <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
+                          <TextBlock Text="{Binding ProposedContent}" FontSize="13"
+                                     Foreground="{StaticResource TextPrimaryBrush}" TextWrapping="Wrap"/>
+                          <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Margin="0,3,0,0">
+                            <Run Text="Tier: "/><Run Text="{Binding SensitivityTier}"/>
+                            <Run Text="  •  Category: "/><Run Text="{Binding Category}"/>
+                            <Run Text="  •  Detected: "/><Run Text="{Binding CreatedDisplayLocal, Mode=OneWay}"/>
+                          </TextBlock>
+                        </StackPanel>
+                      </DockPanel>
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </Border>
+
+          <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,16">
             <StackPanel>
               <DockPanel Margin="0,0,0,12">
                 <TextBox DockPanel.Dock="Right" x:Name="MemorySearchBox" Width="240"
@@ -1186,9 +1247,83 @@
                           <TextBlock Text="{Binding Content}" FontSize="13.5"
                                      Foreground="{StaticResource TextPrimaryBrush}" TextWrapping="Wrap"/>
                           <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Margin="0,3,0,0">
-                            <Run Text="Category: "/><Run Text="{Binding Category}"/>
+                            <Run Text="{Binding TierBadge, Mode=OneWay}" Foreground="{StaticResource AccentCyanBrush}"/>
+                            <Run Text="  •  Category: "/><Run Text="{Binding Category}"/>
                             <Run Text="  •  Source: "/><Run Text="{Binding Provenance}"/>
                             <Run Text="  •  Rev #"/><Run Text="{Binding Revision}"/>
+                          </TextBlock>
+                        </StackPanel>
+                      </DockPanel>
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </Border>
+
+          <!-- MIRIX-2.0 L3 Knowledge Vault (AES-256-GCM · Zero Vector · Zero Auto-Recall) -->
+          <Border Style="{StaticResource CardBorderStyle}">
+            <StackPanel>
+              <TextBlock Text="L3 Knowledge Vault (AES-256-GCM · Zero Vector · Zero Auto-Recall)"
+                         FontSize="14" FontWeight="SemiBold"
+                         Foreground="{StaticResource AccentCyanBrush}" Margin="0,0,0,4"/>
+              <TextBlock Text="Verbatim private secrets stored here are NEVER embedded, NEVER indexed in FTS5, NEVER sent to any LLM, and NEVER synced to other devices."
+                         FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,0,0,10"/>
+              <WrapPanel Orientation="Horizontal" Margin="0,0,0,10">
+                <TextBox x:Name="VaultTitleInputBox" Width="180" Margin="0,0,8,4"
+                         Style="{StaticResource ModernTextBoxStyle}"
+                         Tag="Label (e.g. Passport Note)"
+                         Text="{Binding NewVaultTitle, UpdateSourceTrigger=PropertyChanged}"
+                         AutomationProperties.AutomationId="VaultTitleInputBox"
+                         AutomationProperties.Name="L3 Vault Entry Title"/>
+                <TextBox x:Name="VaultSecretInputBox" Width="320" Margin="0,0,8,4"
+                         Style="{StaticResource ModernTextBoxStyle}"
+                         Tag="Encrypted secret content (stays locked on disk)..."
+                         Text="{Binding NewVaultSecret, UpdateSourceTrigger=PropertyChanged}"
+                         AutomationProperties.AutomationId="VaultSecretInputBox"
+                         AutomationProperties.Name="L3 Vault Secret Content"/>
+                <Button x:Name="AddVaultEntryButton" Style="{StaticResource PrimaryButtonStyle}"
+                        Click="AddVaultSecret_Click" Margin="0,0,0,4"
+                        AutomationProperties.AutomationId="AddVaultEntryButton"
+                        AutomationProperties.Name="Encrypt and Save to L3 Vault">
+                  <TextBlock Text="Lock in Vault"/>
+                </Button>
+              </WrapPanel>
+
+              <Border Visibility="{Binding HasUnlockedVaultPreview, Converter={StaticResource BoolToVis}}"
+                      Background="{StaticResource SurfaceElevatedBrush}"
+                      BorderBrush="{StaticResource AccentCyanBrush}"
+                      BorderThickness="1" CornerRadius="8" Padding="10" Margin="0,0,0,10">
+                <DockPanel>
+                  <Button DockPanel.Dock="Right" Style="{StaticResource SecondaryButtonStyle}"
+                          Content="Lock" Click="LockVaultSecrets_Click" Margin="8,0,0,0"
+                          AutomationProperties.Name="Lock Vault Preview"/>
+                  <TextBlock Text="{Binding UnlockedVaultPreview}" FontSize="12.5"
+                             FontFamily="{StaticResource MonoFontFamily}"
+                             Foreground="{StaticResource TextPrimaryBrush}" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                </DockPanel>
+              </Border>
+
+              <ItemsControl x:Name="VaultEntriesList" ItemsSource="{Binding VaultEntries}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate>
+                    <Border Background="{StaticResource SurfaceElevatedBrush}"
+                            BorderBrush="{StaticResource BorderSubtleBrush}"
+                            BorderThickness="1" CornerRadius="8" Padding="12,8" Margin="0,0,0,6">
+                      <DockPanel>
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                          <Button Style="{StaticResource SecondaryButtonStyle}"
+                                  Content="Unlock" Tag="{Binding Id}" Click="UnlockVaultSecret_Click" Margin="0,0,6,0"
+                                  AutomationProperties.Name="Unlock Vault Entry Locally"/>
+                          <Button Style="{StaticResource DangerButtonStyle}"
+                                  Content="Delete" Tag="{Binding Id}" Click="DeleteVaultSecret_Click"
+                                  AutomationProperties.Name="Delete Vault Entry"/>
+                        </StackPanel>
+                        <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
+                          <TextBlock Text="{Binding Title}" FontSize="13" FontWeight="SemiBold"
+                                     Foreground="{StaticResource TextPrimaryBrush}"/>
+                          <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}">
+                            <Run Text="L3 🔐 Encrypted  •  Updated: "/><Run Text="{Binding UpdatedDisplayLocal, Mode=OneWay}"/>
                           </TextBlock>
                         </StackPanel>
                       </DockPanel>

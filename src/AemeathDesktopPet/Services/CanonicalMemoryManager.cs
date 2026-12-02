@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
@@ -8,64 +9,95 @@ using AemeathDesktopPet.Models;
 namespace AemeathDesktopPet.Services;
 
 /// <summary>
-/// Loop 3 & Schema v4 host-authoritative Cognitive Memory Center backed by SQLite assistant.db.
-/// Combines CoALA taxonomy (semantic/episodic/procedural), Stanford Generative Agents tripartite
-/// retrieval scoring (Recency x Importance x Relevance + access reinforcement), Zep/Graphiti
-/// bi-temporal superseding, Zettelkasten 1-hop entity linking, and prevent-relearn tombstones.
+/// V7 Unified Single-Track Cognitive &amp; Privacy-Aware Memory Center backed by SQLite assistant.db.
+/// Combines:
+/// - MIRIX-2.0 multi-type taxonomy (semantic / episodic / procedural / belief) + L3 Knowledge Vault
+/// - Embedded Vector DB (Qwen3-Embedding-0.6B MRL-512 SQ8 + offline semantic hash fallback) + FTS5 + 1-hop Graph + Stanford Tripartite RRF
+/// - 4-Tier Contextual Integrity sensitivity (L0/L1/L2/L3) + AES-256-GCM L2 encryption at rest
+/// - Option B Reversible On-Device Pseudonymization for Cloud LLM / Antigravity
+/// - Option A Pending Confirmation Queue for automatically extracted L2 sensitive items
+/// - Zep/Graphiti bi-temporal superseding &amp; SHA-256 content-hash prevent_relearn tombstones.
 /// </summary>
 public sealed partial class CanonicalMemoryManager
 {
     private readonly AssistantDatabase _db;
     private readonly Func<BackendProcessManager?> _getBackend;
     private readonly HttpMessageHandler? _httpHandler;
+    private readonly MemoryCryptoService? _crypto;
+    private readonly MemoryVectorIndexService? _vectorIndex;
+    private readonly ILocalRerankerProvider? _reranker;
 
     public event Action? MemoriesChanged;
 
     public long CurrentRevision => _db.GetLatestMemoryRevision();
+    public MemoryCryptoService? Crypto => _crypto;
+    public MemoryVectorIndexService? VectorIndex => _vectorIndex;
 
     public CanonicalMemoryManager(
         AssistantDatabase db,
         BackendProcessManager? backend = null,
-        HttpMessageHandler? httpHandler = null)
-        : this(db, () => backend, httpHandler)
+        HttpMessageHandler? httpHandler = null,
+        MemoryCryptoService? crypto = null,
+        MemoryVectorIndexService? vectorIndex = null,
+        ILocalRerankerProvider? reranker = null)
+        : this(db, () => backend, httpHandler, crypto, vectorIndex, reranker)
     {
     }
 
     public CanonicalMemoryManager(
         AssistantDatabase db,
         Func<BackendProcessManager?> getBackend,
-        HttpMessageHandler? httpHandler = null)
+        HttpMessageHandler? httpHandler = null,
+        MemoryCryptoService? crypto = null,
+        MemoryVectorIndexService? vectorIndex = null,
+        ILocalRerankerProvider? reranker = null)
     {
         _db = db;
         _getBackend = getBackend;
         _httpHandler = httpHandler;
+        _crypto = crypto;
+        _vectorIndex = vectorIndex;
+        _reranker = reranker;
     }
 
     public List<CanonicalMemoryItem> Search(string? query = null, string? statusFilter = "active")
     {
         var now = DateTime.UtcNow;
-        var raw = _db.ListMemoryItems(statusFilter, query)
+        var allFiltered = _db.ListMemoryItems(statusFilter, null)
             .Where(m => !m.ExpiresAtUtc.HasValue || m.ExpiresAtUtc.Value > now)
+            .Where(m => !string.Equals(m.SensitivityTier, "L3", StringComparison.OrdinalIgnoreCase))
             .ToList();
 
-        if (!string.IsNullOrWhiteSpace(query) && raw.Count == 0 && statusFilter == "active")
-        {
-            // Fallback to cognitive token/entity scoring across active items when substring LIKE misses
-            var allActive = _db.ListMemoryItems("active", null)
-                .Where(m => !m.ExpiresAtUtc.HasValue || m.ExpiresAtUtc.Value > now)
-                .ToList();
-            return RankMemories(allActive, query, now)
-                .Where(r => r.Relevance > 0.08)
-                .Select(r => r.Item)
-                .ToList();
-        }
+        DecryptAllInPlace(allFiltered);
 
-        return RankMemories(raw, query, now).Select(r => r.Item).ToList();
+        if (string.IsNullOrWhiteSpace(query))
+            return RankMemories(allFiltered, null, now).Select(r => r.Item).ToList();
+
+        var qLower = query.Trim().ToLowerInvariant();
+        var directMatches = allFiltered
+            .Where(m =>
+                (m.Content ?? "").Contains(qLower, StringComparison.OrdinalIgnoreCase) ||
+                (m.SearchSummary ?? "").Contains(qLower, StringComparison.OrdinalIgnoreCase) ||
+                (m.Category ?? "").Contains(qLower, StringComparison.OrdinalIgnoreCase) ||
+                (m.MemoryKey ?? "").Contains(qLower, StringComparison.OrdinalIgnoreCase) ||
+                (m.EntitiesJson ?? "").Contains(qLower, StringComparison.OrdinalIgnoreCase) ||
+                (m.ScopeTagsJson ?? "").Contains(qLower, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        if (directMatches.Count > 0)
+            return RankMemories(directMatches, query, now).Select(r => r.Item).ToList();
+
+        // Fallback to FTS5 + cognitive token/entity scoring
+        var ftsIds = new HashSet<string>(_db.SearchMemoryFts(query, limit: 20).Select(x => x.MemoryId), StringComparer.Ordinal);
+        return RankMemories(allFiltered, query, now)
+            .Where(r => r.Relevance > 0.08 || ftsIds.Contains(r.Item.Id))
+            .Select(r => r.Item)
+            .ToList();
     }
 
     /// <summary>
     /// Ranked cognitive retrieval using Stanford tripartite scoring (Recency x Importance x Relevance)
-    /// + synaptic access reinforcement + optional 1-hop Zettelkasten associative graph expansion.
+    /// + FTS5 + synaptic access reinforcement + optional 1-hop Zettelkasten associative graph expansion.
     /// </summary>
     public List<CanonicalMemoryItem> RecallForContext(
         string? query,
@@ -74,9 +106,7 @@ public sealed partial class CanonicalMemoryManager
         bool recordAccess = true)
     {
         var now = DateTime.UtcNow;
-        var active = _db.ListMemoryItems("active", null)
-            .Where(m => !m.ExpiresAtUtc.HasValue || m.ExpiresAtUtc.Value > now)
-            .ToList();
+        var active = LoadActiveRecallableMemories(now);
         if (active.Count == 0)
             return new List<CanonicalMemoryItem>();
 
@@ -85,37 +115,229 @@ public sealed partial class CanonicalMemoryManager
         var selected = ranked.Take(primaryCount).Select(r => r.Item).ToList();
 
         if (includeAssociativeHops && selected.Count < maxItems)
-        {
-            var byId = active.ToDictionary(m => m.Id, StringComparer.Ordinal);
-            var selectedIds = new HashSet<string>(selected.Select(m => m.Id), StringComparer.Ordinal);
-            var candidates = new Dictionary<string, double>(StringComparer.Ordinal);
-
-            foreach (var seed in selected.Take(4))
-            {
-                foreach (var link in _db.ListMemoryLinksFor(seed.Id))
-                {
-                    var neighborId = link.SourceMemoryId == seed.Id ? link.TargetMemoryId : link.SourceMemoryId;
-                    if (selectedIds.Contains(neighborId) || !byId.ContainsKey(neighborId))
-                        continue;
-                    candidates[neighborId] = Math.Max(candidates.GetValueOrDefault(neighborId), link.Weight);
-                }
-            }
-
-            foreach (var pair in candidates.OrderByDescending(kv => kv.Value))
-            {
-                if (selected.Count >= maxItems)
-                    break;
-                selected.Add(byId[pair.Key]);
-                selectedIds.Add(pair.Key);
-            }
-        }
+            ExpandAssociativeHops(selected, active, maxItems);
 
         if (recordAccess && selected.Count > 0)
-        {
             _db.RecordMemoryAccess(selected.Select(m => m.Id));
-        }
 
         return selected;
+    }
+
+    /// <summary>
+    /// V7 4-Way Hybrid RRF Memory Recall:
+    /// Channel 1: Embedded Vector DB (Qwen3-Embedding-0.6B SQ8 SIMD or local-semantic-hash-v1 fallback)
+    /// Channel 2: SQLite FTS5 BM25 (with CJK bigrams)
+    /// Channel 3: Stanford Tripartite Cognitive Ranking (Recency x Importance x Relevance + access boost)
+    /// Channel 4: 1-hop Zettelkasten Entity Graph + SimpleMem Intent-Aware Scope Boost
+    /// Optional stage: Qwen3-Reranker cross-encoder refinement.
+    /// NEVER recalls L3 Vault secrets.
+    /// </summary>
+    public async Task<(List<CanonicalMemoryItem> Items, MemoryRecallTelemetry Telemetry)> RecallForContextAsync(
+        string? query,
+        int maxItems = 10,
+        bool includeAssociativeHops = true,
+        bool recordAccess = true,
+        CancellationToken ct = default)
+    {
+        var sw = Stopwatch.StartNew();
+        var now = DateTime.UtcNow;
+        var inferredScopes = PrivacySensitivityClassifier.InferQueryScopes(query);
+        var active = LoadActiveRecallableMemories(now);
+
+        if (active.Count == 0)
+        {
+            sw.Stop();
+            return (new List<CanonicalMemoryItem>(), new MemoryRecallTelemetry(
+                TotalMs: (int)sw.ElapsedMilliseconds,
+                EmbeddingModelUsed: _vectorIndex?.ActiveModelId ?? "none",
+                UsedDenseVectors: false,
+                UsedFts5: false,
+                UsedGraphHops: false,
+                UsedReranker: false,
+                InferredScopes: inferredScopes,
+                CandidateCount: 0,
+                ReturnedCount: 0,
+                PseudonymizedCount: 0,
+                BlockedCount: 0));
+        }
+
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            var top = RankMemories(active, null, now).Take(maxItems).Select(r => r.Item).ToList();
+            if (recordAccess && top.Count > 0)
+                _db.RecordMemoryAccess(top.Select(m => m.Id));
+            sw.Stop();
+            return (top, new MemoryRecallTelemetry(
+                TotalMs: (int)sw.ElapsedMilliseconds,
+                EmbeddingModelUsed: "none",
+                UsedDenseVectors: false,
+                UsedFts5: false,
+                UsedGraphHops: false,
+                UsedReranker: false,
+                InferredScopes: inferredScopes,
+                CandidateCount: active.Count,
+                ReturnedCount: top.Count,
+                PseudonymizedCount: 0,
+                BlockedCount: 0));
+        }
+
+        var byId = active.ToDictionary(m => m.Id, StringComparer.Ordinal);
+        var rrfScores = new Dictionary<string, double>(StringComparer.Ordinal);
+        const double rrfK = 60.0;
+
+        void AddRrfRankings(IEnumerable<string> orderedIds, double weight)
+        {
+            var rank = 1;
+            foreach (var id in orderedIds)
+            {
+                if (!byId.ContainsKey(id))
+                    continue;
+                rrfScores[id] = rrfScores.GetValueOrDefault(id) + (weight / (rrfK + rank));
+                rank++;
+            }
+        }
+
+        // Channel 1: Embedded Dense Vector DB
+        var usedVectors = false;
+        var modelUsed = "none";
+        if (_vectorIndex != null)
+        {
+            var (vecHits, usedModel) = await _vectorIndex.SearchVectorsAsync(query, topK: 20, ct).ConfigureAwait(false);
+            modelUsed = usedModel;
+            if (vecHits.Count > 0)
+            {
+                usedVectors = true;
+                AddRrfRankings(vecHits.Select(h => h.MemoryId), weight: 0.42);
+            }
+        }
+
+        // Channel 2: SQLite FTS5 BM25
+        var ftsHits = _db.SearchMemoryFts(query, limit: 20);
+        var usedFts = ftsHits.Count > 0;
+        if (usedFts)
+            AddRrfRankings(ftsHits.Select(h => h.MemoryId), weight: 0.28);
+
+        // Channel 3: Stanford Tripartite Cognitive Ranking
+        var tripartite = RankMemories(active, query, now);
+        AddRrfRankings(tripartite.Take(20).Select(r => r.Item.Id), weight: 0.22);
+
+        // Channel 4: SimpleMem Scope Alignment bonus (boosts dining+health allergies when asking about meals, etc.)
+        foreach (var item in active)
+        {
+            var itemScopes = PrivacySensitivityClassifier.ParseScopeTags(item.ScopeTagsJson);
+            var scopeOverlap = itemScopes.Any(s => s != "general" && inferredScopes.Contains(s, StringComparer.OrdinalIgnoreCase));
+            if (scopeOverlap)
+                rrfScores[item.Id] = rrfScores.GetValueOrDefault(item.Id) + (0.08 / (rrfK + 5.0));
+        }
+
+        var orderedCandidates = rrfScores
+            .OrderByDescending(kv => kv.Value)
+            .Select(kv => byId[kv.Key])
+            .Take(Math.Max(maxItems * 2, 16))
+            .ToList();
+
+        // Optional Cross-Encoder Rerank (Qwen3-Reranker-0.6B when Ollama reranker is configured)
+        var usedReranker = false;
+        if (_reranker is { IsConfigured: true } && orderedCandidates.Count > 2)
+        {
+            try
+            {
+                // For encrypted L2 items pass scrubbed SearchSummary to reranker to avoid unnecessary PII movement
+                var docs = orderedCandidates
+                    .Select(m => m.IsEncrypted && !string.IsNullOrWhiteSpace(m.SearchSummary) ? m.SearchSummary : m.Content)
+                    .ToList();
+                var reranked = await _reranker.RerankAsync(query, docs, maxItems, ct).ConfigureAwait(false);
+                if (reranked is { Count: > 0 })
+                {
+                    usedReranker = true;
+                    var reordered = new List<CanonicalMemoryItem>(reranked.Count);
+                    foreach (var (idx, _) in reranked.OrderByDescending(x => x.Score))
+                    {
+                        if (idx >= 0 && idx < orderedCandidates.Count)
+                            reordered.Add(orderedCandidates[idx]);
+                    }
+                    if (reordered.Count > 0)
+                        orderedCandidates = reordered;
+                }
+            }
+            catch
+            {
+                // Reranker failure degrades smoothly to RRF order
+            }
+        }
+
+        var primaryCount = includeAssociativeHops ? Math.Max(1, maxItems - 2) : maxItems;
+        var selected = orderedCandidates.Take(primaryCount).ToList();
+
+        var beforeHops = selected.Count;
+        if (includeAssociativeHops && selected.Count < maxItems)
+            ExpandAssociativeHops(selected, active, maxItems);
+        var usedGraphHops = selected.Count > beforeHops;
+
+        if (recordAccess && selected.Count > 0)
+            _db.RecordMemoryAccess(selected.Select(m => m.Id));
+
+        sw.Stop();
+        var telemetry = new MemoryRecallTelemetry(
+            TotalMs: (int)sw.ElapsedMilliseconds,
+            EmbeddingModelUsed: modelUsed,
+            UsedDenseVectors: usedVectors,
+            UsedFts5: usedFts,
+            UsedGraphHops: usedGraphHops,
+            UsedReranker: usedReranker,
+            InferredScopes: inferredScopes,
+            CandidateCount: active.Count,
+            ReturnedCount: selected.Count,
+            PseudonymizedCount: 0,
+            BlockedCount: 0);
+
+        return (selected, telemetry);
+    }
+
+    /// <summary>
+    /// End-to-end Contextual Integrity + Option B prompt builder for a single turn.
+    /// Recalls via 4-way hybrid RRF, evaluates egress rules per destination, pseudonymizes L2
+    /// items for Cloud LLM / Antigravity (returning the PseudonymMap for local UI restoration),
+    /// and strictly blocks L1/L2/L3 for Work PC / Feishu / External MCP.
+    /// </summary>
+    public async Task<PreparedMemoryPromptBlock> PreparePromptBlockAsync(
+        string? query,
+        MemoryEgressDestination destination,
+        bool isWorkMode = false,
+        int maxItems = 10,
+        CancellationToken ct = default)
+    {
+        var queryScopes = PrivacySensitivityClassifier.InferQueryScopes(query);
+        var (recalled, telemetry) = await RecallForContextAsync(
+            query,
+            maxItems: Math.Max(maxItems * 2, 16),
+            includeAssociativeHops: true,
+            recordAccess: true,
+            ct: ct).ConfigureAwait(false);
+
+        var scenes = _db.ListMemoryScenes();
+        var block = ContextualIntegrityGate.FormatForDestination(
+            items: recalled.Take(maxItems + 4).ToList(),
+            destination: destination,
+            crypto: _crypto,
+            queryScopes: queryScopes,
+            isWorkMode: isWorkMode,
+            scenes: scenes,
+            telemetry: telemetry);
+
+        if (block.IncludedMemories.Count > maxItems)
+        {
+            block = ContextualIntegrityGate.FormatForDestination(
+                items: block.IncludedMemories.Take(maxItems).ToList(),
+                destination: destination,
+                crypto: _crypto,
+                queryScopes: queryScopes,
+                isWorkMode: isWorkMode,
+                scenes: scenes,
+                telemetry: telemetry);
+        }
+
+        return block;
     }
 
     public CanonicalMemoryItem? AddMemory(
@@ -126,17 +348,91 @@ public sealed partial class CanonicalMemoryManager
         string status = "active",
         DateTime? expiresAtUtc = null,
         string? memoryType = null,
-        double? importance = null)
+        double? importance = null,
+        string? sensitivityTier = null,
+        int? ttlDays = null)
     {
+        var result = AddMemoryInternal(
+            content, category, memoryKey, provenance, status,
+            expiresAtUtc, memoryType, importance, sensitivityTier, ttlDays,
+            out var diskItem);
+
+        if (result != null && diskItem != null && _vectorIndex != null && status == "active")
+            _ = Task.Run(() => _vectorIndex.IndexMemoryAsync(diskItem));
+
+        return result;
+    }
+
+    public async Task<CanonicalMemoryItem?> AddMemoryAsync(
+        string content,
+        string category = "fact",
+        string memoryKey = "",
+        string provenance = "user",
+        string status = "active",
+        DateTime? expiresAtUtc = null,
+        string? memoryType = null,
+        double? importance = null,
+        string? sensitivityTier = null,
+        int? ttlDays = null,
+        CancellationToken ct = default)
+    {
+        var result = AddMemoryInternal(
+            content, category, memoryKey, provenance, status,
+            expiresAtUtc, memoryType, importance, sensitivityTier, ttlDays,
+            out var diskItem);
+
+        if (result != null && diskItem != null && _vectorIndex != null && status == "active")
+            await _vectorIndex.IndexMemoryAsync(diskItem, ct).ConfigureAwait(false);
+
+        return result;
+    }
+
+    private CanonicalMemoryItem? AddMemoryInternal(
+        string content,
+        string category,
+        string memoryKey,
+        string provenance,
+        string status,
+        DateTime? expiresAtUtc,
+        string? memoryType,
+        double? importance,
+        string? sensitivityTier,
+        int? ttlDays,
+        out CanonicalMemoryItem? persistedItem)
+    {
+        persistedItem = null;
         if (string.IsNullOrWhiteSpace(content))
             return null;
 
         var (safeContent, _) = ContextCaptureService.RedactSensitiveText(content.Trim());
-        var resolvedType = ResolveMemoryType(category, memoryType);
-        var resolvedImportance = importance ?? ResolveDefaultImportance(category, provenance);
-        var entities = ExtractEntities(safeContent);
+        var classification = PrivacySensitivityClassifier.Classify(safeContent, category, sensitivityTier);
+        var tierCode = MemorySensitivityHelper.ToCode(classification.Tier);
 
-        var item = new CanonicalMemoryItem
+        // L3 secrets NEVER belong in plaintext/vector memory_items: redirect safely to L3 Knowledge Vault
+        if (classification.Tier == MemorySensitivityTier.L3_VaultSecret)
+        {
+            if (_crypto != null)
+            {
+                AddVaultEntry(
+                    title: string.IsNullOrWhiteSpace(memoryKey) ? $"Vault ({category})" : memoryKey,
+                    category: "private_note",
+                    secretContent: safeContent);
+            }
+            _db.AppendAudit("memory", "l3_vault_redirect", "isolated", "L3 secret isolated from memory_items & vector index.");
+            return null;
+        }
+
+        var resolvedType = ResolveMemoryType(category, memoryType ?? classification.SuggestedMemoryType);
+        var resolvedImportance = importance ?? Math.Max(ResolveDefaultImportance(category, provenance), classification.DefaultImportance);
+        var isSensitiveL2 = classification.Tier == MemorySensitivityTier.L2_SensitivePrivate && _crypto != null;
+        var searchSummary = isSensitiveL2
+            ? ReversiblePseudonymizer.BuildSafeSearchSummary(safeContent, classification.Scopes)
+            : "";
+        var entities = ExtractEntities(isSensitiveL2 ? searchSummary : safeContent);
+        var contentHash = MemoryCryptoService.ComputeNormalizedContentHash(safeContent);
+        var effectiveExpires = expiresAtUtc ?? (ttlDays.HasValue ? DateTime.UtcNow.AddDays(ttlDays.Value) : null);
+
+        var ramItem = new CanonicalMemoryItem
         {
             Category = category,
             MemoryType = resolvedType,
@@ -146,30 +442,51 @@ public sealed partial class CanonicalMemoryManager
             EntitiesJson = JsonSerializer.Serialize(entities),
             Provenance = provenance,
             Status = status,
-            ExpiresAtUtc = expiresAtUtc,
-            ValidFromUtc = DateTime.UtcNow
+            ExpiresAtUtc = effectiveExpires,
+            ValidFromUtc = DateTime.UtcNow,
+            SensitivityTier = tierCode,
+            ScopeTagsJson = PrivacySensitivityClassifier.SerializeScopeTags(classification.Scopes),
+            SceneKey = classification.SceneKey,
+            SearchSummary = searchSummary,
+            ContentHash = contentHash,
+            TtlDays = ttlDays
         };
 
-        var rev = _db.UpsertMemoryItem(item);
+        var diskItem = isSensitiveL2
+            ? _crypto!.PrepareForEncryptedStorage(ramItem, searchSummary)
+            : ramItem;
+
+        var rev = _db.UpsertMemoryItem(diskItem);
         if (rev < 0)
         {
-            _db.AppendAudit("memory", "relearn_blocked", "blocked", safeContent);
+            _db.AppendAudit("memory", "relearn_blocked", "blocked", isSensitiveL2 ? "[Encrypted L2 Tombstone]" : safeContent);
             return null;
         }
 
-        if (status == "active" && entities.Count > 0)
-            LinkSharedEntities(item, entities);
+        ramItem.Revision = rev;
+        ramItem.IsEncrypted = diskItem.IsEncrypted;
+        ramItem.CiphertextBlob = diskItem.CiphertextBlob;
+        ramItem.NonceB64 = diskItem.NonceB64;
+        ramItem.TagB64 = diskItem.TagB64;
+        persistedItem = diskItem;
 
-        _db.AppendAudit("memory", "upsert", "completed", $"rev={rev} [{category}/{resolvedType}] {safeContent}");
+        if (status == "active" && entities.Count > 0)
+            LinkSharedEntities(diskItem, entities);
+
+        _db.AppendAudit(
+            "memory",
+            "upsert",
+            "completed",
+            $"rev={rev} [{tierCode}/{category}/{resolvedType}] {(isSensitiveL2 ? "[AES-256-GCM Encrypted]" : safeContent)}");
         MemoriesChanged?.Invoke();
-        return item;
+        return ramItem;
     }
 
     /// <summary>
-    /// Mem0 + Zep admission & conflict evolution:
+    /// Mem0 + Zep admission &amp; conflict evolution:
     /// - Identical/near-duplicate memory -> reinforces existing item (NOOP/reinforce)
     /// - Same non-empty MemoryKey with changed content -> bi-temporal SupersedeMemory
-    /// - Otherwise -> inserts active memory and creates Zettelkasten entity links.
+    /// - Otherwise -> inserts active memory (encrypted if L2) and creates Zettelkasten entity links.
     /// </summary>
     public (CanonicalMemoryItem? Item, string Outcome) AddOrEvolveMemory(
         string content,
@@ -177,20 +494,71 @@ public sealed partial class CanonicalMemoryManager
         string memoryKey = "",
         string provenance = "user",
         string? memoryType = null,
-        double? importance = null)
+        double? importance = null,
+        string? sensitivityTier = null,
+        int? ttlDays = null)
     {
+        var result = AddOrEvolveInternal(
+            content, category, memoryKey, provenance, memoryType, importance, sensitivityTier, ttlDays,
+            out var diskItem);
+
+        if (result.Item != null && diskItem != null && _vectorIndex != null)
+            _ = Task.Run(() => _vectorIndex.IndexMemoryAsync(diskItem));
+
+        return result;
+    }
+
+    public async Task<(CanonicalMemoryItem? Item, string Outcome)> AddOrEvolveMemoryAsync(
+        string content,
+        string category = "fact",
+        string memoryKey = "",
+        string provenance = "user",
+        string? memoryType = null,
+        double? importance = null,
+        string? sensitivityTier = null,
+        int? ttlDays = null,
+        CancellationToken ct = default)
+    {
+        var result = AddOrEvolveInternal(
+            content, category, memoryKey, provenance, memoryType, importance, sensitivityTier, ttlDays,
+            out var diskItem);
+
+        if (result.Item != null && diskItem != null && _vectorIndex != null)
+            await _vectorIndex.IndexMemoryAsync(diskItem, ct).ConfigureAwait(false);
+
+        return result;
+    }
+
+    private (CanonicalMemoryItem? Item, string Outcome) AddOrEvolveInternal(
+        string content,
+        string category,
+        string memoryKey,
+        string provenance,
+        string? memoryType,
+        double? importance,
+        string? sensitivityTier,
+        int? ttlDays,
+        out CanonicalMemoryItem? persistedItem)
+    {
+        persistedItem = null;
         if (string.IsNullOrWhiteSpace(content))
             return (null, "ignored");
 
         var (safeContent, _) = ContextCaptureService.RedactSensitiveText(content.Trim());
+        var incomingHash = MemoryCryptoService.ComputeNormalizedContentHash(safeContent);
         var active = _db.ListMemoryItems("active", null);
 
-        // 1. Check exact or near-duplicate active memory
+        // 1. Check exact hash or near-duplicate active memory (works for both plaintext L0/L1 and encrypted L2)
         var normalizedNew = NormalizeForMatch(safeContent);
         foreach (var existing in active)
         {
-            if (NormalizeForMatch(existing.Content) == normalizedNew ||
-                ComputeTokenJaccard(existing.Content, safeContent) >= 0.88)
+            var existingPlain = _crypto != null ? _crypto.ResolvePlaintextContent(existing) : existing.Content;
+            var hashMatch = !string.IsNullOrEmpty(incomingHash)
+                            && string.Equals(existing.ContentHash, incomingHash, StringComparison.OrdinalIgnoreCase);
+
+            if (hashMatch
+                || NormalizeForMatch(existingPlain) == normalizedNew
+                || ComputeTokenJaccard(existingPlain, safeContent) >= 0.88)
             {
                 existing.Importance = Math.Min(1.0, Math.Max(existing.Importance, importance ?? existing.Importance) + 0.05);
                 existing.AccessCount++;
@@ -198,7 +566,10 @@ public sealed partial class CanonicalMemoryManager
                 _db.UpsertMemoryItem(existing);
                 _db.AppendAudit("memory", "reinforce_duplicate", "completed", existing.Id);
                 MemoriesChanged?.Invoke();
-                return (existing, "reinforced");
+
+                var returnItem = CloneForRam(existing, existingPlain);
+                persistedItem = existing;
+                return (returnItem, "reinforced");
             }
         }
 
@@ -210,39 +581,73 @@ public sealed partial class CanonicalMemoryManager
                 string.Equals(m.MemoryKey.Trim(), memoryKey.Trim(), StringComparison.OrdinalIgnoreCase));
             if (sameKey != null)
             {
-                var evolved = SupersedeMemory(sameKey.Id, safeContent, category);
+                var evolved = SupersedeMemoryInternal(sameKey.Id, safeContent, category, sensitivityTier, out persistedItem);
                 return evolved != null ? (evolved, "superseded") : (null, "blocked");
             }
         }
 
-        var added = AddMemory(safeContent, category, memoryKey, provenance, "active", null, memoryType, importance);
+        var added = AddMemoryInternal(
+            safeContent, category, memoryKey, provenance, "active", null,
+            memoryType, importance, sensitivityTier, ttlDays, out persistedItem);
         return added != null ? (added, "added") : (null, "blocked");
     }
 
-    public bool UpdateMemory(string id, string newContent, string? newCategory = null)
+    public bool UpdateMemory(string id, string newContent, string? newCategory = null, string? newSensitivityTier = null)
     {
         var existing = _db.GetMemoryItem(id);
         if (existing == null || string.IsNullOrWhiteSpace(newContent))
             return false;
 
         var (safeContent, _) = ContextCaptureService.RedactSensitiveText(newContent.Trim());
-        existing.Content = safeContent;
-        if (!string.IsNullOrWhiteSpace(newCategory))
-        {
-            existing.Category = newCategory;
-            existing.MemoryType = ResolveMemoryType(newCategory, null);
-        }
-        existing.EntitiesJson = JsonSerializer.Serialize(ExtractEntities(safeContent));
+        var effectiveCategory = string.IsNullOrWhiteSpace(newCategory) ? existing.Category : newCategory;
+        var classification = PrivacySensitivityClassifier.Classify(
+            safeContent,
+            effectiveCategory,
+            newSensitivityTier ?? existing.SensitivityTier);
+        var tierCode = MemorySensitivityHelper.ToCode(classification.Tier);
+        if (classification.Tier == MemorySensitivityTier.L3_VaultSecret)
+            return false;
+
+        existing.Category = effectiveCategory;
+        existing.MemoryType = ResolveMemoryType(effectiveCategory, existing.MemoryType);
+        existing.SensitivityTier = tierCode;
+        existing.ScopeTagsJson = PrivacySensitivityClassifier.SerializeScopeTags(classification.Scopes);
+        existing.SceneKey = classification.SceneKey;
+        existing.ContentHash = MemoryCryptoService.ComputeNormalizedContentHash(safeContent);
         existing.Importance = Math.Min(1.0, existing.Importance + 0.05);
         existing.Status = "active";
 
-        var rev = _db.UpsertMemoryItem(existing);
+        CanonicalMemoryItem diskItem;
+        if (classification.Tier == MemorySensitivityTier.L2_SensitivePrivate && _crypto != null)
+        {
+            var summary = ReversiblePseudonymizer.BuildSafeSearchSummary(safeContent, classification.Scopes);
+            existing.Content = safeContent;
+            existing.EntitiesJson = JsonSerializer.Serialize(ExtractEntities(summary));
+            diskItem = _crypto.PrepareForEncryptedStorage(existing, summary);
+        }
+        else
+        {
+            existing.Content = safeContent;
+            existing.IsEncrypted = false;
+            existing.CiphertextBlob = null;
+            existing.NonceB64 = "";
+            existing.TagB64 = "";
+            existing.SearchSummary = "";
+            existing.EntitiesJson = JsonSerializer.Serialize(ExtractEntities(safeContent));
+            diskItem = existing;
+        }
+
+        var rev = _db.UpsertMemoryItem(diskItem);
         if (rev < 0)
         {
-            _db.AppendAudit("memory", "edit_blocked", "blocked", safeContent);
+            _db.AppendAudit("memory", "edit_blocked", "blocked", diskItem.IsEncrypted ? "[Encrypted L2]" : safeContent);
             return false;
         }
-        _db.AppendAudit("memory", "edit", "completed", $"id={id} rev={rev}");
+
+        if (_vectorIndex != null)
+            _ = Task.Run(() => _vectorIndex.IndexMemoryAsync(diskItem));
+
+        _db.AppendAudit("memory", "edit", "completed", $"id={id} rev={rev} tier={tierCode}");
         MemoriesChanged?.Invoke();
         return true;
     }
@@ -251,23 +656,43 @@ public sealed partial class CanonicalMemoryManager
     /// Temporal memory evolution (Zep/Graphiti-lite): archives an outdated active fact with
     /// valid_until_utc + superseded_by_id and records the new active fact cleanly.
     /// </summary>
-    public CanonicalMemoryItem? SupersedeMemory(string oldId, string newContent, string? newCategory = null)
+    public CanonicalMemoryItem? SupersedeMemory(string oldId, string newContent, string? newCategory = null, string? sensitivityTier = null)
     {
+        var replacement = SupersedeMemoryInternal(oldId, newContent, newCategory, sensitivityTier, out var diskItem);
+        if (replacement != null && diskItem != null && _vectorIndex != null)
+            _ = Task.Run(() => _vectorIndex.IndexMemoryAsync(diskItem));
+        return replacement;
+    }
+
+    private CanonicalMemoryItem? SupersedeMemoryInternal(
+        string oldId,
+        string newContent,
+        string? newCategory,
+        string? sensitivityTier,
+        out CanonicalMemoryItem? persistedItem)
+    {
+        persistedItem = null;
         var existing = _db.GetMemoryItem(oldId);
         if (existing == null || string.IsNullOrWhiteSpace(newContent))
             return null;
 
-        var replacement = AddMemory(
+        var replacement = AddMemoryInternal(
             newContent,
             category: string.IsNullOrWhiteSpace(newCategory) ? existing.Category : newCategory,
             memoryKey: existing.MemoryKey,
             provenance: "temporal_supersede",
+            status: "active",
+            expiresAtUtc: null,
             memoryType: existing.MemoryType,
-            importance: Math.Max(existing.Importance, 0.75));
+            importance: Math.Max(existing.Importance, 0.75),
+            sensitivityTier: sensitivityTier ?? existing.SensitivityTier,
+            ttlDays: existing.TtlDays,
+            persistedItem: out persistedItem);
         if (replacement == null)
             return null;
 
         _db.SupersedeMemoryItem(oldId, replacement.Id);
+        _db.DeleteMemoryVectors(oldId);
         _db.UpsertMemoryLink(new MemoryLinkRecord
         {
             SourceMemoryId = replacement.Id,
@@ -286,6 +711,7 @@ public sealed partial class CanonicalMemoryManager
     public List<CanonicalMemoryItem> GetEvolutionHistory(string memoryId)
     {
         var all = _db.ListMemoryItems(statusFilter: null, query: null);
+        DecryptAllInPlace(all);
         var byId = all.ToDictionary(m => m.Id, StringComparer.Ordinal);
         if (!byId.TryGetValue(memoryId, out var current))
             return new List<CanonicalMemoryItem>();
@@ -293,7 +719,6 @@ public sealed partial class CanonicalMemoryManager
         var chain = new List<CanonicalMemoryItem> { current };
         var visited = new HashSet<string>(StringComparer.Ordinal) { current.Id };
 
-        // Walk backward to predecessors superseded by the current item
         var cursorId = current.Id;
         while (true)
         {
@@ -306,7 +731,6 @@ public sealed partial class CanonicalMemoryManager
             cursorId = prev.Id;
         }
 
-        // Walk forward if caller passed an already-superseded item
         cursorId = current.SupersededById;
         while (!string.IsNullOrWhiteSpace(cursorId) &&
                visited.Add(cursorId) &&
@@ -329,9 +753,266 @@ public sealed partial class CanonicalMemoryManager
         var rev = _db.UpsertMemoryItem(existing);
         if (rev < 0)
             return false;
-        _db.AppendAudit("memory", "confirm_proposal", "completed", existing.Content);
+        if (_vectorIndex != null)
+            _ = Task.Run(() => _vectorIndex.IndexMemoryAsync(existing));
+        _db.AppendAudit("memory", "confirm_proposal", "completed", existing.IsEncrypted ? "[Encrypted L2]" : existing.Content);
         MemoriesChanged?.Invoke();
         return true;
+    }
+
+    // --- Option A: Pending L2 Sensitive Memory Proposals ---
+
+    public PendingMemoryProposal? QueuePendingProposal(
+        string proposedContent,
+        string category = "preference",
+        string memoryType = "belief",
+        string memoryKey = "",
+        string sensitivityTier = "L2",
+        IReadOnlyList<string>? scopes = null,
+        string sceneKey = "",
+        double confidence = 0.74,
+        string evidenceQuote = "")
+    {
+        if (string.IsNullOrWhiteSpace(proposedContent))
+            return null;
+
+        var (safeContent, _) = ContextCaptureService.RedactSensitiveText(proposedContent.Trim());
+        var classification = PrivacySensitivityClassifier.Classify(safeContent, category, sensitivityTier);
+        if (classification.Tier == MemorySensitivityTier.L3_VaultSecret)
+            return null;
+
+        var contentHash = MemoryCryptoService.ComputeNormalizedContentHash(safeContent);
+
+        // Respect prevent_relearn tombstones before proposing again!
+        var forgotten = _db.ListMemoryItems("forgotten", null);
+        if (forgotten.Any(f =>
+                f.PreventRelearn &&
+                ((!string.IsNullOrEmpty(contentHash) && string.Equals(f.ContentHash, contentHash, StringComparison.OrdinalIgnoreCase)) ||
+                 (!f.IsEncrypted && string.Equals(f.Content.Trim(), safeContent, StringComparison.OrdinalIgnoreCase)))))
+        {
+            _db.AppendAudit("memory", "proposal_blocked_tombstone", "blocked", "[Tombstone matched]");
+            return null;
+        }
+
+        // Skip if already stored in active memories or already queued in pending proposals
+        var active = _db.ListMemoryItems("active", null);
+        if (active.Any(a =>
+                !string.IsNullOrEmpty(contentHash) &&
+                string.Equals(a.ContentHash, contentHash, StringComparison.OrdinalIgnoreCase)))
+        {
+            return null;
+        }
+
+        var pending = ListPendingProposals("pending");
+        if (pending.Any(p =>
+                string.Equals(
+                    MemoryCryptoService.ComputeNormalizedContentHash(p.ProposedContent),
+                    contentHash,
+                    StringComparison.OrdinalIgnoreCase)))
+        {
+            return null;
+        }
+
+        var resolvedScopes = scopes is { Count: > 0 } ? scopes : classification.Scopes;
+        var proposal = new PendingMemoryProposal
+        {
+            ProposedContent = safeContent,
+            Category = category,
+            MemoryType = string.IsNullOrWhiteSpace(memoryType) ? classification.SuggestedMemoryType : memoryType,
+            MemoryKey = memoryKey,
+            SensitivityTier = MemorySensitivityHelper.ToCode(classification.Tier),
+            ScopeTagsJson = PrivacySensitivityClassifier.SerializeScopeTags(resolvedScopes),
+            SceneKey = string.IsNullOrWhiteSpace(sceneKey) ? classification.SceneKey : sceneKey,
+            Confidence = Math.Clamp(confidence, 0.1, 1.0),
+            EvidenceQuote = "",
+            Status = "pending"
+        };
+
+        var diskProposal = new PendingMemoryProposal
+        {
+            Id = proposal.Id,
+            ProposedContent = proposal.ProposedContent,
+            Category = proposal.Category,
+            MemoryType = proposal.MemoryType,
+            MemoryKey = proposal.MemoryKey,
+            SensitivityTier = proposal.SensitivityTier,
+            ScopeTagsJson = proposal.ScopeTagsJson,
+            SceneKey = proposal.SceneKey,
+            Confidence = proposal.Confidence,
+            EvidenceQuote = "",
+            Status = "pending",
+            CreatedAtUtc = proposal.CreatedAtUtc
+        };
+
+        if (_crypto != null)
+        {
+            var preview = ReversiblePseudonymizer.BuildSafeSearchSummary(safeContent, resolvedScopes);
+            _crypto.EncryptProposalInPlace(diskProposal, string.IsNullOrWhiteSpace(preview) ? MemoryCryptoService.EncryptedDiskPlaceholder : preview);
+            proposal.IsEncrypted = true;
+            proposal.CiphertextBlob = diskProposal.CiphertextBlob;
+            proposal.NonceB64 = diskProposal.NonceB64;
+            proposal.TagB64 = diskProposal.TagB64;
+        }
+
+        _db.UpsertPendingProposal(diskProposal);
+        _db.AppendAudit("memory", "proposal_queued", "pending", $"id={proposal.Id} tier={proposal.SensitivityTier}");
+        MemoriesChanged?.Invoke();
+        return proposal;
+    }
+
+    public List<PendingMemoryProposal> ListPendingProposals(string? statusFilter = "pending")
+    {
+        var list = _db.ListPendingProposals(statusFilter);
+        if (_crypto != null)
+        {
+            foreach (var p in list)
+            {
+                if (p.IsEncrypted)
+                    p.ProposedContent = _crypto.ResolveProposalPlaintext(p);
+            }
+        }
+        return list;
+    }
+
+    public async Task<CanonicalMemoryItem?> ApprovePendingProposalAsync(
+        string proposalId,
+        string? overrideTier = null,
+        CancellationToken ct = default)
+    {
+        var proposal = _db.GetPendingProposal(proposalId);
+        if (proposal == null || proposal.Status != "pending")
+            return null;
+
+        var plaintext = _crypto != null ? _crypto.ResolveProposalPlaintext(proposal) : proposal.ProposedContent;
+        if (string.IsNullOrWhiteSpace(plaintext) || plaintext == MemoryCryptoService.EncryptedDiskPlaceholder)
+            return null;
+
+        var targetTier = string.IsNullOrWhiteSpace(overrideTier) ? proposal.SensitivityTier : overrideTier;
+        var (saved, _) = await AddOrEvolveMemoryAsync(
+            content: plaintext,
+            category: proposal.Category,
+            memoryKey: proposal.MemoryKey,
+            provenance: "user_confirmed_proposal",
+            memoryType: proposal.MemoryType,
+            importance: Math.Max(0.80, proposal.Confidence),
+            sensitivityTier: targetTier,
+            ct: ct).ConfigureAwait(false);
+
+        _db.UpdatePendingProposalStatus(proposalId, "approved");
+        _db.AppendAudit("memory", "proposal_approved", "completed", $"proposal={proposalId} tier={targetTier}");
+        MemoriesChanged?.Invoke();
+        return saved;
+    }
+
+    public bool RejectPendingProposal(string proposalId, bool preventRelearn = true)
+    {
+        var proposal = _db.GetPendingProposal(proposalId);
+        if (proposal == null || proposal.Status != "pending")
+            return false;
+
+        if (preventRelearn)
+        {
+            var plaintext = _crypto != null ? _crypto.ResolveProposalPlaintext(proposal) : proposal.ProposedContent;
+            var hash = MemoryCryptoService.ComputeNormalizedContentHash(plaintext);
+            if (!string.IsNullOrEmpty(hash))
+                _db.RecordContentHashTombstone(hash, proposal.Category, proposal.SensitivityTier);
+        }
+
+        _db.UpdatePendingProposalStatus(proposalId, "rejected");
+        _db.AppendAudit("memory", "proposal_rejected", "completed", $"proposal={proposalId} preventRelearn={preventRelearn}");
+        MemoriesChanged?.Invoke();
+        return true;
+    }
+
+    // --- MIRIX-2.0 L3 Knowledge Vault (Zero Vectors, Zero FTS5, Zero Auto-Recall) ---
+
+    public KnowledgeVaultEntry? AddVaultEntry(string title, string category, string secretContent)
+    {
+        if (_crypto == null || string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(secretContent))
+            return null;
+
+        var entry = _crypto.CreateEncryptedVaultEntry(title, category, secretContent.Trim());
+        _db.UpsertVaultEntry(entry);
+        _db.AppendAudit("vault", "add", "completed", $"id={entry.Id} category={entry.Category}");
+        MemoriesChanged?.Invoke();
+        return entry;
+    }
+
+    public List<KnowledgeVaultEntry> ListVaultEntries() => _db.ListVaultEntries();
+
+    public string? UnlockVaultEntry(string id)
+    {
+        if (_crypto == null)
+            return null;
+        var entry = _db.GetVaultEntry(id);
+        if (entry == null)
+            return null;
+        var plain = _crypto.UnlockVaultEntry(entry);
+        _db.AppendAudit("vault", "unlock", plain != null ? "completed" : "failed", $"id={id}");
+        return plain;
+    }
+
+    public bool DeleteVaultEntry(string id)
+    {
+        var ok = _db.DeleteVaultEntry(id);
+        if (ok)
+        {
+            _db.AppendAudit("vault", "delete", "completed", $"id={id}");
+            MemoriesChanged?.Invoke();
+        }
+        return ok;
+    }
+
+    public async Task<int> ReindexVectorsAsync(CancellationToken ct = default)
+    {
+        if (_vectorIndex == null)
+            return 0;
+        var count = await _vectorIndex.ReindexAllActiveMemoriesAsync(ct).ConfigureAwait(false);
+        _db.AppendAudit("memory", "reindex_vectors", "completed", $"indexed={count}, model={_vectorIndex.ActiveModelId}");
+        return count;
+    }
+
+    /// <summary>
+    /// Exports a human-readable MEMORY.md snapshot grouped by sensitivity/category.
+    /// L2 Private memories remain masked unless includeDecryptedL2 is explicitly requested.
+    /// L3 Knowledge Vault secrets are NEVER included.
+    /// </summary>
+    public string ExportReadableMarkdown(bool includeDecryptedL2 = false)
+    {
+        var active = _db.ListMemoryItems("active", null)
+            .Where(m => !string.Equals(m.SensitivityTier, "L3", StringComparison.OrdinalIgnoreCase))
+            .OrderBy(m => m.SensitivityTier, StringComparer.Ordinal)
+            .ThenBy(m => m.SceneKey, StringComparer.Ordinal)
+            .ThenByDescending(m => m.Importance)
+            .ToList();
+
+        var sb = new StringBuilder();
+        sb.AppendLine("# Aemeath Personal Memory Export (MEMORY.md)");
+        sb.AppendLine($"Generated: {DateTime.Now:yyyy-MM-dd HH:mm:ss} | Active Items: {active.Count} | L3 Vault: Excluded");
+        sb.AppendLine();
+
+        foreach (var group in active.GroupBy(m => string.IsNullOrWhiteSpace(m.SceneKey) ? "general_knowledge" : m.SceneKey))
+        {
+            sb.AppendLine($"## {group.Key}");
+            foreach (var item in group)
+            {
+                string text;
+                if (item.IsEncrypted)
+                {
+                    text = includeDecryptedL2 && _crypto != null
+                        ? _crypto.ResolvePlaintextContent(item)
+                        : $"[L2 Encrypted] {item.SearchSummary}";
+                }
+                else
+                {
+                    text = item.Content;
+                }
+                sb.AppendLine($"- `[{item.SensitivityTier}/{item.MemoryType}/{item.Category}]` {text}");
+            }
+            sb.AppendLine();
+        }
+
+        return sb.ToString().TrimEnd();
     }
 
     public async Task<bool> ForgetMemoryAsync(string id, bool preventRelearn = true, CancellationToken ct = default)
@@ -343,9 +1024,9 @@ public sealed partial class CanonicalMemoryManager
         var rev = _db.ForgetMemoryItem(id, preventRelearn);
         _db.AppendAudit("memory", "forget", "completed", $"id={id}, preventRelearn={preventRelearn}, rev={rev}");
 
-        // Propagate deletion to derived Python ChromaDB cache if sidecar is live
+        // Propagate deletion to derived Python cache if sidecar is live (never send decrypted L2 PII)
         var backend = _getBackend();
-        if (backend is { IsReady: true })
+        if (backend is { IsReady: true } && !existing.IsEncrypted)
         {
             try
             {
@@ -383,17 +1064,21 @@ public sealed partial class CanonicalMemoryManager
     /// <summary>
     /// Formats a byte-stable pinned memory block ordered deterministically (by ID/type)
     /// so cloud/local KV-cache prefixes remain identical between turns until memory revision changes.
+    /// Excludes L2 Sensitive Private and L3 Vault items by default so static system-prompt prefixes
+    /// never leak raw private memories unconditionally! (L2 is injected per-turn via PreparePromptBlockAsync.)
     /// </summary>
-    public string FormatForPrompt(int maxItems = 12, string? query = null)
+    public string FormatForPrompt(int maxItems = 12, string? query = null, bool includeL2Unsafe = false)
     {
         var items = string.IsNullOrWhiteSpace(query)
-            ? _db.ListMemoryItems("active", null)
-                .Where(m => !m.ExpiresAtUtc.HasValue || m.ExpiresAtUtc.Value > DateTime.UtcNow)
+            ? LoadActiveRecallableMemories(DateTime.UtcNow)
+                .Where(m => includeL2Unsafe || MemorySensitivityHelper.Parse(m.SensitivityTier) < MemorySensitivityTier.L2_SensitivePrivate)
                 .OrderByDescending(m => m.Importance)
                 .ThenBy(m => m.Id, StringComparer.Ordinal)
                 .Take(maxItems)
                 .ToList()
-            : RecallForContext(query, maxItems, includeAssociativeHops: true, recordAccess: true);
+            : RecallForContext(query, maxItems, includeAssociativeHops: true, recordAccess: true)
+                .Where(m => includeL2Unsafe || MemorySensitivityHelper.Parse(m.SensitivityTier) < MemorySensitivityTier.L2_SensitivePrivate)
+                .ToList();
 
         if (items.Count == 0)
             return "";
@@ -408,6 +1093,85 @@ public sealed partial class CanonicalMemoryManager
         return sb.ToString().TrimEnd();
     }
 
+    private List<CanonicalMemoryItem> LoadActiveRecallableMemories(DateTime nowUtc)
+    {
+        var active = _db.ListMemoryItems("active", null)
+            .Where(m => !m.ExpiresAtUtc.HasValue || m.ExpiresAtUtc.Value > nowUtc)
+            .Where(m => !string.Equals(m.SensitivityTier, "L3", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        DecryptAllInPlace(active);
+        return active;
+    }
+
+    private void DecryptAllInPlace(List<CanonicalMemoryItem> items)
+    {
+        if (_crypto == null)
+            return;
+        foreach (var item in items)
+            _crypto.DecryptInPlace(item);
+    }
+
+    private static CanonicalMemoryItem CloneForRam(CanonicalMemoryItem disk, string plaintext) => new()
+    {
+        Id = disk.Id,
+        Category = disk.Category,
+        MemoryType = disk.MemoryType,
+        MemoryKey = disk.MemoryKey,
+        Content = plaintext,
+        Confidence = disk.Confidence,
+        Importance = disk.Importance,
+        AccessCount = disk.AccessCount,
+        LastAccessedUtc = disk.LastAccessedUtc,
+        EntitiesJson = disk.EntitiesJson,
+        Provenance = disk.Provenance,
+        Revision = disk.Revision,
+        Status = disk.Status,
+        PreventRelearn = disk.PreventRelearn,
+        ExpiresAtUtc = disk.ExpiresAtUtc,
+        ValidFromUtc = disk.ValidFromUtc,
+        ValidUntilUtc = disk.ValidUntilUtc,
+        SupersededById = disk.SupersededById,
+        SensitivityTier = disk.SensitivityTier,
+        ScopeTagsJson = disk.ScopeTagsJson,
+        SceneKey = disk.SceneKey,
+        IsEncrypted = disk.IsEncrypted,
+        CiphertextBlob = disk.CiphertextBlob,
+        NonceB64 = disk.NonceB64,
+        TagB64 = disk.TagB64,
+        SearchSummary = disk.SearchSummary,
+        EvidenceQuote = disk.EvidenceQuote,
+        ContentHash = disk.ContentHash,
+        TtlDays = disk.TtlDays,
+        CreatedAtUtc = disk.CreatedAtUtc,
+        UpdatedAtUtc = disk.UpdatedAtUtc
+    };
+
+    private void ExpandAssociativeHops(List<CanonicalMemoryItem> selected, List<CanonicalMemoryItem> active, int maxItems)
+    {
+        var byId = active.ToDictionary(m => m.Id, StringComparer.Ordinal);
+        var selectedIds = new HashSet<string>(selected.Select(m => m.Id), StringComparer.Ordinal);
+        var candidates = new Dictionary<string, double>(StringComparer.Ordinal);
+
+        foreach (var seed in selected.Take(4))
+        {
+            foreach (var link in _db.ListMemoryLinksFor(seed.Id))
+            {
+                var neighborId = link.SourceMemoryId == seed.Id ? link.TargetMemoryId : link.SourceMemoryId;
+                if (selectedIds.Contains(neighborId) || !byId.ContainsKey(neighborId))
+                    continue;
+                candidates[neighborId] = Math.Max(candidates.GetValueOrDefault(neighborId), link.Weight);
+            }
+        }
+
+        foreach (var pair in candidates.OrderByDescending(kv => kv.Value))
+        {
+            if (selected.Count >= maxItems)
+                break;
+            selected.Add(byId[pair.Key]);
+            selectedIds.Add(pair.Key);
+        }
+    }
+
     public static double ComputeCognitiveScore(CanonicalMemoryItem item, string? query, DateTime nowUtc, out double relevance)
     {
         var anchorTime = item.LastAccessedUtc ?? item.UpdatedAtUtc;
@@ -416,6 +1180,7 @@ public sealed partial class CanonicalMemoryManager
         {
             "procedural" => 180.0,
             "episodic" => 14.0,
+            "belief" => 120.0,
             _ => 90.0
         };
         var recency = Math.Exp(-Math.Log(2.0) * ageDays / halfLifeDays);
@@ -453,8 +1218,6 @@ public sealed partial class CanonicalMemoryManager
         if (entities.Count == 0)
             return;
 
-        // Bound inline linking to the 32 most recent active memories and write in a single
-        // batched WAL transaction (O(1) fsync). Full graph backfill runs in MemoryConsolidationService.
         var entitySet = new HashSet<string>(entities, StringComparer.OrdinalIgnoreCase);
         var recentCandidates = _db.ListRecentMemoryEntitiesForLinking(limit: 32);
         var links = new List<MemoryLinkRecord>(4);
@@ -526,7 +1289,7 @@ public sealed partial class CanonicalMemoryManager
         var q = query.Trim().ToLowerInvariant();
         if (string.IsNullOrEmpty(q))
             return 0.5;
-        var haystack = $"{item.Category} {item.MemoryKey} {item.Content} {item.EntitiesJson}".ToLowerInvariant();
+        var haystack = $"{item.Category} {item.MemoryKey} {item.Content} {item.SearchSummary} {item.EntitiesJson} {item.ScopeTagsJson}".ToLowerInvariant();
         if (haystack.Contains(q, StringComparison.Ordinal))
             return 1.0;
 
@@ -547,7 +1310,6 @@ public sealed partial class CanonicalMemoryManager
             if (tok.Length >= 2 && !StopWords.Contains(tok))
                 set.Add(tok);
         }
-        // Add CJK bigrams for Chinese/Japanese matching
         var cjk = new StringBuilder();
         foreach (var ch in text)
         {
@@ -597,6 +1359,7 @@ public sealed partial class CanonicalMemoryManager
         {
             "episode" or "event" => "episodic",
             "procedure" or "workflow" or "skill" or "rule" => "procedural",
+            "preference" or "belief" => "belief",
             _ => "semantic"
         };
     }

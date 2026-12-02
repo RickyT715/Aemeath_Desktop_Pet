@@ -405,6 +405,96 @@ public sealed class AssistantDatabase : IDisposable
                 v6Cmd.ExecuteNonQuery();
             }
 
+            // Schema v7: Unified Single-Track V7 Memory (4-tier Privacy, AES-256-GCM L2/L3,
+            // Embedded Vector DB, FTS5, Option A Pending Proposals, L3 Knowledge Vault, MemScenes, Migration Markers)
+            EnsureColumnExists(conn, tx, "memory_items", "sensitivity_tier", "TEXT NOT NULL DEFAULT 'L0'");
+            EnsureColumnExists(conn, tx, "memory_items", "scope_tags", "TEXT NOT NULL DEFAULT '[\"general\"]'");
+            EnsureColumnExists(conn, tx, "memory_items", "scene_key", "TEXT NOT NULL DEFAULT ''");
+            EnsureColumnExists(conn, tx, "memory_items", "is_encrypted", "INTEGER NOT NULL DEFAULT 0");
+            EnsureColumnExists(conn, tx, "memory_items", "ciphertext_blob", "BLOB NULL");
+            EnsureColumnExists(conn, tx, "memory_items", "nonce_b64", "TEXT NOT NULL DEFAULT ''");
+            EnsureColumnExists(conn, tx, "memory_items", "tag_b64", "TEXT NOT NULL DEFAULT ''");
+            EnsureColumnExists(conn, tx, "memory_items", "search_summary", "TEXT NOT NULL DEFAULT ''");
+            EnsureColumnExists(conn, tx, "memory_items", "evidence_quote", "TEXT NOT NULL DEFAULT ''");
+            EnsureColumnExists(conn, tx, "memory_items", "content_hash", "TEXT NOT NULL DEFAULT ''");
+            EnsureColumnExists(conn, tx, "memory_items", "ttl_days", "INTEGER NULL");
+
+            using (var v7Cmd = conn.CreateCommand())
+            {
+                v7Cmd.Transaction = tx;
+                v7Cmd.CommandText = """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts
+                    USING fts5(memory_id UNINDEXED, content_text);
+
+                    CREATE TABLE IF NOT EXISTS memory_vectors (
+                        memory_id TEXT NOT NULL,
+                        model TEXT NOT NULL,
+                        dimensions INTEGER NOT NULL,
+                        vector_blob BLOB NOT NULL,
+                        quantization TEXT NOT NULL DEFAULT 'sq8',
+                        scale REAL NOT NULL DEFAULT 1.0,
+                        PRIMARY KEY(memory_id, model),
+                        FOREIGN KEY(memory_id) REFERENCES memory_items(id) ON DELETE CASCADE
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_mem_vec_model ON memory_vectors(model);
+                    CREATE INDEX IF NOT EXISTS idx_memory_items_tier ON memory_items(sensitivity_tier, status);
+                    CREATE INDEX IF NOT EXISTS idx_memory_items_hash ON memory_items(content_hash);
+
+                    CREATE TABLE IF NOT EXISTS pending_memory_proposals (
+                        id TEXT PRIMARY KEY,
+                        proposed_content TEXT NOT NULL,
+                        category TEXT NOT NULL DEFAULT 'preference',
+                        memory_type TEXT NOT NULL DEFAULT 'belief',
+                        memory_key TEXT NOT NULL DEFAULT '',
+                        sensitivity_tier TEXT NOT NULL DEFAULT 'L2',
+                        scope_tags TEXT NOT NULL DEFAULT '["general"]',
+                        scene_key TEXT NOT NULL DEFAULT 'personal_private',
+                        confidence REAL NOT NULL DEFAULT 0.72,
+                        evidence_quote TEXT NOT NULL DEFAULT '',
+                        is_encrypted INTEGER NOT NULL DEFAULT 0,
+                        ciphertext_blob BLOB NULL,
+                        nonce_b64 TEXT NOT NULL DEFAULT '',
+                        tag_b64 TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        created_at_utc TEXT NOT NULL,
+                        resolved_at_utc TEXT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_pending_proposals_status ON pending_memory_proposals(status, created_at_utc DESC);
+
+                    CREATE TABLE IF NOT EXISTS knowledge_vault (
+                        id TEXT PRIMARY KEY,
+                        title TEXT NOT NULL,
+                        category TEXT NOT NULL DEFAULT 'private_note',
+                        ciphertext_blob BLOB NOT NULL,
+                        nonce_b64 TEXT NOT NULL,
+                        tag_b64 TEXT NOT NULL,
+                        created_at_utc TEXT NOT NULL,
+                        updated_at_utc TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS memory_scenes (
+                        scene_key TEXT PRIMARY KEY,
+                        title TEXT NOT NULL,
+                        scope_tag TEXT NOT NULL DEFAULT 'general',
+                        max_sensitivity_tier TEXT NOT NULL DEFAULT 'L0',
+                        summary_markdown TEXT NOT NULL DEFAULT '',
+                        source_memory_ids_json TEXT NOT NULL DEFAULT '[]',
+                        updated_at_utc TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS migration_markers (
+                        key TEXT PRIMARY KEY,
+                        completed_at_utc TEXT NOT NULL,
+                        details TEXT NOT NULL DEFAULT ''
+                    );
+
+                    INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc)
+                    VALUES (7, @now);
+                    """;
+                v7Cmd.Parameters.AddWithValue("@now", FormatIso(DateTime.UtcNow));
+                v7Cmd.ExecuteNonQuery();
+            }
+
             tx.Commit();
         }
     }
@@ -620,20 +710,38 @@ public sealed class AssistantDatabase : IDisposable
         lock (_writeLock)
         {
             item.UpdatedAtUtc = DateTime.UtcNow;
+            if (string.IsNullOrWhiteSpace(item.ContentHash) && !item.IsEncrypted)
+                item.ContentHash = MemoryCryptoService.ComputeNormalizedContentHash(item.Content);
+
             using var conn = OpenConnection();
             using var tx = conn.BeginTransaction();
 
-            // Check prevent_relearn tombstone for matching normalized content
+            // Check prevent_relearn tombstone for matching normalized content or SHA-256 content_hash (supports encrypted L2)
             if (item.Status == "active")
             {
                 using var checkCmd = conn.CreateCommand();
                 checkCmd.Transaction = tx;
-                checkCmd.CommandText = """
-                    SELECT COUNT(1) FROM memory_items
-                    WHERE status = 'forgotten' AND prevent_relearn = 1
-                      AND LOWER(TRIM(content)) = LOWER(TRIM(@content));
-                    """;
-                checkCmd.Parameters.AddWithValue("@content", item.Content);
+                if (item.IsEncrypted)
+                {
+                    checkCmd.CommandText = """
+                        SELECT COUNT(1) FROM memory_items
+                        WHERE status = 'forgotten' AND prevent_relearn = 1
+                          AND @hash != '' AND content_hash = @hash;
+                        """;
+                    checkCmd.Parameters.AddWithValue("@hash", item.ContentHash ?? "");
+                }
+                else
+                {
+                    checkCmd.CommandText = """
+                        SELECT COUNT(1) FROM memory_items
+                        WHERE status = 'forgotten' AND prevent_relearn = 1
+                          AND (LOWER(TRIM(content)) = LOWER(TRIM(@content))
+                               OR (@hash != '' AND content_hash = @hash));
+                        """;
+                    checkCmd.Parameters.AddWithValue("@content", item.Content);
+                    checkCmd.Parameters.AddWithValue("@hash", item.ContentHash ?? "");
+                }
+
                 var blocked = Convert.ToInt64(checkCmd.ExecuteScalar(), CultureInfo.InvariantCulture) > 0;
                 if (blocked)
                 {
@@ -656,11 +764,15 @@ public sealed class AssistantDatabase : IDisposable
                     id, category, memory_type, memory_key, content, confidence, importance,
                     access_count, last_accessed_utc, entities_json, provenance, revision, status,
                     prevent_relearn, expires_at_utc, valid_from_utc, valid_until_utc, superseded_by_id,
+                    sensitivity_tier, scope_tags, scene_key, is_encrypted, ciphertext_blob,
+                    nonce_b64, tag_b64, search_summary, evidence_quote, content_hash, ttl_days,
                     created_at_utc, updated_at_utc)
                 VALUES(
                     @id, @cat, @mtype, @key, @content, @conf, @imp,
                     @acc, @lastAcc, @ents, @prov, @rev, @status,
                     @prevent, @exp, @vfrom, @vuntil, @sup,
+                    @tier, @scopes, @scene, @enc, @cipher,
+                    @nonce, @tag, @summary, @quote, @hash, @ttl,
                     @created, @updated)
                 ON CONFLICT(id) DO UPDATE SET
                     category = excluded.category,
@@ -680,6 +792,17 @@ public sealed class AssistantDatabase : IDisposable
                     valid_from_utc = excluded.valid_from_utc,
                     valid_until_utc = excluded.valid_until_utc,
                     superseded_by_id = excluded.superseded_by_id,
+                    sensitivity_tier = excluded.sensitivity_tier,
+                    scope_tags = excluded.scope_tags,
+                    scene_key = excluded.scene_key,
+                    is_encrypted = excluded.is_encrypted,
+                    ciphertext_blob = excluded.ciphertext_blob,
+                    nonce_b64 = excluded.nonce_b64,
+                    tag_b64 = excluded.tag_b64,
+                    search_summary = excluded.search_summary,
+                    evidence_quote = excluded.evidence_quote,
+                    content_hash = excluded.content_hash,
+                    ttl_days = excluded.ttl_days,
                     updated_at_utc = excluded.updated_at_utc;
                 """;
             cmd.Parameters.AddWithValue("@id", item.Id);
@@ -700,26 +823,73 @@ public sealed class AssistantDatabase : IDisposable
             cmd.Parameters.AddWithValue("@vfrom", FormatIso(item.ValidFromUtc == default ? item.CreatedAtUtc : item.ValidFromUtc));
             cmd.Parameters.AddWithValue("@vuntil", item.ValidUntilUtc.HasValue ? FormatIso(item.ValidUntilUtc.Value) : DBNull.Value);
             cmd.Parameters.AddWithValue("@sup", item.SupersededById ?? "");
+            cmd.Parameters.AddWithValue("@tier", string.IsNullOrWhiteSpace(item.SensitivityTier) ? "L0" : item.SensitivityTier.ToUpperInvariant());
+            cmd.Parameters.AddWithValue("@scopes", string.IsNullOrWhiteSpace(item.ScopeTagsJson) ? "[\"general\"]" : item.ScopeTagsJson);
+            cmd.Parameters.AddWithValue("@scene", item.SceneKey ?? "");
+            cmd.Parameters.AddWithValue("@enc", item.IsEncrypted ? 1 : 0);
+            cmd.Parameters.AddWithValue("@cipher", item.CiphertextBlob != null ? item.CiphertextBlob : DBNull.Value);
+            cmd.Parameters.AddWithValue("@nonce", item.NonceB64 ?? "");
+            cmd.Parameters.AddWithValue("@tag", item.TagB64 ?? "");
+            cmd.Parameters.AddWithValue("@summary", item.SearchSummary ?? "");
+            cmd.Parameters.AddWithValue("@quote", item.EvidenceQuote ?? "");
+            cmd.Parameters.AddWithValue("@hash", item.ContentHash ?? "");
+            cmd.Parameters.AddWithValue("@ttl", item.TtlDays.HasValue ? item.TtlDays.Value : DBNull.Value);
             cmd.Parameters.AddWithValue("@created", FormatIso(item.CreatedAtUtc));
             cmd.Parameters.AddWithValue("@updated", FormatIso(item.UpdatedAtUtc));
             cmd.ExecuteNonQuery();
+
+            // Synchronize memory_fts (CJK bigram expanded). NEVER index L3 secrets or non-active rows.
+            using (var delFts = conn.CreateCommand())
+            {
+                delFts.Transaction = tx;
+                delFts.CommandText = "DELETE FROM memory_fts WHERE memory_id = @id;";
+                delFts.Parameters.AddWithValue("@id", item.Id);
+                delFts.ExecuteNonQuery();
+            }
+
+            if (item.Status == "active" && !string.Equals(item.SensitivityTier, "L3", StringComparison.OrdinalIgnoreCase))
+            {
+                var rawIndexable = item.IsEncrypted
+                    ? $"{item.Category} {item.ScopeTagsJson} {item.SearchSummary}"
+                    : $"{item.Category} {item.MemoryKey} {item.ScopeTagsJson} {item.Content}";
+                if (!string.IsNullOrWhiteSpace(rawIndexable))
+                {
+                    using var insFts = conn.CreateCommand();
+                    insFts.Transaction = tx;
+                    insFts.CommandText = "INSERT INTO memory_fts(memory_id, content_text) VALUES(@id, @text);";
+                    insFts.Parameters.AddWithValue("@id", item.Id);
+                    insFts.Parameters.AddWithValue("@text", BuildFtsIndexableText(item.SceneKey ?? "", rawIndexable));
+                    insFts.ExecuteNonQuery();
+                }
+            }
+            else if (item.Status != "active")
+            {
+                using var delVec = conn.CreateCommand();
+                delVec.Transaction = tx;
+                delVec.CommandText = "DELETE FROM memory_vectors WHERE memory_id = @id;";
+                delVec.Parameters.AddWithValue("@id", item.Id);
+                delVec.ExecuteNonQuery();
+            }
+
             tx.Commit();
             return nextRev;
         }
     }
 
+    private const string MemorySelectColumns = """
+        id, category, memory_key, content, confidence, provenance, revision, status,
+        prevent_relearn, expires_at_utc, created_at_utc, updated_at_utc,
+        valid_from_utc, valid_until_utc, superseded_by_id,
+        memory_type, importance, access_count, last_accessed_utc, entities_json,
+        sensitivity_tier, scope_tags, scene_key, is_encrypted, ciphertext_blob,
+        nonce_b64, tag_b64, search_summary, evidence_quote, content_hash, ttl_days
+        """;
+
     public List<CanonicalMemoryItem> ListMemoryItems(string? statusFilter = "active", string? query = null)
     {
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
-        var sql = """
-            SELECT id, category, memory_key, content, confidence, provenance, revision, status,
-                   prevent_relearn, expires_at_utc, created_at_utc, updated_at_utc,
-                   valid_from_utc, valid_until_utc, superseded_by_id,
-                   memory_type, importance, access_count, last_accessed_utc, entities_json
-            FROM memory_items
-            WHERE 1=1
-            """;
+        var sql = $"SELECT {MemorySelectColumns} FROM memory_items WHERE 1=1";
         if (!string.IsNullOrWhiteSpace(statusFilter))
         {
             sql += " AND status = @status";
@@ -727,7 +897,7 @@ public sealed class AssistantDatabase : IDisposable
         }
         if (!string.IsNullOrWhiteSpace(query))
         {
-            sql += " AND (LOWER(content) LIKE @q OR LOWER(category) LIKE @q OR LOWER(memory_key) LIKE @q OR LOWER(entities_json) LIKE @q)";
+            sql += " AND (LOWER(content) LIKE @q OR LOWER(search_summary) LIKE @q OR LOWER(category) LIKE @q OR LOWER(memory_key) LIKE @q OR LOWER(entities_json) LIKE @q OR LOWER(scope_tags) LIKE @q OR LOWER(scene_key) LIKE @q)";
             cmd.Parameters.AddWithValue("@q", $"%{query.Trim().ToLowerInvariant()}%");
         }
         sql += " ORDER BY updated_at_utc DESC;";
@@ -767,7 +937,18 @@ public sealed class AssistantDatabase : IDisposable
             Importance = reader.IsDBNull(16) ? 0.65 : reader.GetDouble(16),
             AccessCount = reader.IsDBNull(17) ? 0 : reader.GetInt32(17),
             LastAccessedUtc = reader.IsDBNull(18) ? null : ParseIso(reader.GetString(18)),
-            EntitiesJson = reader.IsDBNull(19) || string.IsNullOrWhiteSpace(reader.GetString(19)) ? "[]" : reader.GetString(19)
+            EntitiesJson = reader.IsDBNull(19) || string.IsNullOrWhiteSpace(reader.GetString(19)) ? "[]" : reader.GetString(19),
+            SensitivityTier = reader.IsDBNull(20) || string.IsNullOrWhiteSpace(reader.GetString(20)) ? "L0" : reader.GetString(20),
+            ScopeTagsJson = reader.IsDBNull(21) || string.IsNullOrWhiteSpace(reader.GetString(21)) ? "[\"general\"]" : reader.GetString(21),
+            SceneKey = reader.IsDBNull(22) ? "" : reader.GetString(22),
+            IsEncrypted = !reader.IsDBNull(23) && reader.GetInt32(23) == 1,
+            CiphertextBlob = reader.IsDBNull(24) ? null : (byte[])reader.GetValue(24),
+            NonceB64 = reader.IsDBNull(25) ? "" : reader.GetString(25),
+            TagB64 = reader.IsDBNull(26) ? "" : reader.GetString(26),
+            SearchSummary = reader.IsDBNull(27) ? "" : reader.GetString(27),
+            EvidenceQuote = reader.IsDBNull(28) ? "" : reader.GetString(28),
+            ContentHash = reader.IsDBNull(29) ? "" : reader.GetString(29),
+            TtlDays = reader.IsDBNull(30) ? null : reader.GetInt32(30)
         };
     }
 
@@ -783,13 +964,38 @@ public sealed class AssistantDatabase : IDisposable
             revCmd.CommandText = "SELECT COALESCE(MAX(revision), 0) + 1 FROM memory_items;";
             var nextRev = Convert.ToInt64(revCmd.ExecuteScalar(), CultureInfo.InvariantCulture);
 
+            // Always remove from FTS5 & Vector DB immediately on forget
+            using (var delFts = conn.CreateCommand())
+            {
+                delFts.Transaction = tx;
+                delFts.CommandText = "DELETE FROM memory_fts WHERE memory_id = @id;";
+                delFts.Parameters.AddWithValue("@id", id);
+                delFts.ExecuteNonQuery();
+            }
+            using (var delVec = conn.CreateCommand())
+            {
+                delVec.Transaction = tx;
+                delVec.CommandText = "DELETE FROM memory_vectors WHERE memory_id = @id;";
+                delVec.Parameters.AddWithValue("@id", id);
+                delVec.ExecuteNonQuery();
+            }
+
             if (preventRelearn)
             {
                 using var cmd = conn.CreateCommand();
                 cmd.Transaction = tx;
+                // Cryptographic erasure for encrypted L2 rows: wipe ciphertext & summary while keeping content_hash tombstone
                 cmd.CommandText = """
                     UPDATE memory_items
-                    SET status = 'forgotten', prevent_relearn = 1, revision = @rev, updated_at_utc = @now
+                    SET status = 'forgotten',
+                        prevent_relearn = 1,
+                        ciphertext_blob = CASE WHEN is_encrypted = 1 THEN NULL ELSE ciphertext_blob END,
+                        nonce_b64 = CASE WHEN is_encrypted = 1 THEN '' ELSE nonce_b64 END,
+                        tag_b64 = CASE WHEN is_encrypted = 1 THEN '' ELSE tag_b64 END,
+                        search_summary = CASE WHEN is_encrypted = 1 THEN '' ELSE search_summary END,
+                        evidence_quote = '',
+                        revision = @rev,
+                        updated_at_utc = @now
                     WHERE id = @id;
                     """;
                 cmd.Parameters.AddWithValue("@rev", nextRev);
@@ -811,17 +1017,33 @@ public sealed class AssistantDatabase : IDisposable
         }
     }
 
+    public long RecordContentHashTombstone(string contentHash, string category = "preference", string sensitivityTier = "L2")
+    {
+        if (string.IsNullOrWhiteSpace(contentHash))
+            return 0;
+
+        var tombstone = new CanonicalMemoryItem
+        {
+            Category = category,
+            MemoryType = "belief",
+            Content = MemoryCryptoService.EncryptedDiskPlaceholder,
+            Confidence = 1.0,
+            Importance = 0.1,
+            Provenance = "tombstone",
+            Status = "forgotten",
+            PreventRelearn = true,
+            SensitivityTier = sensitivityTier,
+            IsEncrypted = true,
+            ContentHash = contentHash.Trim().ToLowerInvariant()
+        };
+        return UpsertMemoryItem(tombstone);
+    }
+
     public CanonicalMemoryItem? GetMemoryItem(string id)
     {
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            SELECT id, category, memory_key, content, confidence, provenance, revision, status,
-                   prevent_relearn, expires_at_utc, created_at_utc, updated_at_utc,
-                   valid_from_utc, valid_until_utc, superseded_by_id,
-                   memory_type, importance, access_count, last_accessed_utc, entities_json
-            FROM memory_items WHERE id = @id LIMIT 1;
-            """;
+        cmd.CommandText = $"SELECT {MemorySelectColumns} FROM memory_items WHERE id = @id LIMIT 1;";
         cmd.Parameters.AddWithValue("@id", id);
         using var reader = cmd.ExecuteReader();
         if (!reader.Read())
@@ -2852,5 +3074,502 @@ public sealed class AssistantDatabase : IDisposable
                 UpdatedAtUtc: ParseIso(reader.GetString(6))));
         }
         return list;
+    }
+
+    // --- V7 Memory FTS5, Embedded Vector DB, Proposals, L3 Vault, MemScenes & Migration Markers ---
+
+    public List<(string MemoryId, double Bm25Score)> SearchMemoryFts(string query, int limit = 20)
+    {
+        var results = new List<(string MemoryId, double Bm25Score)>();
+        if (string.IsNullOrWhiteSpace(query))
+            return results;
+
+        var rawTokens = query
+            .Split(KnowledgeQueryDelimiters, StringSplitOptions.RemoveEmptyEntries)
+            .Where(t => t.Length >= 2)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(10)
+            .ToList();
+
+        var ftsTerms = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var tok in rawTokens)
+        {
+            if (seen.Add(tok))
+                ftsTerms.Add(tok);
+            foreach (var bg in ExtractCjkBigrams(tok, maxBigrams: 8))
+            {
+                if (seen.Add(bg))
+                    ftsTerms.Add(bg);
+            }
+            if (ftsTerms.Count >= 18)
+                break;
+        }
+
+        if (ftsTerms.Count == 0)
+            return results;
+
+        var expr = string.Join(" OR ", ftsTerms.Select(t => $"\"{t.Replace("\"", "", StringComparison.Ordinal)}\"*"));
+        try
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT f.memory_id, -bm25(memory_fts) AS rank_score
+                FROM memory_fts f
+                INNER JOIN memory_items m ON m.id = f.memory_id
+                WHERE memory_fts MATCH @expr
+                  AND m.status = 'active'
+                  AND m.sensitivity_tier != 'L3'
+                ORDER BY bm25(memory_fts) ASC
+                LIMIT @lim;
+                """;
+            cmd.Parameters.AddWithValue("@expr", expr);
+            cmd.Parameters.AddWithValue("@lim", Math.Clamp(limit, 1, 100));
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                results.Add((reader.GetString(0), Math.Max(0.01, reader.GetDouble(1))));
+            }
+        }
+        catch
+        {
+            // Exotic FTS5 syntax gracefully falls back to other recall channels
+        }
+
+        return results;
+    }
+
+    public void UpsertMemoryVector(MemoryVectorRecord vec)
+    {
+        UpsertMemoryVectorsBatch(new[] { vec });
+    }
+
+    public void UpsertMemoryVectorsBatch(IEnumerable<MemoryVectorRecord> vectors)
+    {
+        var list = vectors.ToList();
+        if (list.Count == 0)
+            return;
+
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+            foreach (var vec in list)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT INTO memory_vectors(memory_id, model, dimensions, vector_blob, quantization, scale)
+                    VALUES(@mid, @model, @dims, @blob, @quant, @scale)
+                    ON CONFLICT(memory_id, model) DO UPDATE SET
+                        dimensions = excluded.dimensions,
+                        vector_blob = excluded.vector_blob,
+                        quantization = excluded.quantization,
+                        scale = excluded.scale;
+                    """;
+                cmd.Parameters.AddWithValue("@mid", vec.MemoryId);
+                cmd.Parameters.AddWithValue("@model", vec.Model);
+                cmd.Parameters.AddWithValue("@dims", vec.Dimensions);
+                cmd.Parameters.AddWithValue("@blob", vec.VectorBlob);
+                cmd.Parameters.AddWithValue("@quant", vec.Quantization);
+                cmd.Parameters.AddWithValue("@scale", vec.Scale);
+                cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
+        }
+    }
+
+    public List<MemoryVectorRecord> ListMemoryVectors(string? model = null)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        if (!string.IsNullOrWhiteSpace(model))
+        {
+            cmd.CommandText = """
+                SELECT v.memory_id, v.model, v.dimensions, v.quantization, v.scale, v.vector_blob
+                FROM memory_vectors v
+                INNER JOIN memory_items m ON m.id = v.memory_id
+                WHERE m.status = 'active' AND m.sensitivity_tier != 'L3' AND v.model = @model;
+                """;
+            cmd.Parameters.AddWithValue("@model", model);
+        }
+        else
+        {
+            cmd.CommandText = """
+                SELECT v.memory_id, v.model, v.dimensions, v.quantization, v.scale, v.vector_blob
+                FROM memory_vectors v
+                INNER JOIN memory_items m ON m.id = v.memory_id
+                WHERE m.status = 'active' AND m.sensitivity_tier != 'L3';
+                """;
+        }
+
+        var list = new List<MemoryVectorRecord>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(new MemoryVectorRecord(
+                MemoryId: reader.GetString(0),
+                Model: reader.GetString(1),
+                Dimensions: reader.GetInt32(2),
+                Quantization: reader.GetString(3),
+                Scale: (float)reader.GetDouble(4),
+                VectorBlob: (byte[])reader.GetValue(5)));
+        }
+        return list;
+    }
+
+    public void DeleteMemoryVectors(string memoryId)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM memory_vectors WHERE memory_id = @id;";
+            cmd.Parameters.AddWithValue("@id", memoryId);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public int CountMemoryVectors(string? model = null)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        if (!string.IsNullOrWhiteSpace(model))
+        {
+            cmd.CommandText = "SELECT COUNT(1) FROM memory_vectors WHERE model = @model;";
+            cmd.Parameters.AddWithValue("@model", model);
+        }
+        else
+        {
+            cmd.CommandText = "SELECT COUNT(1) FROM memory_vectors;";
+        }
+        return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+    }
+
+    public void UpsertPendingProposal(PendingMemoryProposal proposal)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO pending_memory_proposals(
+                    id, proposed_content, category, memory_type, memory_key, sensitivity_tier,
+                    scope_tags, scene_key, confidence, evidence_quote,
+                    is_encrypted, ciphertext_blob, nonce_b64, tag_b64,
+                    status, created_at_utc, resolved_at_utc)
+                VALUES(
+                    @id, @content, @cat, @mtype, @key, @tier,
+                    @scopes, @scene, @conf, @quote,
+                    @enc, @cipher, @nonce, @tag,
+                    @status, @created, @resolved)
+                ON CONFLICT(id) DO UPDATE SET
+                    proposed_content = excluded.proposed_content,
+                    sensitivity_tier = excluded.sensitivity_tier,
+                    scope_tags = excluded.scope_tags,
+                    scene_key = excluded.scene_key,
+                    confidence = excluded.confidence,
+                    is_encrypted = excluded.is_encrypted,
+                    ciphertext_blob = excluded.ciphertext_blob,
+                    nonce_b64 = excluded.nonce_b64,
+                    tag_b64 = excluded.tag_b64,
+                    status = excluded.status,
+                    resolved_at_utc = excluded.resolved_at_utc;
+                """;
+            cmd.Parameters.AddWithValue("@id", proposal.Id);
+            cmd.Parameters.AddWithValue("@content", proposal.ProposedContent);
+            cmd.Parameters.AddWithValue("@cat", proposal.Category);
+            cmd.Parameters.AddWithValue("@mtype", proposal.MemoryType);
+            cmd.Parameters.AddWithValue("@key", proposal.MemoryKey);
+            cmd.Parameters.AddWithValue("@tier", proposal.SensitivityTier);
+            cmd.Parameters.AddWithValue("@scopes", proposal.ScopeTagsJson);
+            cmd.Parameters.AddWithValue("@scene", proposal.SceneKey);
+            cmd.Parameters.AddWithValue("@conf", proposal.Confidence);
+            cmd.Parameters.AddWithValue("@quote", proposal.EvidenceQuote);
+            cmd.Parameters.AddWithValue("@enc", proposal.IsEncrypted ? 1 : 0);
+            cmd.Parameters.AddWithValue("@cipher", proposal.CiphertextBlob != null ? proposal.CiphertextBlob : DBNull.Value);
+            cmd.Parameters.AddWithValue("@nonce", proposal.NonceB64);
+            cmd.Parameters.AddWithValue("@tag", proposal.TagB64);
+            cmd.Parameters.AddWithValue("@status", proposal.Status);
+            cmd.Parameters.AddWithValue("@created", FormatIso(proposal.CreatedAtUtc));
+            cmd.Parameters.AddWithValue("@resolved", proposal.ResolvedAtUtc.HasValue ? FormatIso(proposal.ResolvedAtUtc.Value) : DBNull.Value);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public List<PendingMemoryProposal> ListPendingProposals(string? statusFilter = "pending")
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        var sql = """
+            SELECT id, proposed_content, category, memory_type, memory_key, sensitivity_tier,
+                   scope_tags, scene_key, confidence, evidence_quote,
+                   is_encrypted, ciphertext_blob, nonce_b64, tag_b64,
+                   status, created_at_utc, resolved_at_utc
+            FROM pending_memory_proposals
+            WHERE 1=1
+            """;
+        if (!string.IsNullOrWhiteSpace(statusFilter))
+        {
+            sql += " AND status = @status";
+            cmd.Parameters.AddWithValue("@status", statusFilter);
+        }
+        sql += " ORDER BY created_at_utc DESC;";
+        cmd.CommandText = sql;
+
+        var list = new List<PendingMemoryProposal>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(ReadPendingProposal(reader));
+        }
+        return list;
+    }
+
+    public PendingMemoryProposal? GetPendingProposal(string id)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, proposed_content, category, memory_type, memory_key, sensitivity_tier,
+                   scope_tags, scene_key, confidence, evidence_quote,
+                   is_encrypted, ciphertext_blob, nonce_b64, tag_b64,
+                   status, created_at_utc, resolved_at_utc
+            FROM pending_memory_proposals
+            WHERE id = @id LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("@id", id);
+        using var reader = cmd.ExecuteReader();
+        return reader.Read() ? ReadPendingProposal(reader) : null;
+    }
+
+    private static PendingMemoryProposal ReadPendingProposal(SqliteDataReader reader) => new()
+    {
+        Id = reader.GetString(0),
+        ProposedContent = reader.GetString(1),
+        Category = reader.GetString(2),
+        MemoryType = reader.GetString(3),
+        MemoryKey = reader.GetString(4),
+        SensitivityTier = reader.GetString(5),
+        ScopeTagsJson = reader.GetString(6),
+        SceneKey = reader.GetString(7),
+        Confidence = reader.GetDouble(8),
+        EvidenceQuote = reader.GetString(9),
+        IsEncrypted = reader.GetInt32(10) == 1,
+        CiphertextBlob = reader.IsDBNull(11) ? null : (byte[])reader.GetValue(11),
+        NonceB64 = reader.GetString(12),
+        TagB64 = reader.GetString(13),
+        Status = reader.GetString(14),
+        CreatedAtUtc = ParseIso(reader.GetString(15)),
+        ResolvedAtUtc = reader.IsDBNull(16) ? null : ParseIso(reader.GetString(16))
+    };
+
+    public bool UpdatePendingProposalStatus(string id, string status)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                UPDATE pending_memory_proposals
+                SET status = @status,
+                    resolved_at_utc = @now,
+                    ciphertext_blob = CASE WHEN @status = 'rejected' THEN NULL ELSE ciphertext_blob END,
+                    nonce_b64 = CASE WHEN @status = 'rejected' THEN '' ELSE nonce_b64 END,
+                    tag_b64 = CASE WHEN @status = 'rejected' THEN '' ELSE tag_b64 END
+                WHERE id = @id;
+                """;
+            cmd.Parameters.AddWithValue("@status", status);
+            cmd.Parameters.AddWithValue("@now", FormatIso(DateTime.UtcNow));
+            cmd.Parameters.AddWithValue("@id", id);
+            return cmd.ExecuteNonQuery() > 0;
+        }
+    }
+
+    public void UpsertVaultEntry(KnowledgeVaultEntry entry)
+    {
+        lock (_writeLock)
+        {
+            entry.UpdatedAtUtc = DateTime.UtcNow;
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO knowledge_vault(id, title, category, ciphertext_blob, nonce_b64, tag_b64, created_at_utc, updated_at_utc)
+                VALUES(@id, @title, @cat, @cipher, @nonce, @tag, @created, @updated)
+                ON CONFLICT(id) DO UPDATE SET
+                    title = excluded.title,
+                    category = excluded.category,
+                    ciphertext_blob = excluded.ciphertext_blob,
+                    nonce_b64 = excluded.nonce_b64,
+                    tag_b64 = excluded.tag_b64,
+                    updated_at_utc = excluded.updated_at_utc;
+                """;
+            cmd.Parameters.AddWithValue("@id", entry.Id);
+            cmd.Parameters.AddWithValue("@title", entry.Title);
+            cmd.Parameters.AddWithValue("@cat", entry.Category);
+            cmd.Parameters.AddWithValue("@cipher", entry.CiphertextBlob);
+            cmd.Parameters.AddWithValue("@nonce", entry.NonceB64);
+            cmd.Parameters.AddWithValue("@tag", entry.TagB64);
+            cmd.Parameters.AddWithValue("@created", FormatIso(entry.CreatedAtUtc));
+            cmd.Parameters.AddWithValue("@updated", FormatIso(entry.UpdatedAtUtc));
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public List<KnowledgeVaultEntry> ListVaultEntries()
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, title, category, ciphertext_blob, nonce_b64, tag_b64, created_at_utc, updated_at_utc
+            FROM knowledge_vault
+            ORDER BY updated_at_utc DESC;
+            """;
+        var list = new List<KnowledgeVaultEntry>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(new KnowledgeVaultEntry
+            {
+                Id = reader.GetString(0),
+                Title = reader.GetString(1),
+                Category = reader.GetString(2),
+                CiphertextBlob = (byte[])reader.GetValue(3),
+                NonceB64 = reader.GetString(4),
+                TagB64 = reader.GetString(5),
+                CreatedAtUtc = ParseIso(reader.GetString(6)),
+                UpdatedAtUtc = ParseIso(reader.GetString(7))
+            });
+        }
+        return list;
+    }
+
+    public KnowledgeVaultEntry? GetVaultEntry(string id)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, title, category, ciphertext_blob, nonce_b64, tag_b64, created_at_utc, updated_at_utc
+            FROM knowledge_vault WHERE id = @id LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("@id", id);
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read())
+            return null;
+        return new KnowledgeVaultEntry
+        {
+            Id = reader.GetString(0),
+            Title = reader.GetString(1),
+            Category = reader.GetString(2),
+            CiphertextBlob = (byte[])reader.GetValue(3),
+            NonceB64 = reader.GetString(4),
+            TagB64 = reader.GetString(5),
+            CreatedAtUtc = ParseIso(reader.GetString(6)),
+            UpdatedAtUtc = ParseIso(reader.GetString(7))
+        };
+    }
+
+    public bool DeleteVaultEntry(string id)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM knowledge_vault WHERE id = @id;";
+            cmd.Parameters.AddWithValue("@id", id);
+            return cmd.ExecuteNonQuery() > 0;
+        }
+    }
+
+    public void ReplaceMemoryScenes(IEnumerable<MemorySceneRecord> scenes)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+            using (var clear = conn.CreateCommand())
+            {
+                clear.Transaction = tx;
+                clear.CommandText = "DELETE FROM memory_scenes;";
+                clear.ExecuteNonQuery();
+            }
+
+            foreach (var scene in scenes)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT INTO memory_scenes(scene_key, title, scope_tag, max_sensitivity_tier, summary_markdown, source_memory_ids_json, updated_at_utc)
+                    VALUES(@key, @title, @scope, @tier, @summary, @ids, @updated);
+                    """;
+                cmd.Parameters.AddWithValue("@key", scene.SceneKey);
+                cmd.Parameters.AddWithValue("@title", scene.Title);
+                cmd.Parameters.AddWithValue("@scope", scene.ScopeTag);
+                cmd.Parameters.AddWithValue("@tier", scene.MaxSensitivityTier);
+                cmd.Parameters.AddWithValue("@summary", scene.SummaryMarkdown);
+                cmd.Parameters.AddWithValue("@ids", scene.SourceMemoryIdsJson);
+                cmd.Parameters.AddWithValue("@updated", FormatIso(scene.UpdatedAtUtc));
+                cmd.ExecuteNonQuery();
+            }
+
+            tx.Commit();
+        }
+    }
+
+    public List<MemorySceneRecord> ListMemoryScenes()
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT scene_key, title, scope_tag, max_sensitivity_tier, summary_markdown, source_memory_ids_json, updated_at_utc
+            FROM memory_scenes
+            ORDER BY scene_key ASC;
+            """;
+        var list = new List<MemorySceneRecord>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(new MemorySceneRecord
+            {
+                SceneKey = reader.GetString(0),
+                Title = reader.GetString(1),
+                ScopeTag = reader.GetString(2),
+                MaxSensitivityTier = reader.GetString(3),
+                SummaryMarkdown = reader.GetString(4),
+                SourceMemoryIdsJson = reader.GetString(5),
+                UpdatedAtUtc = ParseIso(reader.GetString(6))
+            });
+        }
+        return list;
+    }
+
+    public bool HasMigrationMarker(string key)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(1) FROM migration_markers WHERE key = @key;";
+        cmd.Parameters.AddWithValue("@key", key);
+        return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) > 0;
+    }
+
+    public void SetMigrationMarker(string key, string details = "")
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO migration_markers(key, completed_at_utc, details)
+                VALUES(@key, @now, @details)
+                ON CONFLICT(key) DO UPDATE SET
+                    completed_at_utc = excluded.completed_at_utc,
+                    details = excluded.details;
+                """;
+            cmd.Parameters.AddWithValue("@key", key);
+            cmd.Parameters.AddWithValue("@now", FormatIso(DateTime.UtcNow));
+            cmd.Parameters.AddWithValue("@details", details ?? "");
+            cmd.ExecuteNonQuery();
+        }
     }
 }

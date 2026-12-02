@@ -140,6 +140,7 @@ public sealed partial class AssistantCoordinator
     private readonly FeishuAssistantService? _feishu;
     private readonly BuiltInActivityTrackerService? _activityTracker;
     private readonly CrossDeviceSyncService? _crossDeviceSync;
+    private readonly PreferenceExtractionService? _preferenceExtractor;
 
     public AssistantDatabase Database => _db;
     public CapabilityBroker Broker => _broker;
@@ -155,6 +156,7 @@ public sealed partial class AssistantCoordinator
     public FeishuAssistantService? Feishu => _feishu;
     public BuiltInActivityTrackerService? ActivityTracker => _activityTracker;
     public CrossDeviceSyncService? CrossDeviceSync => _crossDeviceSync;
+    public PreferenceExtractionService? PreferenceExtractor => _preferenceExtractor;
     public PolicyEngine Policy => _policy;
     public ConfigService Config => _config;
 
@@ -176,7 +178,8 @@ public sealed partial class AssistantCoordinator
         DailyPlannerService? dailyPlanner = null,
         FeishuAssistantService? feishu = null,
         BuiltInActivityTrackerService? activityTracker = null,
-        CrossDeviceSyncService? crossDeviceSync = null)
+        CrossDeviceSyncService? crossDeviceSync = null,
+        PreferenceExtractionService? preferenceExtractor = null)
     {
         _config = config;
         _db = db;
@@ -196,6 +199,7 @@ public sealed partial class AssistantCoordinator
         _feishu = feishu;
         _activityTracker = activityTracker;
         _crossDeviceSync = crossDeviceSync;
+        _preferenceExtractor = preferenceExtractor;
     }
 
     public Task<AssistantTurnResponse> HandleUserInputAsync(
@@ -338,15 +342,16 @@ public sealed partial class AssistantCoordinator
                 Citations: new[] { "[Source: Cross-Device Sync]" });
         }
 
-        // 3. Loop 3 — Explicit Remember / Forget commands
+        // 3. Loop 3 — Explicit Remember / Forget commands (SimpleMem date normalization + V7 vector & L2 encryption)
         var rememberMatch = RememberRegex().Match(text);
         if (rememberMatch.Success)
         {
-            var fact = rememberMatch.Groups["fact"].Value.Trim();
-            var saved = _memory.AddMemory(fact, category: "fact", provenance: "user");
+            var rawFact = rememberMatch.Groups["fact"].Value.Trim();
+            var normalizedFact = PreferenceExtractionService.NormalizeTemporalExpressions(rawFact, DateTime.Now);
+            var saved = await _memory.AddMemoryAsync(normalizedFact, category: "fact", provenance: "user", ct: ct).ConfigureAwait(false);
             var msg = saved != null
-                ? $"Saved to Memory Center (rev {saved.Revision}): \"{saved.Content}\". You can inspect, edit, or forget it anytime."
-                : "That item matches a 'Prevent re-learning' rule in your Memory Center, so I did not save it.";
+                ? $"Saved to Memory Center ({saved.TierBadge}, rev {saved.Revision}): \"{saved.Content}\". You can inspect, edit, or forget it anytime."
+                : "That item was either isolated into the L3 Knowledge Vault or matched a 'Prevent re-learning' rule in your Memory Center.";
             return new AssistantTurnResponse(msg, HandledLocally: true, Citations: Array.Empty<string>());
         }
 
@@ -687,6 +692,15 @@ public sealed partial class AssistantCoordinator
         string? stablePrefix = null;
         ContextBudgetSnapshot? budget = null;
 
+        // V7 4-way hybrid recall + Contextual Integrity + Option B reversible pseudonymization for Antigravity
+        var isWorkMode = IsWorkModeActive();
+        var memBlock = await _memory.PreparePromptBlockAsync(
+            text,
+            MemoryEgressDestination.Antigravity,
+            isWorkMode: isWorkMode,
+            maxItems: 8,
+            ct: ct).ConfigureAwait(false);
+
         if (_contextWindow != null)
         {
             var prepared = _contextWindow.PrepareWindow(
@@ -695,14 +709,17 @@ public sealed partial class AssistantCoordinator
                 effectiveHistory,
                 modelProfile,
                 attachments.Count > 0 ? attachments : null,
-                kbHits.Count > 0 ? kbHits : null);
+                kbHits.Count > 0 ? kbHits : null,
+                dynamicMemoryBlock: memBlock.PromptMarkdown);
             stablePrefix = prepared.StableSystemPrefix;
             effectiveHistory = prepared.WindowedHistory;
             budget = prepared.Budget;
         }
         else
         {
-            stablePrefix = _memory.FormatForPrompt(maxItems: 10);
+            stablePrefix = string.IsNullOrWhiteSpace(memBlock.PromptMarkdown)
+                ? _memory.FormatForPrompt(maxItems: 10)
+                : $"{_memory.FormatForPrompt(maxItems: 10)}\n\n{memBlock.PromptMarkdown}".Trim();
         }
 
         var workingBrief = _consolidation?.BuildWorkingBrief(maxMemories: 0, includePinnedMemories: false);
@@ -746,12 +763,54 @@ public sealed partial class AssistantCoordinator
                 ContextBudget: budget);
         }
 
-        RecordLlmUsageBestEffort(modelProfile, stablePrefix, effectiveHistory, package.CombinedPrompt, result.ReplyText, (int)sw.ElapsedMilliseconds);
+        // Option B: restore pseudonymized L2 placeholders back to real values ONLY in local UI
+        var restoredReply = memBlock.PseudonymMap.Restore(result.ReplyText);
+        var turnUntrusted = attachments.Count > 0 || kbHits.Count > 0;
+        await TryExtractPreferencesAsync(text, restoredReply, turnUntrusted, ct).ConfigureAwait(false);
+
+        RecordLlmUsageBestEffort(modelProfile, stablePrefix, effectiveHistory, package.CombinedPrompt, restoredReply, (int)sw.ElapsedMilliseconds);
         return new AssistantTurnResponse(
-            result.ReplyText,
+            restoredReply,
             HandledLocally: false,
             Citations: citations,
             ContextBudget: budget);
+    }
+
+    private MemoryEgressDestination ResolveMemoryEgressDestination(IChatService? chatService)
+    {
+        if (chatService is OllamaChatService)
+            return MemoryEgressDestination.LocalOllama;
+        if (chatService is OpenAiCompatibleChatService &&
+            OllamaChatService.IsLoopbackEndpoint(_config.Config.OpenAiCompatBaseUrl))
+            return MemoryEgressDestination.LocalOllama;
+        if (chatService is AntigravityChatService)
+            return MemoryEgressDestination.Antigravity;
+        return MemoryEgressDestination.CloudLlm;
+    }
+
+    private bool IsWorkModeActive()
+        => !_config.Config.EnableDesktopPet && !_config.Config.EnableProactiveChatter;
+
+    private async Task TryExtractPreferencesAsync(
+        string userQuestion,
+        string assistantReply,
+        bool turnHadUntrustedData,
+        CancellationToken ct)
+    {
+        if (_preferenceExtractor == null)
+            return;
+        try
+        {
+            await _preferenceExtractor.IngestTurnAsync(
+                userQuestion,
+                assistantReply,
+                turnHadUntrustedData,
+                ct: ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Non-critical background preference extraction must never break chat responses
+        }
     }
 
     private static bool IsLoopbackLocalLlm(IChatService? chatService)
@@ -785,10 +844,20 @@ public sealed partial class AssistantCoordinator
         CancellationToken ct)
     {
         var modelProfile = ResolveActiveContextProfile(chatService);
+        var destination = ResolveMemoryEgressDestination(chatService);
+        var isWorkMode = IsWorkModeActive();
+        var memBlock = await _memory.PreparePromptBlockAsync(
+            userQuestion,
+            destination,
+            isWorkMode: isWorkMode,
+            maxItems: 8,
+            ct: ct).ConfigureAwait(false);
+
         IReadOnlyList<ChatMessage> effectiveHistory = history ?? Array.Empty<ChatMessage>();
         string promptToSend;
         string? stablePrefix = null;
         ContextBudgetSnapshot? budget = null;
+        var turnContainsUntrusted = (attachments is { Count: > 0 }) || (ragHits is { Count: > 0 });
 
         if (_contextWindow != null)
         {
@@ -798,24 +867,32 @@ public sealed partial class AssistantCoordinator
                 effectiveHistory,
                 modelProfile,
                 attachments,
-                ragHits);
+                ragHits,
+                dynamicMemoryBlock: memBlock.PromptMarkdown);
             effectiveHistory = prepared.WindowedHistory;
             promptToSend = prepared.CurrentTurnPrompt;
             stablePrefix = prepared.StableSystemPrefix;
             budget = prepared.Budget;
+            turnContainsUntrusted = prepared.TurnContainsUntrustedData;
         }
         else
         {
             if (attachments is { Count: > 0 })
                 promptToSend = BuildGroundedCloudPrompt(userQuestion, attachments);
             else if (ragHits is { Count: > 0 })
-                promptToSend = AppendCanonicalMemoryPrompt(BuildGroundedKnowledgePrompt(userQuestion, ragHits));
+                promptToSend = BuildGroundedKnowledgePrompt(userQuestion, ragHits);
             else
-                promptToSend = AppendCanonicalMemoryPrompt(userQuestion);
+                promptToSend = userQuestion;
+
+            if (!string.IsNullOrWhiteSpace(memBlock.PromptMarkdown))
+                promptToSend = $"{memBlock.PromptMarkdown}\n\n{promptToSend}";
+            else
+                promptToSend = AppendCanonicalMemoryPrompt(promptToSend);
         }
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
         string finalReply;
+        var hasPseudonyms = memBlock.PseudonymMap.Count > 0;
 
         if (onToken != null)
         {
@@ -834,9 +911,17 @@ public sealed partial class AssistantCoordinator
                 if (string.IsNullOrEmpty(chunk))
                     continue;
                 sb.Append(chunk);
-                onToken(chunk);
+                if (!hasPseudonyms)
+                    onToken(chunk);
             }
+
             finalReply = sb.ToString().Trim();
+            if (hasPseudonyms)
+            {
+                finalReply = memBlock.PseudonymMap.Restore(finalReply);
+                if (!string.IsNullOrEmpty(finalReply))
+                    onToken(finalReply);
+            }
         }
         else
         {
@@ -848,9 +933,13 @@ public sealed partial class AssistantCoordinator
                 _ when screenshotBytes is { Length: > 0 } => await chatService.SendMessageAsync(promptToSend, effectiveHistory, screenshotBytes).ConfigureAwait(false),
                 _ => await chatService.SendMessageAsync(promptToSend, effectiveHistory).ConfigureAwait(false)
             };
+
+            if (hasPseudonyms)
+                finalReply = memBlock.PseudonymMap.Restore(finalReply);
         }
 
         sw.Stop();
+        await TryExtractPreferencesAsync(userQuestion, finalReply, turnContainsUntrusted, ct).ConfigureAwait(false);
         RecordLlmUsageBestEffort(modelProfile, stablePrefix, effectiveHistory, promptToSend, finalReply, (int)sw.ElapsedMilliseconds);
         return (finalReply, budget);
     }
