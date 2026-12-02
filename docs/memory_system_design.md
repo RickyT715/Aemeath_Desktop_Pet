@@ -1,14 +1,10 @@
 # Aemeath Memory System — Architecture Design and Implementation Status
 
-> **Status**: Partially implemented
-> **Original design date**: 2026-03-03
-> **Implementation review**: 2026-07-22
-> **Authors**: Agent Team (claude-code-researcher, memgpt-researcher, companion-researcher, gap-analyst)
-> **Synthesized by**: Team Lead
+> **Status**: **Superseded by Implemented V7 Unified Vector & Privacy-Aware Memory System (`f5cd417`, PR #23)**
+> **Current Visual Architecture Guide (PDF)**: See **[`Aemeath_V7_Memory_System_Guide.pdf`](Aemeath_V7_Memory_System_Guide.pdf)** for the up-to-date 6-page illustrated documentation covering single-track SQLite Schema v7, one-time legacy JSON migration, embedded vector DB (`qwen3-embedding:0.6b` SQ8 SIMD + offline semantic hash), 4-way RRF recall, L0–L3 Contextual Integrity, AES-256-GCM encryption, Option A preference writing, Option B reversible cloud pseudonymization, L3 Knowledge Vault, AutoDream consolidation, and E2EE cross-device sync.
+> **Original design date**: 2026-03-03 · **Historical reconciliation**: 2026-07-22 · **V7 unification completed**: 2026-12-02
 >
-> This document retains the original design rationale, but current-state statements and status
-> tables added on 2026-07-22 supersede older proposal language. For the whole-application runtime
-> boundary, see [`architecture.md`](architecture.md).
+> The sections below are retained as historical design rationale from earlier iterations. For current behavior, refer to [`Aemeath_V7_Memory_System_Guide.pdf`](Aemeath_V7_Memory_System_Guide.pdf), [`README.md`](../README.md), and the V7 C#/Python source modules.
 
 ---
 
