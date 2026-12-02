@@ -42,7 +42,9 @@ def _build_retriever() -> BaseRetriever | None:
                     metadata=meta if meta else {},
                 )
                 for text, meta in zip(
-                    docs["documents"], docs.get("metadatas", [{}] * len(docs["documents"]))
+                    docs["documents"],
+                    docs.get("metadatas", [{}] * len(docs["documents"])),
+                    strict=False,
                 )
             ]
             bm25_retriever = BM25Retriever.from_documents(bm25_docs)

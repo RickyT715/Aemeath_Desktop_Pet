@@ -4,9 +4,9 @@
 >
 > **Verified against the working tree:** 2026-07-22
 >
-> Historical intent remains in `aemeath_desktop_pet_design.md`,
-> `desktop_pet_design.md`, and `suggestion.md`. Those files are not evidence that a feature is
-> currently wired into the application.
+> Historical intent remains in `docs/archive/aemeath_desktop_pet_design.md`,
+> `docs/archive/desktop_pet_design.md`, and `docs/archive/suggestion.md`. Those files are not
+> evidence that a feature is currently wired into the application.
 
 ## Purpose and scope
 

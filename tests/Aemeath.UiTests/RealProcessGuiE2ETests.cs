@@ -316,11 +316,11 @@ public sealed class RealProcessGuiE2ETests
             // (includes borderless WS_EX_TOOLWINDOW PetWindow as well as CommandCenterWindow).
             var targetPid = (uint)Process.Id;
             var hwnds = new List<IntPtr>();
-            EnumWindows((hwnd, _) =>
+            _ = EnumWindows((hwnd, lParam) =>
             {
                 if (IsWindowVisible(hwnd))
                 {
-                    GetWindowThreadProcessId(hwnd, out var pid);
+                    _ = GetWindowThreadProcessId(hwnd, out var pid);
                     if (pid == targetPid)
                         hwnds.Add(hwnd);
                 }
@@ -329,7 +329,7 @@ public sealed class RealProcessGuiE2ETests
 
             foreach (var hwnd in hwnds)
             {
-                PostMessage(hwnd, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero);
+                _ = PostMessage(hwnd, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero);
             }
 
             if (!Process.WaitForExit(10000))

@@ -6,9 +6,18 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
+
+    <!-- Open-Source Assembly & Repository Metadata -->
+    <Product>Aemeath Desktop Pet</Product>
+    <Authors>Aemeath Desktop Pet Contributors</Authors>
+    <Copyright>Copyright (c) 2026 Aemeath Desktop Pet Contributors</Copyright>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/RickyT715/Aemeath_Desktop_Pet</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <NeutralLanguage>en-US</NeutralLanguage>
   </PropertyGroup>
 
-  <!-- Code analysis -->
+  <!-- Code analysis & deterministic builds -->
   <PropertyGroup>
     <EnableNETAnalyzers>true</EnableNETAnalyzers>
     <AnalysisLevel>latest-recommended</AnalysisLevel>
@@ -18,7 +27,6 @@
   <!-- CI build optimizations -->
   <PropertyGroup Condition="'$(CI)' == 'true'">
     <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
-    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
   </PropertyGroup>
 
 </Project>

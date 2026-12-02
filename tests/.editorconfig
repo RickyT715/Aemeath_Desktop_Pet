@@ -2,6 +2,11 @@
 # Production code under src/ remains governed by the repository root .editorconfig.
 [*.cs]
 dotnet_diagnostic.CA1707.severity = none
-dotnet_diagnostic.CA1305.severity = suggestion
-dotnet_diagnostic.CA1861.severity = suggestion
+dotnet_diagnostic.CA1711.severity = none
+dotnet_diagnostic.CA1305.severity = none
+dotnet_diagnostic.CA1816.severity = none
+dotnet_diagnostic.CA1822.severity = none
+dotnet_diagnostic.CA1852.severity = none
+dotnet_diagnostic.CA1859.severity = none
+dotnet_diagnostic.CA1861.severity = none
 dotnet_diagnostic.CA2007.severity = none

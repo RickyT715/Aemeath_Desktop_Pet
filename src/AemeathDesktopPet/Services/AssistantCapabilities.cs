@@ -522,6 +522,7 @@ public sealed class McpToolCapabilityHandler : ICapabilityHandler
 {
     public const string Id = "mcp.invoke_tool";
     private readonly McpClientService _mcpClient;
+    private static readonly JsonSerializerOptions IndentedJson = new() { WriteIndented = true };
     private readonly AssistantDatabase _db;
 
     public string CapabilityId => Id;
@@ -538,7 +539,7 @@ public sealed class McpToolCapabilityHandler : ICapabilityHandler
     {
         var p = JsonSerializer.Deserialize<McpToolInvokePayload>(payloadJson)
             ?? throw new InvalidOperationException("Invalid mcp.invoke_tool payload.");
-        var argsJson = JsonSerializer.Serialize(p.Arguments ?? new Dictionary<string, object?>(), new JsonSerializerOptions { WriteIndented = true });
+        var argsJson = JsonSerializer.Serialize(p.Arguments ?? new Dictionary<string, object?>(), IndentedJson);
         var (redactedArgs, _) = ContextCaptureService.RedactSensitiveText(argsJson);
         return $"Invoke external MCP tool:\nServer: {p.ServerId}\nTool: {p.ToolName}\nArguments:\n{redactedArgs}";
     }

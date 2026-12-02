@@ -187,8 +187,7 @@ internal static class Win32Api
     /// </summary>
     public static bool IsWindowCloaked(IntPtr hwnd)
     {
-        DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out int cloaked, sizeof(int));
-        return cloaked != 0;
+        return DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0;
     }
 
     /// <summary>
@@ -197,7 +196,7 @@ internal static class Win32Api
     public static void SetToolWindow(IntPtr hwnd)
     {
         int exStyle = GetWindowLong(hwnd, GWL_EXSTYLE);
-        SetWindowLong(hwnd, GWL_EXSTYLE, exStyle | WS_EX_TOOLWINDOW);
+        _ = SetWindowLong(hwnd, GWL_EXSTYLE, exStyle | WS_EX_TOOLWINDOW);
     }
 
     /// <summary>
@@ -211,7 +210,7 @@ internal static class Win32Api
             exStyle |= WS_EX_TRANSPARENT;
         else
             exStyle &= ~WS_EX_TRANSPARENT;
-        SetWindowLong(hwnd, GWL_EXSTYLE, exStyle);
+        _ = SetWindowLong(hwnd, GWL_EXSTYLE, exStyle);
 
         // Force the system to apply the style change immediately.
         // Without this, removing WS_EX_TRANSPARENT may not take effect
@@ -238,7 +237,7 @@ internal static class Win32Api
         if (length == 0)
             return string.Empty;
         var buffer = new char[length + 1];
-        GetWindowText(hwnd, buffer, buffer.Length);
-        return new string(buffer, 0, length);
+        int copied = GetWindowText(hwnd, buffer, buffer.Length);
+        return copied > 0 ? new string(buffer, 0, copied) : string.Empty;
     }
 }
