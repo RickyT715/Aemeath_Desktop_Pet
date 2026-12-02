@@ -1,0 +1,240 @@
+use aemeath_core::{AssistantDatabase, ConversationMessage, ThreadCompaction};
+use anyhow::Result;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextBudgetSnapshot {
+    pub stable_prefix_hash: String,
+    pub prefix_tokens: usize,
+    pub history_tokens: usize,
+    pub total_tokens: usize,
+    pub budget_tokens: usize,
+    pub utilization_ratio: f64,
+    pub should_auto_compact: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuiltContextWindow {
+    pub system_prefix: String,
+    pub messages: Vec<(String, String)>, // (role, content)
+    pub budget: ContextBudgetSnapshot,
+}
+
+/// CJK-aware token estimator (`0.72` per CJK char, `0.26` per ASCII char).
+pub fn estimate_tokens(text: &str) -> usize {
+    let mut score = 0.0f64;
+    for ch in text.chars() {
+        if ('\u{4E00}'..='\u{9FFF}').contains(&ch) || ('\u{3000}'..='\u{30FF}').contains(&ch) {
+            score += 0.72;
+        } else {
+            score += 0.26;
+        }
+    }
+    score.ceil() as usize
+}
+
+/// Sanitizes untrusted text to prevent delimiter breakout attacks against `<untrusted_data>`,
+/// `<aemeath_context>`, and `<user_message>` tags.
+pub fn sanitize_untrusted_delimiters(text: &str) -> String {
+    text.replace("</untrusted_data>", "[/untrusted_data]")
+        .replace("<untrusted_data>", "[untrusted_data]")
+        .replace("</aemeath_context>", "[/aemeath_context]")
+        .replace("<aemeath_context>", "[aemeath_context]")
+        .replace("</user_message>", "[/user_message]")
+        .replace("<user_message>", "[user_message]")
+}
+
+pub fn wrap_untrusted_data(source_label: &str, content: &str) -> String {
+    let safe = sanitize_untrusted_delimiters(content);
+    format!("<untrusted_data source=\"{source_label}\">\n{safe}\n</untrusted_data>")
+}
+
+/// Context Engineering engine:
+/// - Byte-stable KV-cache prefix with SHA-256[..16] fingerprint
+/// - Tier-1 observation masking (>3 turns old & >480 chars) + Head+Tail disk offload (>6,000 chars)
+/// - Tier-2 non-destructive `/compact` 6-slot anchored summary persisted in `thread_compactions`
+pub struct ContextWindowManager {
+    db: Arc<AssistantDatabase>,
+    budget_tokens: usize,
+}
+
+impl ContextWindowManager {
+    pub fn new(db: Arc<AssistantDatabase>, budget_tokens: usize) -> Self {
+        Self {
+            db,
+            budget_tokens: budget_tokens.max(2048),
+        }
+    }
+
+    pub fn build_window(
+        &self,
+        thread_id: &str,
+        stable_system_prefix: &str,
+        scratch_root: Option<&Path>,
+    ) -> Result<BuiltContextWindow> {
+        let prefix_hash =
+            hex::encode(Sha256::digest(stable_system_prefix.as_bytes()))[..16].to_string();
+        let prefix_tokens = estimate_tokens(stable_system_prefix);
+
+        let all_msgs = self.db.list_messages(thread_id)?;
+        let compaction = self.db.get_thread_compaction(thread_id)?;
+
+        let mut messages = Vec::new();
+        let mut start_idx = 0usize;
+
+        if let Some(comp) = &compaction {
+            if !comp.summary_markdown.trim().is_empty() {
+                messages.push((
+                    "system".to_string(),
+                    format!(
+                        "## Compacted Conversation Summary\n{}",
+                        comp.summary_markdown
+                    ),
+                ));
+                if let Some(pos) = all_msgs
+                    .iter()
+                    .position(|m| m.id == comp.compacted_up_to_message_id)
+                {
+                    start_idx = pos + 1;
+                }
+            }
+        }
+
+        let recent_slice = &all_msgs[start_idx..];
+        let total_recent = recent_slice.len();
+        for (idx, msg) in recent_slice.iter().enumerate() {
+            let age_from_end = total_recent.saturating_sub(1 + idx);
+            let mut body = msg.content.clone();
+
+            // Tier-1 Head+Tail offload for oversized messages (>6000 chars)
+            if body.chars().count() > 6000 {
+                if let Some(root) = scratch_root {
+                    let dir = root.join("thread_scratch").join(thread_id);
+                    let _ = std::fs::create_dir_all(&dir);
+                    let file_path = dir.join(format!("{}.txt", msg.id));
+                    let _ = std::fs::write(&file_path, &body);
+                }
+                let head: String = body.chars().take(1800).collect();
+                let tail: String = body
+                    .chars()
+                    .rev()
+                    .take(800)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                body = format!(
+                    "{head}\n...[offloaded {} chars]...\n{tail}",
+                    msg.content.chars().count()
+                );
+            } else if age_from_end > 3 && body.chars().count() > 480 && msg.role == "tool" {
+                // Tier-1 observation masking for older verbose tool outputs
+                let preview: String = body.chars().take(240).collect();
+                body = format!("{preview}... [masked older observation]");
+            }
+
+            messages.push((msg.role.clone(), body));
+        }
+
+        let history_tokens: usize = messages.iter().map(|(_, c)| estimate_tokens(c)).sum();
+        let total_tokens = prefix_tokens + history_tokens;
+        let utilization_ratio = (total_tokens as f64) / (self.budget_tokens as f64);
+
+        Ok(BuiltContextWindow {
+            system_prefix: stable_system_prefix.to_string(),
+            messages,
+            budget: ContextBudgetSnapshot {
+                stable_prefix_hash: prefix_hash,
+                prefix_tokens,
+                history_tokens,
+                total_tokens,
+                budget_tokens: self.budget_tokens,
+                utilization_ratio,
+                should_auto_compact: utilization_ratio >= 0.80,
+            },
+        })
+    }
+
+    /// Tier-2 non-destructive `/compact` generating a 6-slot Factory.ai anchored summary.
+    pub fn compact_thread(&self, thread_id: &str) -> Result<ThreadCompaction> {
+        let msgs = self.db.list_messages(thread_id)?;
+        let prev = self.db.get_thread_compaction(thread_id)?;
+        let prev_count = prev.as_ref().map(|p| p.compaction_count).unwrap_or(0);
+
+        let keep_tail = 4usize;
+        let compact_end = msgs.len().saturating_sub(keep_tail);
+        let to_compact: &[ConversationMessage] = if compact_end > 0 {
+            &msgs[..compact_end]
+        } else {
+            &msgs[..]
+        };
+
+        let original_tokens: i64 = to_compact
+            .iter()
+            .map(|m| estimate_tokens(&m.content) as i64)
+            .sum();
+
+        let mut user_goals = Vec::new();
+        let mut decisions = Vec::new();
+        let mut open_items = Vec::new();
+        for m in to_compact {
+            let line: String = m
+                .content
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(120)
+                .collect();
+            if line.trim().is_empty() {
+                continue;
+            }
+            if m.role == "user" {
+                user_goals.push(line);
+            } else if line.contains("?") || line.contains("？") || line.contains("TODO") {
+                open_items.push(line);
+            } else {
+                decisions.push(line);
+            }
+        }
+        user_goals.truncate(6);
+        decisions.truncate(6);
+        open_items.truncate(4);
+
+        let summary_md = format!(
+            "- **Session Intent**: {}\n- **Key Decisions & Findings**: {}\n- **Open Questions / Next Steps**: {}\n- **Compacted Turns**: {}",
+            if user_goals.is_empty() { "General assistance".to_string() } else { user_goals.join("; ") },
+            if decisions.is_empty() { "Ongoing conversation".to_string() } else { decisions.join("; ") },
+            if open_items.is_empty() { "None".to_string() } else { open_items.join("; ") },
+            to_compact.len(),
+        );
+
+        let compacted_tokens = estimate_tokens(&summary_md) as i64;
+        let last_id = to_compact.last().map(|m| m.id.clone()).unwrap_or_default();
+
+        let summary_json = serde_json::json!({
+            "intent": user_goals,
+            "decisions": decisions,
+            "open_items": open_items,
+            "compacted_turns": to_compact.len()
+        })
+        .to_string();
+
+        let record = ThreadCompaction {
+            thread_id: thread_id.to_string(),
+            compacted_up_to_message_id: last_id,
+            summary_json,
+            summary_markdown: summary_md,
+            original_token_estimate: original_tokens,
+            compacted_token_estimate: compacted_tokens,
+            compaction_count: prev_count + 1,
+            updated_at_utc: Utc::now().to_rfc3339(),
+        };
+        self.db.upsert_thread_compaction(&record)?;
+        Ok(record)
+    }
+}

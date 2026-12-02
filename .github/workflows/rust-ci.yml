@@ -1,0 +1,89 @@
+name: Rust Rewrite CI
+
+on:
+  push:
+    branches:
+      - rust
+      - 'rust/**'
+  pull_request:
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-windows-verify:
+    name: Rust Lint, Test, Release Build & Benchmark
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: rust
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify Rust toolchain
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@0c907a75c2c80ebcb7f088228285e798b750cf8f # v4.2.1
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            rust/target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Format check
+        shell: pwsh
+        run: cargo fmt --all -- --check
+
+      - name: Clippy zero-warning lint
+        shell: pwsh
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run full Rust unit & E2E tests (headless-safe)
+        shell: pwsh
+        run: |
+          cargo test --workspace -- --skip e2e_compiled_exe_live_gui_renders_all_6_tabs_and_pet_sprites
+
+      - name: Build optimized Release binary
+        shell: pwsh
+        run: |
+          cargo build --release --bin aemeath-rust
+          $exe = Get-Item target/release/aemeath-rust.exe
+          Write-Host ("Built aemeath-rust.exe ({0:N2} MB)" -f ($exe.Length / 1MB))
+
+      - name: Run Rust Release benchmark suite
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force ../artifacts/rust | Out-Null
+          .\target\release\aemeath-rust.exe --benchmark | Tee-Object ../artifacts/rust/benchmark.json
+          "### Rust Rewrite Release Benchmark" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          '```json' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Get-Content ../artifacts/rust/benchmark.json | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Upload Rust benchmark artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-benchmark-${{ github.sha }}
+          path: artifacts/rust/
+          retention-days: 30

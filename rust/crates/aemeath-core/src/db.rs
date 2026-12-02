@@ -1,0 +1,1759 @@
+use crate::models::*;
+use crate::paths::compute_normalized_content_hash;
+use anyhow::Result;
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// Canonical host-authoritative SQLite store (`assistant.db`) in WAL mode (Schema v7).
+/// Byte-for-byte schema-compatible with C# `AssistantDatabase.cs` and Python `aemeath_agent`.
+pub struct AssistantDatabase {
+    db_path: PathBuf,
+    conn: Mutex<Connection>,
+}
+
+impl AssistantDatabase {
+    pub fn open(data_dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(data_dir)?;
+        let db_path = data_dir.join("assistant.db");
+        let conn = Self::open_connection(&db_path)?;
+        let db = Self {
+            db_path,
+            conn: Mutex::new(conn),
+        };
+        db.initialize_schema()?;
+        Ok(db)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;",
+        )?;
+        let db = Self {
+            db_path: PathBuf::from(":memory:"),
+            conn: Mutex::new(conn),
+        };
+        db.initialize_schema()?;
+        Ok(db)
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    fn open_connection(path: &Path) -> Result<Connection> {
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA foreign_keys=ON;
+             PRAGMA busy_timeout=5000;",
+        )?;
+        Ok(conn)
+    }
+
+    pub fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let guard = self.conn.lock().unwrap();
+        f(&guard)
+    }
+
+    /// Hot-copies the live WAL database to `dest_path` using SQLite's online backup API.
+    pub fn hot_backup_to(&self, dest_path: &Path) -> Result<()> {
+        if let Some(parent) = dest_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let guard = self.conn.lock().unwrap();
+        let mut dest = Connection::open(dest_path)?;
+        let backup = rusqlite::backup::Backup::new(&guard, &mut dest)?;
+        backup.run_to_completion(128, std::time::Duration::from_millis(5), None)?;
+        Ok(())
+    }
+
+    fn initialize_schema(&self) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let mut guard = self.conn.lock().unwrap();
+        let tx = guard.transaction()?;
+
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at_utc TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS reminders (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT '',
+                due_at_utc TEXT NOT NULL,
+                recurrence TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                snoozed_until_utc TEXT NULL,
+                source TEXT NOT NULL DEFAULT 'manual',
+                created_at_utc TEXT NOT NULL,
+                updated_at_utc TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(status, due_at_utc);
+
+            CREATE TABLE IF NOT EXISTS memory_items (
+                id TEXT PRIMARY KEY,
+                category TEXT NOT NULL,
+                memory_key TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL,
+                confidence REAL NOT NULL DEFAULT 0.85,
+                provenance TEXT NOT NULL DEFAULT 'user',
+                revision INTEGER NOT NULL DEFAULT 1,
+                status TEXT NOT NULL DEFAULT 'active',
+                prevent_relearn INTEGER NOT NULL DEFAULT 0,
+                expires_at_utc TEXT NULL,
+                created_at_utc TEXT NOT NULL,
+                updated_at_utc TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_memory_status ON memory_items(status, category);
+
+            CREATE TABLE IF NOT EXISTS assistant_tasks (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                capability_id TEXT NOT NULL,
+                risk_class TEXT NOT NULL,
+                state TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL UNIQUE,
+                preview_text TEXT NOT NULL DEFAULT '',
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                result_summary TEXT NOT NULL DEFAULT '',
+                error_message TEXT NOT NULL DEFAULT '',
+                created_at_utc TEXT NOT NULL,
+                updated_at_utc TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_tasks_state ON assistant_tasks(state, updated_at_utc);
+
+            CREATE TABLE IF NOT EXISTS approval_decisions (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                edited_payload_json TEXT NULL,
+                decided_at_utc TEXT NOT NULL,
+                FOREIGN KEY(task_id) REFERENCES assistant_tasks(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS execution_receipts (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                capability_id TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                affected_resource TEXT NOT NULL DEFAULT '',
+                undo_payload_json TEXT NOT NULL DEFAULT '',
+                can_undo INTEGER NOT NULL DEFAULT 0,
+                undone_at_utc TEXT NULL,
+                executed_at_utc TEXT NOT NULL,
+                FOREIGN KEY(task_id) REFERENCES assistant_tasks(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS scratch_notes (
+                note_id TEXT PRIMARY KEY,
+                slug TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                relative_path TEXT NOT NULL,
+                current_version INTEGER NOT NULL DEFAULT 0,
+                updated_at_utc TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS scratch_note_versions (
+                id TEXT PRIMARY KEY,
+                note_id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                created_at_utc TEXT NOT NULL,
+                FOREIGN KEY(note_id) REFERENCES scratch_notes(note_id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp_utc TEXT NOT NULL,
+                category TEXT NOT NULL,
+                action TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                details TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS knowledge_roots (
+                id TEXT PRIMARY KEY,
+                folder_path TEXT NOT NULL UNIQUE,
+                display_name TEXT NOT NULL,
+                added_at_utc TEXT NOT NULL,
+                last_indexed_utc TEXT NOT NULL,
+                doc_count INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS knowledge_documents (
+                id TEXT PRIMARY KEY,
+                root_id TEXT NOT NULL,
+                relative_path TEXT NOT NULL,
+                full_path TEXT NOT NULL UNIQUE,
+                content_hash TEXT NOT NULL,
+                line_count INTEGER NOT NULL DEFAULT 0,
+                indexed_at_utc TEXT NOT NULL,
+                FOREIGN KEY(root_id) REFERENCES knowledge_roots(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_kb_docs_root ON knowledge_documents(root_id);
+
+            CREATE TABLE IF NOT EXISTS knowledge_chunks (
+                id TEXT PRIMARY KEY,
+                doc_id TEXT NOT NULL,
+                start_line INTEGER NOT NULL,
+                end_line INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                redacted_count INTEGER NOT NULL DEFAULT 0,
+                FOREIGN KEY(doc_id) REFERENCES knowledge_documents(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_kb_chunks_doc ON knowledge_chunks(doc_id);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_chunks_fts USING fts5(
+                chunk_id UNINDEXED,
+                content
+            );
+
+            CREATE TABLE IF NOT EXISTS connector_sources (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                source_path TEXT NOT NULL UNIQUE,
+                display_name TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_synced_utc TEXT NOT NULL,
+                item_count INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS connector_items (
+                id TEXT PRIMARY KEY,
+                source_id TEXT NOT NULL,
+                external_uid TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                sender TEXT NOT NULL DEFAULT '',
+                location TEXT NOT NULL DEFAULT '',
+                timestamp_utc TEXT NOT NULL,
+                preview_text TEXT NOT NULL DEFAULT '',
+                redacted_count INTEGER NOT NULL DEFAULT 0,
+                updated_at_utc TEXT NOT NULL,
+                UNIQUE(source_id, external_uid),
+                FOREIGN KEY(source_id) REFERENCES connector_sources(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_connector_items_kind_time ON connector_items(kind, timestamp_utc);
+
+            CREATE TABLE IF NOT EXISTS conversation_threads (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                is_pinned INTEGER NOT NULL DEFAULT 0,
+                created_at_utc TEXT NOT NULL,
+                updated_at_utc TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_conv_threads_updated ON conversation_threads(is_pinned DESC, updated_at_utc DESC);
+
+            CREATE TABLE IF NOT EXISTS conversation_messages (
+                id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                provider_label TEXT NOT NULL DEFAULT 'Local',
+                latency_ms INTEGER NOT NULL DEFAULT 0,
+                citations_json TEXT NOT NULL DEFAULT '[]',
+                created_at_utc TEXT NOT NULL,
+                FOREIGN KEY(thread_id) REFERENCES conversation_threads(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_conv_msgs_thread ON conversation_messages(thread_id, created_at_utc ASC);
+
+            CREATE TABLE IF NOT EXISTS mcp_tool_pins (
+                server_id TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                schema_sha256 TEXT NOT NULL,
+                policy_mode TEXT NOT NULL DEFAULT 'ask',
+                pinned_at_utc TEXT NOT NULL,
+                PRIMARY KEY(server_id, tool_name)
+            );
+
+            CREATE TABLE IF NOT EXISTS automation_rules (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                trigger_kind TEXT NOT NULL,
+                schedule_expr TEXT NOT NULL,
+                target_path TEXT NOT NULL DEFAULT '',
+                action_kind TEXT NOT NULL,
+                action_payload TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_run_utc TEXT NULL,
+                created_at_utc TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS knowledge_chunk_vectors (
+                chunk_id TEXT NOT NULL,
+                model TEXT NOT NULL,
+                dimensions INTEGER NOT NULL,
+                vector_blob BLOB NOT NULL,
+                quantization TEXT NOT NULL DEFAULT 'f32',
+                scale REAL NOT NULL DEFAULT 1.0,
+                PRIMARY KEY(chunk_id, model),
+                FOREIGN KEY(chunk_id) REFERENCES knowledge_chunks(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS memory_links (
+                id TEXT PRIMARY KEY,
+                source_memory_id TEXT NOT NULL,
+                target_memory_id TEXT NOT NULL,
+                relation_type TEXT NOT NULL DEFAULT 'related_entity',
+                weight REAL NOT NULL DEFAULT 0.5,
+                created_at_utc TEXT NOT NULL,
+                UNIQUE(source_memory_id, target_memory_id, relation_type),
+                FOREIGN KEY(source_memory_id) REFERENCES memory_items(id) ON DELETE CASCADE,
+                FOREIGN KEY(target_memory_id) REFERENCES memory_items(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_memory_links_src ON memory_links(source_memory_id);
+            CREATE INDEX IF NOT EXISTS idx_memory_links_dst ON memory_links(target_memory_id);
+
+            CREATE TABLE IF NOT EXISTS thread_compactions (
+                thread_id TEXT PRIMARY KEY,
+                compacted_up_to_message_id TEXT NOT NULL DEFAULT '',
+                summary_json TEXT NOT NULL DEFAULT '{}',
+                summary_markdown TEXT NOT NULL DEFAULT '',
+                original_token_estimate INTEGER NOT NULL DEFAULT 0,
+                compacted_token_estimate INTEGER NOT NULL DEFAULT 0,
+                compaction_count INTEGER NOT NULL DEFAULT 0,
+                updated_at_utc TEXT NOT NULL,
+                FOREIGN KEY(thread_id) REFERENCES conversation_threads(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS llm_usage_ledger (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at_utc TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                operation TEXT NOT NULL DEFAULT 'chat',
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                cached_tokens INTEGER NOT NULL DEFAULT 0,
+                latency_ms INTEGER NOT NULL DEFAULT 0,
+                estimated_cost_usd REAL NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_llm_usage_created ON llm_usage_ledger(created_at_utc DESC);
+
+            CREATE TABLE IF NOT EXISTS activity_sessions (
+                id TEXT PRIMARY KEY,
+                started_at_utc TEXT NOT NULL,
+                ended_at_utc TEXT NOT NULL,
+                process_name TEXT NOT NULL,
+                window_title TEXT NOT NULL DEFAULT '',
+                category TEXT NOT NULL DEFAULT 'other',
+                duration_seconds REAL NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_activity_sessions_time ON activity_sessions(ended_at_utc DESC);
+            "#,
+        )?;
+
+        // Additive columns for Schema v4 & v7 upgrades on pre-existing DBs
+        let columns: &[(&str, &str, &str)] = &[
+            ("memory_items", "valid_from_utc", "TEXT NOT NULL DEFAULT ''"),
+            ("memory_items", "valid_until_utc", "TEXT NULL"),
+            (
+                "memory_items",
+                "superseded_by_id",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "memory_items",
+                "memory_type",
+                "TEXT NOT NULL DEFAULT 'semantic'",
+            ),
+            ("memory_items", "importance", "REAL NOT NULL DEFAULT 0.65"),
+            ("memory_items", "access_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("memory_items", "last_accessed_utc", "TEXT NULL"),
+            (
+                "memory_items",
+                "entities_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "memory_items",
+                "sensitivity_tier",
+                "TEXT NOT NULL DEFAULT 'L0'",
+            ),
+            (
+                "memory_items",
+                "scope_tags",
+                "TEXT NOT NULL DEFAULT '[\"general\"]'",
+            ),
+            ("memory_items", "scene_key", "TEXT NOT NULL DEFAULT ''"),
+            ("memory_items", "is_encrypted", "INTEGER NOT NULL DEFAULT 0"),
+            ("memory_items", "ciphertext_blob", "BLOB NULL"),
+            ("memory_items", "nonce_b64", "TEXT NOT NULL DEFAULT ''"),
+            ("memory_items", "tag_b64", "TEXT NOT NULL DEFAULT ''"),
+            ("memory_items", "search_summary", "TEXT NOT NULL DEFAULT ''"),
+            ("memory_items", "evidence_quote", "TEXT NOT NULL DEFAULT ''"),
+            ("memory_items", "content_hash", "TEXT NOT NULL DEFAULT ''"),
+            ("memory_items", "ttl_days", "INTEGER NULL"),
+            (
+                "knowledge_chunk_vectors",
+                "quantization",
+                "TEXT NOT NULL DEFAULT 'f32'",
+            ),
+            (
+                "knowledge_chunk_vectors",
+                "scale",
+                "REAL NOT NULL DEFAULT 1.0",
+            ),
+        ];
+        for (table, col, def) in columns {
+            ensure_column_exists(&tx, table, col, def)?;
+        }
+
+        tx.execute_batch(
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_kb_vec_model ON knowledge_chunk_vectors(model);
+            CREATE INDEX IF NOT EXISTS idx_memory_status_updated ON memory_items(status, updated_at_utc DESC);
+            CREATE INDEX IF NOT EXISTS idx_receipts_task ON execution_receipts(task_id, executed_at_utc DESC);
+            CREATE INDEX IF NOT EXISTS idx_approvals_task ON approval_decisions(task_id);
+            CREATE INDEX IF NOT EXISTS idx_note_vers ON scratch_note_versions(note_id, version DESC);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts
+            USING fts5(memory_id UNINDEXED, content_text);
+
+            CREATE TABLE IF NOT EXISTS memory_vectors (
+                memory_id TEXT NOT NULL,
+                model TEXT NOT NULL,
+                dimensions INTEGER NOT NULL,
+                vector_blob BLOB NOT NULL,
+                quantization TEXT NOT NULL DEFAULT 'sq8',
+                scale REAL NOT NULL DEFAULT 1.0,
+                PRIMARY KEY(memory_id, model),
+                FOREIGN KEY(memory_id) REFERENCES memory_items(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_mem_vec_model ON memory_vectors(model);
+            CREATE INDEX IF NOT EXISTS idx_memory_items_tier ON memory_items(sensitivity_tier, status);
+            CREATE INDEX IF NOT EXISTS idx_memory_items_hash ON memory_items(content_hash);
+
+            CREATE TABLE IF NOT EXISTS pending_memory_proposals (
+                id TEXT PRIMARY KEY,
+                proposed_content TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'preference',
+                memory_type TEXT NOT NULL DEFAULT 'belief',
+                memory_key TEXT NOT NULL DEFAULT '',
+                sensitivity_tier TEXT NOT NULL DEFAULT 'L2',
+                scope_tags TEXT NOT NULL DEFAULT '["general"]',
+                scene_key TEXT NOT NULL DEFAULT 'personal_private',
+                confidence REAL NOT NULL DEFAULT 0.72,
+                evidence_quote TEXT NOT NULL DEFAULT '',
+                is_encrypted INTEGER NOT NULL DEFAULT 0,
+                ciphertext_blob BLOB NULL,
+                nonce_b64 TEXT NOT NULL DEFAULT '',
+                tag_b64 TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at_utc TEXT NOT NULL,
+                resolved_at_utc TEXT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_pending_proposals_status ON pending_memory_proposals(status, created_at_utc DESC);
+
+            CREATE TABLE IF NOT EXISTS knowledge_vault (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'private_note',
+                ciphertext_blob BLOB NOT NULL,
+                nonce_b64 TEXT NOT NULL,
+                tag_b64 TEXT NOT NULL,
+                created_at_utc TEXT NOT NULL,
+                updated_at_utc TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS memory_scenes (
+                scene_key TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                scope_tag TEXT NOT NULL DEFAULT 'general',
+                max_sensitivity_tier TEXT NOT NULL DEFAULT 'L0',
+                summary_markdown TEXT NOT NULL DEFAULT '',
+                source_memory_ids_json TEXT NOT NULL DEFAULT '[]',
+                updated_at_utc TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS migration_markers (
+                key TEXT PRIMARY KEY,
+                completed_at_utc TEXT NOT NULL,
+                details TEXT NOT NULL DEFAULT ''
+            );
+            "#,
+        )?;
+
+        for v in 1..=7 {
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc) VALUES (?1, ?2)",
+                params![v, now],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn schema_version(&self) -> Result<i32> {
+        let guard = self.conn.lock().unwrap();
+        let v: i32 = guard.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(v)
+    }
+
+    // =========================================================================
+    // Reminders
+    // =========================================================================
+
+    pub fn upsert_reminder(&self, r: &Reminder) -> Result<()> {
+        let guard = self.conn.lock().unwrap();
+        guard.execute(
+            "INSERT INTO reminders (id, title, notes, due_at_utc, recurrence, status, snoozed_until_utc, source, created_at_utc, updated_at_utc)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+               title=excluded.title, notes=excluded.notes, due_at_utc=excluded.due_at_utc,
+               recurrence=excluded.recurrence, status=excluded.status,
+               snoozed_until_utc=excluded.snoozed_until_utc, source=excluded.source,
+               updated_at_utc=excluded.updated_at_utc",
+            params![
+                r.id, r.title, r.notes, r.due_at_utc, r.recurrence, r.status,
+                r.snoozed_until_utc, r.source, r.created_at_utc, r.updated_at_utc
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_reminders(&self, include_completed: bool) -> Result<Vec<Reminder>> {
+        let guard = self.conn.lock().unwrap();
+        let sql = if include_completed {
+            "SELECT id, title, notes, due_at_utc, recurrence, status, snoozed_until_utc, source, created_at_utc, updated_at_utc
+             FROM reminders ORDER BY due_at_utc ASC"
+        } else {
+            "SELECT id, title, notes, due_at_utc, recurrence, status, snoozed_until_utc, source, created_at_utc, updated_at_utc
+             FROM reminders WHERE status != 'completed' AND status != 'deleted' ORDER BY due_at_utc ASC"
+        };
+        let mut stmt = guard.prepare(sql)?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Reminder {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                notes: row.get(2)?,
+                due_at_utc: row.get(3)?,
+                recurrence: row.get(4)?,
+                status: row.get(5)?,
+                snoozed_until_utc: row.get(6)?,
+                source: row.get(7)?,
+                created_at_utc: row.get(8)?,
+                updated_at_utc: row.get(9)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn update_reminder_status(
+        &self,
+        id: &str,
+        status: &str,
+        snoozed_until: Option<&str>,
+    ) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let guard = self.conn.lock().unwrap();
+        let changed = guard.execute(
+            "UPDATE reminders SET status=?1, snoozed_until_utc=?2, updated_at_utc=?3 WHERE id=?4",
+            params![status, snoozed_until, now, id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_reminder(&self, id: &str) -> Result<bool> {
+        let guard = self.conn.lock().unwrap();
+        let changed = guard.execute("DELETE FROM reminders WHERE id=?1", params![id])?;
+        Ok(changed > 0)
+    }
+
+    // =========================================================================
+    // V7 Canonical Memory Items + FTS5 + Vectors + Proposals + Vault + Scenes
+    // =========================================================================
+
+    pub fn upsert_memory_item(&self, item: &CanonicalMemoryItem) -> Result<()> {
+        let mut guard = self.conn.lock().unwrap();
+        let tx = guard.transaction()?;
+
+        tx.execute(
+            "INSERT INTO memory_items (
+                id, category, memory_key, content, confidence, provenance, revision, status,
+                prevent_relearn, expires_at_utc, created_at_utc, updated_at_utc,
+                valid_from_utc, valid_until_utc, superseded_by_id, memory_type, importance,
+                access_count, last_accessed_utc, entities_json,
+                sensitivity_tier, scope_tags, scene_key, is_encrypted, ciphertext_blob,
+                nonce_b64, tag_b64, search_summary, evidence_quote, content_hash, ttl_days
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16, ?17,
+                ?18, ?19, ?20,
+                ?21, ?22, ?23, ?24, ?25,
+                ?26, ?27, ?28, ?29, ?30, ?31
+             )
+             ON CONFLICT(id) DO UPDATE SET
+                category=excluded.category, memory_key=excluded.memory_key, content=excluded.content,
+                confidence=excluded.confidence, provenance=excluded.provenance, revision=excluded.revision,
+                status=excluded.status, prevent_relearn=excluded.prevent_relearn,
+                expires_at_utc=excluded.expires_at_utc, updated_at_utc=excluded.updated_at_utc,
+                valid_from_utc=excluded.valid_from_utc, valid_until_utc=excluded.valid_until_utc,
+                superseded_by_id=excluded.superseded_by_id, memory_type=excluded.memory_type,
+                importance=excluded.importance, access_count=excluded.access_count,
+                last_accessed_utc=excluded.last_accessed_utc, entities_json=excluded.entities_json,
+                sensitivity_tier=excluded.sensitivity_tier, scope_tags=excluded.scope_tags,
+                scene_key=excluded.scene_key, is_encrypted=excluded.is_encrypted,
+                ciphertext_blob=excluded.ciphertext_blob, nonce_b64=excluded.nonce_b64,
+                tag_b64=excluded.tag_b64, search_summary=excluded.search_summary,
+                evidence_quote=excluded.evidence_quote, content_hash=excluded.content_hash,
+                ttl_days=excluded.ttl_days",
+            params![
+                item.id, item.category, item.memory_key, item.content, item.confidence,
+                item.provenance, item.revision, item.status,
+                i32::from(item.prevent_relearn), item.expires_at_utc, item.created_at_utc, item.updated_at_utc,
+                item.valid_from_utc, item.valid_until_utc, item.superseded_by_id, item.memory_type, item.importance,
+                item.access_count, item.last_accessed_utc, item.entities_json,
+                item.sensitivity_tier, item.scope_tags, item.scene_key,
+                i32::from(item.is_encrypted), item.ciphertext_blob,
+                item.nonce_b64, item.tag_b64, item.search_summary, item.evidence_quote,
+                item.content_hash, item.ttl_days
+            ],
+        )?;
+
+        // Sync FTS5: active non-L3 only; L2 indexes ONLY scrubbed search_summary
+        tx.execute(
+            "DELETE FROM memory_fts WHERE memory_id = ?1",
+            params![item.id],
+        )?;
+        if item.status == "active"
+            && MemorySensitivityTier::parse(&item.sensitivity_tier)
+                != MemorySensitivityTier::L3VaultSecret
+        {
+            let fts_source = if item.is_encrypted {
+                format!(
+                    "{} {} {}",
+                    item.memory_key, item.category, item.search_summary
+                )
+            } else {
+                format!("{} {} {}", item.memory_key, item.category, item.content)
+            };
+            let expanded = expand_cjk_for_fts(&fts_source);
+            if !expanded.trim().is_empty() {
+                tx.execute(
+                    "INSERT INTO memory_fts(memory_id, content_text) VALUES (?1, ?2)",
+                    params![item.id, expanded],
+                )?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_memory_by_id(&self, id: &str) -> Result<Option<CanonicalMemoryItem>> {
+        let guard = self.conn.lock().unwrap();
+        let item = guard
+            .query_row(
+                &format!("SELECT {MEMORY_COLS} FROM memory_items WHERE id = ?1"),
+                params![id],
+                map_memory_row,
+            )
+            .optional()?;
+        Ok(item)
+    }
+
+    pub fn list_memories(&self, active_only: bool) -> Result<Vec<CanonicalMemoryItem>> {
+        let guard = self.conn.lock().unwrap();
+        let sql = if active_only {
+            format!("SELECT {MEMORY_COLS} FROM memory_items WHERE status = 'active' ORDER BY updated_at_utc DESC")
+        } else {
+            format!("SELECT {MEMORY_COLS} FROM memory_items ORDER BY updated_at_utc DESC")
+        };
+        let mut stmt = guard.prepare(&sql)?;
+        let rows = stmt.query_map([], map_memory_row)?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    /// Cryptographic erasure forget: wipes L2 ciphertext/nonce/tag/summary, removes FTS5 & vectors,
+    /// retains `content_hash` tombstone when `prevent_relearn == true`.
+    pub fn forget_memory_item(&self, id: &str, prevent_relearn: bool) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let mut guard = self.conn.lock().unwrap();
+        let tx = guard.transaction()?;
+
+        let changed = tx.execute(
+            "UPDATE memory_items
+             SET status='forgotten',
+                 prevent_relearn=?1,
+                 content=CASE WHEN is_encrypted=1 THEN '[Erased Private Memory]' ELSE content END,
+                 ciphertext_blob=NULL,
+                 nonce_b64='',
+                 tag_b64='',
+                 search_summary='',
+                 evidence_quote='',
+                 updated_at_utc=?2
+             WHERE id=?3",
+            params![i32::from(prevent_relearn), now, id],
+        )?;
+        tx.execute("DELETE FROM memory_fts WHERE memory_id=?1", params![id])?;
+        tx.execute("DELETE FROM memory_vectors WHERE memory_id=?1", params![id])?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    /// Inserts a standalone prevent-relearn cryptographic hash tombstone (e.g., when rejecting an L2 proposal).
+    pub fn record_relearn_block_tombstone(&self, plaintext: &str, category: &str) -> Result<()> {
+        let hash = compute_normalized_content_hash(plaintext);
+        if hash.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now().to_rfc3339();
+        let item = CanonicalMemoryItem {
+            id: format!("tombstone-{}", &hash[..16]),
+            category: category.to_string(),
+            content: "[Rejected Sensitive Proposal Tombstone]".to_string(),
+            status: "forgotten".to_string(),
+            prevent_relearn: true,
+            is_encrypted: true,
+            sensitivity_tier: "L2".to_string(),
+            content_hash: hash,
+            created_at_utc: now.clone(),
+            updated_at_utc: now.clone(),
+            valid_from_utc: now,
+            ..Default::default()
+        };
+        self.upsert_memory_item(&item)
+    }
+
+    pub fn is_content_blocked_by_tombstone(&self, content: &str) -> Result<bool> {
+        let normalized = content.trim().to_lowercase();
+        if normalized.is_empty() {
+            return Ok(false);
+        }
+        let hash = compute_normalized_content_hash(&normalized);
+        let guard = self.conn.lock().unwrap();
+        let count: i64 = guard.query_row(
+            "SELECT COUNT(*) FROM memory_items
+             WHERE status = 'forgotten' AND prevent_relearn = 1
+               AND (LOWER(TRIM(content)) = ?1 OR (content_hash != '' AND content_hash = ?2))",
+            params![normalized, hash],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn search_memory_fts(&self, query: &str, limit: usize) -> Result<Vec<(String, f64)>> {
+        let fts_query = build_fts5_or_query(query);
+        if fts_query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let guard = self.conn.lock().unwrap();
+        let mut stmt = guard.prepare(
+            "SELECT f.memory_id, bm25(memory_fts) AS rank
+             FROM memory_fts f
+             JOIN memory_items m ON m.id = f.memory_id
+             WHERE memory_fts MATCH ?1 AND m.status = 'active' AND m.sensitivity_tier != 'L3'
+             ORDER BY rank ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![fts_query, limit as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn touch_memory_access(&self, ids: &[String]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now().to_rfc3339();
+        let mut guard = self.conn.lock().unwrap();
+        let tx = guard.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE memory_items SET access_count = access_count + 1, last_accessed_utc = ?1 WHERE id = ?2",
+            )?;
+            for id in ids {
+                stmt.execute(params![now, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_memory_vectors(&self, records: &[MemoryVectorRecord]) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.conn.lock().unwrap();
+        let tx = guard.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO memory_vectors(memory_id, model, dimensions, vector_blob, quantization, scale)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(memory_id, model) DO UPDATE SET
+                   dimensions=excluded.dimensions,
+                   vector_blob=excluded.vector_blob,
+                   quantization=excluded.quantization,
+                   scale=excluded.scale",
+            )?;
+            for rec in records {
+                stmt.execute(params![
+                    rec.memory_id,
+                    rec.model,
+                    rec.dimensions,
+                    rec.vector_blob,
+                    rec.quantization,
+                    rec.scale as f64
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_memory_vectors_by_model(&self, model: &str) -> Result<Vec<MemoryVectorRecord>> {
+        let guard = self.conn.lock().unwrap();
+        let mut stmt = guard.prepare(
+            "SELECT v.memory_id, v.model, v.dimensions, v.vector_blob, v.quantization, v.scale
+             FROM memory_vectors v
+             JOIN memory_items m ON m.id = v.memory_id
+             WHERE v.model = ?1 AND m.status = 'active' AND m.sensitivity_tier != 'L3'",
+        )?;
+        let rows = stmt.query_map(params![model], |r| {
+            Ok(MemoryVectorRecord {
+                memory_id: r.get(0)?,
+                model: r.get(1)?,
+                dimensions: r.get(2)?,
+                vector_blob: r.get(3)?,
+                quantization: r.get(4)?,
+                scale: r.get::<_, f64>(5)? as f32,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn delete_memory_vectors(&self, memory_id: &str) -> Result<()> {
+        let guard = self.conn.lock().unwrap();
+        guard.execute(
+            "DELETE FROM memory_vectors WHERE memory_id=?1",
+            params![memory_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn count_memory_vectors(&self) -> Result<usize> {
+        let guard = self.conn.lock().unwrap();
+        let count: i64 =
+            guard.query_row("SELECT COUNT(*) FROM memory_vectors", [], |r| r.get(0))?;
+        Ok(count as usize)
+    }
+
+    // Pending Memory Proposals (Option A)
+    pub fn insert_pending_proposal(&self, p: &PendingMemoryProposal) -> Result<()> {
+        let guard = self.conn.lock().unwrap();
+        guard.execute(
+            "INSERT OR REPLACE INTO pending_memory_proposals (
+                id, proposed_content, category, memory_type, memory_key, sensitivity_tier,
+                scope_tags, scene_key, confidence, evidence_quote, is_encrypted,
+                ciphertext_blob, nonce_b64, tag_b64, status, created_at_utc, resolved_at_utc
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+            params![
+                p.id,
+                p.proposed_content,
+                p.category,
+                p.memory_type,
+                p.memory_key,
+                p.sensitivity_tier,
+                p.scope_tags,
+                p.scene_key,
+                p.confidence,
+                p.evidence_quote,
+                i32::from(p.is_encrypted),
+                p.ciphertext_blob,
+                p.nonce_b64,
+                p.tag_b64,
+                p.status,
+                p.created_at_utc,
+                p.resolved_at_utc
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_pending_proposals(&self, pending_only: bool) -> Result<Vec<PendingMemoryProposal>> {
+        let guard = self.conn.lock().unwrap();
+        let sql = if pending_only {
+            "SELECT id, proposed_content, category, memory_type, memory_key, sensitivity_tier,
+                    scope_tags, scene_key, confidence, evidence_quote, is_encrypted,
+                    ciphertext_blob, nonce_b64, tag_b64, status, created_at_utc, resolved_at_utc
+             FROM pending_memory_proposals WHERE status='pending' ORDER BY created_at_utc DESC"
+        } else {
+            "SELECT id, proposed_content, category, memory_type, memory_key, sensitivity_tier,
+                    scope_tags, scene_key, confidence, evidence_quote, is_encrypted,
+                    ciphertext_blob, nonce_b64, tag_b64, status, created_at_utc, resolved_at_utc
+             FROM pending_memory_proposals ORDER BY created_at_utc DESC"
+        };
+        let mut stmt = guard.prepare(sql)?;
+        let rows = stmt.query_map([], |r| {
+            Ok(PendingMemoryProposal {
+                id: r.get(0)?,
+                proposed_content: r.get(1)?,
+                category: r.get(2)?,
+                memory_type: r.get(3)?,
+                memory_key: r.get(4)?,
+                sensitivity_tier: r.get(5)?,
+                scope_tags: r.get(6)?,
+                scene_key: r.get(7)?,
+                confidence: r.get(8)?,
+                evidence_quote: r.get(9)?,
+                is_encrypted: r.get::<_, i32>(10)? != 0,
+                ciphertext_blob: r.get(11)?,
+                nonce_b64: r.get(12)?,
+                tag_b64: r.get(13)?,
+                status: r.get(14)?,
+                created_at_utc: r.get(15)?,
+                resolved_at_utc: r.get(16)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn resolve_pending_proposal(&self, id: &str, status: &str) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let guard = self.conn.lock().unwrap();
+        let changed = guard.execute(
+            "UPDATE pending_memory_proposals
+             SET status=?1, resolved_at_utc=?2,
+                 ciphertext_blob=CASE WHEN ?1='rejected' THEN NULL ELSE ciphertext_blob END,
+                 nonce_b64=CASE WHEN ?1='rejected' THEN '' ELSE nonce_b64 END,
+                 tag_b64=CASE WHEN ?1='rejected' THEN '' ELSE tag_b64 END
+             WHERE id=?3",
+            params![status, now, id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    // L3 Knowledge Vault
+    pub fn upsert_vault_entry(&self, e: &KnowledgeVaultEntry) -> Result<()> {
+        let guard = self.conn.lock().unwrap();
+        guard.execute(
+            "INSERT INTO knowledge_vault(id, title, category, ciphertext_blob, nonce_b64, tag_b64, created_at_utc, updated_at_utc)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(id) DO UPDATE SET
+               title=excluded.title, category=excluded.category, ciphertext_blob=excluded.ciphertext_blob,
+               nonce_b64=excluded.nonce_b64, tag_b64=excluded.tag_b64, updated_at_utc=excluded.updated_at_utc",
+            params![e.id, e.title, e.category, e.ciphertext_blob, e.nonce_b64, e.tag_b64, e.created_at_utc, e.updated_at_utc],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_vault_entries(&self) -> Result<Vec<KnowledgeVaultEntry>> {
+        let guard = self.conn.lock().unwrap();
+        let mut stmt = guard.prepare(
+            "SELECT id, title, category, ciphertext_blob, nonce_b64, tag_b64, created_at_utc, updated_at_utc
+             FROM knowledge_vault ORDER BY updated_at_utc DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(KnowledgeVaultEntry {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                category: r.get(2)?,
+                ciphertext_blob: r.get(3)?,
+                nonce_b64: r.get(4)?,
+                tag_b64: r.get(5)?,
+                created_at_utc: r.get(6)?,
+                updated_at_utc: r.get(7)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn delete_vault_entry(&self, id: &str) -> Result<bool> {
+        let guard = self.conn.lock().unwrap();
+        Ok(guard.execute("DELETE FROM knowledge_vault WHERE id=?1", params![id])? > 0)
+    }
+
+    // Memory Scenes & Links & Migration Markers
+    pub fn upsert_memory_scene(&self, s: &MemorySceneRecord) -> Result<()> {
+        let guard = self.conn.lock().unwrap();
+        guard.execute(
+            "INSERT INTO memory_scenes(scene_key, title, scope_tag, max_sensitivity_tier, summary_markdown, source_memory_ids_json, updated_at_utc)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(scene_key) DO UPDATE SET
+               title=excluded.title, scope_tag=excluded.scope_tag, max_sensitivity_tier=excluded.max_sensitivity_tier,
+               summary_markdown=excluded.summary_markdown, source_memory_ids_json=excluded.source_memory_ids_json,
+               updated_at_utc=excluded.updated_at_utc",
+            params![s.scene_key, s.title, s.scope_tag, s.max_sensitivity_tier, s.summary_markdown, s.source_memory_ids_json, s.updated_at_utc],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_memory_scenes(&self) -> Result<Vec<MemorySceneRecord>> {
+        let guard = self.conn.lock().unwrap();
+        let mut stmt = guard.prepare(
+            "SELECT scene_key, title, scope_tag, max_sensitivity_tier, summary_markdown, source_memory_ids_json, updated_at_utc
+             FROM memory_scenes ORDER BY updated_at_utc DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(MemorySceneRecord {
+                scene_key: r.get(0)?,
+                title: r.get(1)?,
+                scope_tag: r.get(2)?,
+                max_sensitivity_tier: r.get(3)?,
+                summary_markdown: r.get(4)?,
+                source_memory_ids_json: r.get(5)?,
+                updated_at_utc: r.get(6)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn upsert_memory_link(&self, l: &MemoryLink) -> Result<()> {
+        let guard = self.conn.lock().unwrap();
+        guard.execute(
+            "INSERT INTO memory_links(id, source_memory_id, target_memory_id, relation_type, weight, created_at_utc)
+             VALUES (?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(source_memory_id, target_memory_id, relation_type) DO UPDATE SET weight=excluded.weight",
+            params![l.id, l.source_memory_id, l.target_memory_id, l.relation_type, l.weight, l.created_at_utc],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_linked_memory_ids(&self, memory_id: &str) -> Result<Vec<(String, f64)>> {
+        let guard = self.conn.lock().unwrap();
+        let mut stmt = guard.prepare(
+            "SELECT CASE WHEN source_memory_id=?1 THEN target_memory_id ELSE source_memory_id END AS other_id, weight
+             FROM memory_links
+             WHERE source_memory_id=?1 OR target_memory_id=?1
+             ORDER BY weight DESC LIMIT 10",
+        )?;
+        let rows = stmt.query_map(params![memory_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn has_migration_marker(&self, key: &str) -> Result<bool> {
+        let guard = self.conn.lock().unwrap();
+        let count: i64 = guard.query_row(
+            "SELECT COUNT(*) FROM migration_markers WHERE key=?1",
+            params![key],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn record_migration_marker(&self, key: &str, details: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let guard = self.conn.lock().unwrap();
+        guard.execute(
+            "INSERT OR REPLACE INTO migration_markers(key, completed_at_utc, details) VALUES (?1, ?2, ?3)",
+            params![key, now, details],
+        )?;
+        Ok(())
+    }
+
+    // =========================================================================
+    // Tasks, Approvals, Receipts & Scratch Notes
+    // =========================================================================
+
+    pub fn upsert_task(&self, t: &AssistantTask) -> Result<()> {
+        let guard = self.conn.lock().unwrap();
+        guard.execute(
+            "INSERT INTO assistant_tasks(id, title, capability_id, risk_class, state, idempotency_key, preview_text, payload_json, result_summary, error_message, created_at_utc, updated_at_utc)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+             ON CONFLICT(id) DO UPDATE SET
+               state=excluded.state, payload_json=excluded.payload_json,
+               result_summary=excluded.result_summary, error_message=excluded.error_message,
+               updated_at_utc=excluded.updated_at_utc",
+            params![
+                t.id, t.title, t.capability_id, t.risk_class, t.state, t.idempotency_key,
+                t.preview_text, t.payload_json, t.result_summary, t.error_message,
+                t.created_at_utc, t.updated_at_utc
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_task_by_idempotency(&self, key: &str) -> Result<Option<AssistantTask>> {
+        let guard = self.conn.lock().unwrap();
+        guard
+            .query_row(
+                "SELECT id, title, capability_id, risk_class, state, idempotency_key, preview_text, payload_json, result_summary, error_message, created_at_utc, updated_at_utc
+                 FROM assistant_tasks WHERE idempotency_key=?1",
+                params![key],
+                map_task_row,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn get_task_by_id(&self, id: &str) -> Result<Option<AssistantTask>> {
+        let guard = self.conn.lock().unwrap();
+        guard
+            .query_row(
+                "SELECT id, title, capability_id, risk_class, state, idempotency_key, preview_text, payload_json, result_summary, error_message, created_at_utc, updated_at_utc
+                 FROM assistant_tasks WHERE id=?1",
+                params![id],
+                map_task_row,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_tasks(&self, state_filter: Option<&str>) -> Result<Vec<AssistantTask>> {
+        let guard = self.conn.lock().unwrap();
+        if let Some(st) = state_filter {
+            let mut stmt = guard.prepare(
+                "SELECT id, title, capability_id, risk_class, state, idempotency_key, preview_text, payload_json, result_summary, error_message, created_at_utc, updated_at_utc
+                 FROM assistant_tasks WHERE state=?1 ORDER BY updated_at_utc DESC LIMIT 100",
+            )?;
+            let rows = stmt.query_map(params![st], map_task_row)?;
+            Ok(rows.filter_map(Result::ok).collect())
+        } else {
+            let mut stmt = guard.prepare(
+                "SELECT id, title, capability_id, risk_class, state, idempotency_key, preview_text, payload_json, result_summary, error_message, created_at_utc, updated_at_utc
+                 FROM assistant_tasks ORDER BY updated_at_utc DESC LIMIT 100",
+            )?;
+            let rows = stmt.query_map([], map_task_row)?;
+            Ok(rows.filter_map(Result::ok).collect())
+        }
+    }
+
+    pub fn record_approval_decision(
+        &self,
+        task_id: &str,
+        decision: &str,
+        edited_payload: Option<&str>,
+    ) -> Result<()> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let guard = self.conn.lock().unwrap();
+        guard.execute(
+            "INSERT INTO approval_decisions(id, task_id, decision, edited_payload_json, decided_at_utc)
+             VALUES (?1,?2,?3,?4,?5)",
+            params![id, task_id, decision, edited_payload, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_receipt(&self, r: &ExecutionReceipt) -> Result<()> {
+        let guard = self.conn.lock().unwrap();
+        guard.execute(
+            "INSERT INTO execution_receipts(id, task_id, capability_id, summary, affected_resource, undo_payload_json, can_undo, undone_at_utc, executed_at_utc)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                r.id, r.task_id, r.capability_id, r.summary, r.affected_resource,
+                r.undo_payload_json, i32::from(r.can_undo), r.undone_at_utc, r.executed_at_utc
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_receipts(&self, limit: usize) -> Result<Vec<ExecutionReceipt>> {
+        let guard = self.conn.lock().unwrap();
+        let mut stmt = guard.prepare(
+            "SELECT id, task_id, capability_id, summary, affected_resource, undo_payload_json, can_undo, undone_at_utc, executed_at_utc
+             FROM execution_receipts ORDER BY executed_at_utc DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(ExecutionReceipt {
+                id: r.get(0)?,
+                task_id: r.get(1)?,
+                capability_id: r.get(2)?,
+                summary: r.get(3)?,
+                affected_resource: r.get(4)?,
+                undo_payload_json: r.get(5)?,
+                can_undo: r.get::<_, i32>(6)? != 0,
+                undone_at_utc: r.get(7)?,
+                executed_at_utc: r.get(8)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn mark_receipt_undone(&self, receipt_id: &str) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let guard = self.conn.lock().unwrap();
+        Ok(guard.execute(
+            "UPDATE execution_receipts SET can_undo=0, undone_at_utc=?1 WHERE id=?2",
+            params![now, receipt_id],
+        )? > 0)
+    }
+
+    pub fn upsert_scratch_note(&self, note: &ScratchNote, content: &str) -> Result<i32> {
+        let now = Utc::now().to_rfc3339();
+        let mut guard = self.conn.lock().unwrap();
+        let tx = guard.transaction()?;
+        let existing_ver: Option<(String, i32)> = tx
+            .query_row(
+                "SELECT note_id, current_version FROM scratch_notes WHERE slug=?1",
+                params![note.slug],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (note_id, next_ver) = match existing_ver {
+            Some((eid, ver)) => {
+                let nv = ver + 1;
+                tx.execute(
+                    "UPDATE scratch_notes SET title=?1, relative_path=?2, current_version=?3, updated_at_utc=?4 WHERE note_id=?5",
+                    params![note.title, note.relative_path, nv, now, eid],
+                )?;
+                (eid, nv)
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO scratch_notes(note_id, slug, title, relative_path, current_version, updated_at_utc)
+                     VALUES (?1,?2,?3,?4,1,?5)",
+                    params![note.note_id, note.slug, note.title, note.relative_path, now],
+                )?;
+                (note.note_id.clone(), 1)
+            }
+        };
+        tx.execute(
+            "INSERT INTO scratch_note_versions(id, note_id, version, content, created_at_utc) VALUES (?1,?2,?3,?4,?5)",
+            params![uuid::Uuid::new_v4().to_string(), note_id, next_ver, content, now],
+        )?;
+        tx.commit()?;
+        Ok(next_ver)
+    }
+
+    pub fn list_scratch_notes(&self) -> Result<Vec<ScratchNote>> {
+        let guard = self.conn.lock().unwrap();
+        let mut stmt = guard.prepare(
+            "SELECT note_id, slug, title, relative_path, current_version, updated_at_utc
+             FROM scratch_notes ORDER BY updated_at_utc DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ScratchNote {
+                note_id: r.get(0)?,
+                slug: r.get(1)?,
+                title: r.get(2)?,
+                relative_path: r.get(3)?,
+                current_version: r.get(4)?,
+                updated_at_utc: r.get(5)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    // =========================================================================
+    // Conversations & Compactions
+    // =========================================================================
+
+    pub fn upsert_thread(&self, t: &ConversationThread) -> Result<()> {
+        let guard = self.conn.lock().unwrap();
+        guard.execute(
+            "INSERT INTO conversation_threads(id, title, is_pinned, created_at_utc, updated_at_utc)
+             VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(id) DO UPDATE SET title=excluded.title, is_pinned=excluded.is_pinned, updated_at_utc=excluded.updated_at_utc",
+            params![t.id, t.title, i32::from(t.is_pinned), t.created_at_utc, t.updated_at_utc],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_threads(&self) -> Result<Vec<ConversationThread>> {
+        let guard = self.conn.lock().unwrap();
+        let mut stmt = guard.prepare(
+            "SELECT id, title, is_pinned, created_at_utc, updated_at_utc
+             FROM conversation_threads ORDER BY is_pinned DESC, updated_at_utc DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ConversationThread {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                is_pinned: r.get::<_, i32>(2)? != 0,
+                created_at_utc: r.get(3)?,
+                updated_at_utc: r.get(4)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn delete_thread(&self, id: &str) -> Result<bool> {
+        let guard = self.conn.lock().unwrap();
+        Ok(guard.execute("DELETE FROM conversation_threads WHERE id=?1", params![id])? > 0)
+    }
+
+    pub fn append_message(&self, m: &ConversationMessage) -> Result<()> {
+        let mut guard = self.conn.lock().unwrap();
+        let tx = guard.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO conversation_threads(id, title, is_pinned, created_at_utc, updated_at_utc)
+             VALUES (?1, 'Conversation', 0, ?2, ?2)",
+            params![m.thread_id, m.created_at_utc],
+        )?;
+        tx.execute(
+            "INSERT INTO conversation_messages(id, thread_id, role, content, provider_label, latency_ms, citations_json, created_at_utc)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                m.id, m.thread_id, m.role, m.content, m.provider_label,
+                m.latency_ms, m.citations_json, m.created_at_utc
+            ],
+        )?;
+        tx.execute(
+            "UPDATE conversation_threads SET updated_at_utc=?1 WHERE id=?2",
+            params![m.created_at_utc, m.thread_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_messages(&self, thread_id: &str) -> Result<Vec<ConversationMessage>> {
+        let guard = self.conn.lock().unwrap();
+        let mut stmt = guard.prepare(
+            "SELECT id, thread_id, role, content, provider_label, latency_ms, citations_json, created_at_utc
+             FROM conversation_messages WHERE thread_id=?1 ORDER BY created_at_utc ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id], |r| {
+            Ok(ConversationMessage {
+                id: r.get(0)?,
+                thread_id: r.get(1)?,
+                role: r.get(2)?,
+                content: r.get(3)?,
+                provider_label: r.get(4)?,
+                latency_ms: r.get(5)?,
+                citations_json: r.get(6)?,
+                created_at_utc: r.get(7)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn upsert_thread_compaction(&self, c: &ThreadCompaction) -> Result<()> {
+        let guard = self.conn.lock().unwrap();
+        guard.execute(
+            "INSERT INTO thread_compactions(thread_id, compacted_up_to_message_id, summary_json, summary_markdown, original_token_estimate, compacted_token_estimate, compaction_count, updated_at_utc)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(thread_id) DO UPDATE SET
+               compacted_up_to_message_id=excluded.compacted_up_to_message_id,
+               summary_json=excluded.summary_json,
+               summary_markdown=excluded.summary_markdown,
+               original_token_estimate=excluded.original_token_estimate,
+               compacted_token_estimate=excluded.compacted_token_estimate,
+               compaction_count=excluded.compaction_count,
+               updated_at_utc=excluded.updated_at_utc",
+            params![
+                c.thread_id, c.compacted_up_to_message_id, c.summary_json, c.summary_markdown,
+                c.original_token_estimate, c.compacted_token_estimate, c.compaction_count, c.updated_at_utc
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_thread_compaction(&self, thread_id: &str) -> Result<Option<ThreadCompaction>> {
+        let guard = self.conn.lock().unwrap();
+        guard
+            .query_row(
+                "SELECT thread_id, compacted_up_to_message_id, summary_json, summary_markdown, original_token_estimate, compacted_token_estimate, compaction_count, updated_at_utc
+                 FROM thread_compactions WHERE thread_id=?1",
+                params![thread_id],
+                |r| {
+                    Ok(ThreadCompaction {
+                        thread_id: r.get(0)?,
+                        compacted_up_to_message_id: r.get(1)?,
+                        summary_json: r.get(2)?,
+                        summary_markdown: r.get(3)?,
+                        original_token_estimate: r.get(4)?,
+                        compacted_token_estimate: r.get(5)?,
+                        compaction_count: r.get(6)?,
+                        updated_at_utc: r.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    // =========================================================================
+    // Knowledge Base, Connectors, MCP Pins, Automations, Activity, Usage, Audit
+    // =========================================================================
+
+    pub fn upsert_connector_source(&self, s: &ConnectorSource) -> Result<()> {
+        let guard = self.conn.lock().unwrap();
+        guard.execute(
+            "INSERT INTO connector_sources(id, kind, source_path, display_name, enabled, last_synced_utc, item_count)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(source_path) DO UPDATE SET
+               display_name=excluded.display_name, enabled=excluded.enabled,
+               last_synced_utc=excluded.last_synced_utc, item_count=excluded.item_count",
+            params![s.id, s.kind, s.source_path, s.display_name, i32::from(s.enabled), s.last_synced_utc, s.item_count],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_connector_item(&self, item: &ConnectorItem) -> Result<()> {
+        let guard = self.conn.lock().unwrap();
+        guard.execute(
+            "INSERT INTO connector_items(id, source_id, external_uid, kind, title, sender, location, timestamp_utc, preview_text, redacted_count, updated_at_utc)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+             ON CONFLICT(source_id, external_uid) DO UPDATE SET
+               title=excluded.title, sender=excluded.sender, location=excluded.location,
+               timestamp_utc=excluded.timestamp_utc, preview_text=excluded.preview_text,
+               redacted_count=excluded.redacted_count, updated_at_utc=excluded.updated_at_utc",
+            params![
+                item.id, item.source_id, item.external_uid, item.kind, item.title, item.sender,
+                item.location, item.timestamp_utc, item.preview_text, item.redacted_count, item.updated_at_utc
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_connector_items(
+        &self,
+        kind_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ConnectorItem>> {
+        let guard = self.conn.lock().unwrap();
+        if let Some(kind) = kind_filter {
+            let mut stmt = guard.prepare(
+                "SELECT id, source_id, external_uid, kind, title, sender, location, timestamp_utc, preview_text, redacted_count, updated_at_utc
+                 FROM connector_items WHERE kind=?1 ORDER BY timestamp_utc DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![kind, limit as i64], map_connector_item)?;
+            Ok(rows.filter_map(Result::ok).collect())
+        } else {
+            let mut stmt = guard.prepare(
+                "SELECT id, source_id, external_uid, kind, title, sender, location, timestamp_utc, preview_text, redacted_count, updated_at_utc
+                 FROM connector_items ORDER BY timestamp_utc DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit as i64], map_connector_item)?;
+            Ok(rows.filter_map(Result::ok).collect())
+        }
+    }
+
+    pub fn upsert_mcp_tool_pin(&self, pin: &McpToolPin) -> Result<()> {
+        let guard = self.conn.lock().unwrap();
+        guard.execute(
+            "INSERT INTO mcp_tool_pins(server_id, tool_name, schema_sha256, policy_mode, pinned_at_utc)
+             VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(server_id, tool_name) DO UPDATE SET
+               schema_sha256=excluded.schema_sha256, policy_mode=excluded.policy_mode, pinned_at_utc=excluded.pinned_at_utc",
+            params![pin.server_id, pin.tool_name, pin.schema_sha256, pin.policy_mode, pin.pinned_at_utc],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_mcp_tool_pin(&self, server_id: &str, tool_name: &str) -> Result<Option<McpToolPin>> {
+        let guard = self.conn.lock().unwrap();
+        guard
+            .query_row(
+                "SELECT server_id, tool_name, schema_sha256, policy_mode, pinned_at_utc
+                 FROM mcp_tool_pins WHERE server_id=?1 AND tool_name=?2",
+                params![server_id, tool_name],
+                |r| {
+                    Ok(McpToolPin {
+                        server_id: r.get(0)?,
+                        tool_name: r.get(1)?,
+                        schema_sha256: r.get(2)?,
+                        policy_mode: r.get(3)?,
+                        pinned_at_utc: r.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn upsert_automation_rule(&self, rule: &AutomationRule) -> Result<()> {
+        let guard = self.conn.lock().unwrap();
+        guard.execute(
+            "INSERT INTO automation_rules(id, name, trigger_kind, schedule_expr, target_path, action_kind, action_payload, enabled, last_run_utc, created_at_utc)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+             ON CONFLICT(id) DO UPDATE SET
+               name=excluded.name, trigger_kind=excluded.trigger_kind, schedule_expr=excluded.schedule_expr,
+               target_path=excluded.target_path, action_kind=excluded.action_kind,
+               action_payload=excluded.action_payload, enabled=excluded.enabled, last_run_utc=excluded.last_run_utc",
+            params![
+                rule.id, rule.name, rule.trigger_kind, rule.schedule_expr, rule.target_path,
+                rule.action_kind, rule.action_payload, i32::from(rule.enabled), rule.last_run_utc, rule.created_at_utc
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_automation_rules(&self) -> Result<Vec<AutomationRule>> {
+        let guard = self.conn.lock().unwrap();
+        let mut stmt = guard.prepare(
+            "SELECT id, name, trigger_kind, schedule_expr, target_path, action_kind, action_payload, enabled, last_run_utc, created_at_utc
+             FROM automation_rules ORDER BY created_at_utc DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(AutomationRule {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                trigger_kind: r.get(2)?,
+                schedule_expr: r.get(3)?,
+                target_path: r.get(4)?,
+                action_kind: r.get(5)?,
+                action_payload: r.get(6)?,
+                enabled: r.get::<_, i32>(7)? != 0,
+                last_run_utc: r.get(8)?,
+                created_at_utc: r.get(9)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn upsert_activity_session(&self, s: &ActivitySession) -> Result<()> {
+        let guard = self.conn.lock().unwrap();
+        guard.execute(
+            "INSERT INTO activity_sessions(id, started_at_utc, ended_at_utc, process_name, window_title, category, duration_seconds)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(id) DO UPDATE SET
+               ended_at_utc=excluded.ended_at_utc, window_title=excluded.window_title,
+               category=excluded.category, duration_seconds=excluded.duration_seconds",
+            params![s.id, s.started_at_utc, s.ended_at_utc, s.process_name, s.window_title, s.category, s.duration_seconds],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_recent_activity_sessions(&self, limit: usize) -> Result<Vec<ActivitySession>> {
+        let guard = self.conn.lock().unwrap();
+        let mut stmt = guard.prepare(
+            "SELECT id, started_at_utc, ended_at_utc, process_name, window_title, category, duration_seconds
+             FROM activity_sessions ORDER BY ended_at_utc DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(ActivitySession {
+                id: r.get(0)?,
+                started_at_utc: r.get(1)?,
+                ended_at_utc: r.get(2)?,
+                process_name: r.get(3)?,
+                window_title: r.get(4)?,
+                category: r.get(5)?,
+                duration_seconds: r.get(6)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_llm_usage(
+        &self,
+        provider: &str,
+        model: &str,
+        operation: &str,
+        prompt_tokens: i64,
+        completion_tokens: i64,
+        cached_tokens: i64,
+        latency_ms: i64,
+        estimated_cost_usd: f64,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let guard = self.conn.lock().unwrap();
+        guard.execute(
+            "INSERT INTO llm_usage_ledger(created_at_utc, provider, model, operation, prompt_tokens, completion_tokens, cached_tokens, latency_ms, estimated_cost_usd)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![now, provider, model, operation, prompt_tokens, completion_tokens, cached_tokens, latency_ms, estimated_cost_usd],
+        )?;
+        Ok(())
+    }
+
+    pub fn append_audit_log(
+        &self,
+        category: &str,
+        action: &str,
+        outcome: &str,
+        details: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let guard = self.conn.lock().unwrap();
+        guard.execute(
+            "INSERT INTO audit_log(timestamp_utc, category, action, outcome, details) VALUES (?1,?2,?3,?4,?5)",
+            params![now, category, action, outcome, details],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_audit_logs(&self, limit: usize) -> Result<Vec<AuditLogEntry>> {
+        let guard = self.conn.lock().unwrap();
+        let mut stmt = guard.prepare(
+            "SELECT id, timestamp_utc, category, action, outcome, details
+             FROM audit_log ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(AuditLogEntry {
+                id: r.get(0)?,
+                timestamp_utc: r.get(1)?,
+                category: r.get(2)?,
+                action: r.get(3)?,
+                outcome: r.get(4)?,
+                details: r.get(5)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn prune_audit_logs(&self, keep_latest: usize) -> Result<usize> {
+        let guard = self.conn.lock().unwrap();
+        let deleted = guard.execute(
+            "DELETE FROM audit_log WHERE id NOT IN (SELECT id FROM audit_log ORDER BY id DESC LIMIT ?1)",
+            params![keep_latest as i64],
+        )?;
+        Ok(deleted)
+    }
+}
+
+const MEMORY_COLS: &str =
+    "id, category, memory_key, content, confidence, provenance, revision, status,
+    prevent_relearn, expires_at_utc, created_at_utc, updated_at_utc,
+    valid_from_utc, valid_until_utc, superseded_by_id, memory_type, importance,
+    access_count, last_accessed_utc, entities_json,
+    sensitivity_tier, scope_tags, scene_key, is_encrypted, ciphertext_blob,
+    nonce_b64, tag_b64, search_summary, evidence_quote, content_hash, ttl_days";
+
+fn map_memory_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CanonicalMemoryItem> {
+    Ok(CanonicalMemoryItem {
+        id: r.get(0)?,
+        category: r.get(1)?,
+        memory_key: r.get(2)?,
+        content: r.get(3)?,
+        confidence: r.get(4)?,
+        provenance: r.get(5)?,
+        revision: r.get(6)?,
+        status: r.get(7)?,
+        prevent_relearn: r.get::<_, i32>(8)? != 0,
+        expires_at_utc: r.get(9)?,
+        created_at_utc: r.get(10)?,
+        updated_at_utc: r.get(11)?,
+        valid_from_utc: r.get(12)?,
+        valid_until_utc: r.get(13)?,
+        superseded_by_id: r.get(14)?,
+        memory_type: r.get(15)?,
+        importance: r.get(16)?,
+        access_count: r.get(17)?,
+        last_accessed_utc: r.get(18)?,
+        entities_json: r.get(19)?,
+        sensitivity_tier: r.get(20)?,
+        scope_tags: r.get(21)?,
+        scene_key: r.get(22)?,
+        is_encrypted: r.get::<_, i32>(23)? != 0,
+        ciphertext_blob: r.get(24)?,
+        nonce_b64: r.get(25)?,
+        tag_b64: r.get(26)?,
+        search_summary: r.get(27)?,
+        evidence_quote: r.get(28)?,
+        content_hash: r.get(29)?,
+        ttl_days: r.get(30)?,
+    })
+}
+
+fn map_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssistantTask> {
+    Ok(AssistantTask {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        capability_id: r.get(2)?,
+        risk_class: r.get(3)?,
+        state: r.get(4)?,
+        idempotency_key: r.get(5)?,
+        preview_text: r.get(6)?,
+        payload_json: r.get(7)?,
+        result_summary: r.get(8)?,
+        error_message: r.get(9)?,
+        created_at_utc: r.get(10)?,
+        updated_at_utc: r.get(11)?,
+    })
+}
+
+fn map_connector_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<ConnectorItem> {
+    Ok(ConnectorItem {
+        id: r.get(0)?,
+        source_id: r.get(1)?,
+        external_uid: r.get(2)?,
+        kind: r.get(3)?,
+        title: r.get(4)?,
+        sender: r.get(5)?,
+        location: r.get(6)?,
+        timestamp_utc: r.get(7)?,
+        preview_text: r.get(8)?,
+        redacted_count: r.get(9)?,
+        updated_at_utc: r.get(10)?,
+    })
+}
+
+fn ensure_column_exists(conn: &Connection, table: &str, col: &str, col_def: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let existing: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .collect();
+    if !existing.iter().any(|c| c.eq_ignore_ascii_case(col)) {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {col} {col_def}"),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+/// Expands CJK runs into overlapping bigrams so SQLite FTS5 unicode61 tokenizer supports Chinese substrings.
+pub fn expand_cjk_for_fts(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    out.push_str(text);
+    let chars: Vec<char> = text.chars().collect();
+    let mut extra = String::new();
+    for i in 0..chars.len() {
+        if is_cjk(chars[i]) && i + 1 < chars.len() && is_cjk(chars[i + 1]) {
+            extra.push(' ');
+            extra.push(chars[i]);
+            extra.push(chars[i + 1]);
+        }
+    }
+    if !extra.is_empty() {
+        out.push_str(&extra);
+    }
+    out
+}
+
+/// Converts a user search query into a safe FTS5 OR expression with CJK bigrams and quoted terms.
+pub fn build_fts5_or_query(query: &str) -> String {
+    let mut tokens = Vec::new();
+    let mut ascii_buf = String::new();
+    let chars: Vec<char> = query.chars().collect();
+    for i in 0..chars.len() {
+        let ch = chars[i];
+        if is_cjk(ch) {
+            if ascii_buf.len() >= 2 {
+                tokens.push(std::mem::take(&mut ascii_buf));
+            } else {
+                ascii_buf.clear();
+            }
+            if i + 1 < chars.len() && is_cjk(chars[i + 1]) {
+                let mut bg = String::with_capacity(8);
+                bg.push(ch);
+                bg.push(chars[i + 1]);
+                tokens.push(bg);
+            } else {
+                tokens.push(ch.to_string());
+            }
+        } else if ch.is_alphanumeric() {
+            ascii_buf.push(ch.to_ascii_lowercase());
+        } else if ascii_buf.len() >= 2 {
+            tokens.push(std::mem::take(&mut ascii_buf));
+        } else {
+            ascii_buf.clear();
+        }
+    }
+    if ascii_buf.len() >= 2 {
+        tokens.push(ascii_buf);
+    }
+    tokens.sort();
+    tokens.dedup();
+    tokens.truncate(16);
+    tokens
+        .into_iter()
+        .map(|t| format!("\"{}\"", t.replace('"', "")))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+#[inline]
+pub fn is_cjk(ch: char) -> bool {
+    ('\u{4E00}'..='\u{9FFF}').contains(&ch) || ('\u{3400}'..='\u{4DBF}').contains(&ch)
+}

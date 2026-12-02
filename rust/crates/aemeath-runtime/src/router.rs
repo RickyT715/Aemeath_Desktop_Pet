@@ -1,0 +1,276 @@
+use crate::planner::DailyPlannerService;
+use crate::policy::CapabilityBroker;
+use aemeath_core::{AppConfig, MemoryEgressDestination};
+use aemeath_knowledge::{ContextWindowManager, LocalKnowledgeService};
+use aemeath_memory::{CanonicalMemoryManager, PreferenceExtractionService};
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalIntentResult {
+    pub handled: bool,
+    pub reply: String,
+    pub action_tag: String,
+    pub proposed_task_id: Option<String>,
+}
+
+/// 100% offline-capable local command & intent router:
+/// Handles reminders, daily brief, daily schedule planning, explicit remember/forget,
+/// approval-gated scratch notes, `/compact`, local knowledge search, and `/antigravity` handoff formatting.
+pub struct LocalIntentRouter {
+    planner: Arc<DailyPlannerService>,
+    memory: Arc<CanonicalMemoryManager>,
+    extractor: Arc<PreferenceExtractionService>,
+    rag: Arc<LocalKnowledgeService>,
+    broker: Arc<CapabilityBroker>,
+    context: Arc<ContextWindowManager>,
+}
+
+impl LocalIntentRouter {
+    pub fn new(
+        planner: Arc<DailyPlannerService>,
+        memory: Arc<CanonicalMemoryManager>,
+        extractor: Arc<PreferenceExtractionService>,
+        rag: Arc<LocalKnowledgeService>,
+        broker: Arc<CapabilityBroker>,
+        context: Arc<ContextWindowManager>,
+    ) -> Self {
+        Self {
+            planner,
+            memory,
+            extractor,
+            rag,
+            broker,
+            context,
+        }
+    }
+
+    pub fn try_handle(
+        &self,
+        thread_id: &str,
+        input: &str,
+        config: &AppConfig,
+    ) -> Result<LocalIntentResult> {
+        let trimmed = input.trim();
+        let lower = trimmed.to_lowercase();
+
+        // 1. /compact command
+        if lower == "/compact" {
+            let comp = self.context.compact_thread(thread_id)?;
+            return Ok(LocalIntentResult {
+                handled: true,
+                reply: format!(
+                    "Compacted conversation (#{}): ~{} -> ~{} tokens.\n\n{}",
+                    comp.compaction_count,
+                    comp.original_token_estimate,
+                    comp.compacted_token_estimate,
+                    comp.summary_markdown
+                ),
+                action_tag: "compact".into(),
+                proposed_task_id: None,
+            });
+        }
+
+        // 2. Daily brief
+        if lower == "daily brief" || trimmed == "今日简报" || trimmed == "每日简报" {
+            let brief = self.planner.build_daily_brief()?;
+            return Ok(LocalIntentResult {
+                handled: true,
+                reply: brief,
+                action_tag: "daily_brief".into(),
+                proposed_task_id: None,
+            });
+        }
+
+        // 3. Daily schedule planner
+        if lower.contains("plan my day")
+            || trimmed.contains("规划今天的日程")
+            || trimmed.contains("今日日程规划")
+        {
+            let plan = self.planner.build_daily_plan()?;
+            return Ok(LocalIntentResult {
+                handled: true,
+                reply: plan.summary_markdown,
+                action_tag: "daily_plan".into(),
+                proposed_task_id: None,
+            });
+        }
+
+        // 4. Natural-language reminders
+        if let Some(rem) = self.planner.parse_and_create_reminder(trimmed, "chat")? {
+            return Ok(LocalIntentResult {
+                handled: true,
+                reply: format!(
+                    "Reminder set: **{}** (due `{}`{})",
+                    rem.title,
+                    rem.due_at_utc,
+                    if rem.recurrence.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", repeats {}", rem.recurrence)
+                    }
+                ),
+                action_tag: "reminder_created".into(),
+                proposed_task_id: None,
+            });
+        }
+
+        // 5. Explicit forget command ("forget ..." / "忘掉...")
+        if lower.starts_with("forget ")
+            || trimmed.starts_with("忘掉")
+            || trimmed.starts_with("忘记")
+        {
+            let query = trimmed
+                .trim_start_matches("forget ")
+                .trim_start_matches("FORGET ")
+                .trim_start_matches("忘掉")
+                .trim_start_matches("忘记")
+                .trim();
+            let recall = self.memory.recall_sync(query, 5)?;
+            let mut count = 0;
+            for item in recall.items {
+                if self.memory.db().forget_memory_item(&item.id, true)? {
+                    count += 1;
+                }
+            }
+            return Ok(LocalIntentResult {
+                handled: true,
+                reply: format!("Forgotten and cryptographically erased {count} matching memory item(s) with anti-relearn tombstone."),
+                action_tag: "memory_forgotten".into(),
+                proposed_task_id: None,
+            });
+        }
+
+        // 6. Explicit remember command ("remember ..." / "记住...")
+        if lower.starts_with("remember ")
+            || trimmed.starts_with("记住")
+            || trimmed.starts_with("帮我记")
+        {
+            let outcome = self.extractor.process_user_turn(trimmed, false)?;
+            let reply = if outcome.blocked_l3_count > 0 {
+                "Blocked L3 secret from chat memory. Please store credentials directly in the encrypted Knowledge Vault.".to_string()
+            } else if !outcome.auto_saved_ids.is_empty() {
+                format!(
+                    "Saved to unified V7 memory (id={}).",
+                    outcome.auto_saved_ids[0]
+                )
+            } else {
+                "Memory already exists or was blocked by a forget tombstone.".to_string()
+            };
+            return Ok(LocalIntentResult {
+                handled: true,
+                reply,
+                action_tag: "memory_saved".into(),
+                proposed_task_id: None,
+            });
+        }
+
+        // 7. Approval-gated scratch note ("save note Title: body")
+        if let Some(rest) = trimmed
+            .strip_prefix("save note ")
+            .or_else(|| trimmed.strip_prefix("保存笔记 "))
+        {
+            let (title, body) = rest
+                .split_once(':')
+                .or_else(|| rest.split_once('：'))
+                .unwrap_or(("Quick Note", rest));
+            let payload = serde_json::json!({
+                "title": title.trim(),
+                "content": body.trim()
+            });
+            let key = format!("note:{}:{}", title.trim(), body.trim().len());
+            let task = self.broker.propose_task(
+                config.execution_profile,
+                &format!("Save Note: {}", title.trim()),
+                "scratch_note.upsert",
+                &payload,
+                &format!(
+                    "Write notes/{}.md ({} chars)",
+                    title.trim(),
+                    body.trim().len()
+                ),
+                &key,
+            )?;
+            return Ok(LocalIntentResult {
+                handled: true,
+                reply: format!(
+                    "Queued approval-gated R1 task `{}` — review and approve in **Tasks & Approvals**.",
+                    task.title
+                ),
+                action_tag: "task_proposed".into(),
+                proposed_task_id: Some(task.id),
+            });
+        }
+
+        // 8. Explicit local KB search ("/kb <query>" or "/rag <query>")
+        if let Some(q) = trimmed
+            .strip_prefix("/kb ")
+            .or_else(|| trimmed.strip_prefix("/rag "))
+        {
+            let hits = self.rag.search_sync(q, 5)?;
+            if hits.is_empty() {
+                return Ok(LocalIntentResult {
+                    handled: true,
+                    reply: format!("No local knowledge matches found for `{q}`."),
+                    action_tag: "rag_search".into(),
+                    proposed_task_id: None,
+                });
+            }
+            let mut out = format!("### Local Knowledge Matches for `{q}`\n");
+            for h in hits {
+                out.push_str(&format!(
+                    "- **{}** (score {:.3}): {}\n",
+                    h.citation,
+                    h.score,
+                    h.content.lines().next().unwrap_or("")
+                ));
+            }
+            return Ok(LocalIntentResult {
+                handled: true,
+                reply: out,
+                action_tag: "rag_search".into(),
+                proposed_task_id: None,
+            });
+        }
+
+        // 9. Package Antigravity handoff context (`/antigravity <prompt>`) with Option B L2 pseudonymization
+        if let Some(prompt) = trimmed.strip_prefix("/antigravity ") {
+            let (mem_block, _) = self.memory.recall_for_destination(
+                prompt,
+                6,
+                MemoryEgressDestination::Antigravity,
+                config.work_mode,
+            )?;
+            let rag_hits = self.rag.search_sync(prompt, 3).unwrap_or_default();
+            let rag_summary: String = rag_hits
+                .iter()
+                .map(|h| {
+                    format!(
+                        "- {}: {}",
+                        h.citation,
+                        h.content.lines().next().unwrap_or("")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let packaged = format!(
+                "<aemeath_context>\n## Memories (Option B Pseudonymized: {})\n{}\n\n## Local Knowledge\n{}\n</aemeath_context>\n<user_message>\n{}\n</user_message>",
+                mem_block.pseudonymized_count, mem_block.prompt_text, rag_summary, prompt
+            );
+            return Ok(LocalIntentResult {
+                handled: true,
+                reply: format!("Packaged Antigravity handoff payload ({} bytes, {} L2 items pseudonymized):\n\n```xml\n{}\n```", packaged.len(), mem_block.pseudonymized_count, packaged),
+                action_tag: "antigravity_handoff".into(),
+                proposed_task_id: None,
+            });
+        }
+
+        Ok(LocalIntentResult {
+            handled: false,
+            reply: String::new(),
+            action_tag: String::new(),
+            proposed_task_id: None,
+        })
+    }
+}

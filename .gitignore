@@ -63,3 +63,6 @@ secrets.vault
 *.db-wal
 *.db-shm
 *.migrated.bak
+
+# Rust build outputs
+rust/target/
