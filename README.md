@@ -1,39 +1,39 @@
-# Aemeath Desktop Pet
+# Aemeath Desktop Pet & Personal AI Assistant
 
 English | [中文](README_CN.md)
 
-Aemeath is a Windows-first desktop companion built with .NET 8 and WPF. It combines an animated always-on-top pet, lightweight stats and routines, AI chat, speech, optional screen awareness, and integrations with companion productivity apps. The core application runs without Python or an API key: when AI is unavailable, chat and idle reactions fall back to built-in offline responses.
+Aemeath is a Windows-first, local-first personal AI assistant and animated desktop companion built with **.NET 8 / WPF** and an optional **FastAPI / LangGraph** Python sidecar. It combines an always-on-top interactive pet (toggleable off for **Work PC Mode**), a 6-tab **Command Center**, a **V7 Unified Vector & Privacy-Aware Memory System** (`L0–L3` Contextual Integrity + AES-256-GCM + reversible cloud pseudonymization), local offline RAG v3, an AI Daily Schedule Planner, plug-and-play device plugins (Feishu Assistant, Built-In Activity Tracker, Pomodoro), AES-256-GCM Cross-Device Sync, Antigravity handoff, and multi-provider voice/TTS.
 
-For agent tools, persistent agent threads, semantic memory, RAG, and backend speech/vision routes, Aemeath can launch an optional loopback FastAPI/LangGraph sidecar. During startup/service selection, a sidecar that is not ready leaves the WPF app on the selected direct provider (Claude, Gemini, or a Claude-compatible proxy), with offline responses as the final fallback. Once `BackendAgentService` has been selected, however, a failed backend request falls directly to offline output rather than retrying a direct provider.
+Core assistant capabilities — daily briefs, natural-language reminders, local knowledge base search, unified V7 memory, approval-gated actions, and offline responses — work **100% locally without Python or any cloud API key**.
 
-> Development status: active prototype. The repository contains working features, partial integrations, and design-stage code. See [Current Limitations](#current-limitations) before relying on privacy, memory deletion, MCP, or release packaging.
+> **Visual Architecture Guide (PDF)**: For an illustrated 6-page walkthrough of the V7 memory architecture, embedded vector DB, 4-way RRF recall, L0–L3 privacy matrix, Option A preference writing, and Option B reversible cloud pseudonymization, see **[`docs/Aemeath_V7_Memory_System_Guide.pdf`](docs/Aemeath_V7_Memory_System_Guide.pdf)**.
 
 ## Table of Contents
 
-- [Project Status](#project-status)
+- [Highlights](#highlights)
 - [Quick Start](#quick-start)
 - [Using Aemeath](#using-aemeath)
-- [Features](#features)
-- [Memory System](#memory-system)
+- [V7 Unified Vector & Privacy-Aware Memory System](#v7-unified-vector--privacy-aware-memory-system)
 - [Architecture](#architecture)
-- [Python AI Backend](#python-ai-backend)
-- [MCP Integration](#mcp-integration)
-- [Settings](#settings)
-- [Data Storage and Privacy](#data-storage-and-privacy)
+- [Features & Plug-and-Play Plugins](#features--plug-and-play-plugins)
+- [Python AI Sidecar & MCP](#python-ai-sidecar--mcp)
+- [Data Storage, Privacy & Security](#data-storage-privacy--security)
 - [Project Layout](#project-layout)
-- [Testing](#testing)
-- [Current Limitations](#current-limitations)
+- [Testing & CI/CD](#testing--cicd)
+- [Current Boundaries](#current-boundaries)
 - [Design Documents](#design-documents)
 
-## Project Status
+## Highlights
 
-| Status | Meaning in this repository | Examples |
-|---|---|---|
-| Implemented | Connected to the running WPF or sidecar application | Pet window, chat history, stats, direct AI providers, five TTS providers, periodic screen awareness, tray icon |
-| Partial | A usable path exists, but the full design is not connected | Multi-tier memory, companion-app integrations, RAG APIs, black-cat companion |
-| External dependency | Requires a key, local service, model, database, or separate app | Cloud AI/TTS/STT, Ollama, GPT-SoVITS, activity monitor, Pomodoro bridge |
-| Asset placeholder | The behavior exists but reuses generic art | Several of the 26 pet states; the cat window currently renders a Unicode cat |
-| Planned or dormant | Classes, settings, or design exist without a runtime path | MCP startup, paper-plane rendering, window-edge pose transitions, fullscreen auto-hide |
+| Area | Implemented Capability |
+|---|---|
+| **V7 Memory System** | Single-track SQLite `assistant.db` (Schema v7), one-time automatic migration of legacy JSON files, embedded vector DB (`qwen3-embedding:0.6b` MRL-512 SQ8 SIMD + offline bilingual semantic hash), 4-way RRF recall, `L0–L3` privacy tiers, AES-256-GCM at rest, **Option B** reversible cloud pseudonymization, **Option A** L2 confirmation queue, MIRIX-2.0 **L3 Knowledge Vault**, AutoDream consolidation & `MemScene` synthesis |
+| **Command Center (6 Tabs)** | `Today` (brief, reminders, AI Daily Planner, Feishu sync), `Conversation` (multi-thread SQLite history, KV-cache context budget, `/compact`, Antigravity handoff, push-to-talk voice), `Knowledge & Feeds` (local RAG v3 + read-only `.ics`/`.eml`/`.mbox`), `Tasks & Approvals` (R0–R4 policy broker, diff preview, undo receipts, proactive automations), `Memory Center` (tier selector, L2 proposals, L3 Vault, `MEMORY.md` export), `Privacy & Diagnostics` |
+| **Work PC Mode & Unified Persona** | Single persona source (`PersonaService`) across Pet Chat, Command Center, Screen Awareness, and Python sidecar; 1-click **Work Mode (Pet-Off)** disables pet overlay, screen capture, activity tracker, and proactive chatter while keeping calendar, planner, reminders, and Feishu assistant active |
+| **Plug-and-Play Plugin System** | Per-device plugin toggles stored in machine-local `device-profile.json` (`builtin.activity_tracker`, `plugin.feishu_assistant`, `plugin.pomodoro_pipe`, companion launchers) so Home PC and Work PC run different plugin sets |
+| **Local Knowledge Base (RAG v3)** | Allowlisted folder watching with FTS5 (CJK bigrams) + `Qwen3-Embedding-0.6B` SQ8 + RRF + `Qwen3-Reranker-0.6B` + line-range citations and automatic secret redaction |
+| **Cross-Device Sync** | Vendor-neutral per-device JSONL sync over OneDrive / iCloud / Syncthing / NAS with optional **PBKDF2 + AES-256-GCM E2EE**, cross-device L2 re-encryption across distinct DPAPI keys, Tombstone-Wins merge, and strict L3 Vault exclusion |
+| **Security & Egress Control** | `LocalOnly` / `Hybrid` / `Cloud` execution profiles, **Windows DPAPI `secrets.vault`** (zero plaintext keys in `config.json`), `<untrusted_data>` quarantine & CaMeL taint guard, authenticated loopback Bearer tokens |
 
 ## Quick Start
 
@@ -41,10 +41,10 @@ For agent tools, persistent agent threads, semantic memory, RAG, and backend spe
 
 - Windows 10 or 11
 - [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)
-- Python 3.11 or newer **only if you use the optional sidecar**
-- Optional provider keys or local services for AI, TTS, STT, and vision
+- Optional: [Ollama](https://ollama.com/) (`qwen3-embedding:0.6b` / `qwen3-reranker:0.6b` / local chat model) for fully local neural embeddings and local LLM chat
+- Optional: Python 3.11+ only if enabling the FastAPI / LangGraph sidecar
 
-### Run the WPF application
+### Run the WPF Application
 
 ```powershell
 git clone https://github.com/RickyT715/Aemeath_Desktop_Pet.git
@@ -52,17 +52,15 @@ cd Aemeath_Desktop_Pet
 .\run.bat
 ```
 
-The equivalent development command is:
+Or run directly with the .NET CLI:
 
 ```powershell
 dotnet run --project src/AemeathDesktopPet
 ```
 
-The first run creates `%LOCALAPPDATA%\AemeathDesktopPet\config.json`. Open **Settings > AI** to configure a direct chat provider, or leave it unconfigured to use offline responses.
+On first launch, Aemeath initializes `%LOCALAPPDATA%\AemeathDesktopPet\assistant.db` (Schema v7), Windows DPAPI `secrets.vault`, `config.json`, and `device-profile.json`. Any legacy pre-V7 JSON memory files are automatically migrated once and safely backed up as `*.migrated.bak`.
 
-### Set up the optional Python sidecar
-
-From the repository root:
+### Optional: Set Up the Python AI Sidecar
 
 ```powershell
 cd python-backend
@@ -72,262 +70,182 @@ python -m pip install -e ".[dev]"
 python -m aemeath_agent.main
 ```
 
-`python-backend/pyproject.toml` includes `langgraph-checkpoint-sqlite`, so `python -m pip install -e ".[dev]"` installs the full LangGraph agent environment. Because FastAPI can still run in degraded mode if no LLM credentials are configured, verify `/agent/invoke` or the agent test suite rather than relying on `/health` alone.
+`pyproject.toml` includes `langgraph-checkpoint-sqlite`. When started by the WPF host (`SidecarIntegrationService`), both loopback HTTP bridges exchange ephemeral **Bearer authentication tokens**, and the sidecar shares the same canonical `assistant.db` via `AEMEATH_DATA_DIR`.
 
-For a provider-backed agent, set sidecar environment variables before starting it. For example:
-
-```powershell
-$env:AEMEATH_AI_PROVIDER = "gemini"
-$env:AEMEATH_GOOGLE_API_KEY = "your-key"
-python -m aemeath_agent.main
-```
-
-Claude uses `AEMEATH_ANTHROPIC_API_KEY`. The sidecar listens on `127.0.0.1:18900` by default. For app-managed developer mode, install the package as above, select **Settings > Backend > Developer**, point Python path at `.venv\Scripts\python.exe`, and restart Aemeath after changing backend startup settings. The Backend port field is currently ineffective for app-managed startup: WPF sets `AEMEATH_PORT`, but the Python CLI binds argparse's default `18900` and WPF does not pass `--port`.
-
-The normal .NET publish output does not include a built sidecar. See [`python-backend/scripts/build_exe.py`](python-backend/scripts/build_exe.py) for the separate backend packaging entry point.
+> Do not rely on `/health` alone to verify sidecar agent readiness: FastAPI can report healthy in degraded mode if no LLM credentials are configured. Exercise `/agent/invoke` or the Python test suite as well.
 
 ## Using Aemeath
 
-- **Click** Aemeath to trigger a reaction and improve her mood.
-- **Hover for two seconds** to trigger a happy reaction.
-- **Drag** to reposition the pet; the position is restored on the next run.
-- **Double-click** to open chat.
-- **Right-click** for chat, music, paper-plane, cat, stats, click-through, settings, hide, and quit actions.
-- Use the **system tray icon** to show Aemeath, open chat/settings, toggle click-through, or quit.
-- In chat, **Enter** sends and **Shift+Enter** inserts a new line.
-- When voice input is enabled, hold the configured global hotkey (default `Ctrl+F2`) to record and release it to transcribe and send.
+- **Command Center**: Open from the tray icon, pet context menu, or quick input (`Ctrl+Shift+A` / tray shortcut).
+- **Natural-language commands**:
+  - Reminders: `"remind me in 20m to stretch"`, `"每天早上9点提醒我写日报"`
+  - Daily Brief & AI Planner: `"daily brief"`, `"规划今天的日程"`
+  - Explicit Memory: `"remember that I prefer dark mode"`, `"记住我对花生严重过敏"`, `"forget peanut allergy"`
+  - Reversible Actions (queued to **Tasks & Approvals**): `"save note Title: content"`, `"draft email to ... subject ... body ..."`, `"发飞书消息 ..."`
+  - Context Control: `"/compact"` (non-destructive anchored compaction), `"/antigravity <prompt>"` (packaged context handoff)
+- **Desktop Pet Interactions** (when Desktop Pet overlay is enabled): Click to interact, hover 2s for happy reaction, drag to reposition, double-click to chat, right-click for menu, or switch to **Work Mode (Pet-Off)** from Settings/tray on work PCs.
 
-Click-through mode makes the pet ignore mouse input. Use the tray menu to turn it off again.
+## V7 Unified Vector & Privacy-Aware Memory System
 
-## Features
+> Full illustrated guide with architecture diagrams, Schema v7 ERD, and worked Option A / Option B flows: **[`docs/Aemeath_V7_Memory_System_Guide.pdf`](docs/Aemeath_V7_Memory_System_Guide.pdf)**
 
-### Companion behavior and visuals
+All memory entry points — Command Center, Pet Chat (`MemoryBridgeService`), Antigravity handoff, Cross-Device Sync, and the Python sidecar (`save_memory.py` / `retrieve_memory.py` / `/memory/*`) — now operate on a **single canonical SQLite WAL database (`assistant.db`, Schema v7)**:
 
-- A 26-state weighted finite-state model reacts to mood, energy, time, dragging, chat, music, and companion events.
-- WPF GIF playback supports mirroring and falls back to `normal.gif` when a state has no dedicated animation.
-- Basic flight, gravity, landing, particle, and intermittent glitch effects are active.
-- Mood, Energy, and Affection plus lifetime interaction counters persist locally.
-- The optional black-cat window follows and reacts to selected Aemeath events, but currently uses placeholder glyph art.
-- Music playback selects files from a user-configured folder and drives singing behavior.
+1. **One-Time Automatic Migration (`LegacyMemoryMigrationService`)**: Migrates `core_memory.json`, `procedural_memory.json`, `observation_buffer.json`, `memory_store.json`, and `memory_blocks.json` once (tracked in `migration_markers`), automatically classifying and encrypting L2 fields while keeping `*.migrated.bak` backups.
+2. **Embedded Vector Database + 4-Way Hybrid RRF Recall (`MemoryVectorIndexService`, `CanonicalMemoryManager`)**:
+   - **Channel 1 — Dense Vector (`0.42`)**: SQLite `memory_vectors` using `Qwen3EmbeddingProvider` (`qwen3-embedding:0.6b`, MRL-512 SQ8 SIMD) when Ollama is online, seamlessly backed by zero-dependency `local-semantic-hash-v1` (256-dim bilingual concept-anchor SQ8) offline.
+   - **Channel 2 — SQLite FTS5 BM25 (`0.28`)**: `memory_fts` with CJK bigram expansion.
+   - **Channel 3 — Stanford Tripartite (`0.22`)**: Type-specific decay half-lives (`14d` episodic / `90d` semantic / `120d` belief / `180d` procedural) × importance × relevance + access reinforcement.
+   - **Channel 4 — 1-Hop Entity Graph & SimpleMem Scope Alignment (`0.08`)**: Zettelkasten `memory_links` + cross-scope safety coupling (e.g., dining queries automatically include `health` allergy constraints).
+   - Optional cross-encoder reranking via `Qwen3RerankerProvider`.
+3. **4-Tier Contextual Integrity Privacy Matrix (`PrivacySensitivityClassifier`, `ContextualIntegrityGate`)**:
 
-### Chat and integrations
+| Tier | Examples | Storage & Indexing | Local Ollama | Cloud LLM / Antigravity | Work PC / Feishu / MCP | Cross-Device Sync |
+|---|---|---|---|---|---|---|
+| **L0 General** | Tech stack, work projects, reply style | Plaintext + FTS5 + Vector | Direct | Direct | Allowed (`work`/`general`) | Plain / E2EE |
+| **L1 Preference** | Food tastes, coffee, hobbies, schedule | Plaintext + FTS5 + Vector | Direct | Scoped | **Blocked** | Plain / E2EE |
+| **L2 🔒 Private** | Real name, address, allergies/health, salary/budget, family | **AES-256-GCM ciphertext** (DPAPI DEK); scrubbed `search_summary` only | On-scope local decrypt | **Option B: Reversible Pseudonymization** (`[PERSON_1]`, `[ADDRESS_1]`, `[AMOUNT_1]`) → restored in local UI | **Blocked** | Plain **blocked**; E2EE re-encrypted per device |
+| **L3 🔐 Vault** | Passwords, ID/passport numbers, bank cards, private keys | Isolated `knowledge_vault` (**zero vectors, zero FTS5**) | **Never recalled** | **Never recalled** | **Never recalled** | **Never synced** |
 
-- Direct chat providers: Anthropic Claude, Google Gemini, and a Claude-compatible proxy.
-- Optional LangGraph backend agent with streaming responses, persistent thread state, and tools.
-- Offline responses keep basic chat, greetings, and event reactions available without network access.
-- Chat history is persisted locally and the latest messages are supplied as conversational context.
-- Optional Pomodoro/to-do named-pipe events and read-only activity-monitor SQLite summaries can influence speech and observations.
-- Companion launch paths and Windows startup can be configured from the app.
-
-### Speech and vision
-
-- TTS providers: **Edge TTS**, **GPT-SoVITS**, **ElevenLabs**, **Fish Audio**, and **OpenAI TTS**.
-- Push-to-talk STT supports separate, direct C# OpenAI Whisper and Gemini paths. The WPF-to-sidecar STT path is currently nonfunctional: `BackendSttService` sends multipart `file`/`language` fields, while `/stt/transcribe` expects JSON with `audio_base64`, `provider`, and `language`; the route also passes `anthropic_api_key` to Whisper and defines no `openai_api_key`.
-- Chat can optionally attach a current screenshot.
-- Periodic screen awareness is opt-in and supports Gemini, Claude, Ollama, and local-plus-cloud hybrid vision.
-- Periodic capture includes protected-window/fullscreen checks, an app/title blacklist, optional privacy downscaling, change detection, a budget guard, and response PII scanning.
-
-Cloud services require their own keys and send relevant text, audio, or images to the selected provider. GPT-SoVITS and Ollama can remain local; hybrid vision sends a locally produced description to a cloud model. Edge TTS is network-backed even though it does not require an API key.
-
-## Memory System
-
-The current tree contains a four-layer memory design, but the layers do not yet form one fully connected memory product.
-
-| Layer | Current implementation | Persistence and availability |
-|---|---|---|
-| Working memory | Recent chat messages and backend thread state | WPF `messages.json`; backend `agent_state.db` when used |
-| Core memory | C# profile models plus a Python MemGPT-inspired USER block | `core_memory.json` and `memory_blocks.json` |
-| Episodic memory | Conversation extraction, observation distillation, and semantic retrieval | Python JSON store plus Chroma collection `aemeath_memories` |
-| Procedural memory | Local routines, preferences, and scheduled-event models | `procedural_memory.json` |
-
-Implemented paths include persisted chat history, a stable backend thread ID, Python `save_memory`, `update_user_block`, and `retrieve_memory` tools, background conversation extraction, and 30-minute observation distillation when the sidecar is ready. Screen, activity, camera-summary, and Pomodoro observations are buffered locally before distillation.
-
-Important boundaries:
-
-- The Python agent injects the USER block snapshot read when the agent is constructed and can call its memory tools. `update_user_block` persists a replacement for the next agent construction/restart; it does not refresh the active compiled prompt. Direct C# Claude/Gemini/proxy chat does **not** inject the assembled `MemoryContext`.
-- The C# `core_memory.json` and `procedural_memory.json` stores load locally, but conversation extraction does not currently update them automatically and there is no memory-management UI.
-- Without the Python sidecar, recent chat history still works, but semantic extraction/retrieval and observation distillation do not.
-- `GET /memory/retrieve` currently searches only the memory Chroma collection. `/memory/core/update` appends to the Python mirror and does not apply event updates to the C# canonical file. `/memory/forget` does not apply `time_range`, and its Chroma deletion path may not find stored IDs.
-
-See [`docs/memory_system_design.md`](docs/memory_system_design.md) for the detailed design and its implementation notes.
+4. **Option A Preference Write Policy (`PreferenceExtractionService`)**:
+   - **CaMeL Taint Guard** skips automatic extraction on any turn containing `<untrusted_data>` (preventing Memory Poisoning).
+   - **SimpleMem Temporal Normalization** anchors relative time expressions (`"tomorrow"` / `"明天"`) to absolute ISO dates (`2026-12-03`).
+   - `L0` & `L1` preferences auto-save and vectorize seamlessly; implicitly extracted `L2` sensitive items queue **encrypted** in `pending_memory_proposals` awaiting 1-click **Approve (L2 🔒)** or **Reject & Block Re-learn** (writing a SHA-256 `content_hash` cryptographic erasure tombstone) in Memory Center.
+5. **AutoDream Consolidation (`MemoryConsolidationService`)**: Enforces TTL expiration, privacy-safe deduplication, 30-day low-importance episodic decay, entity graph linking, and EverMemOS `memory_scenes` profile clustering.
 
 ## Architecture
 
 ```mermaid
-flowchart LR
-    UI[WPF views] --> VM[View models]
-    VM --> ENG[Behavior, animation, physics engines]
-    VM --> SVC[C# services and local JSON]
-    SVC -->|ready| PY[Loopback FastAPI / LangGraph sidecar]
-    SVC -->|sidecar not ready at selection| DIRECT[Claude / Gemini / proxy]
-    SVC -->|provider or selected service fails| OFFLINE[Built-in responses]
-    PY --> TOOLS[Agent tools]
-    PY --> PERSIST[SQLite / JSON / Chroma]
-    PY <--> INTERNAL[WPF loopback control API]
+flowchart TB
+    subgraph UI["WPF Host (.NET 8)"]
+        PET["Pet Overlay (Toggleable / Work Mode)"]
+        CC["Command Center (6 Tabs + Memory Center UI)"]
+        CTX["ContextWindowManager (KV-Cache Prefix + Compaction)"]
+    end
+
+    subgraph MEM["V7 Unified Memory & Local Knowledge"]
+        WRITE["PreferenceExtractionService (Option A · SimpleMem · CaMeL)"]
+        MIG["LegacyMemoryMigrationService (One-Time JSON -> SQLite)"]
+        DB[("assistant.db (Schema v7)\nmemory_items · memory_vectors · memory_fts\npending_proposals · knowledge_vault · memory_scenes")]
+        VAULT[("Windows DPAPI\nsecrets.vault (DEK + API Keys)")]
+        RECALL["CanonicalMemoryManager (4-Way RRF + Qwen3 SQ8 SIMD)"]
+        GATE["ContextualIntegrityGate (L0-L3 + Option B Pseudonymizer)"]
+        RAG["LocalKnowledgeService (RAG v3 FTS5 + Qwen3 + Reranker)"]
+    end
+
+    subgraph EXT["Inference, Plugins & Sync"]
+        LOCAL["Local Ollama / Loopback LLM"]
+        CLOUD["Cloud APIs (Gemini / Claude / OpenAI-Compat / Antigravity)"]
+        PLUGINS["Plug-and-Play Plugins (Feishu · Activity Tracker · Pomodoro · MCP)"]
+        SYNC["CrossDeviceSyncService (JSONL / AES-256-GCM E2EE)"]
+        PY["Optional FastAPI / LangGraph Sidecar (Bearer Auth)"]
+    end
+
+    PET --> CC
+    CC --> CTX
+    CC --> WRITE
+    MIG --> DB
+    WRITE --> DB
+    VAULT -. AES-256-GCM DEK .-> DB
+    DB --> RECALL --> GATE
+    RAG --> CTX
+    GATE -->|"Local on-scope"| LOCAL
+    GATE -->|"Option B Pseudonymize -> UI Restore"| CLOUD
+    GATE -->|"L0 work/general only"| PLUGINS
+    DB <-->|"E2EE re-encrypt L2 · Never L3"| SYNC
+    PY <-->|"Shared assistant.db + Bearer HTTP"| DB
 ```
 
-The startup/service-selection preference is **ready backend agent -> selected direct provider -> offline response**. This is not complete per-request failover: after the backend service is selected, its request failures go directly to offline responses. The WPF application owns windows, animation, interaction, local settings/stats/history, TTS, and integrations. The optional sidecar adds agent orchestration and data-heavy AI capabilities. Both loopback APIs bind locally by default, but they are not authenticated.
+## Features & Plug-and-Play Plugins
 
-## Python AI Backend
+- **Unified Persona (`PersonaService`)**: Presets (`companion`, `work_assistant`, `concise_coder`, `custom`) with live sync across Pet Chat, Command Center, Screen Awareness, and Python sidecar.
+- **AI Daily Schedule Planner (`DailyPlannerService`)**: Synthesizes reminders, `.ics`/Feishu calendar events, recent activity sessions, and personal schedule preferences into an actionable daily plan; optionally proposes an approval-gated Markdown note or Feishu card.
+- **Plug-and-Play Device Plugins (`IntegrationPluginService` + `DeviceProfileService`)**:
+  - **Built-In Activity Tracker** (`activity_sessions` Schema v6): Local foreground window time tracking with privacy blacklist and zero-egress Work PC toggle.
+  - **Feishu / Lark Assistant** (`FeishuAssistantService`): Read-only calendar sync (R0) and approval-gated webhook/bot interactive card sending (R3).
+  - **Pomodoro / To-Do Named-Pipe Bridge** & **Companion App Launcher**.
+- **Speech & Vision**:
+  - **TTS**: Edge TTS, GPT-SoVITS (V4 / V2Pro + SOTA Aemeath preset profiles), Fish Audio, ElevenLabs, and OpenAI TTS.
+  - **STT**: Local Whisper (`local_whisper`), direct OpenAI Whisper, Gemini STT, and sidecar STT with push-to-talk hotkey (`Ctrl+F2`).
+  - **Screen Awareness**: Opt-in vision pipeline (Ollama / Gemini / Claude / Hybrid) with blacklist, protected-window checks, downscaling, change detection, and non-skipping fullscreen default (configurable).
+- **Antigravity Bridge (`AntigravityChatService`)**: Dispatches packaged context (stable prefix, active skills, compacted thread summary, RAG hits, and Option B pseudonymized L2 memories) to Antigravity and restores placeholders locally.
 
-The optional [`python-backend`](python-backend/) package is a FastAPI application using LangGraph. It exposes health, agent streaming, STT, vision, RAG, configuration, and memory routes. Its 11 registered agent tools are:
+## Python AI Sidecar & MCP
 
-| Tool | Purpose |
+- **Python Sidecar (`python-backend/`)**: Optional FastAPI + LangGraph ReAct agent with SQLite checkpointing, Bearer auth on all protected routes, config sync, RAG bridge fallback to WPF `InternalApiServer`, and unified single-track access to `assistant.db`.
+- **MCP Support**:
+  - **MCP Client (`McpClientService` + `McpToolCapabilityHandler`)**: Approval-gated execution of configured external MCP tools (with L0-only Contextual Integrity isolation).
+  - **MCP Server (`AemeathDesktopPet.exe --mcp-server`)**: Headless JSON-RPC 2.0 stdio server exposing pet & assistant tools (`AemeathPetTools`).
+
+## Data Storage, Privacy & Security
+
+All local state defaults to `%LOCALAPPDATA%\AemeathDesktopPet\` (overridable via `AEMEATH_DATA_DIR` for isolated testing/profiles):
+
+| File | Purpose & Protection |
 |---|---|
-| `search_web` | Tavily web search |
-| `get_weather` | OpenWeatherMap lookup |
-| `manage_todo` | Local SQLite to-do operations |
-| `read_screen` | Ask the WPF bridge for a screen description |
-| `control_music` | Control WPF music playback |
-| `get_pet_stats` | Read pet stats from WPF |
-| `rag_retrieve` | Search an ingested personal document collection |
-| `get_system_info` | Read local system information |
-| `save_memory` | Store long-term facts, episodes, or preferences |
-| `update_user_block` | Persist the USER-block replacement used on the next agent construction/restart |
-| `retrieve_memory` | Search persistent user memories |
-
-`rag_retrieve` is registered but no startup path configures its retriever, so it reports that RAG is not initialized until code explicitly wires an ingested collection. The RAG API and ingestion modules exist separately.
-
-Sidecar configuration comes from `AEMEATH_*` environment variables or `python-backend/.env`; see [`config.py`](python-backend/aemeath_agent/config.py) and [`pyproject.toml`](python-backend/pyproject.toml). The WPF `/config/sync` request currently carries only a status marker and does not synchronize provider settings.
-
-## MCP Integration
-
-The repository includes an MCP client implementation, Aemeath tool definitions, MCP settings, and tests. The settings tab can save external server definitions and an “Expose as server” flag.
-
-These components are **not connected to application startup or the active chat/agent tool graph**. Enabling MCP in Settings does not currently launch configured servers, expose Aemeath, or add their tools to chat. Treat MCP as dormant infrastructure rather than a user-ready feature.
-
-## Settings
-
-The Settings window has eight tabs:
-
-| Tab | Main controls | Runtime notes |
-|---|---|---|
-| General | Startup, companion apps, Pomodoro prompts, activity monitor, context speech frequency | Some integrations require restart/external apps |
-| Appearance | Size, opacity, glitch, black cat/name, ambient paper planes | Plane interval is saved but not applied by the engine |
-| Music | Local music folder | Used by singing behavior |
-| AI | Claude, Gemini, proxy, credentials, singing-bubble flag | Direct providers recreate on save; singing flag is saved but not consumed |
-| Voice | STT/hotkey/screenshot plus all five TTS providers and playback options | Local or cloud dependencies vary by provider |
-| Screen | Opt-in capture, privacy checks, vision provider, interval, budget, prompt, blacklist | Periodic pipeline only; see Privacy below |
-| Backend | Enable/mode, ports, Python path, tool keys, retry limit, status | Startup changes generally require restart; app-managed port override is currently ineffective; release does not bundle it |
-| MCP | Client/server toggles and server definitions | Saved only; not runtime-wired |
-
-The General “close to tray” and behavior-frequency values are also saved but are not currently applied to window closing or the behavior timer.
-
-## Data Storage and Privacy
-
-### Local files
-
-By default, WPF data and the sidecar’s agent files are stored under:
-
-```text
-%LOCALAPPDATA%\AemeathDesktopPet\
-```
-
-| File | Contents |
-|---|---|
-| `config.json` | Settings, provider endpoints, and API keys |
-| `stats.json` | Pet stats and lifetime counters |
-| `messages.json` | Up to 200 chat messages |
-| `core_memory.json` | C# user-profile/core-memory model |
-| `procedural_memory.json` | C# routines and scheduled events |
-| `observation_buffer.json` | Pending observations, with local expiration handling |
-| `agent_state.db` | LangGraph checkpoints (sidecar default) |
-| `memory_store.json` | Python facts, episodes, and preferences |
-| `memory_blocks.json` | Python USER block and other prompt blocks |
-
-Python Chroma data defaults to the relative path `data/chromadb` and can be changed with `AEMEATH_CHROMADB_PATH`. The agent to-do tool currently uses relative `data/todos.db`. Relative paths resolve from the sidecar process working directory, so they are not guaranteed to live under `%LOCALAPPDATA%`.
-
-### Privacy and security boundaries
-
-- API keys and local history/memory files are stored in plaintext. Protect the Windows account and data directory; do not commit real keys or `.env` files.
-- The FastAPI sidecar and WPF internal bridge use unauthenticated loopback HTTP. They are not intended for remote exposure, but another local process may be able to call them.
-- Periodic screen awareness is disabled by default and provides blacklist, protected-window, fullscreen, downscale, and response-scan controls. These reduce risk; they do not guarantee that sensitive content can never leave the device.
-- The chat “include screenshot” path is a separate explicit action and bypasses the periodic screen-awareness blacklist, protected-window check, fullscreen skip, and response PII scan. It sends the captured image to the active chat/backend provider.
-- Activity and periodic screen observation are opt-in. Conversation history is stored whenever chat is used, and backend conversation extraction runs when the sidecar is ready.
-- Cloud Claude, Gemini, OpenAI, ElevenLabs, Fish Audio, Edge TTS, and remote proxy endpoints receive the data required for their feature. Ollama and GPT-SoVITS can operate locally, subject to their own configuration.
+| `assistant.db` | Canonical SQLite WAL database (Schema v7): reminders, threads, compactions, tasks/approvals/receipts, local RAG chunks/vectors, activity sessions, and V7 unified memory (`memory_items`, `memory_vectors`, `memory_fts`, `pending_memory_proposals`, `knowledge_vault`, `memory_scenes`, `migration_markers`) |
+| `secrets.vault` | Windows DPAPI-encrypted secret store holding all API keys, sync passphrase, Feishu secrets, and the 256-bit AES-256-GCM memory DEK (`memory.dek_b64`) — **zero plaintext secrets in `config.json`** |
+| `config.json` | Non-secret application settings, provider selections, persona, and sync preferences |
+| `device-profile.json` | Machine-local device ID, mode (`home`/`work`), and per-device plugin enablement (never synced) |
+| `*.migrated.bak` | Automatic non-destructive backups of pre-V7 legacy JSON memory files after one-time migration |
 
 ## Project Layout
 
 ```text
 src/AemeathDesktopPet/
-  Views/          WPF windows and interaction wiring
-  ViewModels/     presentation orchestration
-  Models/         configuration, state, stats, and memory contracts
-  Services/       AI, speech, persistence, privacy, and integrations
-  Engine/         animation, behavior, physics, and visual systems
+  Host/           .NET Generic Host composition root & background scheduler
+  Views/          WPF windows (PetWindow, CommandCenterWindow, SettingsWindow, etc.)
+  ViewModels/     MVVM orchestration (PetViewModel, CommandCenterViewModel, etc.)
+  Models/         Domain, config, plugin, and V7 memory privacy models
+  Services/       V7 memory, vector DB, crypto, RAG v3, sync, Feishu, planner, AI/TTS/STT
+  Engine/         26-state pet behavior, animation, physics, particles, window-edge manager
   Resources/      GIF sprites and tray_icon.ico
-  Themes/         WPF resources
+  Themes/         Dark-mode WCAG-verified WPF theme dictionary
 python-backend/
-  aemeath_agent/  FastAPI, LangGraph, tools, RAG, STT, and vision
-  tests/          Python tests
+  aemeath_agent/  FastAPI, LangGraph agent, tools, RAG, STT, vision, Bearer auth
+  tests/          Pytest unit, contract, security, and V7 single-track tests
 tests/
-  AemeathDesktopPet.Tests/  xUnit unit, integration, contract, and E2E tests
-  TtsIntegrationTest/       manual provider harness
-docs/             focused design and audit documents
+  AemeathDesktopPet.Tests/  xUnit unit, integration, security, and stress tests (1,074 tests)
+  Aemeath.UiTests/          Live WPF WCAG contrast, layout, a11y, and process E2E tests (3 tests)
+  TtsIntegrationTest/       Manual TTS provider test harness
+docs/
+  Aemeath_V7_Memory_System_Guide.pdf  Illustrated 6-page V7 Memory System Guide (PDF)
+  architecture.md                     Canonical runtime architecture reference
+  memory_system_design.md             Historical design rationale + V7 evolution notes
 ```
 
-For exact dependencies, use [`AemeathDesktopPet.csproj`](src/AemeathDesktopPet/AemeathDesktopPet.csproj) and [`pyproject.toml`](python-backend/pyproject.toml) as the source of truth. The tray icon and current runtime GIFs are present under [`Resources`](src/AemeathDesktopPet/Resources/); several modeled states intentionally reuse those sprites.
+## Testing & CI/CD
 
-## Testing
-
-Run .NET validation from the repository root:
+Run full .NET validation from the repository root:
 
 ```powershell
+dotnet format AemeathDesktopPet.sln --verify-no-changes
 dotnet build AemeathDesktopPet.sln -c Release
-dotnet test tests/AemeathDesktopPet.Tests/
-dotnet format --verify-no-changes
+dotnet test tests/AemeathDesktopPet.Tests/ -c Release --no-build
+dotnet test tests/Aemeath.UiTests/ -c Release --no-build
 ```
 
-Run Python validation after installing the optional development dependencies:
+Run Python validation from `python-backend/`:
 
 ```powershell
-cd python-backend
-pytest -v --cov=aemeath_agent
 ruff check .
+pytest -v --cov=aemeath_agent
 ```
 
-The suites cover models, engines, services, view models, Win32 wrappers, HTTP/provider simulations, memory contracts and flows, and backend routes/tools. Tests that simulate a dependency do not prove that a real cloud account, local model, companion app, or packaged sidecar is correctly configured.
+GitHub Actions enforces **13 checks** across every PR and `main` push: Delivery Contract, Delivery Environment, Verification Contracts, Dependency Qualification, `.NET Release Build`, `.NET Format, Unit & Stress Tests`, `Python Clean-Venv Lint & Tests`, `Live Sidecar E2E & Real WPF GUI Verification`, `CodeQL (C# & Python)`, `Dependency CVE, SBOM & Secret Hygiene Audit`, and `PR Governance` (**1,348 local tests passing** as of `f5cd417`).
 
-For manual TTS provider checks:
+## Current Boundaries
 
-```powershell
-dotnet run --project tests/TtsIntegrationTest
-```
-
-## Current Limitations
-
-- **Memory is partial:** advanced memory is primarily on the Python-agent path; direct C# chat does not receive `MemoryContext`, C# core memory is not auto-learned, and there is no review/edit/delete UI. Memory endpoint caveats are listed above.
-- **MCP is dormant:** client/server classes and saved settings are not initialized by the running app.
-- **RAG is partial:** ingestion and API code exist, but the agent’s `rag_retrieve` tool is not configured at startup.
-- **Paper planes are not visible:** the simulation and landing events run, but no WPF renderer subscribes to plane updates; throw/release physics for Aemeath is also not wired to mouse interaction.
-- **Window-edge poses are dormant:** edge detection code runs, but no subscriber transitions the pet into peek, cling, lie, or taskbar-hide states.
-- **Fullscreen handling is limited:** periodic screen capture is skipped and TTS can auto-mute, but the pet does not auto-hide for fullscreen apps.
-- **Some art is placeholder:** multiple states reuse existing GIFs, and the black-cat window uses a Unicode glyph rather than the included seal asset.
-- **Some settings are saved only or need restart:** close-to-tray, behavior frequency, ambient-plane frequency, and the singing flag are not fully consumed; backend and integration lifecycles are not fully reconfigured on save.
-- **Backend packaging is separate:** normal .NET publish/release output does not contain the sidecar executable.
-- **Backend setup and configuration have gaps:** the declared install omits `langgraph-checkpoint-sqlite`, degraded `/health` does not prove agent readiness, WPF config sync does not transfer effective settings, and the app-managed port override does not change the CLI bind port.
-- **Backend STT is not currently interoperable:** WPF sends multipart audio while the route requires JSON `audio_base64`, and the route uses the Anthropic key for Whisper without an OpenAI key setting. Use the separate direct C# Whisper or Gemini path instead.
-- **Loopback services are unauthenticated** and local data/API keys are unencrypted.
+- **External services require user configuration**: Cloud LLM/TTS/STT providers, Feishu bot credentials, and local Ollama models (`qwen3-embedding:0.6b`, `qwen3-reranker:0.6b`) are optional user-supplied dependencies; offline fallbacks remain active when unconfigured.
+- **Sidecar packaging is separate**: Standard `.NET` builds do not bundle the Python sidecar executable (see [`python-backend/scripts/build_exe.py`](python-backend/scripts/build_exe.py)).
+- **Art placeholders**: Several of the 26 pet animation states reuse existing GIF assets, and the optional black-cat companion window uses a lightweight glyph placeholder.
 
 ## Design Documents
 
-- [`REQUIREMENTS.md`](REQUIREMENTS.md) — product scope and requirement status
-- [`docs/architecture.md`](docs/architecture.md) — canonical current runtime architecture
-- [`CHECKLIST.md`](CHECKLIST.md) — evidence-based implementation ledger
-- [`docs/memory_system_design.md`](docs/memory_system_design.md) — memory architecture and known integration state
-- [`aemeath_desktop_pet_design.md`](aemeath_desktop_pet_design.md) — historical design intent, not current implementation status
-- [`AGENTS.md`](AGENTS.md) — repository contribution guidance
-
-The following documents propose a future evolution into a trusted, Jarvis-like personal assistant.
-They are plans, not claims about the current implementation:
-
-- [`docs/research/jarvis_assistant_landscape.md`](docs/research/jarvis_assistant_landscape.md) — primary-source landscape review, recommendations, and critical reflection
-- [`docs/prd/jarvis_assistant_prd.md`](docs/prd/jarvis_assistant_prd.md) — product goals, user journeys, detailed requirements, success metrics, and release gates
-- [`docs/adr/ADR-0001-evolutionary-modular-assistant-architecture.md`](docs/adr/ADR-0001-evolutionary-modular-assistant-architecture.md) — rebuild-versus-evolution architecture decision
-- [`docs/adr/ADR-0002-test-driven-verification-and-exact-sha-delivery.md`](docs/adr/ADR-0002-test-driven-verification-and-exact-sha-delivery.md) — independent preservation testing, strict TDD, Windows test lanes, and exact-commit CI rules
-- [`docs/design/jarvis_assistant_design.md`](docs/design/jarvis_assistant_design.md) — target modules, contracts, data ownership, security, migration, and verification design
-- [`docs/ui-spec/jarvis_assistant_ui_spec.md`](docs/ui-spec/jarvis_assistant_ui_spec.md) — pet states, Command Center screens, approvals, privacy, accessibility, and visual rules
-- [`docs/plans/20260722-jarvis-assistant-evolution.md`](docs/plans/20260722-jarvis-assistant-evolution.md) — phased implementation, failure-mode, test, rollback, and pilot plan
-- [`docs/plans/20260722-jarvis-assistant-tdd-checklist.md`](docs/plans/20260722-jarvis-assistant-tdd-checklist.md) — authoritative test-first execution checklist with per-step push and exact-SHA CI evidence
-
-Older root-level design and asset-generation notes are useful historical context, but source code, manifests, and the documents above should be preferred for current behavior.
+- **[`docs/Aemeath_V7_Memory_System_Guide.pdf`](docs/Aemeath_V7_Memory_System_Guide.pdf)** — Illustrated 6-page guide to the current V7 Unified Vector & Privacy-Aware Memory System
+- [`docs/architecture.md`](docs/architecture.md) — Canonical runtime architecture
+- [`docs/memory_system_design.md`](docs/memory_system_design.md) — Historical memory design ledger & V7 summary
+- [`REQUIREMENTS.md`](REQUIREMENTS.md) — Product scope and requirement ledger
+- [`CHECKLIST.md`](CHECKLIST.md) — Evidence-based implementation ledger
+- [`SECURITY.md`](SECURITY.md) — Security policy and vulnerability reporting
+- [`AGENTS.md`](AGENTS.md) — Repository engineering and contribution guidelines

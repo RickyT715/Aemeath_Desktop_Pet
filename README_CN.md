@@ -1,39 +1,39 @@
-# Aemeath 桌面宠物
+# Aemeath 桌面宠物与个人 AI 助手
 
 [English](README.md) | 中文
 
-Aemeath 是一款以 Windows 为首要平台、基于 .NET 8 和 WPF 的桌面陪伴应用。它将始终置顶的动画角色、轻量属性与日常行为、AI 聊天、语音、可选屏幕感知和效率应用联动整合在一起。核心应用不要求安装 Python 或配置 API 密钥：AI 不可用时，聊天和日常反应会回退到内置离线回复。
+Aemeath 是一款以 Windows 为首要平台、坚持**本地优先与隐私可控**的个人 AI 助手与桌面陪伴应用，基于 **.NET 8 / WPF** 构建，并支持可选的 **FastAPI / LangGraph** Python 边车。它整合了可随时关闭的桌面宠物（支持一键切换**工作电脑模式 / 隐藏桌宠**）、六大功能标签页的 **Command Center 命令中心**、**V7 单轨统一向量与隐私分级记忆系统**（L0–L3 情境完整性 + AES-256-GCM 静态加密 + 云端可逆假名化）、本地离线知识库 RAG v3、AI 每日日程规划器、即插即用插件系统（飞书助手、内置活动追踪、番茄钟）、AES-256-GCM 跨机同步、Antigravity 上下文桥接以及多引擎语音合成/识别。
 
-若需要 Agent 工具、持久化 Agent 会话、语义记忆、RAG 以及后端语音/视觉路由，Aemeath 可启动一个可选的本机回环 FastAPI/LangGraph 边车。在启动/服务选择阶段，边车尚未就绪时，WPF 应用会继续使用所选的直连服务商（Claude、Gemini 或兼容 Claude 的代理），最终回退到离线回复。但一旦已经选中 `BackendAgentService`，后端请求失败会直接返回离线回复，而不会再尝试直连服务商。
+核心助手能力——每日简报、自然语言提醒、本地知识库检索、V7 统一记忆中心、审批制本地动作与离线回复——**无需安装 Python 或任何云端 API 密钥即可 100% 离线运行**。
 
-> 开发状态：活跃原型。仓库同时包含已接通的功能、部分接通的集成和仍处于设计阶段的代码。在依赖隐私保护、记忆删除、MCP 或发布打包之前，请先阅读[当前限制](#当前限制)。
+> **图文版架构白皮书（PDF）**：关于当前 V7 记忆系统的五层全景架构、嵌入式向量库、四路 RRF 混合召回、L0–L3 隐私矩阵、选项 A 分级写入、选项 B 云端可逆假名化、Schema v7 数据字典与日常操作速查，请参阅 **[`docs/Aemeath_V7_Memory_System_Guide.pdf`](docs/Aemeath_V7_Memory_System_Guide.pdf)**。
 
 ## 目录
 
-- [项目状态](#项目状态)
+- [核心亮点](#核心亮点)
 - [快速开始](#快速开始)
 - [使用 Aemeath](#使用-aemeath)
-- [功能](#功能)
-- [记忆系统](#记忆系统)
-- [架构](#架构)
-- [Python AI 后端](#python-ai-后端)
-- [MCP 集成](#mcp-集成)
-- [设置](#设置)
-- [数据存储与隐私](#数据存储与隐私)
+- [V7 统一向量与隐私分级记忆系统](#v7-统一向量与隐私分级记忆系统)
+- [系统架构](#系统架构)
+- [功能与即插即用插件系统](#功能与即插即用插件系统)
+- [Python AI 边车与 MCP](#python-ai-边车与-mcp)
+- [数据存储、隐私与安全边界](#数据存储隐私与安全边界)
 - [项目结构](#项目结构)
-- [测试](#测试)
-- [当前限制](#当前限制)
+- [测试与 CI/CD](#测试与-cicd)
+- [当前边界说明](#当前边界说明)
 - [设计文档](#设计文档)
 
-## 项目状态
+## 核心亮点
 
-| 状态 | 在本仓库中的含义 | 示例 |
-|---|---|---|
-| 已实现 | 已连接到运行中的 WPF 或边车应用 | 宠物窗口、聊天历史、属性、直连 AI、五种 TTS、周期屏幕感知、托盘图标 |
-| 部分实现 | 存在可用路径，但完整设计尚未接通 | 多层记忆、配套应用联动、RAG API、黑猫伙伴 |
-| 外部依赖 | 需要密钥、本地服务、模型、数据库或另一个应用 | 云端 AI/TTS/STT、Ollama、GPT-SoVITS、活动监控、番茄钟桥接 |
-| 素材占位 | 行为存在，但复用了通用素材 | 26 个宠物状态中的若干状态；猫窗口当前显示 Unicode 猫 |
-| 计划中或休眠 | 类、设置或设计已存在，但没有运行时路径 | MCP 启动、纸飞机渲染、窗口边缘姿态、全屏自动隐藏 |
+| 模块 | 当前已落地能力 |
+|---|---|
+| **V7 统一记忆系统** | 单轨 SQLite `assistant.db`（Schema v7）、旧版 JSON 一次性自动无损迁移、嵌入式向量库（`qwen3-embedding:0.6b` MRL-512 SQ8 SIMD + 离线双语概念哈希）、4 路 RRF 混合召回、`L0–L3` 隐私分级、AES-256-GCM 静态加密、**选项 B** 云端可逆假名化、**选项 A** L2 待确认队列、MIRIX-2.0 **L3 极密保险库**、AutoDream 离线整理与 `MemScene` 主题聚类 |
+| **命令中心（6 大标签页）** | `Today`（今日简报、提醒、AI 日程规划、飞书同步）、`Conversation`（多会话 SQLite 历史、KV-Cache 上下文预算表、`/compact` 锚点压缩、Antigravity 桥接、按键语音）、`Knowledge & Feeds`（本地 RAG v3 + 只读 `.ics`/`.eml`/`.mbox`）、`Tasks & Approvals`（R0–R4 风险审批、Diff 预览、撤销回执、主动自动化规则）、`Memory Center`（L0–L2 级别切换、待审批 L2 队列、L3 保险库、导出 `MEMORY.md`）、`Privacy & Diagnostics` |
+| **统一人格与工作电脑模式** | `PersonaService` 统一人格源覆盖桌宠聊天、命令中心、屏幕感知与 Python 边车；一键**工作电脑模式（Pet-Off）**可关闭桌宠悬浮窗、截图感知、活动追踪与主动搭话，同时完整保留日程规划、提醒、知识库与飞书助手 |
+| **即插即用插件系统** | 按设备隔离保存插件开关至本机 `device-profile.json`（内置活动追踪、飞书助手、番茄钟管道、配套程序启动器），家用电脑与工作电脑可启用不同插件组合 |
+| **本地知识库 (RAG v3)** | 允许目录白名单监控，结合 FTS5（CJK 双字切片）+ `Qwen3-Embedding-0.6B` SQ8 + RRF + `Qwen3-Reranker-0.6B`，附精确行号引用并自动脱敏密钥 |
+| **跨机多设备同步** | 基于任意云盘同步文件夹（OneDrive / iCloud / Syncthing / NAS）按设备写独立 JSONL 快照，零数据库锁冲突；支持 **PBKDF2 + AES-256-GCM 端到端加密**、跨机自动用目标设备 DPAPI 密钥重加密 L2、墓碑跨机必胜，且永不同步 L3 保险库 |
+| **安全与外发治理** | `LocalOnly` / `Hybrid` / `Cloud` 三档执行策略、**Windows DPAPI `secrets.vault`**（`config.json` 零明文密钥）、`<untrusted_data>` 隔离与 CaMeL 防投毒守卫、本地回环 Bearer Token 鉴权 |
 
 ## 快速开始
 
@@ -41,8 +41,8 @@ Aemeath 是一款以 Windows 为首要平台、基于 .NET 8 和 WPF 的桌面�
 
 - Windows 10 或 11
 - [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)
-- **仅在使用可选边车时**需要 Python 3.11 或更高版本
-- AI、TTS、STT 和视觉功能所需的可选服务商密钥或本地服务
+- 可选：[Ollama](https://ollama.com/)（推荐拉取 `qwen3-embedding:0.6b` / `qwen3-reranker:0.6b` / 本地对话模型），实现纯本地神经向量检索与零出网对话
+- 可选：仅在启用 FastAPI / LangGraph 边车时需要 Python 3.11+
 
 ### 运行 WPF 应用
 
@@ -52,17 +52,15 @@ cd Aemeath_Desktop_Pet
 .\run.bat
 ```
 
-等价的开发命令是：
+或使用 .NET CLI 直接运行：
 
 ```powershell
 dotnet run --project src/AemeathDesktopPet
 ```
 
-首次运行会创建 `%LOCALAPPDATA%\AemeathDesktopPet\config.json`。在**设置 > AI** 中配置直连聊天服务商，或保持未配置以使用离线回复。
+首次启动会自动初始化 `%LOCALAPPDATA%\AemeathDesktopPet\assistant.db`（Schema v7）、Windows DPAPI `secrets.vault`、`config.json` 与 `device-profile.json`。若检测到旧版 JSON 记忆文件，系统会自动执行一次性无损迁移，并将旧文件安全备份为 `*.migrated.bak`。
 
-### 配置可选 Python 边车
-
-从仓库根目录执行：
+### 可选：配置 Python AI 边车
 
 ```powershell
 cd python-backend
@@ -72,250 +70,182 @@ python -m pip install -e ".[dev]"
 python -m aemeath_agent.main
 ```
 
-当前清单遗漏了代码导入的 `langgraph-checkpoint-sqlite` 包。因此，上述命令只能安装已声明的环境，不能保证 LangGraph Agent 初始化成功；FastAPI 可能继续以降级模式运行，而 `/health` 仍报告健康。在清单修正前，开发 Agent 时需单独安装该依赖，并验证 Agent 路由，而不应只检查 `/health`。
+`pyproject.toml` 已包含 `langgraph-checkpoint-sqlite`。由 WPF 宿主托管启动（`SidecarIntegrationService`）时，双向回环接口会自动启用随机 **Bearer 鉴权令牌**，并通过 `AEMEATH_DATA_DIR` 共享同一份权威 `assistant.db`。
 
-要使用服务商支持的 Agent，请在启动前设置边车环境变量。例如：
-
-```powershell
-$env:AEMEATH_AI_PROVIDER = "gemini"
-$env:AEMEATH_GOOGLE_API_KEY = "your-key"
-python -m aemeath_agent.main
-```
-
-Claude 使用 `AEMEATH_ANTHROPIC_API_KEY`。边车默认监听 `127.0.0.1:18900`。若希望由应用托管开发模式，请先按上面方式安装包，在**设置 > Backend > Developer** 中将 Python 路径指向 `.venv\Scripts\python.exe`，修改后重启 Aemeath。当前 Backend 端口字段对应用托管启动无效：WPF 会设置 `AEMEATH_PORT`，但 Python CLI 仍绑定 argparse 的默认值 `18900`，且 WPF 未传入 `--port`。
-
-普通 .NET 发布产物不包含已构建的边车。独立后端打包入口见 [`python-backend/scripts/build_exe.py`](python-backend/scripts/build_exe.py)。
+> 验证边车启动时请勿只依赖 `/health`：未配置 LLM 凭证时 FastAPI 仍可能以降级模式返回健康，请同时测试 `/agent/invoke` 或运行 Python 测试套件。
 
 ## 使用 Aemeath
 
-- **单击** Aemeath 触发反应并提升心情。
-- **悬停两秒**触发开心反应。
-- **拖动**宠物改变位置；下次启动会恢复该位置。
-- **双击**打开聊天窗口。
-- **右键**打开聊天、音乐、纸飞机、猫咪、属性、鼠标穿透、设置、隐藏和退出操作。
-- 使用**系统托盘图标**显示 Aemeath、打开聊天/设置、切换鼠标穿透或退出。
-- 聊天中按 **Enter** 发送，按 **Shift+Enter** 换行。
-- 启用语音输入后，按住已配置的全局快捷键（默认 `Ctrl+F2`）录音，松开后转写并发送。
+- **打开命令中心**：通过系统托盘图标、桌宠右键菜单或快捷输入唤起。
+- **常用自然语言指令**：
+  - 提醒：`"remind me in 20m to stretch"`、`"明天上午9点提醒我开项目复盘会"`
+  - 今日简报与 AI 日程规划：`"daily brief"`、`"帮我规划今天的日程"`
+  - 显式记忆管理：`"记住我对花生严重过敏"`、`"remember that I prefer dark mode"`、`"忘掉花生过敏"`
+  - 可撤销动作（进入 **Tasks & Approvals** 审批后执行）：`"save note 标题: 正文"`、`"发飞书消息 ..."`
+  - 上下文控制：`"/compact"`（无损锚点压缩）、`"/antigravity <消息>"`（携带上下文发送至 Antigravity）
+- **桌面宠物交互**（开启桌宠时）：单击互动、悬停 2 秒开心、拖动定位、双击聊天、右键菜单；在公司电脑可在设置中一键切换 **Work Mode（关闭桌宠）**。
 
-鼠标穿透模式会让宠物忽略鼠标输入。请通过托盘菜单将其关闭。
+## V7 统一向量与隐私分级记忆系统
 
-## 功能
+> 含 5 张全矢量架构图、数据字典与完整操作速查的 6 页白皮书见：**[`docs/Aemeath_V7_Memory_System_Guide.pdf`](docs/Aemeath_V7_Memory_System_Guide.pdf)**
 
-### 陪伴行为与视觉
+所有入口——命令中心、桌宠对话（`MemoryBridgeService`）、Antigravity 桥接、跨机同步与 Python 边车（`save_memory.py` / `retrieve_memory.py` / `/memory/*`）——已完全收口到单一权威 **SQLite WAL 数据库（`assistant.db`，Schema v7）**：
 
-- 26 状态加权有限状态模型会对心情、能量、时间、拖动、聊天、音乐和配套事件作出反应。
-- WPF GIF 播放支持水平镜像；某状态没有专用动画时回退到 `normal.gif`。
-- 基础飞行、重力、落地、粒子和间歇性数字故障效果已接通。
-- 心情、能量、好感度及累计互动计数保存在本地。
-- 可选黑猫窗口会跟随 Aemeath 并响应部分事件，但目前使用占位字形素材。
-- 音乐播放从用户指定目录选择文件，并驱动唱歌行为。
+1. **双轨一次性自动迁移（`LegacyMemoryMigrationService`）**：启动时自动检测 `migration_markers`，一次性将 `core_memory.json`、`procedural_memory.json`、`observation_buffer.json`、`memory_store.json`、`memory_blocks.json` 导入 `assistant.db` 并备份为 `*.migrated.bak`，重复启动严格幂等零重复。
+2. **嵌入式向量数据库 + 四路 RRF 混合召回（`MemoryVectorIndexService`、`CanonicalMemoryManager`）**：
+   - **通道 1 — 稠密向量检索（权重 `0.42`）**：在 `memory_vectors` 中使用 `Qwen3EmbeddingProvider`（`qwen3-embedding:0.6b`，MRL-512 SQ8 SIMD）；Ollama 离线时自动回退至零依赖双语概念锚点哈希嵌入 `local-semantic-hash-v1`（256 维 SQ8）。
+   - **通道 2 — SQLite FTS5 BM25（权重 `0.28`）**：`memory_fts` 虚拟表配合 CJK 双字切片。
+   - **通道 3 — Stanford 三元认知评分（权重 `0.22`）**：按类型区分遗忘半衰期（情景 14 天 / 语义 90 天 / 偏好信念 120 天 / 程序习惯 180 天）× 重要度 × 相关性 + 高频访问强化。
+   - **通道 4 — 1-Hop 实体图谱 & SimpleMem 意图范围联查（权重 `0.08`）**：Zettelkasten `memory_links` 一跳联想 + 跨领域安全联动（例如询问“今晚聚餐点什么菜”自动联动 `health` 范围召回“花生过敏”）。
+   - 支持可选 `Qwen3RerankerProvider` 交叉编码器精排。
+3. **L0–L3 四级隐私门禁矩阵（`PrivacySensitivityClassifier`、`ContextualIntegrityGate`）**：
 
-### 聊天与集成
+| 敏感级别 | 典型记忆示例 | 静态存储与索引 | Local Ollama | Cloud LLM / Antigravity | Work PC / 飞书 / MCP | 跨机同步 |
+|---|---|---|---|---|---|---|
+| **L0 通用工作** | 技术栈、项目进度、简洁回复风格 | 明文 + FTS5 + 向量 | 直出放行 | 直出放行 | 仅放行 `work`/`general` | 明文 / E2EE |
+| **L1 个人偏好** | 口味忌口、咖啡偏好、爱好、作息 | 明文 + FTS5 + 向量 | 直出放行 | 按需放行 | **严格阻断** | 明文 / E2EE |
+| **L2 🔒 敏感隐私** | 真实姓名、家庭住址、过敏/医疗、月薪/预算、家人 | **AES-256-GCM 密文**（DPAPI DEK）；仅脱敏 `search_summary` 建索引 | 同 Scope 本机解密 | **选项 B：端侧可逆假名化**（`[PERSON_1]` / `[ADDRESS_1]` / `[AMOUNT_1]`）→ 回复仅在本地 UI 还原 | **严格阻断** | 明文**阻断**；仅 E2EE 跨设备重加密 |
+| **L3 🔐 极密保险库** | 密码、身份证/护照号、银行卡、私钥 | 独立 `knowledge_vault`（**零向量、零 FTS5**） | **永不召回** | **永不召回** | **永不召回** | **永不同步** |
 
-- 直连聊天服务商：Anthropic Claude、Google Gemini，以及兼容 Claude 的代理。
-- 可选 LangGraph 后端 Agent，支持流式回复、持久化会话状态和工具。
-- 无网络时，内置离线回复仍可用于基础聊天、问候和事件反应。
-- 聊天历史保存在本地，最近消息会作为对话上下文传入。
-- 可选的番茄钟/待办命名管道事件和只读活动监控 SQLite 摘要可以影响对话和观察。
-- 可在应用中配置配套程序路径和随 Windows 启动。
+4. **偏好写入选项 A（`PreferenceExtractionService`）**：
+   - **CaMeL 污点守卫**：只要本轮对话包含 `<untrusted_data>`（网页/文档 RAG/OCR/邮件），立即阻断自动记忆提取，防止记忆投毒。
+   - **SimpleMem 绝对时间归一化**：自动将“明天 / 后天 / yesterday”等相对日期锚定为绝对 ISO 日期（如 `明天 (2026-12-03)`）。
+   - `L0` 与 `L1` 偏好自动提取入库并生成向量；对话中隐式识别的 `L2` 敏感隐私先**加密暂存 `pending_memory_proposals`**，等待用户在 Memory Center 一键 **Approve (L2 🔒)** 或 **Reject & Block**（加密擦除并写入 SHA-256 `content_hash` 防重学墓碑）。
+5. **AutoDream 离线整理（`MemoryConsolidationService`）**：后台定期执行 TTL 过期归档、密文哈希去重、30 天低重要度情景衰减、实体图谱补全与 EverMemOS `memory_scenes` 主题聚类。
 
-### 语音与视觉
-
-- TTS 服务商：**Edge TTS**、**GPT-SoVITS**、**ElevenLabs**、**Fish Audio** 和 **OpenAI TTS**。
-- 按键说话 STT 支持彼此独立的 C# 直连 OpenAI Whisper 和 Gemini 路径。WPF 到边车的 STT 路径目前不可用：`BackendSttService` 发送 multipart `file`/`language` 字段，而 `/stt/transcribe` 要求包含 `audio_base64`、`provider` 和 `language` 的 JSON；该路由还把 `anthropic_api_key` 传给 Whisper，并且没有定义 `openai_api_key`。
-- 聊天可选择附加当前屏幕截图。
-- 周期屏幕感知为可选功能，支持 Gemini、Claude、Ollama 和“本地 + 云端”混合视觉。
-- 周期捕获包含受保护窗口/全屏检查、应用和标题黑名单、可选隐私降采样、画面变化检测、预算保护和回复 PII 扫描。
-
-云端服务需要各自的密钥，并会将功能所需的文本、音频或图像发送给所选服务商。GPT-SoVITS 和 Ollama 可保持本地运行；混合视觉会把本地生成的描述发送给云端模型。Edge TTS 虽不需要 API 密钥，但仍依赖网络服务。
-
-## 记忆系统
-
-当前代码树包含四层记忆设计，但这些层尚未组成一个完全连通的记忆产品。
-
-| 层级 | 当前实现 | 持久化与可用范围 |
-|---|---|---|
-| 工作记忆 | 最近聊天消息和后端会话状态 | WPF `messages.json`；使用边车时为 `agent_state.db` |
-| 核心记忆 | C# 用户资料模型和 Python 的 MemGPT 风格 USER block | `core_memory.json` 和 `memory_blocks.json` |
-| 情景记忆 | 对话提取、观察蒸馏和语义检索 | Python JSON 存储及 Chroma 集合 `aemeath_memories` |
-| 程序性记忆 | 本地日程、偏好和计划事件模型 | `procedural_memory.json` |
-
-已实现路径包括持久聊天历史、稳定后端 thread ID、Python 的 `save_memory`、`update_user_block` 和 `retrieve_memory` 工具、后台对话提取，以及边车就绪时每 30 分钟执行的观察蒸馏。屏幕、活动、摄像头摘要和番茄钟观察会先在本地缓冲。
-
-重要边界：
-
-- Python Agent 会注入构建 Agent 时读取的 USER block 快照，也可调用记忆工具。`update_user_block` 会保存供下次构建/重启 Agent 使用的替换内容，但不会刷新当前已编译的提示词。C# 直连 Claude/Gemini/代理聊天**不会**注入已组装的 `MemoryContext`。
-- C# 的 `core_memory.json` 和 `procedural_memory.json` 会在本地加载，但对话提取目前不会自动更新它们，也没有记忆管理界面。
-- 没有 Python 边车时，最近聊天历史仍可用，但语义提取/检索和观察蒸馏不可用。
-- `GET /memory/retrieve` 目前只搜索记忆 Chroma 集合。`/memory/core/update` 只追加到 Python 镜像，不会把事件更新写回 C# 权威文件。`/memory/forget` 不处理 `time_range`，其 Chroma 删除路径也可能找不到已存 ID。
-
-详细设计和实现说明见 [`docs/memory_system_design.md`](docs/memory_system_design.md)。
-
-## 架构
+## 系统架构
 
 ```mermaid
-flowchart LR
-    UI[WPF 视图] --> VM[视图模型]
-    VM --> ENG[行为、动画、物理引擎]
-    VM --> SVC[C# 服务与本地 JSON]
-    SVC -->|就绪| PY[回环 FastAPI / LangGraph 边车]
-    SVC -->|选择时边车未就绪| DIRECT[Claude / Gemini / 代理]
-    SVC -->|服务商或已选服务失败| OFFLINE[内置回复]
-    PY --> TOOLS[Agent 工具]
-    PY --> PERSIST[SQLite / JSON / Chroma]
-    PY <--> INTERNAL[WPF 回环控制 API]
+flowchart TB
+    subgraph UI["WPF 桌面宿主 (.NET 8)"]
+        PET["桌宠悬浮层 (可关闭 / 工作模式)"]
+        CC["Command Center 命令中心 (6 标签页 + 记忆管理 UI)"]
+        CTX["ContextWindowManager (KV-Cache 稳定前缀 + 锚点压缩)"]
+    end
+
+    subgraph MEM["V7 统一记忆与本地知识库"]
+        WRITE["PreferenceExtractionService (选项 A · SimpleMem · CaMeL)"]
+        MIG["LegacyMemoryMigrationService (旧版 JSON 一次性迁移)"]
+        DB[("assistant.db (Schema v7)\nmemory_items · memory_vectors · memory_fts\npending_proposals · knowledge_vault · memory_scenes")]
+        VAULT[("Windows DPAPI\nsecrets.vault (DEK + API 密钥)")]
+        RECALL["CanonicalMemoryManager (四路 RRF + Qwen3 SQ8 SIMD)"]
+        GATE["ContextualIntegrityGate (L0-L3 + 选项 B 假名化)"]
+        RAG["LocalKnowledgeService (本地 RAG v3 FTS5 + Qwen3 + 重排)"]
+    end
+
+    subgraph EXT["模型推理、插件与多端同步"]
+        LOCAL["Local Ollama / 本地回环大模型"]
+        CLOUD["云端模型 (Gemini / Claude / OpenAI-Compat / Antigravity)"]
+        PLUGINS["即插即用插件 (飞书助手 · 活动追踪 · 番茄钟 · MCP)"]
+        SYNC["CrossDeviceSyncService (JSONL / AES-256-GCM E2EE)"]
+        PY["可选 FastAPI / LangGraph 边车 (Bearer 鉴权)"]
+    end
+
+    PET --> CC
+    CC --> CTX
+    CC --> WRITE
+    MIG --> DB
+    WRITE --> DB
+    VAULT -. AES-256-GCM DEK .-> DB
+    DB --> RECALL --> GATE
+    RAG --> CTX
+    GATE -->|"同 Scope 本机解密"| LOCAL
+    GATE -->|"选项 B 假名化出站 -> UI 还原"| CLOUD
+    GATE -->|"仅放行 L0 工作/通用"| PLUGINS
+    DB <-->|"E2EE 跨机重加密 L2 · 绝不同步 L3"| SYNC
+    PY <-->|"共享 assistant.db + Bearer HTTP"| DB
 ```
 
-启动/服务选择顺序为：**已就绪的后端 Agent -> 所选直连服务商 -> 离线回复**。这不是完整的逐请求故障转移：后端服务一旦被选中，其请求失败会直接进入离线回复。WPF 应用负责窗口、动画、交互、本地设置/属性/历史、TTS 和集成；可选边车负责 Agent 编排和数据密集型 AI 能力。两个回环 API 默认只绑定本机，但均未配置身份认证。
+## 功能与即插即用插件系统
 
-## Python AI 后端
+- **统一人格（`PersonaService`）**：内置 `companion`、`work_assistant`、`concise_coder` 与自定义人格，全端统一生效。
+- **AI 每日日程规划（`DailyPlannerService`）**：综合待办提醒、`.ics`/飞书日历、近期活动记录与作息偏好生成每日计划，支持一键提交审批写入本地日程笔记或推送飞书卡片。
+- **即插即用插件（`IntegrationPluginService` + `DeviceProfileService`）**：
+  - **内置活动追踪插件**（`activity_sessions` Schema v6）：纯本地前台窗口统计、隐私黑名单、工作电脑可独立关闭。
+  - **飞书助手插件**（`FeishuAssistantService`）：支持只读日历同步（R0）与 R3 审批制交互卡片发送。
+  - **番茄钟 / 待办命名管道桥接** 与 **配套程序联动启动**。
+- **语音与视觉**：
+  - **TTS**：Edge TTS、GPT-SoVITS（支持 V4 / V2Pro 及爱弥斯推荐预设配置）、Fish Audio、ElevenLabs、OpenAI TTS。
+  - **STT**：本地 Whisper（`local_whisper`）、直连 OpenAI Whisper、Gemini STT 与边车 STT（支持全局快捷键 `Ctrl+F2`）。
+  - **屏幕感知**：默认可选开启（Ollama / Gemini / Claude / 混合视觉），具备黑名单、受保护窗口拦截、降采样与变化检测；默认不跳过全屏游戏/视频（可在设置中调整）。
+- **Antigravity 桥接（`AntigravityChatService`）**：打包完整上下文（稳定前缀、技能、压缩摘要、RAG 片段与选项 B 假名化 L2 记忆）发送至 Antigravity，并在本地 UI 还原假名。
 
-可选的 [`python-backend`](python-backend/) 包是一个使用 LangGraph 的 FastAPI 应用，提供健康检查、Agent 流式响应、STT、视觉、RAG、配置和记忆路由。它注册了 11 个 Agent 工具：
+## Python AI 边车与 MCP
 
-| 工具 | 用途 |
+- **Python 边车（`python-backend/`）**：可选 FastAPI + LangGraph ReAct Agent，支持 SQLite 检查点持久化、全路由 Bearer Token 鉴权、配置实时同步、通过 WPF `InternalApiServer` 桥接本地 RAG，并与 C# 共享同一份 `assistant.db`。
+- **MCP 生态**：
+  - **MCP 客户端（`McpClientService` + `McpToolCapabilityHandler`）**：接入外部 MCP 工具并强制走审批流与 L0 隐私隔离。
+  - **MCP 服务端（`AemeathDesktopPet.exe --mcp-server`）**：无头 JSON-RPC 2.0 stdio 服务，向外暴露桌宠与助手工具（`AemeathPetTools`）。
+
+## 数据存储、隐私与安全边界
+
+所有本地数据默认位于 `%LOCALAPPDATA%\AemeathDesktopPet\`（可通过 `AEMEATH_DATA_DIR` 指定独立隔离目录）：
+
+| 文件 | 用途与安全保护 |
 |---|---|
-| `search_web` | Tavily 网页搜索 |
-| `get_weather` | OpenWeatherMap 天气查询 |
-| `manage_todo` | 本地 SQLite 待办操作 |
-| `read_screen` | 向 WPF 桥接请求屏幕描述 |
-| `control_music` | 控制 WPF 音乐播放 |
-| `get_pet_stats` | 从 WPF 读取宠物属性 |
-| `rag_retrieve` | 搜索已导入的个人文档集合 |
-| `get_system_info` | 读取本机系统信息 |
-| `save_memory` | 保存长期事实、情景或偏好 |
-| `update_user_block` | 保存供下次构建/重启 Agent 使用的 USER block 替换内容 |
-| `retrieve_memory` | 搜索持久化用户记忆 |
-
-`rag_retrieve` 已注册，但启动流程没有配置它的 retriever；在代码显式连接已导入集合前，它会报告 RAG 未初始化。RAG API 和导入模块独立存在。
-
-边车配置来自 `AEMEATH_*` 环境变量或 `python-backend/.env`；源信息见 [`config.py`](python-backend/aemeath_agent/config.py) 和 [`pyproject.toml`](python-backend/pyproject.toml)。WPF 的 `/config/sync` 请求目前只携带状态标记，不会同步服务商配置。
-
-## MCP 集成
-
-仓库包含 MCP 客户端实现、Aemeath 工具定义、MCP 设置和测试。设置页可保存外部服务器定义以及“Expose as server”标记。
-
-这些组件**尚未连接到应用启动或当前聊天/Agent 工具图**。在设置中启用 MCP 目前不会启动已配置服务器、暴露 Aemeath 或把外部工具加入聊天。应将 MCP 视为休眠基础设施，而不是用户可用功能。
-
-## 设置
-
-设置窗口包含八个标签页：
-
-| 标签页 | 主要控制项 | 运行时说明 |
-|---|---|---|
-| General | 开机启动、配套应用、番茄钟提示、活动监控、场景说话频率 | 部分集成需要重启/外部应用 |
-| Appearance | 尺寸、透明度、故障效果、黑猫/名称、环境纸飞机 | 纸飞机间隔会保存，但引擎未使用 |
-| Music | 本地音乐目录 | 用于唱歌行为 |
-| AI | Claude、Gemini、代理、密钥、唱歌气泡标记 | 保存后重建直连服务；唱歌标记已保存但未消费 |
-| Voice | STT/快捷键/截图，以及全部五种 TTS 和播放选项 | 依服务商需要本地或云端依赖 |
-| Screen | 可选捕获、隐私检查、视觉服务商、间隔、预算、提示词、黑名单 | 只作用于周期管线；见下方隐私说明 |
-| Backend | 启用/模式、端口、Python 路径、工具密钥、重试上限、状态 | 启动设置通常需重启；应用托管端口覆盖目前无效；发布不捆绑边车 |
-| MCP | 客户端/服务端开关及服务器定义 | 仅保存，未接入运行时 |
-
-General 中的“关闭到托盘”和行为频率也会保存，但目前不会应用到窗口关闭流程或行为计时器。
-
-## 数据存储与隐私
-
-### 本地文件
-
-WPF 数据和边车 Agent 文件默认位于：
-
-```text
-%LOCALAPPDATA%\AemeathDesktopPet\
-```
-
-| 文件 | 内容 |
-|---|---|
-| `config.json` | 设置、服务端点和 API 密钥 |
-| `stats.json` | 宠物属性和累计计数 |
-| `messages.json` | 最多 200 条聊天消息 |
-| `core_memory.json` | C# 用户资料/核心记忆模型 |
-| `procedural_memory.json` | C# 日程和计划事件 |
-| `observation_buffer.json` | 待处理观察，包含本地过期处理 |
-| `agent_state.db` | LangGraph 检查点（边车默认值） |
-| `memory_store.json` | Python 事实、情景和偏好 |
-| `memory_blocks.json` | Python USER block 和其他提示块 |
-
-Python Chroma 数据默认写入相对路径 `data/chromadb`，可通过 `AEMEATH_CHROMADB_PATH` 修改。Agent 待办工具目前使用相对路径 `data/todos.db`。相对路径以边车进程工作目录为基准，因此不保证位于 `%LOCALAPPDATA%`。
-
-### 隐私与安全边界
-
-- API 密钥以及本地聊天/记忆文件均以明文保存。请保护 Windows 账户和数据目录，不要提交真实密钥或 `.env` 文件。
-- FastAPI 边车与 WPF 内部桥接使用未认证的回环 HTTP。它们不应暴露到远程，但其他本地进程可能可以调用。
-- 周期屏幕感知默认关闭，并提供黑名单、受保护窗口、全屏、降采样和回复扫描控制。这些措施可降低风险，但不能保证敏感内容绝不会离开设备。
-- 聊天中的“附加截图”是独立的显式操作，会绕过周期屏幕感知的黑名单、受保护窗口检查、全屏跳过和回复 PII 扫描，并把截图发送给当前聊天/后端服务商。
-- 活动观察和周期屏幕观察为可选项。使用聊天时会保存对话历史；边车就绪时会执行后端对话记忆提取。
-- 云端 Claude、Gemini、OpenAI、ElevenLabs、Fish Audio、Edge TTS 及远程代理端点会接收其功能所需的数据。Ollama 与 GPT-SoVITS 可在本地运行，具体取决于配置。
+| `assistant.db` | 单轨规范 SQLite WAL 数据库（Schema v7）：提醒、多会话历史、压缩锚点、审批与撤销回执、本地知识库切片/向量、活动会话、以及 V7 统一记忆全套表（`memory_items`、`memory_vectors`、`memory_fts`、`pending_memory_proposals`、`knowledge_vault`、`memory_scenes`、`migration_markers`） |
+| `secrets.vault` | Windows DPAPI 加密保险箱，封存全部 API 密钥、同步口令、飞书凭证与 256-bit 记忆主密钥 `memory.dek_b64`——**`config.json` 零明文密钥** |
+| `config.json` | 非敏感应用配置、模型选择、人格设置与同步路径 |
+| `device-profile.json` | 本机设备 ID、模式（`home`/`work`）与各插件启用状态（永不跨机同步） |
+| `*.migrated.bak` | 旧版 JSON 记忆文件在一次性迁移后的自动无损备份 |
 
 ## 项目结构
 
 ```text
 src/AemeathDesktopPet/
-  Views/          WPF 窗口和交互接线
-  ViewModels/     展示层编排
-  Models/         配置、状态、属性和记忆契约
-  Services/       AI、语音、持久化、隐私和集成
-  Engine/         动画、行为、物理和视觉系统
-  Resources/      GIF 精灵与 tray_icon.ico
-  Themes/         WPF 资源
+  Host/           .NET Generic Host 组合根与后台定时调度器
+  Views/          WPF 窗口（PetWindow、CommandCenterWindow、SettingsWindow 等）
+  ViewModels/     MVVM 展示层编排（PetViewModel、CommandCenterViewModel 等）
+  Models/         配置、插件与 V7 记忆隐私模型
+  Services/       V7 记忆、向量库、加密、RAG v3、跨机同步、飞书、日程规划、AI/TTS/STT
+  Engine/         26 状态桌宠行为、动画、物理、粒子与窗口边缘吸附引擎
+  Resources/      GIF 精灵素材与托盘图标
+  Themes/         通过 WCAG 对比度审计的深色 WPF 主题资源
 python-backend/
-  aemeath_agent/  FastAPI、LangGraph、工具、RAG、STT 和视觉
-  tests/          Python 测试
+  aemeath_agent/  FastAPI、LangGraph Agent、工具、RAG、STT、视觉与 Bearer 鉴权
+  tests/          Pytest 单元、契约、安全与 V7 单轨隐私测试
 tests/
-  AemeathDesktopPet.Tests/  xUnit 单元、集成、契约和 E2E 测试
-  TtsIntegrationTest/       手动服务商测试工具
-docs/             专项设计和审计文档
+  AemeathDesktopPet.Tests/  xUnit 单元、集成、安全与压力测试（1,074 项）
+  Aemeath.UiTests/          真实 WPF 窗口 WCAG 对比度、布局、无障碍与进程 E2E 测试（3 项）
+  TtsIntegrationTest/       手动 TTS 服务商联调工具
+docs/
+  Aemeath_V7_Memory_System_Guide.pdf  6 页图文版 V7 记忆系统白皮书（PDF）
+  architecture.md                     当前运行时架构权威说明
+  memory_system_design.md             记忆系统历史设计台账与 V7 演进说明
 ```
 
-准确依赖请以 [`AemeathDesktopPet.csproj`](src/AemeathDesktopPet/AemeathDesktopPet.csproj) 和 [`pyproject.toml`](python-backend/pyproject.toml) 为准。托盘图标和当前运行时 GIF 已位于 [`Resources`](src/AemeathDesktopPet/Resources/)；若干建模状态会有意复用这些素材。
+## 测试与 CI/CD
 
-## 测试
-
-从仓库根目录运行 .NET 验证：
+在仓库根目录执行完整 .NET 验证：
 
 ```powershell
+dotnet format AemeathDesktopPet.sln --verify-no-changes
 dotnet build AemeathDesktopPet.sln -c Release
-dotnet test tests/AemeathDesktopPet.Tests/
-dotnet format --verify-no-changes
+dotnet test tests/AemeathDesktopPet.Tests/ -c Release --no-build
+dotnet test tests/Aemeath.UiTests/ -c Release --no-build
 ```
 
-安装可选开发依赖后运行 Python 验证：
+在 `python-backend/` 目录执行 Python 验证：
 
 ```powershell
-cd python-backend
-pytest -v --cov=aemeath_agent
 ruff check .
+pytest -v --cov=aemeath_agent
 ```
 
-测试覆盖模型、引擎、服务、视图模型、Win32 封装、HTTP/服务商模拟、记忆契约与流程以及后端路由/工具。模拟依赖的测试不能证明真实云端账户、本地模型、配套应用或打包边车已正确配置。
+GitHub Actions 在每次 PR 与 `main` 推送上强制执行 **13 项检查**：Delivery Contract、Delivery Environment、Verification Contracts、Dependency Qualification、`.NET Release Build`、`.NET Format, Unit & Stress Tests`、`Python Clean-Venv Lint & Tests`、`Live Sidecar E2E & Real WPF GUI Verification`、`CodeQL (C# & Python)`、`Dependency CVE, SBOM & Secret Hygiene Audit` 与 `PR Governance`（当前 `f5cd417` 本地全套 **1,348 项测试 100% 通过**）。
 
-手动检查 TTS 服务商：
+## 当前边界说明
 
-```powershell
-dotnet run --project tests/TtsIntegrationTest
-```
-
-## 当前限制
-
-- **记忆系统部分实现：**高级记忆主要位于 Python Agent 路径；C# 直连聊天不会接收 `MemoryContext`，C# 核心记忆不会自动学习，也没有查看/编辑/删除界面。接口限制见上文。
-- **MCP 处于休眠状态：**客户端/服务端类及保存的设置未由运行中的应用初始化。
-- **RAG 部分实现：**导入和 API 代码已存在，但 Agent 的 `rag_retrieve` 工具启动时未配置。
-- **纸飞机不可见：**模拟和落地事件会运行，但没有 WPF 渲染器订阅飞机更新；Aemeath 自身的投掷/释放物理也未接到鼠标交互。
-- **窗口边缘姿态休眠：**边缘检测代码会运行，但没有订阅者把宠物切换到探头、攀附、躺卧或隐藏任务栏状态。
-- **全屏处理有限：**周期屏幕捕获会跳过，TTS 可自动静音，但宠物不会因全屏应用自动隐藏。
-- **部分素材为占位：**多个状态复用现有 GIF，黑猫窗口显示 Unicode 字形，未使用仓库中的海豹素材。
-- **部分设置仅保存或需要重启：**关闭到托盘、行为频率、环境纸飞机间隔和唱歌标记未被完整消费；保存后不会完整重建后端和集成生命周期。
-- **后端独立打包：**普通 .NET 发布/发行产物不包含边车可执行文件。
-- **后端安装与配置存在缺口：**已声明安装遗漏 `langgraph-checkpoint-sqlite`，降级状态下的 `/health` 不能证明 Agent 就绪，WPF 配置同步不传输有效设置，应用托管端口覆盖也不会改变 CLI 的绑定端口。
-- **后端 STT 当前不可互操作：**WPF 发送 multipart 音频，而路由要求 JSON `audio_base64`；路由还把 Anthropic 密钥用于 Whisper，且没有 OpenAI 密钥设置。请改用独立的 C# 直连 Whisper 或 Gemini 路径。
-- **回环服务未认证，**本地数据和 API 密钥也未加密。
+- **外部能力按需配置**：云端 AI/TTS/STT、飞书凭证与本机 Ollama 模型（`qwen3-embedding:0.6b`、`qwen3-reranker:0.6b`）均为用户可选依赖；未配置时本地核心功能与离线向量召回仍完整可用。
+- **边车独立打包**：常规 `.NET` 发布产物不捆绑 Python 边车可执行文件，独立打包脚本见 [`python-backend/scripts/build_exe.py`](python-backend/scripts/build_exe.py)。
+- **部分美术素材复用**：26 个桌宠状态中部分状态复用现有 GIF 素材，可选黑猫陪伴窗口使用轻量字形占位。
 
 ## 设计文档
 
-- [`REQUIREMENTS.md`](REQUIREMENTS.md) — 产品范围与需求状态
-- [`docs/architecture.md`](docs/architecture.md) — 当前运行时架构的权威说明
+- **[`docs/Aemeath_V7_Memory_System_Guide.pdf`](docs/Aemeath_V7_Memory_System_Guide.pdf)** — 当前 V7 统一向量与隐私分级记忆系统图文白皮书（6 页 PDF）
+- [`docs/architecture.md`](docs/architecture.md) — 当前运行时架构说明
+- [`docs/memory_system_design.md`](docs/memory_system_design.md) — 记忆系统历史设计台账与 V7 演进说明
+- [`REQUIREMENTS.md`](REQUIREMENTS.md) — 产品范围与需求台账
 - [`CHECKLIST.md`](CHECKLIST.md) — 基于证据的实现台账
-- [`docs/memory_system_design.md`](docs/memory_system_design.md) — 记忆架构与已知集成状态
-- [`aemeath_desktop_pet_design.md`](aemeath_desktop_pet_design.md) — 历史设计意图，不代表当前实现状态
-- [`AGENTS.md`](AGENTS.md) — 仓库贡献指南
-
-根目录中的旧版设计与素材生成说明仍可作为历史背景，但应优先以源代码、清单文件和上述文档判断当前行为。
+- [`SECURITY.md`](SECURITY.md) — 安全策略与漏洞反馈渠道
+- [`AGENTS.md`](AGENTS.md) — 仓库工程与贡献指南
