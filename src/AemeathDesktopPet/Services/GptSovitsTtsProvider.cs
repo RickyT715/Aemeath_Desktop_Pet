@@ -13,7 +13,8 @@ namespace AemeathDesktopPet.Services;
 internal class GptSovitsTtsProvider : ITtsProvider
 {
     private readonly Func<TtsConfig> _getConfig;
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(60) };
+    private readonly HttpClient _http;
+    private readonly bool _ownsHttp;
     private string? _lastLoadedProfile;
 
     public string Name => "GPT-SoVITS";
@@ -27,9 +28,11 @@ internal class GptSovitsTtsProvider : ITtsProvider
         }
     }
 
-    public GptSovitsTtsProvider(Func<TtsConfig> getConfig)
+    public GptSovitsTtsProvider(Func<TtsConfig> getConfig, HttpClient? httpClient = null)
     {
         _getConfig = getConfig;
+        _ownsHttp = httpClient == null;
+        _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
     }
 
     public async Task<byte[]?> SynthesizeAsync(string text, CancellationToken ct)
@@ -105,6 +108,15 @@ internal class GptSovitsTtsProvider : ITtsProvider
         if (profile.SpeedFactor is > 0 and not 1.0)
             payload["speed_factor"] = profile.SpeedFactor;
 
+        // GPT-SoVITS v2Pro / v3 / v4 api_v2.py synthesis tuning parameters
+        payload["top_k"] = Math.Clamp(profile.TopK, 1, 100);
+        payload["top_p"] = Math.Clamp(profile.TopP, 0.05, 1.0);
+        payload["temperature"] = Math.Clamp(profile.Temperature, 0.05, 2.0);
+        payload["text_split_method"] = string.IsNullOrWhiteSpace(profile.TextSplitMethod) ? "cut5" : profile.TextSplitMethod;
+        payload["fragment_interval"] = Math.Clamp(profile.FragmentInterval, 0.01, 2.0);
+        payload["parallel_infer"] = profile.ParallelInfer;
+        payload["repetition_penalty"] = Math.Clamp(profile.RepetitionPenalty, 1.0, 2.5);
+
         var json = JsonSerializer.Serialize(payload);
         var content = new StringContent(json, Encoding.UTF8, "application/json");
 
@@ -128,6 +140,7 @@ internal class GptSovitsTtsProvider : ITtsProvider
 
     public void Dispose()
     {
-        _http.Dispose();
+        if (_ownsHttp)
+            _http.Dispose();
     }
 }

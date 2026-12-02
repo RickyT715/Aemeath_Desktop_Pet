@@ -573,3 +573,54 @@ public sealed class McpToolCapabilityHandler : ICapabilityHandler
     public Task<string> UndoAsync(string undoPayloadJson, CancellationToken ct = default)
         => Task.FromResult("External MCP tool invocations cannot be automatically rolled back.");
 }
+
+// --- 7. Feishu Assistant Approval-Gated Message / Briefing Sender (R3 Mutate External) ---
+
+public sealed record FeishuSendMessagePayload(
+    string Title,
+    string Content,
+    bool AsInteractiveCard = true);
+
+public sealed class FeishuSendMessageCapabilityHandler : ICapabilityHandler
+{
+    public const string Id = "feishu.send_message";
+    private readonly FeishuAssistantService _feishu;
+
+    public string CapabilityId => Id;
+    public RiskClass RiskClass => RiskClass.R3_MutateExternal;
+    public bool RequiresNetwork => true;
+
+    public FeishuSendMessageCapabilityHandler(FeishuAssistantService feishu)
+    {
+        _feishu = feishu;
+    }
+
+    public string BuildPreview(string payloadJson)
+    {
+        var p = JsonSerializer.Deserialize<FeishuSendMessagePayload>(payloadJson)
+            ?? throw new InvalidOperationException("Invalid feishu.send_message payload.");
+        var (safeTitle, _) = ContextCaptureService.RedactSensitiveText(p.Title ?? "");
+        var (safeContent, redCount) = ContextCaptureService.RedactSensitiveText(p.Content ?? "");
+        var mode = p.AsInteractiveCard ? "Interactive Markdown Card" : "Plain Text";
+        var redNote = redCount > 0 ? $"\n[Security: {redCount} secret(s) automatically redacted]" : "";
+        return $"Send Feishu Webhook Message ({mode}):\nTitle: {safeTitle}\n---\n{safeContent}{redNote}";
+    }
+
+    public async Task<CapabilityExecutionResult> ExecuteAsync(string payloadJson, CancellationToken ct = default)
+    {
+        var p = JsonSerializer.Deserialize<FeishuSendMessagePayload>(payloadJson)
+            ?? throw new InvalidOperationException("Invalid feishu.send_message payload.");
+        var result = await _feishu.SendWebhookMessageAsync(
+            p.Title ?? "Aemeath Brief",
+            p.Content ?? "",
+            p.AsInteractiveCard,
+            ct).ConfigureAwait(false);
+        if (!result.Succeeded)
+            throw new InvalidOperationException(result.Message);
+
+        return new CapabilityExecutionResult(result.Message, "feishu://webhook", CanUndo: false, "");
+    }
+
+    public Task<string> UndoAsync(string undoPayloadJson, CancellationToken ct = default)
+        => Task.FromResult("Sent Feishu messages cannot be automatically recalled via webhook.");
+}

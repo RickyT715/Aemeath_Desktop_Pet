@@ -444,4 +444,19 @@ public partial class CommandCenterWindow : Window
         if (dialog.ShowDialog(this) == true)
             _vm.RestoreBackupZip(dialog.FileName);
     }
+
+    private async void GenerateDailyPlan_Click(object sender, RoutedEventArgs e) =>
+        await RunSafeAsync(() => _vm.GenerateDailySchedulePlanAsync());
+
+    private async void SaveDailyPlanNote_Click(object sender, RoutedEventArgs e) =>
+        await RunSafeAsync(() => _vm.SaveDailyPlanNoteAsync());
+
+    private async void SyncFeishuCalendar_Click(object sender, RoutedEventArgs e) =>
+        await RunSafeAsync(() => _vm.SyncFeishuCalendarAsync());
+
+    private async void SendFeishuPlan_Click(object sender, RoutedEventArgs e) =>
+        await RunSafeAsync(() => _vm.SendDailyPlanToFeishuAsync());
+
+    private void SyncDevicesNow_Click(object sender, RoutedEventArgs e) =>
+        _vm.SyncDevicesNow();
 }

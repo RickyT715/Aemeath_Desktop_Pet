@@ -78,6 +78,9 @@ class Settings(BaseSettings):
     # Proxy settings (claude-code-proxy)
     proxy_base_url: str = "http://localhost:42069"
 
+    # Unified persona synced from WPF host (overrides default CHARACTER_PROMPT when non-empty)
+    persona_prompt: str = ""
+
     # Server
     host: str = "127.0.0.1"
     port: int = 18900

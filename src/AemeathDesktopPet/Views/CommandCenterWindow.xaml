@@ -304,10 +304,34 @@
                   <TextBlock Text="Inbox Triage Report"/>
                 </Button>
                 <Button x:Name="RecipeRetroButton" Style="{StaticResource SecondaryButtonStyle}"
-                        Click="RunRetroRecipe_Click" Margin="0,0,0,4"
+                        Click="RunRetroRecipe_Click" Margin="0,0,8,4"
                         AutomationProperties.AutomationId="RecipeRetroButton"
                         AutomationProperties.Name="Run Evening Retrospective Recipe">
                   <TextBlock Text="Evening Retrospective"/>
+                </Button>
+                <Button x:Name="GenerateDailyPlanButton" Style="{StaticResource PrimaryButtonStyle}"
+                        Click="GenerateDailyPlan_Click" Margin="0,0,8,4"
+                        AutomationProperties.AutomationId="GenerateDailyPlanButton"
+                        AutomationProperties.Name="Generate Today's Daily Schedule Plan">
+                  <TextBlock Text="Plan My Day (日程规划)"/>
+                </Button>
+                <Button x:Name="SaveDailyPlanNoteButton" Style="{StaticResource SecondaryButtonStyle}"
+                        Click="SaveDailyPlanNote_Click" Margin="0,0,8,4"
+                        AutomationProperties.AutomationId="SaveDailyPlanNoteButton"
+                        AutomationProperties.Name="Save Today's Plan as R1 Note">
+                  <TextBlock Text="Save Plan Note"/>
+                </Button>
+                <Button x:Name="SyncFeishuCalendarButton" Style="{StaticResource SecondaryButtonStyle}"
+                        Click="SyncFeishuCalendar_Click" Margin="0,0,8,4"
+                        AutomationProperties.AutomationId="SyncFeishuCalendarButton"
+                        AutomationProperties.Name="Sync Feishu Calendar Read-Only">
+                  <TextBlock Text="Sync Feishu Calendar"/>
+                </Button>
+                <Button x:Name="SendFeishuPlanButton" Style="{StaticResource SecondaryButtonStyle}"
+                        Click="SendFeishuPlan_Click" Margin="0,0,0,4"
+                        AutomationProperties.AutomationId="SendFeishuPlanButton"
+                        AutomationProperties.Name="Send Today's Plan to Feishu (R3 Approval)">
+                  <TextBlock Text="Send Plan to Feishu"/>
                 </Button>
               </WrapPanel>
             </StackPanel>
@@ -1215,8 +1239,14 @@
                          FontSize="13" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,0,0,6"
                          AutomationProperties.AutomationId="SidecarSummaryText"/>
               <TextBlock x:Name="UsageLedgerSummaryText" Text="{Binding UsageLedgerSummary}"
-                         FontSize="12.5" Foreground="{StaticResource AccentCyanBrush}" TextWrapping="Wrap" Margin="0,0,0,12"
+                         FontSize="12.5" Foreground="{StaticResource AccentCyanBrush}" TextWrapping="Wrap" Margin="0,0,0,6"
                          AutomationProperties.AutomationId="UsageLedgerSummaryText"/>
+              <TextBlock x:Name="PluginsSummaryText" Text="{Binding PluginsSummary}"
+                         FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,0,0,4"
+                         AutomationProperties.AutomationId="PluginsSummaryText"/>
+              <TextBlock x:Name="SyncSummaryText" Text="{Binding SyncSummary}"
+                         FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,0,0,12"
+                         AutomationProperties.AutomationId="SyncSummaryText"/>
               <WrapPanel Orientation="Horizontal">
                 <Button x:Name="StartSidecarButton" Style="{StaticResource PrimaryButtonStyle}"
                         Click="StartSidecar_Click" Margin="0,0,8,4"
@@ -1247,10 +1277,16 @@
                   <TextBlock Text="Export Backup (.zip)"/>
                 </Button>
                 <Button x:Name="RestoreBackupButton" Style="{StaticResource SecondaryButtonStyle}"
-                        Click="RestoreBackup_Click" Margin="0,0,0,4"
+                        Click="RestoreBackup_Click" Margin="0,0,8,4"
                         AutomationProperties.AutomationId="RestoreBackupButton"
                         AutomationProperties.Name="Restore Portable Assistant Backup">
                   <TextBlock Text="Restore Backup"/>
+                </Button>
+                <Button x:Name="SyncDevicesNowButton" Style="{StaticResource SecondaryButtonStyle}"
+                        Click="SyncDevicesNow_Click" Margin="0,0,0,4"
+                        AutomationProperties.AutomationId="SyncDevicesNowButton"
+                        AutomationProperties.Name="Sync Across Devices Now">
+                  <TextBlock Text="Sync Devices Now"/>
                 </Button>
               </WrapPanel>
             </StackPanel>

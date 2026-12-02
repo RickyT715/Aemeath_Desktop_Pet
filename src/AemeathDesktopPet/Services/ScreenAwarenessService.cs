@@ -22,6 +22,7 @@ public class ScreenAwarenessService : IScreenAwarenessService
     private readonly Func<ScreenAwarenessConfig> _getConfig;
     private readonly Func<AemeathStats> _getStats;
     private readonly Func<string> _getCatName;
+    private readonly Func<PersonaConfig>? _getPersona;
     private readonly EnvironmentDetector _environment;
     private readonly HttpClient _http;
 
@@ -41,11 +42,13 @@ public class ScreenAwarenessService : IScreenAwarenessService
         Func<ScreenAwarenessConfig> getConfig,
         Func<AemeathStats> getStats,
         Func<string> getCatName,
-        EnvironmentDetector environment)
+        EnvironmentDetector environment,
+        Func<PersonaConfig>? getPersona = null)
     {
         _getConfig = getConfig;
         _getStats = getStats;
         _getCatName = getCatName;
+        _getPersona = getPersona;
         _environment = environment;
         _http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
     }
@@ -56,11 +59,13 @@ public class ScreenAwarenessService : IScreenAwarenessService
         Func<AemeathStats> getStats,
         Func<string> getCatName,
         EnvironmentDetector environment,
-        HttpClient httpClient)
+        HttpClient httpClient,
+        Func<PersonaConfig>? getPersona = null)
     {
         _getConfig = getConfig;
         _getStats = getStats;
         _getCatName = getCatName;
+        _getPersona = getPersona;
         _environment = environment;
         _http = httpClient;
     }
@@ -163,8 +168,8 @@ public class ScreenAwarenessService : IScreenAwarenessService
             if (IsBlacklisted(config))
                 continue;
 
-            // Fullscreen skip (existing)
-            if (_environment.IsFullscreenAppActive())
+            // Optional fullscreen skip (default false so fullscreen games/videos are NOT skipped)
+            if (ShouldSkipFullscreen(config))
                 continue;
 
             // Budget check (existing)
@@ -197,6 +202,11 @@ public class ScreenAwarenessService : IScreenAwarenessService
                 // Silently skip on any error — will retry next interval
             }
         }
+    }
+
+    internal bool ShouldSkipFullscreen(ScreenAwarenessConfig config)
+    {
+        return config.SkipFullscreenApps && _environment.IsFullscreenAppActive();
     }
 
     // --- Provider Configuration Check ---
@@ -396,7 +406,7 @@ public class ScreenAwarenessService : IScreenAwarenessService
     {
         var stats = _getStats();
         var catName = _getCatName();
-        var systemPrompt = ChatPromptBuilder.BuildSystemPrompt(stats, catName);
+        var systemPrompt = ChatPromptBuilder.BuildSystemPrompt(stats, catName, null, _getPersona?.Invoke());
         var analysisPrompt = config.AnalysisPrompt;
 
         return config.VisionProvider switch

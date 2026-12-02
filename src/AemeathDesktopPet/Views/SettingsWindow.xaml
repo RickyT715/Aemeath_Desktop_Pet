@@ -31,6 +31,27 @@
                                   Foreground="{StaticResource TextBrush}" Margin="0,0,0,8"/>
 
                         <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,4,0,12"/>
+                        <TextBlock Text="Work PC &amp; Companion Mode (工作电脑 / 桌宠开关)" FontWeight="SemiBold" FontSize="13"
+                                   Foreground="{StaticResource DigitalBlueBrush}" Margin="0,0,0,6"/>
+                        <TextBlock Text="Turn off desktop pet, screenshots, activity tracking, and chatter on work PCs while keeping Schedule Planner, Reminders, Knowledge, and Feishu Assistant active."
+                                   Foreground="#888" FontSize="11" Margin="0,0,0,8" TextWrapping="Wrap"/>
+
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                            <Button Content="Apply Work PC Mode" Click="ApplyWorkMode_Click" Padding="10,4" Margin="0,0,8,0"/>
+                            <Button Content="Apply Home Companion Mode" Click="ApplyHomeMode_Click" Padding="10,4"/>
+                        </StackPanel>
+
+                        <CheckBox x:Name="EnableDesktopPetCheck"
+                                  Content="Show Desktop Pet &amp; Black Cat overlay (uncheck for Assistant-Only Work Mode)"
+                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,6"/>
+                        <CheckBox x:Name="EnableProactiveChatterCheck"
+                                  Content="Enable proactive idle chatter &amp; screen/activity bubbles"
+                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,6"/>
+                        <CheckBox x:Name="DeferRemindersInFullscreenCheck"
+                                  Content="Defer reminder popups during fullscreen games/videos (default off)"
+                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,8"/>
+
+                        <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,4,0,12"/>
                         <TextBlock Text="Companion Apps" FontWeight="SemiBold" FontSize="13"
                                    Foreground="{StaticResource DigitalBlueBrush}" Margin="0,0,0,6"/>
                         <TextBlock Text="Automatically launch companion programs when the pet starts."
@@ -441,7 +462,38 @@
 
                         <CheckBox x:Name="EnableSingingBubblesCheck"
                                   Content="Show singing speech bubbles"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,8,0,0"/>
+                                  Foreground="{StaticResource TextBrush}" Margin="0,8,0,12"/>
+
+                        <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,4,0,12"/>
+                        <TextBlock Text="Unified Persona (统一角色人格)" FontWeight="SemiBold" FontSize="13"
+                                   Foreground="{StaticResource PrimaryPinkBrush}" Margin="0,0,0,6"/>
+                        <TextBlock Text="Shared across Pet Chat, Command Center, Antigravity handoff, Python sidecar, and Cross-Device Sync."
+                                   Foreground="#888" FontSize="11" Margin="0,0,0,8" TextWrapping="Wrap"/>
+
+                        <TextBlock Text="Persona Preset" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                        <ComboBox x:Name="PersonaPresetCombo" Width="280" HorizontalAlignment="Left" Margin="0,0,0,8">
+                            <ComboBoxItem Content="Aemeath Companion (爱弥斯·伴侣默认)" Tag="aemeath_companion"/>
+                            <ComboBoxItem Content="Aemeath Work Focus (爱弥斯·办公专注)" Tag="aemeath_work"/>
+                            <ComboBoxItem Content="Custom Persona (自定义人设)" Tag="custom"/>
+                        </ComboBox>
+
+                        <TextBlock Text="Assistant Display Name" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                        <TextBox x:Name="PersonaDisplayNameBox" Width="260" HorizontalAlignment="Left"
+                                 Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
+                                 BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,8"/>
+
+                        <CheckBox x:Name="PersonaUseEmotesCheck"
+                                  Content="Use *action emotes* in character replies"
+                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,6"/>
+                        <CheckBox x:Name="PersonaIncludeStatsCheck"
+                                  Content="Include mood / energy / affection stats in prompt"
+                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,8"/>
+
+                        <TextBlock Text="Custom System Prompt (used when Preset = Custom)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                        <TextBox x:Name="PersonaCustomPromptBox" Height="96" TextWrapping="Wrap" AcceptsReturn="True"
+                                 VerticalScrollBarVisibility="Auto"
+                                 Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
+                                 BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
                     </StackPanel>
                 </ScrollViewer>
             </TabItem>
@@ -542,14 +594,32 @@
                                 <ComboBoxItem Content="OpenAI TTS (Cloud)" Tag="openaitts"/>
                             </ComboBox>
 
-                            <!-- Local Neural TTS (Kokoro / sherpa-onnx) -->
+                            <!-- Local Neural TTS (Kokoro / CosyVoice 2 / IndexTTS2 / sherpa-onnx) -->
                             <StackPanel x:Name="LocalTtsPanel" Margin="0,8,0,0" Visibility="Collapsed">
+                                <TextBlock Text="Local TTS Engine" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                                <ComboBox x:Name="LocalTtsEngineCombo" Width="260" HorizontalAlignment="Left" Margin="0,0,0,6">
+                                    <ComboBoxItem Content="OpenAI-Compat / Kokoro / Sherpa" Tag="openai_compat"/>
+                                    <ComboBoxItem Content="CosyVoice 2 (Low-Latency Zero-Shot)" Tag="cosyvoice2"/>
+                                    <ComboBoxItem Content="IndexTTS2 (Dynamic Emotion Control)" Tag="indextts2"/>
+                                </ComboBox>
                                 <TextBlock Text="Local TTS Loopback URL (Permitted in Local-Only)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
                                 <TextBox x:Name="LocalTtsUrlBox"
                                          Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
                                          BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
-                                <TextBlock Text="Voice ID (e.g. af_bella, zf_xiaobei)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                                <TextBlock Text="Model Name (e.g. kokoro)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                                <TextBox x:Name="LocalTtsModelBox"
+                                         Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
+                                         BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
+                                <TextBlock Text="Voice ID / Speaker (e.g. af_bella, zf_xiaobei, aemeath)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
                                 <TextBox x:Name="LocalTtsVoiceBox"
+                                         Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
+                                         BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
+                                <TextBlock Text="Reference Audio Path (for CosyVoice 2 / IndexTTS2)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                                <TextBox x:Name="LocalTtsRefAudioBox"
+                                         Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
+                                         BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
+                                <TextBlock Text="Reference Prompt Text (for CosyVoice 2 zero-shot)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                                <TextBox x:Name="LocalTtsPromptTextBox"
                                          Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
                                          BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
                             </StackPanel>
@@ -681,10 +751,16 @@
                                 <PasswordBox x:Name="FishAudioApiKeyBox"
                                              Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
                                              BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                                <TextBlock Text="Model / Voice ID" Foreground="{StaticResource TextBrush}" Margin="0,8,0,4"/>
+                                <TextBlock Text="Model / Voice ID (Aemeath reference_id)" Foreground="{StaticResource TextBrush}" Margin="0,8,0,4"/>
                                 <TextBox x:Name="FishAudioModelIdBox"
                                          Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
                                          BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
+                                <TextBlock Text="Engine Model" Foreground="{StaticResource TextBrush}" Margin="0,8,0,4"/>
+                                <ComboBox x:Name="FishAudioEngineModelCombo" Width="220" HorizontalAlignment="Left">
+                                    <ComboBoxItem Content="s1 (Fish Audio S1 - Recommended)" Tag="s1"/>
+                                    <ComboBoxItem Content="speech-1.6" Tag="speech-1.6"/>
+                                    <ComboBoxItem Content="speech-1.5" Tag="speech-1.5"/>
+                                </ComboBox>
                                 <TextBlock Text="API Base URL" Foreground="{StaticResource TextBrush}" Margin="0,8,0,4"/>
                                 <TextBox x:Name="FishAudioBaseUrlBox"
                                          Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
@@ -737,11 +813,14 @@
                             <CheckBox x:Name="SpeakChatResponsesCheck"
                                       Content="Speak chat responses"
                                       Foreground="{StaticResource TextBrush}" Margin="0,8,0,4"/>
+                            <CheckBox x:Name="SpeakCommandCenterRepliesCheck"
+                                      Content="Also speak Command Center replies"
+                                      Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
                             <CheckBox x:Name="SpeakIdleChatterCheck"
                                       Content="Speak idle chatter"
                                       Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
                             <CheckBox x:Name="AutoMuteFullscreenCheck"
-                                      Content="Auto-mute during fullscreen"
+                                      Content="Auto-mute TTS during fullscreen games/videos (default off)"
                                       Foreground="{StaticResource TextBrush}"/>
                         </StackPanel>
                     </StackPanel>
@@ -790,7 +869,10 @@
                             </StackPanel>
                             <CheckBox x:Name="EnableResponsePiiScanCheck"
                                       Content="Scan AI responses for PII and discard if found"
-                                      Foreground="{StaticResource TextBrush}" Margin="0,4,0,8" IsChecked="True"/>
+                                      Foreground="{StaticResource TextBrush}" Margin="0,4,0,4" IsChecked="True"/>
+                            <CheckBox x:Name="SkipFullscreenAppsCheck"
+                                      Content="Skip screenshots during fullscreen games/videos (default off)"
+                                      Foreground="{StaticResource TextBrush}" Margin="0,0,0,8"/>
 
                             <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,0,0,8"/>
 
@@ -1013,6 +1095,118 @@
                                       Content="Enabled"
                                       Foreground="{StaticResource TextBrush}" Margin="0,0,0,8"/>
                         </StackPanel>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- Plugins, Feishu Assistant & Cross-Device Sync Tab -->
+            <TabItem Header="Plugins &amp; Sync">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="16">
+                    <StackPanel>
+                        <TextBlock Text="Per-Device Plug-and-Play Plugins (本机插件)" FontWeight="Bold" FontSize="15"
+                                   Foreground="{StaticResource DigitalBlueBrush}" Margin="0,0,0,4"/>
+                        <TextBlock x:Name="DeviceProfileInfoLabel"
+                                   Text="Plugin states are saved locally in device-profile.json (never overwritten by sync)."
+                                   Foreground="#888" FontSize="11" Margin="0,0,0,8" TextWrapping="Wrap"/>
+
+                        <CheckBox x:Name="PluginActivityTrackerCheck"
+                                  Content="Built-In Activity Tracker (内置活动追踪 — turn off on Work PCs)"
+                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,6"/>
+                        <CheckBox x:Name="PluginChromeMonitorCheck"
+                                  Content="External Chrome &amp; Desktop Monitor (外部监控联动)"
+                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,6"/>
+                        <CheckBox x:Name="PluginPomodoroPipeCheck"
+                                  Content="Pomodoro &amp; To-Do Named Pipe (番茄钟/待办联动)"
+                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,6"/>
+                        <CheckBox x:Name="PluginFeishuCheck"
+                                  Content="Feishu Assistant Plugin (飞书助手插件)"
+                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,10"/>
+
+                        <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,4,0,12"/>
+                        <TextBlock Text="Feishu Assistant (飞书助手 — DPAPI Encrypted Secrets)" FontWeight="SemiBold" FontSize="13"
+                                   Foreground="{StaticResource PrimaryPinkBrush}" Margin="0,0,0,6"/>
+                        <TextBlock Text="Read-only Calendar v4 sync merges Feishu meetings into Today Schedule. Outbound Webhook messages require R3 approval and are blocked in Local-Only mode."
+                                   Foreground="#888" FontSize="11" Margin="0,0,0,8" TextWrapping="Wrap"/>
+
+                        <TextBlock Text="Feishu API Base URL" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                        <TextBox x:Name="FeishuBaseUrlBox"
+                                 Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
+                                 BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
+
+                        <TextBlock Text="Feishu App ID (for Calendar v4 Read-Only Sync)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                        <TextBox x:Name="FeishuAppIdBox"
+                                 Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
+                                 BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
+
+                        <TextBlock Text="Feishu App Secret (DPAPI Encrypted)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                        <PasswordBox x:Name="FeishuAppSecretBox"
+                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
+                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
+
+                        <TextBlock Text="Calendar ID (default: primary)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                        <TextBox x:Name="FeishuCalendarIdBox" Width="180" HorizontalAlignment="Left"
+                                 Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
+                                 BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
+
+                        <TextBlock Text="Custom Bot Webhook URL (DPAPI Encrypted)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                        <PasswordBox x:Name="FeishuWebhookUrlBox"
+                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
+                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
+
+                        <TextBlock Text="Webhook Sign Secret (Optional HMAC-SHA256, DPAPI Encrypted)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                        <PasswordBox x:Name="FeishuWebhookSignBox"
+                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
+                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
+
+                        <CheckBox x:Name="FeishuSyncCalendarCheck"
+                                  Content="Enable Read-Only Feishu Calendar Sync"
+                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,10"/>
+
+                        <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,4,0,12"/>
+                        <TextBlock Text="Cross-Device Sync (多设备跨机同步)" FontWeight="SemiBold" FontSize="13"
+                                   Foreground="{StaticResource GoldenAmberBrush}" Margin="0,0,0,6"/>
+                        <TextBlock Text="Point to any shared folder (OneDrive / iCloud / Syncthing / NAS). Writes per-device JSONL files with tombstone-wins memory merge. Never syncs secrets.vault or device-profile.json."
+                                   Foreground="#888" FontSize="11" Margin="0,0,0,8" TextWrapping="Wrap"/>
+
+                        <CheckBox x:Name="SyncEnabledCheck"
+                                  Content="Enable Cross-Device Sync"
+                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,6"/>
+
+                        <TextBlock Text="Sync Folder Path" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                        <DockPanel Margin="0,0,0,6">
+                            <Button DockPanel.Dock="Right" Content="Browse..." Click="BrowseSyncFolder_Click"
+                                    Padding="12,4" Margin="8,0,0,0"/>
+                            <TextBox x:Name="SyncFolderPathBox"
+                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
+                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
+                        </DockPanel>
+
+                        <TextBlock Text="This Device Name" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                        <TextBox x:Name="SyncDeviceNameBox" Width="220" HorizontalAlignment="Left"
+                                 Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
+                                 BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
+
+                        <CheckBox x:Name="SyncEncryptCheck"
+                                  Content="Encrypt sync payloads with AES-256-GCM"
+                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+
+                        <TextBlock Text="Sync Encryption Passphrase (DPAPI Encrypted locally)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                        <PasswordBox x:Name="SyncPassphraseBox"
+                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
+                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
+
+                        <TextBlock Text="Auto-Sync Interval (minutes)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                        <TextBox x:Name="SyncIntervalBox" Width="70" HorizontalAlignment="Left"
+                                 Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
+                                 BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,8"/>
+
+                        <WrapPanel>
+                            <CheckBox x:Name="SyncMemoriesCheck" Content="Memories" Foreground="{StaticResource TextBrush}" Margin="0,0,12,4"/>
+                            <CheckBox x:Name="SyncRemindersCheck" Content="Reminders" Foreground="{StaticResource TextBrush}" Margin="0,0,12,4"/>
+                            <CheckBox x:Name="SyncThreadsCheck" Content="Threads" Foreground="{StaticResource TextBrush}" Margin="0,0,12,4"/>
+                            <CheckBox x:Name="SyncNotesCheck" Content="Notes" Foreground="{StaticResource TextBrush}" Margin="0,0,12,4"/>
+                            <CheckBox x:Name="SyncPersonaCheck" Content="Persona" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
+                        </WrapPanel>
                     </StackPanel>
                 </ScrollViewer>
             </TabItem>

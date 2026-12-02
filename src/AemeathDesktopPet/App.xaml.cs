@@ -56,8 +56,10 @@ public partial class App : Application
 
         base.OnStartup(e);
 
-        // Launch companion apps before the main window shows
-        CompanionLauncherService.LaunchCompanions(AssistantHost.Config.Config.CompanionApps);
+        // Launch companion apps before the main window shows (honoring per-device plugin flags)
+        CompanionLauncherService.LaunchCompanions(
+            AssistantHost.Config.Config.CompanionApps,
+            AssistantHost.Plugins);
     }
 
     protected override void OnExit(ExitEventArgs e)

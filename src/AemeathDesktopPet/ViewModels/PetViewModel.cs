@@ -66,6 +66,7 @@ public class PetViewModel : INotifyPropertyChanged
     private int _spriteSize = 200;
     private double _opacity = 1.0;
     private bool _isDragging;
+    private bool _petVisualEnginesRunning;
 
     public BitmapSource? CurrentFrame
     {
@@ -169,7 +170,8 @@ public class PetViewModel : INotifyPropertyChanged
             () => _config.Config.ScreenAwareness,
             () => _stats.Stats,
             () => _config.Config.CatName,
-            _environment);
+            _environment,
+            () => _config.Config.Persona);
 
         // Voice input
         _voiceInput = new VoiceInputService();
@@ -249,22 +251,19 @@ public class PetViewModel : INotifyPropertyChanged
         // Feed stats context to behavior engine
         _behavior.SetStatsContext(_stats.Stats.Mood, _stats.Stats.Energy);
 
-        // Start all engines
-        _physics.Start();
-        _behavior.Start();
-        _glitch.Start();
-        _particles.Start();
-        _paperPlanes.Start();
-        _stats.Start();
-
-        if (_config.Config.EnableBlackCat)
-            _catBehavior.Start();
-
-        _windowEdge.Start();
+        // Start pet visual engines only when Desktop Pet overlay is enabled
+        if (_config.Config.EnableDesktopPet)
+        {
+            ResumePetVisualEngines();
+        }
+        else
+        {
+            _stats.Start();
+        }
 
         _pomodoroIntegration?.Start();
 
-        if (_screenAwareness.IsEnabled && _config.Config.ResolveExecutionProfile() != ExecutionProfile.LocalOnly)
+        if (ShouldRunScreenAwareness())
             _screenAwareness.Start();
 
         // Memory bridge reads the active Sidecar manager dynamically (always uses current Bearer token)
@@ -394,10 +393,16 @@ public class PetViewModel : INotifyPropertyChanged
         // Recreate STT service
         ReplaceSttService(CreateSttService());
 
-        // Restart screen awareness only if enabled AND execution profile permits cloud/external vision
+        // Restart screen awareness only if enabled AND execution profile permits the configured vision provider
         _screenAwareness.Stop();
-        if (_screenAwareness.IsEnabled && _config.Config.ResolveExecutionProfile() != ExecutionProfile.LocalOnly)
+        if (ShouldRunScreenAwareness())
             _screenAwareness.Start();
+
+        // Sync pet visual engines with EnableDesktopPet toggle (Work PC Mode / Pet-Off support)
+        if (_config.Config.EnableDesktopPet)
+            ResumePetVisualEngines();
+        else
+            PausePetVisualEngines();
 
         // Reconfigure global hotkey
         if (_config.Config.VoiceInput.Enabled)
@@ -423,6 +428,99 @@ public class PetViewModel : INotifyPropertyChanged
                 _ = liveMgr.SyncConfigAsync(_config.Config);
             }
         }
+    }
+
+    public bool ShouldRunScreenAwareness()
+    {
+        if (!_screenAwareness.IsEnabled)
+            return false;
+
+        var profile = _config.Config.ResolveExecutionProfile();
+        if (profile != ExecutionProfile.LocalOnly)
+            return true;
+
+        var sa = _config.Config.ScreenAwareness;
+        return string.Equals(sa.VisionProvider, "ollama", StringComparison.OrdinalIgnoreCase)
+            && OllamaChatService.IsLoopbackEndpoint(sa.OllamaBaseUrl);
+    }
+
+    public void PausePetVisualEngines()
+    {
+        if (!_petVisualEnginesRunning)
+            return;
+        _petVisualEnginesRunning = false;
+        _physics.Stop();
+        _behavior.Stop();
+        _animation.Stop();
+        _glitch.Stop();
+        _particles.Stop();
+        _paperPlanes.Stop();
+        _catBehavior.Stop();
+        _windowEdge.Stop();
+    }
+
+    public void ResumePetVisualEngines()
+    {
+        if (_petVisualEnginesRunning)
+            return;
+        _petVisualEnginesRunning = true;
+        _physics.Start();
+        _behavior.Start();
+        _glitch.Start();
+        _particles.Start();
+        _paperPlanes.Start();
+        _stats.Start();
+        if (_config.Config.EnableBlackCat)
+            _catBehavior.Start();
+        _windowEdge.Start();
+    }
+
+    /// <summary>
+    /// Work PC Mode preset: disables desktop pet overlay, screenshots, activity tracking, and proactive chatter
+    /// while keeping Command Center, Daily Planner, Schedule, Reminders, Knowledge, Memory, Feishu, and Sync active.
+    /// </summary>
+    public void ApplyWorkModePreset()
+    {
+        if (_assistantHost != null)
+        {
+            _assistantHost.Plugins.ApplyDeviceMode("work", _config.Config);
+        }
+        else
+        {
+            var c = _config.Config;
+            c.EnableDesktopPet = false;
+            c.EnableProactiveChatter = false;
+            c.ScreenAwareness.Enabled = false;
+            c.ActivityMonitor.Enabled = false;
+            c.CompanionApps.LaunchMonitor = false;
+            c.Persona.PresetId = PersonaService.PresetWork;
+            c.Persona.UseRoleplayEmotes = false;
+            c.Persona.UpdatedAtUtc = DateTime.UtcNow;
+        }
+        _config.Save();
+        ApplySettings();
+    }
+
+    /// <summary>
+    /// Home Mode preset: restores the desktop pet companion, proactive chatter, and companion persona.
+    /// </summary>
+    public void ApplyHomeModePreset()
+    {
+        if (_assistantHost != null)
+        {
+            _assistantHost.Plugins.ApplyDeviceMode("home", _config.Config);
+        }
+        else
+        {
+            var c = _config.Config;
+            c.EnableDesktopPet = true;
+            c.EnableProactiveChatter = true;
+            c.Persona.PresetId = PersonaService.PresetCompanion;
+            c.Persona.UseRoleplayEmotes = true;
+            c.Persona.UpdatedAtUtc = DateTime.UtcNow;
+        }
+        _config.Save();
+        ApplySettings();
     }
 
     private IChatService CreateChatService()
