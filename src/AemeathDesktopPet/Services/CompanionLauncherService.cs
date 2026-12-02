@@ -6,12 +6,16 @@ namespace AemeathDesktopPet.Services;
 
 public static class CompanionLauncherService
 {
-    public static void LaunchCompanions(CompanionAppsConfig config)
+    public static void LaunchCompanions(CompanionAppsConfig config, IntegrationPluginService? plugins = null)
     {
-        if (config.LaunchMonitor)
+        var allowMonitor = config.LaunchMonitor &&
+            (plugins == null || plugins.IsPluginEnabled(IntegrationPluginService.ExternalChromeMonitorId));
+        if (allowMonitor)
             LaunchIfNotRunning(config.MonitorPath);
 
-        if (config.LaunchTodoList)
+        var allowTodo = config.LaunchTodoList &&
+            (plugins == null || plugins.IsPluginEnabled(IntegrationPluginService.ExternalPomodoroPipeId));
+        if (allowTodo)
             LaunchProcess(config.TodoListPath);
     }
 

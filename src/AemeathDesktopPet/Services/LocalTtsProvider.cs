@@ -6,8 +6,10 @@ using AemeathDesktopPet.Models;
 namespace AemeathDesktopPet.Services;
 
 /// <summary>
-/// Strictly loopback-only local neural TTS provider compatible with kokoro-fastapi,
-/// sherpa-onnx local HTTP server, or any OpenAI-compatible local `/v1/audio/speech` server.
+/// Strictly loopback-only local neural TTS provider compatible with:
+/// - "openai_compat": Kokoro-FastAPI / Sherpa-ONNX / OpenAI-compatible `/v1/audio/speech`
+/// - "cosyvoice2": Alibaba CosyVoice 2 local FastAPI server (zero-shot / instruct streaming)
+/// - "indextts2": Bilibili IndexTTS2 local server (decoupled emotion scale + reference speaker)
 /// Permitted inside LocalOnly execution profile (zero cloud egress).
 /// </summary>
 public sealed class LocalTtsProvider : ITtsProvider
@@ -16,7 +18,12 @@ public sealed class LocalTtsProvider : ITtsProvider
     private readonly HttpClient _http;
     private readonly bool _ownsHttp;
 
-    public string Name => "Local Neural TTS";
+    public string Name => (_getConfig().LocalTtsEngine ?? "openai_compat").Trim().ToLowerInvariant() switch
+    {
+        "cosyvoice2" => "Local CosyVoice 2",
+        "indextts2" => "Local IndexTTS2",
+        _ => "Local Neural TTS"
+    };
 
     public bool IsAvailable
     {
@@ -31,7 +38,7 @@ public sealed class LocalTtsProvider : ITtsProvider
     {
         _getConfig = getConfig;
         _ownsHttp = httpClient == null;
-        _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+        _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
     }
 
     public async Task<byte[]?> SynthesizeAsync(string text, CancellationToken ct = default)
@@ -44,17 +51,51 @@ public sealed class LocalTtsProvider : ITtsProvider
         if (!Uri.TryCreate(rawBase, UriKind.Absolute, out var uri) || !OllamaChatService.IsLoopbackUri(uri))
             throw new InvalidOperationException("LocalTtsProvider only permits loopback endpoints (127.0.0.1 / localhost / ::1).");
 
-        var endpoint = rawBase.EndsWith("/v1/audio/speech", StringComparison.OrdinalIgnoreCase)
-            ? rawBase
-            : $"{rawBase}/v1/audio/speech";
+        var engine = (cfg.LocalTtsEngine ?? "openai_compat").Trim().ToLowerInvariant();
+        string endpoint;
+        object payload;
 
-        var payload = new
+        if (engine == "cosyvoice2")
         {
-            model = "kokoro",
-            input = text,
-            voice = string.IsNullOrWhiteSpace(cfg.LocalTtsVoice) ? "af_bella" : cfg.LocalTtsVoice.Trim(),
-            response_format = "mp3"
-        };
+            endpoint = rawBase.EndsWith("/tts", StringComparison.OrdinalIgnoreCase) ||
+                       rawBase.Contains("/inference_", StringComparison.OrdinalIgnoreCase)
+                ? rawBase
+                : $"{rawBase}/inference_zero_shot";
+            payload = new Dictionary<string, object>
+            {
+                ["tts_text"] = text,
+                ["prompt_text"] = cfg.LocalTtsPromptText ?? "",
+                ["prompt_wav"] = cfg.LocalTtsRefAudioPath ?? "",
+                ["speaker"] = string.IsNullOrWhiteSpace(cfg.LocalTtsVoice) ? "aemeath" : cfg.LocalTtsVoice.Trim(),
+                ["format"] = "wav"
+            };
+        }
+        else if (engine == "indextts2")
+        {
+            endpoint = rawBase.EndsWith("/tts", StringComparison.OrdinalIgnoreCase)
+                ? rawBase
+                : $"{rawBase}/tts";
+            payload = new Dictionary<string, object>
+            {
+                ["text"] = text,
+                ["spk_audio_prompt"] = cfg.LocalTtsRefAudioPath ?? "",
+                ["emo_alpha"] = Math.Clamp(cfg.LocalTtsEmotionScale, 0.0, 1.0),
+                ["format"] = "wav"
+            };
+        }
+        else
+        {
+            endpoint = rawBase.EndsWith("/v1/audio/speech", StringComparison.OrdinalIgnoreCase)
+                ? rawBase
+                : $"{rawBase}/v1/audio/speech";
+            payload = new
+            {
+                model = string.IsNullOrWhiteSpace(cfg.LocalTtsModel) ? "kokoro" : cfg.LocalTtsModel.Trim(),
+                input = text,
+                voice = string.IsNullOrWhiteSpace(cfg.LocalTtsVoice) ? "af_bella" : cfg.LocalTtsVoice.Trim(),
+                response_format = "mp3"
+            };
+        }
 
         using var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
         using var resp = await _http.PostAsync(endpoint, content, ct).ConfigureAwait(false);

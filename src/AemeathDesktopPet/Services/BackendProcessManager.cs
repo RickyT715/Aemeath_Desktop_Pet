@@ -135,6 +135,8 @@ public class BackendProcessManager : IDisposable
                 psi.EnvironmentVariables["AEMEATH_PROXY_BASE_URL"] = appConfig.ProxyBaseUrl;
             if (!string.IsNullOrEmpty(appConfig.VoiceInput.SttApiKey))
                 psi.EnvironmentVariables["AEMEATH_OPENAI_API_KEY"] = appConfig.VoiceInput.SttApiKey;
+            psi.EnvironmentVariables["AEMEATH_PERSONA_PROMPT"] =
+                PersonaService.BuildStablePersonaPrompt(appConfig.Persona, appConfig.CatName);
         }
 
         if (!string.IsNullOrEmpty(_config.TavilyApiKey))
@@ -239,6 +241,7 @@ public class BackendProcessManager : IDisposable
                 ollama_base_url = cfg.ScreenAwareness.OllamaBaseUrl,
                 ollama_model_name = cfg.ScreenAwareness.OllamaModelName,
                 proxy_base_url = cfg.ProxyBaseUrl,
+                persona_prompt = PersonaService.BuildStablePersonaPrompt(cfg.Persona, cfg.CatName),
                 wpf_internal_port = wpfBridgePort,
                 wpf_internal_token = wpfBridgeToken
             };

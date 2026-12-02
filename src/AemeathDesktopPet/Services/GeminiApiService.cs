@@ -183,7 +183,7 @@ public class GeminiApiService : IChatService, IDisposable
     {
         var config = _getConfig();
         var stats = _getStats();
-        var systemPrompt = ChatPromptBuilder.BuildSystemPrompt(stats, config.CatName, memoryContext);
+        var systemPrompt = ChatPromptBuilder.BuildSystemPrompt(stats, config, memoryContext);
 
         // Build contents array (Gemini format: role "user" / "model")
         var contents = new List<object>();

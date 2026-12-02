@@ -18,6 +18,19 @@ public class AppConfig
     public bool CloseToTray { get; set; } = true;
     public string Theme { get; set; } = "default";
 
+    // Work PC / Modular Surface & Proactive Controls (V6)
+    public bool EnableDesktopPet { get; set; } = true;
+    public bool EnableProactiveChatter { get; set; } = true;
+    public bool DeferRemindersInFullscreen { get; set; }
+    public bool SpeakCommandCenterReplies { get; set; }
+
+    // Unified Persona (single source of truth across Pet Chat, Command Center, Antigravity & Python sidecar)
+    public PersonaConfig Persona { get; set; } = new();
+
+    // External Integration & Cross-Device Sync Settings (V6)
+    public FeishuConfig Feishu { get; set; } = new();
+    public SyncConfig Sync { get; set; } = new();
+
     // AI Provider: "claude", "gemini", "proxy", "ollama", "openai_compat", or "antigravity"
     public string AiProvider { get; set; } = "claude";
     public string GeminiApiKey { get; set; } = "";
@@ -91,16 +104,22 @@ public class TtsConfig
     public string FishAudioApiKey { get; set; } = "";
     public string FishAudioModelId { get; set; } = "";
     public string FishAudioBaseUrl { get; set; } = "https://api.fish.audio";
+    public string FishAudioEngineModel { get; set; } = "s1"; // "s1", "speech-1.6", "speech-1.5"
     public string OpenAiTtsApiKey { get; set; } = "";
     public string OpenAiTtsModel { get; set; } = "tts-1";
     public string OpenAiTtsVoice { get; set; } = "alloy";
     public double OpenAiTtsSpeed { get; set; } = 1.0;
     public string LocalTtsUrl { get; set; } = "http://127.0.0.1:8880";
+    public string LocalTtsEngine { get; set; } = "openai_compat"; // "openai_compat", "cosyvoice2", "indextts2"
+    public string LocalTtsModel { get; set; } = "kokoro";
     public string LocalTtsVoice { get; set; } = "af_bella";
+    public string LocalTtsRefAudioPath { get; set; } = "";
+    public string LocalTtsPromptText { get; set; } = "";
+    public double LocalTtsEmotionScale { get; set; } = 0.6;
     public double Volume { get; set; } = 0.7;
     public bool SpeakChatResponses { get; set; } = true;
     public bool SpeakIdleChatter { get; set; }
-    public bool AutoMuteFullscreen { get; set; } = true;
+    public bool AutoMuteFullscreen { get; set; }
 }
 
 public class GptSovitsProfile
@@ -113,6 +132,13 @@ public class GptSovitsProfile
     public string PromptLang { get; set; } = "auto";
     public string TextLang { get; set; } = "auto";
     public double SpeedFactor { get; set; } = 1.0;
+    public int TopK { get; set; } = 15;
+    public double TopP { get; set; } = 1.0;
+    public double Temperature { get; set; } = 1.0;
+    public string TextSplitMethod { get; set; } = "cut5";
+    public double FragmentInterval { get; set; } = 0.3;
+    public bool ParallelInfer { get; set; } = true;
+    public double RepetitionPenalty { get; set; } = 1.35;
 }
 
 public class VoiceInputConfig
@@ -173,6 +199,7 @@ public class ScreenAwarenessConfig
     public bool EnablePrivacyDownscale { get; set; } = true;
     public int PrivacyDownscaleMaxWidth { get; set; } = 480;
     public bool EnableResponsePiiScan { get; set; } = true;
+    public bool SkipFullscreenApps { get; set; }
 
     // Ollama (local vision)
     public string OllamaBaseUrl { get; set; } = "http://localhost:11434";
@@ -293,7 +320,7 @@ public class LocalRagConfig
     public int RerankerTimeoutMs { get; set; } = 600;
     public int RerankerTopN { get; set; } = 15;
     public int IdleEvictionMinutes { get; set; } = 4;
-    public bool PauseIndexingOnFullscreen { get; set; } = true;
+    public bool PauseIndexingOnFullscreen { get; set; }
 }
 
 public class AntigravityConfig
@@ -303,4 +330,42 @@ public class AntigravityConfig
     public int TimeoutSeconds { get; set; } = 120;
     public bool AllowConversationService { get; set; } = true;
     public List<string> DefaultTags { get; set; } = new() { "aemeath" };
+}
+
+public class PersonaConfig
+{
+    public string PresetId { get; set; } = "aemeath_companion"; // "aemeath_companion", "aemeath_work", "custom"
+    public string DisplayName { get; set; } = "Aemeath (\u7231\u5f25\u65af)";
+    public string CustomSystemPrompt { get; set; } = "";
+    public bool UseRoleplayEmotes { get; set; } = true;
+    public bool IncludePetStateInPrompt { get; set; } = true;
+    public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
+}
+
+public class FeishuConfig
+{
+    public bool Enabled { get; set; }
+    public string BaseUrl { get; set; } = "https://open.feishu.cn";
+    public string AppId { get; set; } = "";
+    public string AppSecret { get; set; } = ""; // Persisted exclusively in DPAPI SecretVault
+    public string CalendarId { get; set; } = "primary";
+    public string WebhookUrl { get; set; } = ""; // Persisted exclusively in DPAPI SecretVault
+    public string WebhookSignSecret { get; set; } = ""; // Persisted exclusively in DPAPI SecretVault
+    public bool SyncCalendarReadOnly { get; set; } = true;
+    public int SyncLookaheadDays { get; set; } = 7;
+}
+
+public class SyncConfig
+{
+    public bool Enabled { get; set; }
+    public string SyncFolderPath { get; set; } = "";
+    public string DeviceName { get; set; } = Environment.MachineName;
+    public bool EncryptPayload { get; set; }
+    public string Passphrase { get; set; } = ""; // Persisted exclusively in DPAPI SecretVault
+    public int IntervalMinutes { get; set; } = 5;
+    public bool SyncMemories { get; set; } = true;
+    public bool SyncReminders { get; set; } = true;
+    public bool SyncThreads { get; set; } = true;
+    public bool SyncNotes { get; set; } = true;
+    public bool SyncPersona { get; set; } = true;
 }

@@ -383,6 +383,28 @@ public sealed class AssistantDatabase : IDisposable
                 v5Cmd.ExecuteNonQuery();
             }
 
+            // Schema v6: Built-in Activity Tracker plugin sessions
+            using (var v6Cmd = conn.CreateCommand())
+            {
+                v6Cmd.Transaction = tx;
+                v6Cmd.CommandText = """
+                    CREATE TABLE IF NOT EXISTS activity_sessions (
+                        id TEXT PRIMARY KEY,
+                        started_at_utc TEXT NOT NULL,
+                        ended_at_utc TEXT NOT NULL,
+                        process_name TEXT NOT NULL,
+                        window_title TEXT NOT NULL DEFAULT '',
+                        category TEXT NOT NULL DEFAULT 'other',
+                        duration_seconds REAL NOT NULL DEFAULT 0
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_activity_sessions_time ON activity_sessions(ended_at_utc DESC);
+                    INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc)
+                    VALUES (6, @now);
+                    """;
+                v6Cmd.Parameters.AddWithValue("@now", FormatIso(DateTime.UtcNow));
+                v6Cmd.ExecuteNonQuery();
+            }
+
             tx.Commit();
         }
     }
@@ -2703,5 +2725,132 @@ public sealed class AssistantDatabase : IDisposable
             TotalCachedTokens: reader.GetInt64(3),
             TotalEstimatedCostUsd: reader.GetDouble(4),
             AverageLatencyMs: reader.GetDouble(5));
+    }
+
+    // --- Schema v6: Built-In Activity Tracker Sessions ---
+
+    public void UpsertActivitySession(ActivitySessionRecord session)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO activity_sessions(
+                    id, started_at_utc, ended_at_utc, process_name, window_title, category, duration_seconds)
+                VALUES(@id, @start, @end, @proc, @title, @cat, @dur)
+                ON CONFLICT(id) DO UPDATE SET
+                    ended_at_utc = excluded.ended_at_utc,
+                    window_title = excluded.window_title,
+                    category = excluded.category,
+                    duration_seconds = excluded.duration_seconds;
+                """;
+            cmd.Parameters.AddWithValue("@id", session.Id);
+            cmd.Parameters.AddWithValue("@start", FormatIso(session.StartedAtUtc));
+            cmd.Parameters.AddWithValue("@end", FormatIso(session.EndedAtUtc));
+            cmd.Parameters.AddWithValue("@proc", session.ProcessName);
+            cmd.Parameters.AddWithValue("@title", session.WindowTitle ?? "");
+            cmd.Parameters.AddWithValue("@cat", session.Category ?? "other");
+            cmd.Parameters.AddWithValue("@dur", Math.Max(0, session.DurationSeconds));
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public List<ActivitySessionRecord> ListActivitySessions(DateTime sinceUtc, int limit = 200)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, started_at_utc, ended_at_utc, process_name, window_title, category, duration_seconds
+            FROM activity_sessions
+            WHERE ended_at_utc >= @since
+            ORDER BY ended_at_utc DESC
+            LIMIT @limit;
+            """;
+        cmd.Parameters.AddWithValue("@since", FormatIso(sinceUtc));
+        cmd.Parameters.AddWithValue("@limit", Math.Clamp(limit, 1, 2000));
+
+        var list = new List<ActivitySessionRecord>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(new ActivitySessionRecord
+            {
+                Id = reader.GetString(0),
+                StartedAtUtc = ParseIso(reader.GetString(1)),
+                EndedAtUtc = ParseIso(reader.GetString(2)),
+                ProcessName = reader.GetString(3),
+                WindowTitle = reader.GetString(4),
+                Category = reader.GetString(5),
+                DurationSeconds = reader.GetDouble(6)
+            });
+        }
+        return list;
+    }
+
+    public int PruneActivitySessionsOlderThan(DateTime cutoffUtc)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM activity_sessions WHERE ended_at_utc < @cutoff;";
+            cmd.Parameters.AddWithValue("@cutoff", FormatIso(cutoffUtc));
+            return cmd.ExecuteNonQuery();
+        }
+    }
+
+    // --- Cross-Device Sync Helpers ---
+
+    public bool UpsertConversationMessageIfMissing(ConversationMessageRecord msg)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT OR IGNORE INTO conversation_messages(
+                    id, thread_id, role, content, provider_label, latency_ms, citations_json, created_at_utc)
+                VALUES(@id, @tid, @role, @content, @prov, @lat, @cites, @created);
+                """;
+            cmd.Parameters.AddWithValue("@id", msg.Id);
+            cmd.Parameters.AddWithValue("@tid", msg.ThreadId);
+            cmd.Parameters.AddWithValue("@role", msg.Role);
+            cmd.Parameters.AddWithValue("@content", msg.Content);
+            cmd.Parameters.AddWithValue("@prov", msg.ProviderLabel ?? "Local");
+            cmd.Parameters.AddWithValue("@lat", msg.LatencyMs);
+            cmd.Parameters.AddWithValue("@cites", msg.CitationsJson ?? "[]");
+            cmd.Parameters.AddWithValue("@created", FormatIso(msg.CreatedAtUtc));
+            return cmd.ExecuteNonQuery() > 0;
+        }
+    }
+
+    public List<ScratchNoteSyncEntry> ListScratchNotesWithLatestContent()
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT n.note_id, n.slug, n.title, n.relative_path, n.current_version,
+                   COALESCE(v.content, ''), n.updated_at_utc
+            FROM scratch_notes n
+            LEFT JOIN scratch_note_versions v
+              ON v.note_id = n.note_id AND v.version = n.current_version
+            ORDER BY n.updated_at_utc DESC;
+            """;
+
+        var list = new List<ScratchNoteSyncEntry>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(new ScratchNoteSyncEntry(
+                NoteId: reader.GetString(0),
+                Slug: reader.GetString(1),
+                Title: reader.GetString(2),
+                RelativePath: reader.GetString(3),
+                Version: reader.GetInt32(4),
+                Content: reader.GetString(5),
+                UpdatedAtUtc: ParseIso(reader.GetString(6))));
+        }
+        return list;
     }
 }

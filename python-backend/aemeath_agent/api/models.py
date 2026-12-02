@@ -55,6 +55,7 @@ class ConfigSyncRequest(BaseModel):
     ollama_model_name: str | None = None
     embedding_model: str | None = None
     proxy_base_url: str | None = None
+    persona_prompt: str | None = None
     wpf_internal_port: int | None = None
     wpf_internal_token: str | None = None
 

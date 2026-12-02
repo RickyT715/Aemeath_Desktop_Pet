@@ -70,7 +70,7 @@ public class AppConfigTests
         Assert.Equal(0.7, tts.Volume);
         Assert.True(tts.SpeakChatResponses);
         Assert.False(tts.SpeakIdleChatter);
-        Assert.True(tts.AutoMuteFullscreen);
+        Assert.False(tts.AutoMuteFullscreen);
     }
 
     [Fact]

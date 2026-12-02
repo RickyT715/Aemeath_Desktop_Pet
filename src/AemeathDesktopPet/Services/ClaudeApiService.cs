@@ -142,7 +142,7 @@ public class ClaudeApiService : IChatService, IDisposable
     {
         var config = _getConfig();
         var stats = _getStats();
-        var systemPrompt = ChatPromptBuilder.BuildSystemPrompt(stats, config.CatName, memoryContext);
+        var systemPrompt = ChatPromptBuilder.BuildSystemPrompt(stats, config, memoryContext);
 
         var messages = new List<object>();
         foreach (var msg in history)

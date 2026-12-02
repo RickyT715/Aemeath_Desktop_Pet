@@ -108,6 +108,24 @@ public sealed class VoiceAssistantSessionService : IDisposable
         _getTts = getTts ?? (() => null);
     }
 
+    public async Task SpeakTextIfEnabledAsync(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return;
+        var tts = _getTts();
+        if (tts is not { IsAvailable: true })
+            return;
+        var speakText = text.Length > 360 ? text[..360] : text;
+        try
+        {
+            await tts.SpeakAsync(speakText).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Best-effort speech output
+        }
+    }
+
     /// <summary>
     /// Starts push-to-talk listening. Immediately interrupts any active TTS output (barge-in).
     /// </summary>

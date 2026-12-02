@@ -14,7 +14,8 @@ namespace AemeathDesktopPet.Services;
 internal class FishAudioTtsProvider : ITtsProvider
 {
     private readonly Func<TtsConfig> _getConfig;
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(60) };
+    private readonly HttpClient _http;
+    private readonly bool _ownsHttp;
 
     public string Name => "Fish Audio";
 
@@ -27,9 +28,11 @@ internal class FishAudioTtsProvider : ITtsProvider
         }
     }
 
-    public FishAudioTtsProvider(Func<TtsConfig> getConfig)
+    public FishAudioTtsProvider(Func<TtsConfig> getConfig, HttpClient? httpClient = null)
     {
         _getConfig = getConfig;
+        _ownsHttp = httpClient == null;
+        _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
     }
 
     public async Task<byte[]?> SynthesizeAsync(string text, CancellationToken ct)
@@ -46,7 +49,7 @@ internal class FishAudioTtsProvider : ITtsProvider
         {
             ["text"] = text,
             ["format"] = "wav",
-            ["latency"] = "normal"
+            ["latency"] = "balanced"
         };
 
         if (!string.IsNullOrWhiteSpace(config.FishAudioModelId))
@@ -59,6 +62,11 @@ internal class FishAudioTtsProvider : ITtsProvider
         };
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", config.FishAudioApiKey);
 
+        var engineModel = string.IsNullOrWhiteSpace(config.FishAudioEngineModel)
+            ? "s1"
+            : config.FishAudioEngineModel.Trim();
+        request.Headers.TryAddWithoutValidation("model", engineModel);
+
         var response = await _http.SendAsync(request, HttpCompletionOption.ResponseContentRead, ct);
         response.EnsureSuccessStatusCode();
 
@@ -67,6 +75,7 @@ internal class FishAudioTtsProvider : ITtsProvider
 
     public void Dispose()
     {
-        _http.Dispose();
+        if (_ownsHttp)
+            _http.Dispose();
     }
 }

@@ -40,6 +40,9 @@ public partial class SettingsWindow : Window
         // General
         StartWithWindowsCheck.IsChecked = c.StartWithWindows;
         CloseToTrayCheck.IsChecked = c.CloseToTray;
+        EnableDesktopPetCheck.IsChecked = c.EnableDesktopPet;
+        EnableProactiveChatterCheck.IsChecked = c.EnableProactiveChatter;
+        DeferRemindersInFullscreenCheck.IsChecked = c.DeferRemindersInFullscreen;
         SelectComboByTag(BehaviorFreqCombo, c.BehaviorFrequency);
         EnablePomodoroIntegrationCheck.IsChecked = c.PomodoroIntegration.Enabled;
         PomoWorkStartedPromptBox.Text = c.PomodoroIntegration.WorkStartedPrompt;
@@ -107,6 +110,13 @@ public partial class SettingsWindow : Window
         UpdateAiProviderPanels();
         EnableSingingBubblesCheck.IsChecked = c.EnableSinging;
 
+        // Unified Persona
+        SelectComboByTag(PersonaPresetCombo, c.Persona.PresetId);
+        PersonaDisplayNameBox.Text = c.Persona.DisplayName;
+        PersonaUseEmotesCheck.IsChecked = c.Persona.UseRoleplayEmotes;
+        PersonaIncludeStatsCheck.IsChecked = c.Persona.IncludePetStateInPrompt;
+        PersonaCustomPromptBox.Text = c.Persona.CustomSystemPrompt;
+
         // Voice Input (STT)
         EnableVoiceInputCheck.IsChecked = c.VoiceInput.Enabled;
         SelectComboByTag(SttProviderCombo, c.VoiceInput.SttProvider);
@@ -125,6 +135,7 @@ public partial class SettingsWindow : Window
         EnablePrivacyDownscaleCheck.IsChecked = c.ScreenAwareness.EnablePrivacyDownscale;
         SelectComboByTag(DownscaleResolutionCombo, c.ScreenAwareness.PrivacyDownscaleMaxWidth.ToString());
         EnableResponsePiiScanCheck.IsChecked = c.ScreenAwareness.EnableResponsePiiScan;
+        SkipFullscreenAppsCheck.IsChecked = c.ScreenAwareness.SkipFullscreenApps;
         SelectComboByTag(VisionProviderCombo, c.ScreenAwareness.VisionProvider);
         VisionApiKeyBox.Password = c.ScreenAwareness.VisionApiKey;
         OllamaBaseUrlBox.Text = c.ScreenAwareness.OllamaBaseUrl;
@@ -142,8 +153,12 @@ public partial class SettingsWindow : Window
         // Voice (TTS)
         EnableTtsCheck.IsChecked = c.Tts.Enabled;
         SelectComboByTag(TtsProviderCombo, c.Tts.Provider);
+        SelectComboByTag(LocalTtsEngineCombo, c.Tts.LocalTtsEngine);
         LocalTtsUrlBox.Text = c.Tts.LocalTtsUrl;
+        LocalTtsModelBox.Text = c.Tts.LocalTtsModel;
         LocalTtsVoiceBox.Text = c.Tts.LocalTtsVoice;
+        LocalTtsRefAudioBox.Text = c.Tts.LocalTtsRefAudioPath;
+        LocalTtsPromptTextBox.Text = c.Tts.LocalTtsPromptText;
         EdgeTtsVoiceBox.Text = c.Tts.EdgeTtsVoice;
         SovitsUrlBox.Text = c.Tts.GptsovitsUrl;
         _sovitsProfiles = c.Tts.GptsovitsProfiles
@@ -156,13 +171,21 @@ public partial class SettingsWindow : Window
                 PromptText = p.PromptText,
                 PromptLang = p.PromptLang,
                 TextLang = p.TextLang,
-                SpeedFactor = p.SpeedFactor
+                SpeedFactor = p.SpeedFactor,
+                TopK = p.TopK,
+                TopP = p.TopP,
+                Temperature = p.Temperature,
+                TextSplitMethod = p.TextSplitMethod,
+                FragmentInterval = p.FragmentInterval,
+                ParallelInfer = p.ParallelInfer,
+                RepetitionPenalty = p.RepetitionPenalty
             }).ToList();
         PopulateSovitsProfileCombo(c.Tts.GptsovitsActiveProfile);
         ElevenLabsApiKeyBox.Password = c.Tts.ElevenLabsApiKey;
         ElevenLabsVoiceIdBox.Text = c.Tts.ElevenLabsVoiceId;
         FishAudioApiKeyBox.Password = c.Tts.FishAudioApiKey;
         FishAudioModelIdBox.Text = c.Tts.FishAudioModelId;
+        SelectComboByTag(FishAudioEngineModelCombo, c.Tts.FishAudioEngineModel);
         FishAudioBaseUrlBox.Text = c.Tts.FishAudioBaseUrl;
         OpenAiTtsApiKeyBox.Password = c.Tts.OpenAiTtsApiKey;
         SelectComboByTag(OpenAiTtsModelCombo, c.Tts.OpenAiTtsModel);
@@ -172,6 +195,7 @@ public partial class SettingsWindow : Window
         TtsVolumeSlider.Value = c.Tts.Volume * 100;
         TtsVolumeLabel.Text = $"{(int)TtsVolumeSlider.Value}%";
         SpeakChatResponsesCheck.IsChecked = c.Tts.SpeakChatResponses;
+        SpeakCommandCenterRepliesCheck.IsChecked = c.SpeakCommandCenterReplies;
         SpeakIdleChatterCheck.IsChecked = c.Tts.SpeakIdleChatter;
         AutoMuteFullscreenCheck.IsChecked = c.Tts.AutoMuteFullscreen;
         UpdateTtsPanel();
@@ -203,6 +227,45 @@ public partial class SettingsWindow : Window
                 Enabled = s.Enabled
             }).ToList();
         PopulateMcpServerList();
+
+        // Plugins, Feishu & Cross-Device Sync
+        var plugins = App.AssistantHost?.Plugins;
+        if (plugins != null)
+        {
+            var dp = plugins.DeviceProfile.Profile;
+            DeviceProfileInfoLabel.Text = $"Device: {dp.DeviceName} ({dp.DeviceId}) · Mode: {dp.Mode} · Manifests: {plugins.PluginsDirectory}";
+            PluginActivityTrackerCheck.IsChecked = plugins.IsPluginEnabled(IntegrationPluginService.BuiltInActivityTrackerId);
+            PluginChromeMonitorCheck.IsChecked = plugins.IsPluginEnabled(IntegrationPluginService.ExternalChromeMonitorId);
+            PluginPomodoroPipeCheck.IsChecked = plugins.IsPluginEnabled(IntegrationPluginService.ExternalPomodoroPipeId);
+            PluginFeishuCheck.IsChecked = plugins.IsPluginEnabled(IntegrationPluginService.FeishuAssistantId);
+        }
+        else
+        {
+            PluginActivityTrackerCheck.IsChecked = true;
+            PluginChromeMonitorCheck.IsChecked = c.ActivityMonitor.Enabled;
+            PluginPomodoroPipeCheck.IsChecked = c.PomodoroIntegration.Enabled;
+            PluginFeishuCheck.IsChecked = c.Feishu.Enabled;
+        }
+
+        FeishuBaseUrlBox.Text = c.Feishu.BaseUrl;
+        FeishuAppIdBox.Text = c.Feishu.AppId;
+        FeishuAppSecretBox.Password = c.Feishu.AppSecret;
+        FeishuCalendarIdBox.Text = c.Feishu.CalendarId;
+        FeishuWebhookUrlBox.Password = c.Feishu.WebhookUrl;
+        FeishuWebhookSignBox.Password = c.Feishu.WebhookSignSecret;
+        FeishuSyncCalendarCheck.IsChecked = c.Feishu.SyncCalendarReadOnly;
+
+        SyncEnabledCheck.IsChecked = c.Sync.Enabled;
+        SyncFolderPathBox.Text = c.Sync.SyncFolderPath;
+        SyncDeviceNameBox.Text = c.Sync.DeviceName;
+        SyncEncryptCheck.IsChecked = c.Sync.EncryptPayload;
+        SyncPassphraseBox.Password = c.Sync.Passphrase;
+        SyncIntervalBox.Text = c.Sync.IntervalMinutes.ToString();
+        SyncMemoriesCheck.IsChecked = c.Sync.SyncMemories;
+        SyncRemindersCheck.IsChecked = c.Sync.SyncReminders;
+        SyncThreadsCheck.IsChecked = c.Sync.SyncThreads;
+        SyncNotesCheck.IsChecked = c.Sync.SyncNotes;
+        SyncPersonaCheck.IsChecked = c.Sync.SyncPersona;
     }
 
     private void SelectComboByTag(ComboBox combo, string value)
@@ -448,6 +511,9 @@ public partial class SettingsWindow : Window
         // General
         c.StartWithWindows = StartWithWindowsCheck.IsChecked == true;
         c.CloseToTray = CloseToTrayCheck.IsChecked == true;
+        c.EnableDesktopPet = EnableDesktopPetCheck.IsChecked == true;
+        c.EnableProactiveChatter = EnableProactiveChatterCheck.IsChecked == true;
+        c.DeferRemindersInFullscreen = DeferRemindersInFullscreenCheck.IsChecked == true;
         c.BehaviorFrequency = GetComboTag(BehaviorFreqCombo, "normal");
         c.PomodoroIntegration.Enabled = EnablePomodoroIntegrationCheck.IsChecked == true;
         c.PomodoroIntegration.WorkStartedPrompt = PomoWorkStartedPromptBox.Text;
@@ -512,6 +578,14 @@ public partial class SettingsWindow : Window
         c.ProxyModel = GetComboTag(ProxyModelCombo, "claude-sonnet-4-5-20250929");
         c.EnableSinging = EnableSingingBubblesCheck.IsChecked == true;
 
+        // Unified Persona
+        c.Persona.PresetId = GetComboTag(PersonaPresetCombo, PersonaService.PresetCompanion);
+        c.Persona.DisplayName = PersonaDisplayNameBox.Text.Trim();
+        c.Persona.UseRoleplayEmotes = PersonaUseEmotesCheck.IsChecked == true;
+        c.Persona.IncludePetStateInPrompt = PersonaIncludeStatsCheck.IsChecked == true;
+        c.Persona.CustomSystemPrompt = PersonaCustomPromptBox.Text;
+        c.Persona.UpdatedAtUtc = DateTime.UtcNow;
+
         // Screen Awareness
         c.ScreenAwareness.Enabled = EnableScreenCheck.IsChecked == true;
         c.ScreenAwareness.ShowScreenWatchIndicator = ShowScreenIndicatorCheck.IsChecked == true;
@@ -521,6 +595,7 @@ public partial class SettingsWindow : Window
             && int.TryParse(dsTag, out int dsWidth))
             c.ScreenAwareness.PrivacyDownscaleMaxWidth = dsWidth;
         c.ScreenAwareness.EnableResponsePiiScan = EnableResponsePiiScanCheck.IsChecked == true;
+        c.ScreenAwareness.SkipFullscreenApps = SkipFullscreenAppsCheck.IsChecked == true;
         c.ScreenAwareness.VisionProvider = GetComboTag(VisionProviderCombo, "gemini");
         c.ScreenAwareness.VisionApiKey = ReadSecret(VisionApiKeyBox, VisionApiKeyPlainBox, _visionApiKeyVisible);
         c.ScreenAwareness.OllamaBaseUrl = OllamaBaseUrlBox.Text;
@@ -540,8 +615,12 @@ public partial class SettingsWindow : Window
         // TTS
         c.Tts.Enabled = EnableTtsCheck.IsChecked == true;
         c.Tts.Provider = GetComboTag(TtsProviderCombo, "edgetts");
+        c.Tts.LocalTtsEngine = GetComboTag(LocalTtsEngineCombo, "openai_compat");
         c.Tts.LocalTtsUrl = LocalTtsUrlBox.Text;
+        c.Tts.LocalTtsModel = LocalTtsModelBox.Text;
         c.Tts.LocalTtsVoice = LocalTtsVoiceBox.Text;
+        c.Tts.LocalTtsRefAudioPath = LocalTtsRefAudioBox.Text;
+        c.Tts.LocalTtsPromptText = LocalTtsPromptTextBox.Text;
         c.Tts.EdgeTtsVoice = EdgeTtsVoiceBox.Text;
         c.Tts.GptsovitsUrl = SovitsUrlBox.Text;
         SaveCurrentProfileEdits();
@@ -551,6 +630,7 @@ public partial class SettingsWindow : Window
         c.Tts.ElevenLabsVoiceId = ElevenLabsVoiceIdBox.Text;
         c.Tts.FishAudioApiKey = FishAudioApiKeyBox.Password;
         c.Tts.FishAudioModelId = FishAudioModelIdBox.Text;
+        c.Tts.FishAudioEngineModel = GetComboTag(FishAudioEngineModelCombo, "s1");
         c.Tts.FishAudioBaseUrl = FishAudioBaseUrlBox.Text;
         c.Tts.OpenAiTtsApiKey = OpenAiTtsApiKeyBox.Password;
         c.Tts.OpenAiTtsModel = GetComboTag(OpenAiTtsModelCombo, "tts-1");
@@ -558,6 +638,7 @@ public partial class SettingsWindow : Window
         c.Tts.OpenAiTtsSpeed = OpenAiTtsSpeedSlider.Value / 100.0;
         c.Tts.Volume = TtsVolumeSlider.Value / 100.0;
         c.Tts.SpeakChatResponses = SpeakChatResponsesCheck.IsChecked == true;
+        c.SpeakCommandCenterReplies = SpeakCommandCenterRepliesCheck.IsChecked == true;
         c.Tts.SpeakIdleChatter = SpeakIdleChatterCheck.IsChecked == true;
         c.Tts.AutoMuteFullscreen = AutoMuteFullscreenCheck.IsChecked == true;
 
@@ -588,6 +669,38 @@ public partial class SettingsWindow : Window
         c.Mcp.ExposeAsServer = EnableMcpServerCheck.IsChecked == true;
         SaveCurrentMcpServerEdits();
         c.Mcp.Servers = _mcpServers;
+
+        // Per-Device Plugins, Feishu & Cross-Device Sync
+        c.Feishu.Enabled = PluginFeishuCheck.IsChecked == true;
+        c.Feishu.BaseUrl = string.IsNullOrWhiteSpace(FeishuBaseUrlBox.Text) ? "https://open.feishu.cn" : FeishuBaseUrlBox.Text.Trim();
+        c.Feishu.AppId = FeishuAppIdBox.Text.Trim();
+        c.Feishu.AppSecret = FeishuAppSecretBox.Password;
+        c.Feishu.CalendarId = string.IsNullOrWhiteSpace(FeishuCalendarIdBox.Text) ? "primary" : FeishuCalendarIdBox.Text.Trim();
+        c.Feishu.WebhookUrl = FeishuWebhookUrlBox.Password.Trim();
+        c.Feishu.WebhookSignSecret = FeishuWebhookSignBox.Password;
+        c.Feishu.SyncCalendarReadOnly = FeishuSyncCalendarCheck.IsChecked == true;
+
+        c.Sync.Enabled = SyncEnabledCheck.IsChecked == true;
+        c.Sync.SyncFolderPath = SyncFolderPathBox.Text.Trim();
+        c.Sync.DeviceName = string.IsNullOrWhiteSpace(SyncDeviceNameBox.Text) ? Environment.MachineName : SyncDeviceNameBox.Text.Trim();
+        c.Sync.EncryptPayload = SyncEncryptCheck.IsChecked == true;
+        c.Sync.Passphrase = SyncPassphraseBox.Password;
+        if (int.TryParse(SyncIntervalBox.Text, out int syncInterval))
+            c.Sync.IntervalMinutes = Math.Clamp(syncInterval, 1, 120);
+        c.Sync.SyncMemories = SyncMemoriesCheck.IsChecked == true;
+        c.Sync.SyncReminders = SyncRemindersCheck.IsChecked == true;
+        c.Sync.SyncThreads = SyncThreadsCheck.IsChecked == true;
+        c.Sync.SyncNotes = SyncNotesCheck.IsChecked == true;
+        c.Sync.SyncPersona = SyncPersonaCheck.IsChecked == true;
+
+        var plugins = App.AssistantHost?.Plugins;
+        if (plugins != null)
+        {
+            plugins.SetPluginEnabled(IntegrationPluginService.BuiltInActivityTrackerId, PluginActivityTrackerCheck.IsChecked == true);
+            plugins.SetPluginEnabled(IntegrationPluginService.ExternalChromeMonitorId, PluginChromeMonitorCheck.IsChecked == true);
+            plugins.SetPluginEnabled(IntegrationPluginService.ExternalPomodoroPipeId, PluginPomodoroPipeCheck.IsChecked == true);
+            plugins.SetPluginEnabled(IntegrationPluginService.FeishuAssistantId, PluginFeishuCheck.IsChecked == true);
+        }
 
         _config.Save();
         _music.SetMusicFolder(c.MusicFolderPath);
@@ -1182,6 +1295,43 @@ public partial class SettingsWindow : Window
 
         McpLiveStatusText.Text = $"Pinned {pinned} safe tool(s) with SHA-256 anti-rug-pull hashes" +
                                  (blocked > 0 ? $" ({blocked} flagged tool(s) excluded)." : ".");
+    }
+
+    private void ApplyWorkMode_Click(object sender, RoutedEventArgs e)
+    {
+        EnableDesktopPetCheck.IsChecked = false;
+        EnableProactiveChatterCheck.IsChecked = false;
+        EnableScreenCheck.IsChecked = false;
+        EnableActivityMonitorCheck.IsChecked = false;
+        LaunchMonitorCheck.IsChecked = false;
+        PluginActivityTrackerCheck.IsChecked = false;
+        PluginChromeMonitorCheck.IsChecked = false;
+        SelectComboByTag(PersonaPresetCombo, PersonaService.PresetWork);
+        PersonaUseEmotesCheck.IsChecked = false;
+        UpdateScreenAwarenessPanel();
+        UpdateActivityMonitorPanel();
+    }
+
+    private void ApplyHomeMode_Click(object sender, RoutedEventArgs e)
+    {
+        EnableDesktopPetCheck.IsChecked = true;
+        EnableProactiveChatterCheck.IsChecked = true;
+        PluginActivityTrackerCheck.IsChecked = true;
+        SelectComboByTag(PersonaPresetCombo, PersonaService.PresetCompanion);
+        PersonaUseEmotesCheck.IsChecked = true;
+    }
+
+    private void BrowseSyncFolder_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Microsoft.Win32.OpenFolderDialog
+        {
+            Title = "Select Shared Cross-Device Sync Folder (OneDrive / iCloud / Syncthing / NAS)"
+        };
+        if (!string.IsNullOrWhiteSpace(SyncFolderPathBox.Text) && Directory.Exists(SyncFolderPathBox.Text))
+            dialog.InitialDirectory = SyncFolderPathBox.Text;
+
+        if (dialog.ShowDialog(this) == true)
+            SyncFolderPathBox.Text = dialog.FolderName;
     }
 
     private void Cancel_Click(object sender, RoutedEventArgs e)

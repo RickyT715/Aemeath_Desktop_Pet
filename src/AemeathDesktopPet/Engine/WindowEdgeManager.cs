@@ -141,6 +141,9 @@ public class WindowEdgeManager
 
     private void InstallHook()
     {
+        if (_winEventHook != IntPtr.Zero)
+            return;
+
         _hookDelegate = OnWinEvent;
         _winEventHook = Win32Api.SetWinEventHook(
             Win32Api.EVENT_OBJECT_LOCATIONCHANGE,
@@ -158,6 +161,7 @@ public class WindowEdgeManager
             Win32Api.UnhookWinEvent(_winEventHook);
             _winEventHook = IntPtr.Zero;
         }
+        _hookDelegate = null;
     }
 
     private void OnWinEvent(IntPtr hWinEventHook, uint eventType, IntPtr hwnd,

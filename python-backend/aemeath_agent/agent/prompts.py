@@ -111,7 +111,17 @@ def build_system_prompt(context: dict[str, Any] | None = None) -> str:
 - Days together with user: {days_together}
 """
 
-    parts = [CHARACTER_PROMPT, state_section, TOOL_INSTRUCTIONS]
+    persona_block = CHARACTER_PROMPT
+    try:
+        from aemeath_agent.config import get_settings
+
+        synced_persona = (get_settings().persona_prompt or "").strip()
+        if synced_persona:
+            persona_block = synced_persona
+    except Exception:
+        pass
+
+    parts = [persona_block, state_section, TOOL_INSTRUCTIONS]
 
     # Memory: USER BLOCK (MemGPT-style self-maintained user summary)
     user_block = _get_user_block()

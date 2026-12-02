@@ -136,6 +136,10 @@ public sealed partial class AssistantCoordinator
     private readonly AntigravityChatService? _antigravity;
     private readonly MemoryConsolidationService? _consolidation;
     private readonly SkillEngineService? _skills;
+    private readonly DailyPlannerService? _dailyPlanner;
+    private readonly FeishuAssistantService? _feishu;
+    private readonly BuiltInActivityTrackerService? _activityTracker;
+    private readonly CrossDeviceSyncService? _crossDeviceSync;
 
     public AssistantDatabase Database => _db;
     public CapabilityBroker Broker => _broker;
@@ -147,6 +151,10 @@ public sealed partial class AssistantCoordinator
     public WorkflowRecipeService? Recipes => _recipes;
     public ContextWindowManager? ContextWindow => _contextWindow;
     public AntigravityChatService? Antigravity => _antigravity;
+    public DailyPlannerService? DailyPlanner => _dailyPlanner;
+    public FeishuAssistantService? Feishu => _feishu;
+    public BuiltInActivityTrackerService? ActivityTracker => _activityTracker;
+    public CrossDeviceSyncService? CrossDeviceSync => _crossDeviceSync;
     public PolicyEngine Policy => _policy;
     public ConfigService Config => _config;
 
@@ -164,7 +172,11 @@ public sealed partial class AssistantCoordinator
         ContextWindowManager? contextWindow = null,
         AntigravityChatService? antigravity = null,
         MemoryConsolidationService? consolidation = null,
-        SkillEngineService? skills = null)
+        SkillEngineService? skills = null,
+        DailyPlannerService? dailyPlanner = null,
+        FeishuAssistantService? feishu = null,
+        BuiltInActivityTrackerService? activityTracker = null,
+        CrossDeviceSyncService? crossDeviceSync = null)
     {
         _config = config;
         _db = db;
@@ -180,6 +192,10 @@ public sealed partial class AssistantCoordinator
         _antigravity = antigravity;
         _consolidation = consolidation;
         _skills = skills;
+        _dailyPlanner = dailyPlanner;
+        _feishu = feishu;
+        _activityTracker = activityTracker;
+        _crossDeviceSync = crossDeviceSync;
     }
 
     public Task<AssistantTurnResponse> HandleUserInputAsync(
@@ -246,7 +262,16 @@ public sealed partial class AssistantCoordinator
                 CreatedReminder: created);
         }
 
-        // 2. Loop 1 — Deterministic Daily Brief
+        // 2. Loop 1 — Deterministic Daily Brief & AI Daily Schedule Planner
+        if (_dailyPlanner != null && IsDailyPlannerIntent(text))
+        {
+            var (_, narrative) = await _dailyPlanner.BuildAiEnhancedPlanAsync(chatService, ct: ct).ConfigureAwait(false);
+            return new AssistantTurnResponse(
+                narrative,
+                HandledLocally: true,
+                Citations: new[] { "[Source: Daily Schedule Planner]" });
+        }
+
         if (IsDailyBriefIntent(text))
         {
             var brief = _reminders.BuildDailyBrief();
@@ -254,6 +279,63 @@ public sealed partial class AssistantCoordinator
                 brief.ToMarkdownSummary(),
                 HandledLocally: true,
                 Citations: Array.Empty<string>());
+        }
+
+        // 2b. Plug-and-play Feishu Assistant (Calendar Sync & R3 Approval-Gated Send)
+        if (_feishu != null && IsFeishuCalendarSyncIntent(text))
+        {
+            var res = await _feishu.SyncCalendarReadOnlyAsync(ct: ct).ConfigureAwait(false);
+            return new AssistantTurnResponse(
+                res.Message,
+                HandledLocally: true,
+                Citations: new[] { "[Source: Feishu Assistant Plugin]" });
+        }
+
+        var feishuSendMatch = FeishuSendRegex().Match(text);
+        if (feishuSendMatch.Success && _broker.HasHandler(FeishuSendMessageCapabilityHandler.Id))
+        {
+            var msgBody = feishuSendMatch.Groups["body"].Value.Trim();
+            var payload = JsonSerializer.Serialize(new FeishuSendMessagePayload("Aemeath 飞书消息", msgBody, AsInteractiveCard: true));
+            var submitted = await _broker.SubmitAsync(
+                FeishuSendMessageCapabilityHandler.Id,
+                $"Send Feishu message: {TruncateText(msgBody, 40)}",
+                payload,
+                ct: ct).ConfigureAwait(false);
+            var feishuReply = submitted.Task.State == AssistantTaskState.Cancelled
+                ? $"[Local-Only Mode] Feishu external messaging is blocked: {submitted.Policy.Reason}"
+                : "Prepared an approval-gated Feishu message card in Tasks & Approvals (R3 external action — review and approve before sending).";
+            return new AssistantTurnResponse(
+                feishuReply,
+                HandledLocally: true,
+                Citations: new[] { "[Source: Feishu Assistant Plugin]" },
+                CreatedApprovalTask: submitted.Task);
+        }
+
+        // 2c. Built-In Activity Tracker Summary & Cross-Device Sync Intents
+        if (_activityTracker != null && IsRecentActivityIntent(text))
+        {
+            if (!_activityTracker.IsEnabled)
+            {
+                return new AssistantTurnResponse(
+                    "Built-in Activity Tracker plugin is currently disabled on this device (Work PC safe). Enable it in Settings -> Plugins if you want local activity summaries.",
+                    HandledLocally: true,
+                    Citations: Array.Empty<string>());
+            }
+
+            var summary = _activityTracker.GetRecentActivitySummary(TimeSpan.FromHours(6));
+            return new AssistantTurnResponse(
+                string.IsNullOrWhiteSpace(summary) ? "No local activity sessions recorded yet in the last 6 hours." : summary,
+                HandledLocally: true,
+                Citations: new[] { "[Source: Built-In Activity Tracker]" });
+        }
+
+        if (_crossDeviceSync != null && IsCrossDeviceSyncIntent(text))
+        {
+            var report = _crossDeviceSync.SyncNow();
+            return new AssistantTurnResponse(
+                report.Message,
+                HandledLocally: true,
+                Citations: new[] { "[Source: Cross-Device Sync]" });
         }
 
         // 3. Loop 3 — Explicit Remember / Forget commands
@@ -900,6 +982,45 @@ public sealed partial class AssistantCoordinator
             || lower.Contains("今天有什么安排", StringComparison.Ordinal);
     }
 
+    private static bool IsDailyPlannerIntent(string text)
+    {
+        var lower = text.ToLowerInvariant();
+        return lower is "plan my day" or "daily plan" or "today schedule" or "规划今天" or "今日日程" or "日程表" or "日程规划"
+            || lower.Contains("plan my day", StringComparison.Ordinal)
+            || lower.Contains("daily schedule", StringComparison.Ordinal)
+            || lower.Contains("规划今天", StringComparison.Ordinal)
+            || lower.Contains("今日日程", StringComparison.Ordinal)
+            || lower.Contains("日程规划", StringComparison.Ordinal)
+            || lower.Contains("生成日程", StringComparison.Ordinal);
+    }
+
+    private static bool IsFeishuCalendarSyncIntent(string text)
+    {
+        var lower = text.ToLowerInvariant();
+        return lower.Contains("sync feishu", StringComparison.Ordinal)
+            || lower.Contains("feishu calendar", StringComparison.Ordinal)
+            || lower.Contains("同步飞书", StringComparison.Ordinal)
+            || lower.Contains("飞书日历", StringComparison.Ordinal);
+    }
+
+    private static bool IsRecentActivityIntent(string text)
+    {
+        var lower = text.ToLowerInvariant();
+        return lower.Contains("what did i do", StringComparison.Ordinal)
+            || lower.Contains("recent activity", StringComparison.Ordinal)
+            || lower.Contains("最近干了什么", StringComparison.Ordinal)
+            || lower.Contains("最近活动", StringComparison.Ordinal);
+    }
+
+    private static bool IsCrossDeviceSyncIntent(string text)
+    {
+        var lower = text.ToLowerInvariant();
+        return lower is "sync now" or "sync devices" or "跨机同步" or "同步设备"
+            || lower.Contains("cross-device sync", StringComparison.Ordinal)
+            || lower.Contains("跨机同步", StringComparison.Ordinal)
+            || lower.Contains("多设备同步", StringComparison.Ordinal);
+    }
+
     private AssistantTurnResponse BuildKnowledgeHitResponse(string query, IReadOnlyList<KnowledgeSearchHit> hits)
     {
         var suspicious = hits.Any(h => ContainsPromptInjectionAttempt(h.Snippet));
@@ -971,6 +1092,9 @@ public sealed partial class AssistantCoordinator
 
     [GeneratedRegex(@"^(?:/antigravity|/agy|send\s+to\s+antigravity|发到\s*antigravity|发送到\s*antigravity)\s*[:：]?\s*(?<msg>.+)$", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled)]
     private static partial Regex AntigravityDispatchRegex();
+
+    [GeneratedRegex(@"^(?:send\s+feishu|feishu\s+send|发飞书|发送到飞书)\s*[:：]?\s*(?<body>.+)$", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled)]
+    private static partial Regex FeishuSendRegex();
 
     [GeneratedRegex(@"^(?:draft\s+(?:email|mail)|写邮件草稿)\s+(?:to\s+)?(?<to>[^\s:：]+)\s+(?<subject>[^:：]+)[:：]\s*(?<body>.+)$", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled)]
     private static partial Regex EmailDraftRegex();

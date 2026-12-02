@@ -19,8 +19,11 @@ public sealed class ReminderSchedulerService : BackgroundService
     private readonly AssistantDatabase? _db;
     private readonly ContextWindowManager? _contextWindow;
     private readonly ConfigService? _config;
+    private readonly BuiltInActivityTrackerService? _activityTracker;
+    private readonly CrossDeviceSyncService? _crossDeviceSync;
     private readonly HashSet<string> _notifiedKeys = new(StringComparer.Ordinal);
     private DateTime _lastIdleCompactionCheckUtc = DateTime.MinValue;
+    private DateTime _lastSyncCheckUtc = DateTime.MinValue;
 
     public event Action<ReminderItem>? ReminderDue;
 
@@ -32,7 +35,9 @@ public sealed class ReminderSchedulerService : BackgroundService
         ILocalEmbeddingProvider? embedder = null,
         AssistantDatabase? db = null,
         ContextWindowManager? contextWindow = null,
-        ConfigService? config = null)
+        ConfigService? config = null,
+        BuiltInActivityTrackerService? activityTracker = null,
+        CrossDeviceSyncService? crossDeviceSync = null)
     {
         _reminders = reminders;
         _automations = automations;
@@ -42,6 +47,8 @@ public sealed class ReminderSchedulerService : BackgroundService
         _db = db;
         _contextWindow = contextWindow;
         _config = config;
+        _activityTracker = activityTracker;
+        _crossDeviceSync = crossDeviceSync;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -53,10 +60,12 @@ public sealed class ReminderSchedulerService : BackgroundService
             {
                 var now = DateTime.UtcNow;
                 CheckDueReminders(now);
+                _activityTracker?.SampleForegroundOnce(elapsedSeconds: 15.0, nowUtc: now);
                 if (_automations != null)
                     await _automations.EvaluateDueRulesAsync(now, stoppingToken).ConfigureAwait(false);
                 _consolidation?.RunIfDue(now);
                 TryIdleThreadCompaction(now);
+                TryCrossDeviceSync(now);
                 if (_ragGovernor != null)
                     await _ragGovernor.EvictIfIdleAsync(_embedder, now, stoppingToken).ConfigureAwait(false);
             }
@@ -75,6 +84,19 @@ public sealed class ReminderSchedulerService : BackgroundService
                 break;
             }
         }
+    }
+
+    internal bool TryCrossDeviceSync(DateTime nowUtc)
+    {
+        if (_crossDeviceSync == null || !_crossDeviceSync.IsConfigured)
+            return false;
+
+        var intervalMins = Math.Clamp(_config?.Config.Sync.IntervalMinutes ?? 5, 1, 120);
+        if ((nowUtc - _lastSyncCheckUtc) < TimeSpan.FromMinutes(intervalMins))
+            return false;
+
+        _lastSyncCheckUtc = nowUtc;
+        return _crossDeviceSync.SyncNow().Succeeded;
     }
 
     internal int TryIdleThreadCompaction(DateTime nowUtc)
@@ -152,6 +174,12 @@ public sealed class AssistantHost : IDisposable
     public AgenticToolOrchestrator AgentOrchestrator => Services.GetRequiredService<AgenticToolOrchestrator>();
     public AntigravityChatService Antigravity => Services.GetRequiredService<AntigravityChatService>();
     public InternalApiServer InternalBridge => Services.GetRequiredService<InternalApiServer>();
+    public DeviceProfileService DeviceProfile => Services.GetRequiredService<DeviceProfileService>();
+    public IntegrationPluginService Plugins => Services.GetRequiredService<IntegrationPluginService>();
+    public BuiltInActivityTrackerService ActivityTracker => Services.GetRequiredService<BuiltInActivityTrackerService>();
+    public FeishuAssistantService Feishu => Services.GetRequiredService<FeishuAssistantService>();
+    public DailyPlannerService DailyPlanner => Services.GetRequiredService<DailyPlannerService>();
+    public CrossDeviceSyncService CrossDeviceSync => Services.GetRequiredService<CrossDeviceSyncService>();
     public AssistantCoordinator Coordinator => Services.GetRequiredService<AssistantCoordinator>();
     public ReminderSchedulerService Scheduler => Services.GetRequiredService<ReminderSchedulerService>();
 
@@ -178,6 +206,24 @@ public sealed class AssistantHost : IDisposable
         builder.Services.AddSingleton<ILocalOcrService>(_ => new WindowsNativeOcrService());
         builder.Services.AddSingleton<PolicyEngine>();
         builder.Services.AddSingleton<McpClientService>();
+        builder.Services.AddSingleton<DeviceProfileService>(_ => new DeviceProfileService(dataRoot.DirectoryPath));
+        builder.Services.AddSingleton<IntegrationPluginService>(sp =>
+            new IntegrationPluginService(
+                dataRoot.DirectoryPath,
+                sp.GetRequiredService<DeviceProfileService>(),
+                sp.GetRequiredService<AssistantDatabase>()));
+        builder.Services.AddSingleton<BuiltInActivityTrackerService>(sp =>
+            new BuiltInActivityTrackerService(
+                sp.GetRequiredService<AssistantDatabase>(),
+                sp.GetRequiredService<EnvironmentDetector>(),
+                sp.GetRequiredService<IntegrationPluginService>(),
+                () => sp.GetRequiredService<ConfigService>().Config.ScreenAwareness));
+        builder.Services.AddSingleton<FeishuAssistantService>(sp =>
+            new FeishuAssistantService(
+                () => sp.GetRequiredService<ConfigService>().Config,
+                sp.GetRequiredService<AssistantDatabase>(),
+                sp.GetRequiredService<PolicyEngine>(),
+                sp.GetRequiredService<IntegrationPluginService>()));
         builder.Services.AddSingleton<ReminderAndBriefService>();
         builder.Services.AddSingleton<CapabilityBroker>(sp =>
         {
@@ -193,6 +239,7 @@ public sealed class AssistantHost : IDisposable
             broker.Register(new EmailDraftCapabilityHandler(dataRoot.DirectoryPath));
             broker.Register(new AppLaunchCapabilityHandler(db, dataRoot.DirectoryPath));
             broker.Register(new McpToolCapabilityHandler(sp.GetRequiredService<McpClientService>(), db));
+            broker.Register(new FeishuSendMessageCapabilityHandler(sp.GetRequiredService<FeishuAssistantService>()));
             return broker;
         });
         builder.Services.AddSingleton<ContextCaptureService>(sp =>
@@ -247,10 +294,26 @@ public sealed class AssistantHost : IDisposable
             new ContextWindowManager(
                 sp.GetRequiredService<AssistantDatabase>(),
                 sp.GetRequiredService<CanonicalMemoryManager>(),
-                dataRoot.DirectoryPath));
+                dataRoot.DirectoryPath,
+                () => sp.GetRequiredService<ConfigService>().Config));
         builder.Services.AddSingleton<SkillEngineService>(_ => new SkillEngineService(dataRoot.DirectoryPath));
         builder.Services.AddSingleton<AgenticToolOrchestrator>();
         builder.Services.AddSingleton<MemoryConsolidationService>();
+        builder.Services.AddSingleton<DailyPlannerService>(sp =>
+            new DailyPlannerService(
+                sp.GetRequiredService<ReminderAndBriefService>(),
+                sp.GetRequiredService<LocalConnectorService>(),
+                sp.GetRequiredService<CanonicalMemoryManager>(),
+                sp.GetRequiredService<CapabilityBroker>(),
+                sp.GetRequiredService<BuiltInActivityTrackerService>(),
+                sp.GetRequiredService<PolicyEngine>(),
+                () => sp.GetRequiredService<ConfigService>().Config));
+        builder.Services.AddSingleton<CrossDeviceSyncService>(sp =>
+            new CrossDeviceSyncService(
+                sp.GetRequiredService<AssistantDatabase>(),
+                sp.GetRequiredService<ConfigService>(),
+                sp.GetRequiredService<DeviceProfileService>(),
+                dataRoot.DirectoryPath));
         builder.Services.AddSingleton<AntigravityChatService>(sp =>
             new AntigravityChatService(
                 () => sp.GetRequiredService<ConfigService>().Config.Antigravity,
@@ -271,7 +334,11 @@ public sealed class AssistantHost : IDisposable
                 sp.GetRequiredService<ContextWindowManager>(),
                 sp.GetRequiredService<AntigravityChatService>(),
                 sp.GetRequiredService<MemoryConsolidationService>(),
-                sp.GetRequiredService<SkillEngineService>()));
+                sp.GetRequiredService<SkillEngineService>(),
+                sp.GetRequiredService<DailyPlannerService>(),
+                sp.GetRequiredService<FeishuAssistantService>(),
+                sp.GetRequiredService<BuiltInActivityTrackerService>(),
+                sp.GetRequiredService<CrossDeviceSyncService>()));
         builder.Services.AddSingleton<VoiceAssistantSessionService>(sp =>
         {
             var cfg = sp.GetRequiredService<ConfigService>();
@@ -306,7 +373,9 @@ public sealed class AssistantHost : IDisposable
                 sp.GetRequiredService<ILocalEmbeddingProvider>(),
                 sp.GetRequiredService<AssistantDatabase>(),
                 sp.GetRequiredService<ContextWindowManager>(),
-                sp.GetRequiredService<ConfigService>()));
+                sp.GetRequiredService<ConfigService>(),
+                sp.GetRequiredService<BuiltInActivityTrackerService>(),
+                sp.GetRequiredService<CrossDeviceSyncService>()));
         builder.Services.AddHostedService(sp => sp.GetRequiredService<ReminderSchedulerService>());
 
         var host = builder.Build();

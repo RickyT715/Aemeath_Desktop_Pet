@@ -19,6 +19,10 @@ public static class SecretKeys
     public const string BackendTavilyApiKey = "backend.tavily_api_key";
     public const string BackendOpenWeatherApiKey = "backend.openweather_api_key";
     public const string OpenAiCompatApiKey = "ai.openai_compat_api_key";
+    public const string FeishuAppSecret = "feishu.app_secret";
+    public const string FeishuWebhookUrl = "feishu.webhook_url";
+    public const string FeishuWebhookSignSecret = "feishu.webhook_sign_secret";
+    public const string SyncPassphrase = "sync.passphrase";
 }
 
 public sealed record VaultHealthStatus(
@@ -213,6 +217,10 @@ public static class SecretMigrationHelper
         migratedAny |= MigrateField(config.Backend.TavilyApiKey, SecretKeys.BackendTavilyApiKey, v => config.Backend.TavilyApiKey = v, vault);
         migratedAny |= MigrateField(config.Backend.OpenWeatherMapApiKey, SecretKeys.BackendOpenWeatherApiKey, v => config.Backend.OpenWeatherMapApiKey = v, vault);
         migratedAny |= MigrateField(config.OpenAiCompatApiKey, SecretKeys.OpenAiCompatApiKey, v => config.OpenAiCompatApiKey = v, vault);
+        migratedAny |= MigrateField(config.Feishu.AppSecret, SecretKeys.FeishuAppSecret, v => config.Feishu.AppSecret = v, vault);
+        migratedAny |= MigrateField(config.Feishu.WebhookUrl, SecretKeys.FeishuWebhookUrl, v => config.Feishu.WebhookUrl = v, vault);
+        migratedAny |= MigrateField(config.Feishu.WebhookSignSecret, SecretKeys.FeishuWebhookSignSecret, v => config.Feishu.WebhookSignSecret = v, vault);
+        migratedAny |= MigrateField(config.Sync.Passphrase, SecretKeys.SyncPassphrase, v => config.Sync.Passphrase = v, vault);
 
         config.SecretsStoredInVault = true;
         config.VaultSecretKeys = vault.ListKeys().ToList();
@@ -232,6 +240,10 @@ public static class SecretMigrationHelper
         vault.SetSecret(SecretKeys.BackendTavilyApiKey, config.Backend.TavilyApiKey);
         vault.SetSecret(SecretKeys.BackendOpenWeatherApiKey, config.Backend.OpenWeatherMapApiKey);
         vault.SetSecret(SecretKeys.OpenAiCompatApiKey, config.OpenAiCompatApiKey);
+        vault.SetSecret(SecretKeys.FeishuAppSecret, config.Feishu.AppSecret);
+        vault.SetSecret(SecretKeys.FeishuWebhookUrl, config.Feishu.WebhookUrl);
+        vault.SetSecret(SecretKeys.FeishuWebhookSignSecret, config.Feishu.WebhookSignSecret);
+        vault.SetSecret(SecretKeys.SyncPassphrase, config.Sync.Passphrase);
 
         config.SecretsStoredInVault = true;
         config.VaultSecretKeys = vault.ListKeys().ToList();
@@ -252,6 +264,10 @@ public static class SecretMigrationHelper
         clone.Tts.OpenAiTtsApiKey = "";
         clone.Backend.TavilyApiKey = "";
         clone.Backend.OpenWeatherMapApiKey = "";
+        clone.Feishu.AppSecret = "";
+        clone.Feishu.WebhookUrl = "";
+        clone.Feishu.WebhookSignSecret = "";
+        clone.Sync.Passphrase = "";
         clone.SecretsStoredInVault = true;
         return clone;
     }

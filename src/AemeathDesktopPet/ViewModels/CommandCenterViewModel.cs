@@ -146,6 +146,8 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
     private string _connectorPathInput = "";
     private string _contextBudgetLabel = "Context: 0/12k (0%)";
     private string _usageLedgerSummary = "30d LLM: 0 calls";
+    private string _pluginsSummary = "";
+    private string _syncSummary = "";
     private string _newAutomationName = "";
     private string _newAutomationSchedule = "60m";
     private VoiceSessionState _voiceState = VoiceSessionState.Idle;
@@ -423,6 +425,18 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
     {
         get => _usageLedgerSummary;
         private set { _usageLedgerSummary = value; OnPropertyChanged(); }
+    }
+
+    public string PluginsSummary
+    {
+        get => _pluginsSummary;
+        private set { _pluginsSummary = value; OnPropertyChanged(); }
+    }
+
+    public string SyncSummary
+    {
+        get => _syncSummary;
+        private set { _syncSummary = value; OnPropertyChanged(); }
     }
 
     public string NewAutomationName
@@ -1034,6 +1048,13 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
             {
                 StatusNotice = $"Reminder \"{resp.CreatedReminder.Title}\" scheduled.";
             }
+
+            if (_host.Config.Config.SpeakCommandCenterReplies &&
+                _host.Config.Config.Tts.Enabled &&
+                !string.IsNullOrWhiteSpace(resp.ReplyText))
+            {
+                _ = _host.VoiceSession.SpeakTextIfEnabledAsync(resp.ReplyText);
+            }
         }
         finally
         {
@@ -1581,6 +1602,71 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         RefreshAll();
     }
 
+    // --- V6 Daily Schedule Planner, Feishu Assistant & Cross-Device Sync Controls ---
+
+    public async Task GenerateDailySchedulePlanAsync()
+    {
+        var activeChat = _host.Sidecar.CreateLiveChatService() ?? _getChatService();
+        var (plan, narrative) = await _host.DailyPlanner.BuildAiEnhancedPlanAsync(activeChat).ConfigureAwait(false);
+        DispatchUi(() =>
+        {
+            BriefSummary = narrative;
+            StatusNotice = $"Daily schedule ready: {plan.Blocks.Count} block(s), {plan.FreeSlots.Count} focus slot(s).";
+        });
+    }
+
+    public async Task SaveDailyPlanNoteAsync()
+    {
+        var plan = _host.DailyPlanner.BuildDailyPlan();
+        var submitted = await _host.DailyPlanner.ProposePlanScratchNoteAsync(plan).ConfigureAwait(false);
+        DispatchUi(() =>
+        {
+            StatusNotice = submitted.Task != null
+                ? $"Queued reversible R1 Daily Plan note \"{submitted.Task.Title}\" in Tasks & Approvals."
+                : "Daily Plan note was already queued.";
+            RefreshApprovalsAndReceipts();
+            RefreshStatus();
+            SelectedSection = CommandCenterSection.Approvals;
+        });
+    }
+
+    public async Task SyncFeishuCalendarAsync()
+    {
+        var result = await _host.Feishu.SyncCalendarReadOnlyAsync().ConfigureAwait(false);
+        DispatchUi(() =>
+        {
+            StatusNotice = result.Message;
+            RefreshConnectorsAndToday();
+            RefreshDiagnostics();
+        });
+    }
+
+    public async Task SendDailyPlanToFeishuAsync()
+    {
+        var plan = _host.DailyPlanner.BuildDailyPlan();
+        var submitted = await _host.DailyPlanner.ProposeFeishuDailyBriefAsync(plan).ConfigureAwait(false);
+        DispatchUi(() =>
+        {
+            if (submitted.Task.State == AssistantTaskState.Cancelled)
+            {
+                StatusNotice = $"Blocked by Execution Profile: {submitted.Policy.Reason}";
+                RefreshAudit();
+                return;
+            }
+            StatusNotice = $"Queued R3 Feishu Daily Plan card \"{submitted.Task.Title}\" in Tasks & Approvals.";
+            RefreshApprovalsAndReceipts();
+            RefreshStatus();
+            SelectedSection = CommandCenterSection.Approvals;
+        });
+    }
+
+    public void SyncDevicesNow()
+    {
+        var report = _host.CrossDeviceSync.SyncNow();
+        StatusNotice = report.Message;
+        RefreshAll();
+    }
+
     // --- Live Python Sidecar Controls ---
 
     public async Task StartSidecarAsync()
@@ -1708,6 +1794,13 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         var tokLabel = totalTok >= 1000 ? $"{totalTok / 1000.0:F1}k" : $"{totalTok}";
         var cacheLabel = usage.TotalCachedTokens >= 1000 ? $"{usage.TotalCachedTokens / 1000.0:F1}k" : $"{usage.TotalCachedTokens}";
         UsageLedgerSummary = $"30d LLM Usage: {usage.TotalCalls} call(s) · {tokLabel} tok ({cacheLabel} cached) · avg {usage.AverageLatencyMs:F0} ms · ~${usage.TotalEstimatedCostUsd:F3}";
+
+        var allPlugins = _host.Plugins.ListPlugins();
+        var enabledPlugins = allPlugins.Where(p => p.IsEnabled).Select(p => p.Manifest.Id).ToList();
+        var deviceMode = _host.DeviceProfile.Profile.Mode;
+        var petState = _host.Config.Config.EnableDesktopPet ? "Pet On" : "Pet Off (Work Mode)";
+        PluginsSummary = $"Device: {_host.DeviceProfile.Profile.DeviceName} ({deviceMode} · {petState}) · Active plugins ({enabledPlugins.Count}/{allPlugins.Count}): {(enabledPlugins.Count > 0 ? string.Join(", ", enabledPlugins) : "none")}";
+        SyncSummary = $"Cross-Device Sync: {(_host.CrossDeviceSync.IsConfigured ? _host.CrossDeviceSync.LastSyncSummary : "Disabled (configure shared folder in Settings -> Plugins & Sync)")}";
 
         var backend = _host.Sidecar.Manager ?? _getBackend();
         if (_host.Config.Config.ResolveExecutionProfile() == ExecutionProfile.LocalOnly)

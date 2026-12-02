@@ -30,9 +30,10 @@ public partial class PetWindow : Window
     // Particle TextBlocks pool
     private readonly Dictionary<Particle, TextBlock> _particleElements = new();
 
-    // Click-through state
+    // Click-through & Pet visibility tray items
     private bool _isClickThrough;
     private MenuItem? _clickThroughTrayItem;
+    private MenuItem? _petVisibleTrayItem;
 
     // Drag state
     private Point _dragClickOffset;
@@ -124,16 +125,8 @@ public partial class PetWindow : Window
         _vm.Glitch.GlitchFrameChanged += OnGlitchFrame;
         _vm.Glitch.GlitchEnded += OnGlitchEnded;
 
-        // Create cat window if enabled
-        if (_vm.Config.Config.EnableBlackCat)
-            CreateCatWindow();
-
-        // Start idle bubble timer
-        _idleBubbleTimer.Start();
-
-        // Show greeting bubble
-        var greeting = OfflineResponses.GetGreeting(_vm.CurrentStats, DateTime.Now);
-        SpeechBubbleControl.ShowMessage(greeting, 5.0);
+        // Apply Desktop Pet visibility (supports Work PC / Pet-Off mode while keeping Tray + Command Center + Reminders active)
+        ApplyDesktopPetVisibility(initialStartup: true);
 
         // Set up global hotkey for push-to-talk
         SetupGlobalHotkey();
@@ -151,17 +144,19 @@ public partial class PetWindow : Window
         UpdateScreenWatchBadge();
         UpdateAssistantStatusVisuals();
 
-        // Surface local due reminders as Aemeath speech bubble + stacked interactive desktop toast (DND-safe in fullscreen)
+        // Surface local due reminders as optional Aemeath speech bubble + stacked interactive desktop toast
         if (_vm.AssistantHost != null)
         {
             _vm.AssistantHost.Scheduler.ReminderDue += reminder =>
             {
                 Dispatcher.BeginInvoke(() =>
                 {
-                    var isFullscreenDnd = _vm.Environment.IsFullscreenAppActive();
+                    var isFullscreenDnd = _vm.Config.Config.DeferRemindersInFullscreen
+                        && _vm.Environment.IsFullscreenAppActive();
                     if (!isFullscreenDnd)
                     {
-                        SpeechBubbleControl.ShowMessage($"Reminder: {reminder.Title}", 8.0);
+                        if (_vm.Config.Config.EnableDesktopPet && IsVisible)
+                            SpeechBubbleControl.ShowMessage($"Reminder: {reminder.Title}", 8.0);
                         try
                         {
                             var toast = new ReminderToastWindow(
@@ -407,23 +402,68 @@ public partial class PetWindow : Window
 
     private void OpenSettings()
     {
-        var settings = new SettingsWindow(_vm.Config, _vm.Music, _vm.BackendManager)
-        {
-            Owner = this
-        };
+        var settings = new SettingsWindow(_vm.Config, _vm.Music, _vm.BackendManager);
+        if (IsVisible)
+            settings.Owner = this;
+        else
+            settings.WindowStartupLocation = WindowStartupLocation.CenterScreen;
+
         if (settings.ShowDialog() == true)
         {
             _vm.ApplySettings();
             UpdateScreenWatchBadge();
+            ApplyDesktopPetVisibility(initialStartup: false);
+        }
+    }
 
-            // Handle cat window enable/disable
-            if (_vm.Config.Config.EnableBlackCat && _catWindow == null)
-                CreateCatWindow();
-            else if (!_vm.Config.Config.EnableBlackCat && _catWindow != null)
+    private void ApplyDesktopPetVisibility(bool initialStartup)
+    {
+        var petEnabled = _vm.Config.Config.EnableDesktopPet;
+        if (_petVisibleTrayItem != null)
+            _petVisibleTrayItem.IsChecked = petEnabled;
+
+        if (!petEnabled)
+        {
+            _idleBubbleTimer.Stop();
+            _vm.PausePetVisualEngines();
+            if (_catWindow != null)
             {
                 _catWindow.Close();
                 _catWindow = null;
             }
+            Hide();
+            return;
+        }
+
+        Show();
+        _vm.ResumePetVisualEngines();
+
+        if (_vm.Config.Config.EnableBlackCat && _catWindow == null)
+            CreateCatWindow();
+        else if (!_vm.Config.Config.EnableBlackCat && _catWindow != null)
+        {
+            _catWindow.Close();
+            _catWindow = null;
+        }
+        else if (_catWindow != null && !_catWindow.IsVisible)
+        {
+            _catWindow.Show();
+        }
+
+        if (_vm.Config.Config.EnableProactiveChatter)
+        {
+            if (!_idleBubbleTimer.IsEnabled)
+                _idleBubbleTimer.Start();
+        }
+        else
+        {
+            _idleBubbleTimer.Stop();
+        }
+
+        if (initialStartup && _vm.Config.Config.EnableProactiveChatter)
+        {
+            var greeting = OfflineResponses.GetGreeting(_vm.CurrentStats, DateTime.Now);
+            SpeechBubbleControl.ShowMessage(greeting, 5.0);
         }
     }
 
@@ -862,6 +902,9 @@ public partial class PetWindow : Window
 
     private async void OnIdleBubbleTick(object? sender, EventArgs e)
     {
+        if (!_vm.Config.Config.EnableDesktopPet || !_vm.Config.Config.EnableProactiveChatter)
+            return;
+
         var rng = new Random();
 
         // Resolve context and look up configured frequency
@@ -917,6 +960,23 @@ public partial class PetWindow : Window
                 var text = await GetPomodoroAiResponseAsync(prompt, OfflineResponses.IdleChatter);
                 SpeechBubbleControl.ShowMessage(text, 5.0);
                 _lastSpeechTime = DateTime.Now;
+                return;
+            }
+        }
+
+        // Try built-in Activity Tracker plugin chatter when external ActivityMonitor is not used
+        if (_vm.AssistantHost?.ActivityTracker is { IsEnabled: true } builtInTracker && _vm.Chat.IsAvailable)
+        {
+            var builtInSummary = builtInTracker.GetRecentActivitySummary(TimeSpan.FromMinutes(30));
+            if (!string.IsNullOrEmpty(builtInSummary))
+            {
+                _vm.ObservationBuffer.AddObservation("activity", builtInSummary, context.ToString());
+                var prompt = $"[Idle Chatter] {builtInSummary}. Say something short (1-2 sentences) — casually check in or chat about what the user has been doing recently.";
+                var text = await GetPomodoroAiResponseAsync(prompt, OfflineResponses.IdleChatter);
+                SpeechBubbleControl.ShowMessage(text, 5.0);
+                _lastSpeechTime = DateTime.Now;
+                if (_vm.Config.Config.Tts.SpeakIdleChatter && _vm.Tts.IsAvailable)
+                    _ = _vm.Tts.SpeakAsync(text);
                 return;
             }
         }
@@ -980,36 +1040,56 @@ public partial class PetWindow : Window
         // Tray context menu
         var trayMenu = new ContextMenu();
 
-        var showItem = new MenuItem { Header = "Show Aemeath" };
-        showItem.Click += (_, _) =>
+        var centerTrayItem = new MenuItem { Header = "Open Command Center (Schedule & Assistant)", FontWeight = FontWeights.SemiBold };
+        centerTrayItem.Click += (_, _) => OpenCommandCenter(CommandCenterSection.Today);
+
+        var quickTrayItem = new MenuItem { Header = "Quick Input (Alt+Space)" };
+        quickTrayItem.Click += (_, _) => OpenQuickInput();
+
+        _petVisibleTrayItem = new MenuItem
         {
-            Show();
-            _catWindow?.Show();
-            Activate();
+            Header = "Show Desktop Pet",
+            IsCheckable = true,
+            IsChecked = _vm.Config.Config.EnableDesktopPet
+        };
+        _petVisibleTrayItem.Click += (_, _) =>
+        {
+            _vm.Config.Config.EnableDesktopPet = !_vm.Config.Config.EnableDesktopPet;
+            _vm.Config.Save();
+            ApplyDesktopPetVisibility(initialStartup: false);
+            if (_vm.Config.Config.EnableDesktopPet)
+                Activate();
         };
 
-        var centerTrayItem = new MenuItem { Header = "Open Command Center", FontWeight = FontWeights.SemiBold };
-        centerTrayItem.Click += (_, _) =>
+        var workModeItem = new MenuItem { Header = "Work PC Mode (Pet Off / Assistant Only)" };
+        workModeItem.Click += (_, _) =>
         {
-            Show();
+            _vm.ApplyWorkModePreset();
+            UpdateScreenWatchBadge();
+            ApplyDesktopPetVisibility(initialStartup: false);
             OpenCommandCenter(CommandCenterSection.Today);
         };
 
-        var quickTrayItem = new MenuItem { Header = "Quick Input" };
-        quickTrayItem.Click += (_, _) => OpenQuickInput();
+        var homeModeItem = new MenuItem { Header = "Home Companion Mode (Pet On)" };
+        homeModeItem.Click += (_, _) =>
+        {
+            _vm.ApplyHomeModePreset();
+            UpdateScreenWatchBadge();
+            ApplyDesktopPetVisibility(initialStartup: false);
+            Activate();
+        };
 
         var chatTrayItem = new MenuItem { Header = "Chat" };
-        chatTrayItem.Click += (_, _) =>
-        {
-            Show();
-            OpenChat();
-        };
+        chatTrayItem.Click += (_, _) => OpenChat();
 
         var planeTrayItem = new MenuItem { Header = "Paper Plane" };
         planeTrayItem.Click += (_, _) =>
         {
-            Show();
-            _vm.OnPaperPlaneRequested();
+            if (_vm.Config.Config.EnableDesktopPet)
+            {
+                Show();
+                _vm.OnPaperPlaneRequested();
+            }
         };
 
         _clickThroughTrayItem = new MenuItem
@@ -1021,11 +1101,7 @@ public partial class PetWindow : Window
         _clickThroughTrayItem.Click += (_, _) => ToggleClickThrough();
 
         var settingsTrayItem = new MenuItem { Header = "Settings" };
-        settingsTrayItem.Click += (_, _) =>
-        {
-            Show();
-            OpenSettings();
-        };
+        settingsTrayItem.Click += (_, _) => OpenSettings();
 
         var quitItem = new MenuItem { Header = "Quit" };
         quitItem.Click += (_, _) => Application.Current.Shutdown();
@@ -1033,7 +1109,10 @@ public partial class PetWindow : Window
         trayMenu.Items.Add(centerTrayItem);
         trayMenu.Items.Add(quickTrayItem);
         trayMenu.Items.Add(new Separator());
-        trayMenu.Items.Add(showItem);
+        trayMenu.Items.Add(_petVisibleTrayItem);
+        trayMenu.Items.Add(workModeItem);
+        trayMenu.Items.Add(homeModeItem);
+        trayMenu.Items.Add(new Separator());
         trayMenu.Items.Add(chatTrayItem);
         trayMenu.Items.Add(planeTrayItem);
         trayMenu.Items.Add(new Separator());
@@ -1045,9 +1124,16 @@ public partial class PetWindow : Window
         _trayIcon.ContextMenu = trayMenu;
         _trayIcon.TrayMouseDoubleClick += (_, _) =>
         {
-            Show();
-            _catWindow?.Show();
-            Activate();
+            if (_vm.Config.Config.EnableDesktopPet)
+            {
+                Show();
+                _catWindow?.Show();
+                Activate();
+            }
+            else
+            {
+                OpenCommandCenter(CommandCenterSection.Today);
+            }
         };
     }
 }
