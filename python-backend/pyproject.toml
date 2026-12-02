@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "aemeath-agent"
 version = "0.7.0"
 description = "Aemeath Personal AI Assistant - Optional Local FastAPI/LangGraph Cognitive Sidecar"
-readme = "../README.md"
+readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [
