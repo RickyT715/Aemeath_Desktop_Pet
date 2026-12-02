@@ -23,6 +23,7 @@ public static class SecretKeys
     public const string FeishuWebhookUrl = "feishu.webhook_url";
     public const string FeishuWebhookSignSecret = "feishu.webhook_sign_secret";
     public const string SyncPassphrase = "sync.passphrase";
+    public const string MemoryDataEncryptionKey = "memory.dek_b64";
 }
 
 public sealed record VaultHealthStatus(

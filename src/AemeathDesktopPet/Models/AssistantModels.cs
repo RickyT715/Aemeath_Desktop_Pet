@@ -106,8 +106,27 @@ public sealed class CanonicalMemoryItem
     public DateTime ValidFromUtc { get; set; } = DateTime.UtcNow;
     public DateTime? ValidUntilUtc { get; set; }
     public string SupersededById { get; set; } = "";
+    public string SensitivityTier { get; set; } = "L0"; // "L0", "L1", "L2", "L3"
+    public string ScopeTagsJson { get; set; } = "[\"general\"]";
+    public string SceneKey { get; set; } = "";
+    public bool IsEncrypted { get; set; }
+    public byte[]? CiphertextBlob { get; set; }
+    public string NonceB64 { get; set; } = "";
+    public string TagB64 { get; set; } = "";
+    public string SearchSummary { get; set; } = "";
+    public string EvidenceQuote { get; set; } = "";
+    public string ContentHash { get; set; } = "";
+    public int? TtlDays { get; set; }
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
     public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
+
+    public string TierBadge => (SensitivityTier ?? "L0").ToUpperInvariant() switch
+    {
+        "L2" => "L2 🔒 Private",
+        "L1" => "L1 Preference",
+        "L3" => "L3 🔐 Vault",
+        _ => "L0 General"
+    };
 }
 
 public sealed class AssistantTaskRecord

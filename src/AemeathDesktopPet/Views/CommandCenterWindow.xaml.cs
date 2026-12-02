@@ -303,6 +303,7 @@ public partial class CommandCenterWindow : Window
     }
 
     private void AddMemory_Click(object sender, RoutedEventArgs e) => _vm.AddCanonicalMemory();
+    private void CycleMemoryTier_Click(object sender, RoutedEventArgs e) => _vm.CycleMemoryTier();
 
     private void NewMemoryBox_KeyDown(object sender, KeyEventArgs e)
     {
@@ -326,6 +327,49 @@ public partial class CommandCenterWindow : Window
     {
         if (sender is Button { Tag: string id })
             await RunSafeAsync(() => _vm.ForgetCanonicalMemoryAsync(id, preventRelearn: true));
+    }
+
+    private async void ApproveMemoryProposal_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string id })
+            await RunSafeAsync(() => _vm.ApproveMemoryProposalAsync(id));
+    }
+
+    private void RejectMemoryProposal_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string id })
+            _vm.RejectMemoryProposal(id, preventRelearn: true);
+    }
+
+    private async void ReindexMemoryVectors_Click(object sender, RoutedEventArgs e) =>
+        await RunSafeAsync(() => _vm.ReindexMemoryVectorsAsync());
+
+    private void ExportMemoryMarkdown_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new SaveFileDialog
+        {
+            Title = "Export Readable Personal Memory (MEMORY.md)",
+            Filter = "Markdown files|*.md|All files|*.*",
+            FileName = "MEMORY.md"
+        };
+        if (dialog.ShowDialog(this) == true)
+            _vm.ExportMemoryMarkdown(dialog.FileName);
+    }
+
+    private void AddVaultSecret_Click(object sender, RoutedEventArgs e) => _vm.AddVaultSecret();
+
+    private void UnlockVaultSecret_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string id })
+            _vm.UnlockVaultSecret(id);
+    }
+
+    private void LockVaultSecrets_Click(object sender, RoutedEventArgs e) => _vm.LockVaultSecrets();
+
+    private void DeleteVaultSecret_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string id })
+            _vm.DeleteVaultSecret(id);
     }
 
     private void SelectLocalProfile_Click(object sender, RoutedEventArgs e) => _vm.SelectedProfileTag = "local";

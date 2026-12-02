@@ -155,7 +155,11 @@ public sealed class AssistantHost : IDisposable
     public CapabilityBroker Broker => Services.GetRequiredService<CapabilityBroker>();
     public ReminderAndBriefService Reminders => Services.GetRequiredService<ReminderAndBriefService>();
     public ContextCaptureService ContextCapture => Services.GetRequiredService<ContextCaptureService>();
+    public MemoryCryptoService MemoryCrypto => Services.GetRequiredService<MemoryCryptoService>();
+    public MemoryVectorIndexService MemoryVectorIndex => Services.GetRequiredService<MemoryVectorIndexService>();
     public CanonicalMemoryManager CanonicalMemory => Services.GetRequiredService<CanonicalMemoryManager>();
+    public LegacyMemoryMigrationService LegacyMigration => Services.GetRequiredService<LegacyMemoryMigrationService>();
+    public PreferenceExtractionService PreferenceExtractor => Services.GetRequiredService<PreferenceExtractionService>();
     public LocalKnowledgeService Knowledge => Services.GetRequiredService<LocalKnowledgeService>();
     public LocalConnectorService Connectors => Services.GetRequiredService<LocalConnectorService>();
     public SidecarIntegrationService Sidecar => Services.GetRequiredService<SidecarIntegrationService>();
@@ -258,16 +262,36 @@ public sealed class AssistantHost : IDisposable
                     var bridge = sp.GetRequiredService<InternalApiServer>();
                     return (bridge.ListeningPort, bridge.AuthToken);
                 }));
-        builder.Services.AddSingleton<CanonicalMemoryManager>(sp =>
-            new CanonicalMemoryManager(
-                sp.GetRequiredService<AssistantDatabase>(),
-                () => sp.GetRequiredService<SidecarIntegrationService>().Manager));
         builder.Services.AddSingleton<LocalRagResourceGovernor>(sp =>
             new LocalRagResourceGovernor(() => sp.GetRequiredService<ConfigService>().Config.LocalRag));
         builder.Services.AddSingleton<ILocalEmbeddingProvider>(sp =>
             new Qwen3EmbeddingProvider(() => sp.GetRequiredService<ConfigService>().Config.LocalRag));
         builder.Services.AddSingleton<ILocalRerankerProvider>(sp =>
             new Qwen3RerankerProvider(() => sp.GetRequiredService<ConfigService>().Config.LocalRag));
+        builder.Services.AddSingleton<MemoryCryptoService>(sp =>
+            new MemoryCryptoService(sp.GetRequiredService<ISecretStore>()));
+        builder.Services.AddSingleton<MemoryVectorIndexService>(sp =>
+            new MemoryVectorIndexService(
+                sp.GetRequiredService<AssistantDatabase>(),
+                sp.GetRequiredService<ILocalEmbeddingProvider>(),
+                sp.GetRequiredService<LocalRagResourceGovernor>()));
+        builder.Services.AddSingleton<CanonicalMemoryManager>(sp =>
+            new CanonicalMemoryManager(
+                sp.GetRequiredService<AssistantDatabase>(),
+                () => sp.GetRequiredService<SidecarIntegrationService>().Manager,
+                httpHandler: null,
+                crypto: sp.GetRequiredService<MemoryCryptoService>(),
+                vectorIndex: sp.GetRequiredService<MemoryVectorIndexService>(),
+                reranker: sp.GetRequiredService<ILocalRerankerProvider>()));
+        builder.Services.AddSingleton<LegacyMemoryMigrationService>(sp =>
+            new LegacyMemoryMigrationService(
+                sp.GetRequiredService<AssistantDatabase>(),
+                sp.GetRequiredService<CanonicalMemoryManager>(),
+                dataRoot.DirectoryPath));
+        builder.Services.AddSingleton<PreferenceExtractionService>(sp =>
+            new PreferenceExtractionService(
+                sp.GetRequiredService<CanonicalMemoryManager>(),
+                sp.GetRequiredService<AssistantDatabase>()));
         builder.Services.AddSingleton<LocalKnowledgeService>(sp =>
             new LocalKnowledgeService(
                 sp.GetRequiredService<AssistantDatabase>(),
@@ -313,7 +337,8 @@ public sealed class AssistantHost : IDisposable
                 sp.GetRequiredService<AssistantDatabase>(),
                 sp.GetRequiredService<ConfigService>(),
                 sp.GetRequiredService<DeviceProfileService>(),
-                dataRoot.DirectoryPath));
+                dataRoot.DirectoryPath,
+                sp.GetRequiredService<MemoryCryptoService>()));
         builder.Services.AddSingleton<AntigravityChatService>(sp =>
             new AntigravityChatService(
                 () => sp.GetRequiredService<ConfigService>().Config.Antigravity,
@@ -338,7 +363,8 @@ public sealed class AssistantHost : IDisposable
                 sp.GetRequiredService<DailyPlannerService>(),
                 sp.GetRequiredService<FeishuAssistantService>(),
                 sp.GetRequiredService<BuiltInActivityTrackerService>(),
-                sp.GetRequiredService<CrossDeviceSyncService>()));
+                sp.GetRequiredService<CrossDeviceSyncService>(),
+                sp.GetRequiredService<PreferenceExtractionService>()));
         builder.Services.AddSingleton<VoiceAssistantSessionService>(sp =>
         {
             var cfg = sp.GetRequiredService<ConfigService>();
@@ -390,6 +416,15 @@ public sealed class AssistantHost : IDisposable
             // Ephemeral loopback bridge is best-effort in restricted test sandboxes
         }
         AemeathDesktopPet.Services.McpServer.AemeathPetTools.InitializeAssistant(instance);
+        try
+        {
+            // One-time idempotent unification of legacy JSON memory stores -> canonical SQLite assistant.db
+            instance.LegacyMigration.RunOnceIfNeeded();
+        }
+        catch
+        {
+            // Non-fatal on startup
+        }
         instance.Knowledge.EnableLiveWatching();
         instance.Automations.RefreshFolderWatchers();
         return instance;
