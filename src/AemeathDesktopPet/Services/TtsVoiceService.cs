@@ -244,5 +244,6 @@ public class TtsVoiceService : ITtsService, IDisposable
         _cts?.Dispose();
         _provider?.Dispose();
         _playbackLock.Dispose();
+        GC.SuppressFinalize(this);
     }
 }

@@ -92,7 +92,7 @@ public class EnvironmentDetector
 
         string title = Win32Api.GetWindowTitle(hwnd);
 
-        Win32Api.GetWindowThreadProcessId(hwnd, out uint pid);
+        _ = Win32Api.GetWindowThreadProcessId(hwnd, out uint pid);
         string processName = "";
         try
         {

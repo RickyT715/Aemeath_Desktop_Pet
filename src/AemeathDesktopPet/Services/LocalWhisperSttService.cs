@@ -31,9 +31,9 @@ public sealed class LocalWhisperSttService : ISpeechToTextService, IDisposable
         _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
     }
 
-    public async Task<string> TranscribeAsync(byte[] wavAudio, string language = "en")
+    public async Task<string> TranscribeAsync(byte[] audioWav, string language = "en")
     {
-        if (wavAudio == null || wavAudio.Length == 0)
+        if (audioWav == null || audioWav.Length == 0)
             return "";
 
         var rawBase = (_getBaseUrl() ?? "").Trim().TrimEnd('/');
@@ -46,7 +46,7 @@ public sealed class LocalWhisperSttService : ISpeechToTextService, IDisposable
             : $"{rawBase}/v1/audio/transcriptions";
 
         using var form = new MultipartFormDataContent();
-        var audioContent = new ByteArrayContent(wavAudio);
+        var audioContent = new ByteArrayContent(audioWav);
         audioContent.Headers.ContentType = new MediaTypeHeaderValue("audio/wav");
         form.Add(audioContent, "file", "audio.wav");
         form.Add(new StringContent("whisper-1"), "model");

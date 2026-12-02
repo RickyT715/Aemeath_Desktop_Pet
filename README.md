@@ -1,5 +1,11 @@
 # Aemeath Desktop Pet & Personal AI Assistant
 
+[![CI](https://github.com/RickyT715/Aemeath_Desktop_Pet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/RickyT715/Aemeath_Desktop_Pet/actions/workflows/ci.yml)
+[![Security & Supply Chain](https://github.com/RickyT715/Aemeath_Desktop_Pet/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/RickyT715/Aemeath_Desktop_Pet/actions/workflows/security.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![.NET 8](https://img.shields.io/badge/.NET-8.0-512BD4.svg)](https://dotnet.microsoft.com/download/dotnet/8.0)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](python-backend/pyproject.toml)
+
 English | [中文](README_CN.md)
 
 Aemeath is a Windows-first, local-first personal AI assistant and animated desktop companion built with **.NET 8 / WPF** and an optional **FastAPI / LangGraph** Python sidecar. It combines an always-on-top interactive pet (toggleable off for **Work PC Mode**), a 6-tab **Command Center**, a **V7 Unified Vector & Privacy-Aware Memory System** (`L0–L3` Contextual Integrity + AES-256-GCM + reversible cloud pseudonymization), local offline RAG v3, an AI Daily Schedule Planner, plug-and-play device plugins (Feishu Assistant, Built-In Activity Tracker, Pomodoro), AES-256-GCM Cross-Device Sync, Antigravity handoff, and multi-provider voice/TTS.
@@ -22,6 +28,7 @@ Core assistant capabilities — daily briefs, natural-language reminders, local 
 - [Testing & CI/CD](#testing--cicd)
 - [Current Boundaries](#current-boundaries)
 - [Design Documents](#design-documents)
+- [Contributing, License & IP Disclaimer](#contributing-license--ip-disclaimer)
 
 ## Highlights
 
@@ -212,6 +219,8 @@ docs/
   Aemeath_V7_Memory_System_Guide.pdf  Illustrated 6-page V7 Memory System Guide (PDF)
   architecture.md                     Canonical runtime architecture reference
   memory_system_design.md             Historical design rationale + V7 evolution notes
+  archive/                            Archived early design notes & animation guides
+Directory.Build.props / Directory.Packages.props  Shared .NET build settings & Central Package Management
 ```
 
 ## Testing & CI/CD
@@ -232,7 +241,7 @@ ruff check .
 pytest -v --cov=aemeath_agent
 ```
 
-GitHub Actions enforces **13 checks** across every PR and `main` push: Delivery Contract, Delivery Environment, Verification Contracts, Dependency Qualification, `.NET Release Build`, `.NET Format, Unit & Stress Tests`, `Python Clean-Venv Lint & Tests`, `Live Sidecar E2E & Real WPF GUI Verification`, `CodeQL (C# & Python)`, `Dependency CVE, SBOM & Secret Hygiene Audit`, and `PR Governance` (**1,348 local tests passing** as of `f5cd417`).
+GitHub Actions enforces **13 checks** across every PR and `main` push: Delivery Contract, Delivery Environment, Verification Contracts, Dependency Qualification, `.NET Release Build` (zero compiler/analyzer warnings), `.NET Format, Unit & Stress Tests`, `Python Clean-Venv Lint & Tests`, `Live Sidecar E2E & Real WPF GUI Verification`, `CodeQL (C# & Python)`, `Dependency CVE, SBOM & Secret Hygiene Audit`, and `PR Governance` (**1,348 local tests passing**).
 
 ## Current Boundaries
 
@@ -245,7 +254,15 @@ GitHub Actions enforces **13 checks** across every PR and `main` push: Delivery 
 - **[`docs/Aemeath_V7_Memory_System_Guide.pdf`](docs/Aemeath_V7_Memory_System_Guide.pdf)** — Illustrated 6-page guide to the current V7 Unified Vector & Privacy-Aware Memory System
 - [`docs/architecture.md`](docs/architecture.md) — Canonical runtime architecture
 - [`docs/memory_system_design.md`](docs/memory_system_design.md) — Historical memory design ledger & V7 summary
+- [`docs/archive/`](docs/archive/README.md) — Archived early design notes
 - [`REQUIREMENTS.md`](REQUIREMENTS.md) — Product scope and requirement ledger
 - [`CHECKLIST.md`](CHECKLIST.md) — Evidence-based implementation ledger
-- [`SECURITY.md`](SECURITY.md) — Security policy and vulnerability reporting
-- [`AGENTS.md`](AGENTS.md) — Repository engineering and contribution guidelines
+- [`CHANGELOG.md`](CHANGELOG.md) — Release history and notable changes
+- [`AGENTS.md`](AGENTS.md) — Repository engineering and AI-assistant guidelines
+
+## Contributing, License & IP Disclaimer
+
+- **Contributing**: Pull requests, bug reports, and ideas are welcome! Please read [`CONTRIBUTING.md`](CONTRIBUTING.md), [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md), and [`.github/SUPPORT.md`](.github/SUPPORT.md) before opening an issue or PR.
+- **Security**: Please report suspected security or privacy vulnerabilities responsibly following [`SECURITY.md`](SECURITY.md).
+- **Source Code License**: Original source code in this repository is licensed under the **[MIT License](LICENSE)**. Third-party NuGet packages, Python packages, and optional AI model weights remain under their respective licenses — see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+- **Unofficial Fan-Project Intellectual Property Disclaimer**: This is an **unofficial, non-commercial fan project** and is not affiliated with, endorsed by, sponsored by, or approved by **Kuro Games (库洛游戏)** or ***Wuthering Waves* (鸣潮)**. All character names, likenesses, artwork inspirations, and related intellectual property belong exclusively to their respective copyright holders. The MIT license applies solely to the original software source code written for this project and grants no license to third-party trademarks, character IP, or copyrighted visual/audio assets. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for full details and takedown contact information.

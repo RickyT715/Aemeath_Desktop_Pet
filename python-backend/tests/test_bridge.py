@@ -1,5 +1,6 @@
 """Tests for the WPF bridge client."""
 
+import httpx
 import pytest
 
 from aemeath_agent.bridge.wpf_client import WpfBridgeClient
@@ -19,7 +20,7 @@ def test_client_custom_base_url():
 async def test_get_stats_connection_refused():
     """get_stats should raise when WPF app is not running."""
     client = WpfBridgeClient(base_url="http://localhost:19999")
-    with pytest.raises(Exception):
+    with pytest.raises(httpx.HTTPError):
         await client.get_stats()
 
 

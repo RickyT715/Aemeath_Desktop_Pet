@@ -410,7 +410,7 @@ public sealed partial class ContextCaptureService
     private static (string ProcessName, string Title) GetWindowMetadata(IntPtr hwnd)
     {
         var title = Win32Api.GetWindowTitle(hwnd);
-        Win32Api.GetWindowThreadProcessId(hwnd, out var pid);
+        _ = Win32Api.GetWindowThreadProcessId(hwnd, out var pid);
         var processName = "";
         try
         {
@@ -431,14 +431,14 @@ public sealed partial class ContextCaptureService
         var desktopWnd = Win32Api.GetDesktopWindow();
         var found = IntPtr.Zero;
 
-        Win32Api.EnumWindows((hwnd, _) =>
+        _ = Win32Api.EnumWindows((hwnd, lParam) =>
         {
             if (hwnd == excludeWindowHwnd || hwnd == shellWnd || hwnd == desktopWnd)
                 return true;
             if (!Win32Api.IsWindowVisible(hwnd) || Win32Api.IsWindowCloaked(hwnd))
                 return true;
 
-            Win32Api.GetWindowThreadProcessId(hwnd, out var pid);
+            _ = Win32Api.GetWindowThreadProcessId(hwnd, out var pid);
             if (pid == ownPid || pid == 0)
                 return true;
 

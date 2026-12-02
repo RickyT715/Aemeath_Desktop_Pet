@@ -422,7 +422,7 @@ async def distill_observations(request: MemoryDistillRequest) -> MemoryDistillRe
                     "created_at": now_iso,
                     "source": "observation",
                 }
-                for doc_id, d in zip(ids, distilled)
+                for doc_id, d in zip(ids, distilled, strict=True)
             ]
             vs.add_texts(texts=texts, metadatas=metadatas, ids=ids)
     except Exception:

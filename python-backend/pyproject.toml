@@ -4,9 +4,24 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aemeath-agent"
-version = "0.2.0"
-description = "Aemeath Personal AI Assistant - Python Cognitive Sidecar"
+version = "0.7.0"
+description = "Aemeath Personal AI Assistant - Optional Local FastAPI/LangGraph Cognitive Sidecar"
+readme = "README.md"
 requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [
+    { name = "Aemeath Desktop Pet Contributors" },
+]
+keywords = ["desktop-pet", "ai-assistant", "langgraph", "fastapi", "rag", "privacy"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
 dependencies = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.32.0",
@@ -30,6 +45,12 @@ dependencies = [
     "docx2txt>=0.8",
     "pydantic-settings>=2.0.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/RickyT715/Aemeath_Desktop_Pet"
+Repository = "https://github.com/RickyT715/Aemeath_Desktop_Pet"
+Issues = "https://github.com/RickyT715/Aemeath_Desktop_Pet/issues"
+Changelog = "https://github.com/RickyT715/Aemeath_Desktop_Pet/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 local-embeddings = [
@@ -59,4 +80,4 @@ target-version = "py311"
 line-length = 100
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "N", "W", "UP"]
+select = ["E", "F", "I", "N", "W", "UP", "B", "C4"]

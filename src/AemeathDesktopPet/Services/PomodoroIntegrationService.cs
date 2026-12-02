@@ -45,6 +45,7 @@ public class PomodoroIntegrationService : IDisposable
         _cts?.Cancel();
         _cts?.Dispose();
         _cts = null;
+        GC.SuppressFinalize(this);
     }
 
     private async Task ListenLoop(CancellationToken ct)

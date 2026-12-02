@@ -48,6 +48,18 @@ nul
 python-backend/.venv/
 .coverage
 python-backend/.coverage
+python-backend/.ruff_cache/
+python-backend/.hypothesis/
+python-backend/.pytest_tmp/
+python-backend/data/
 artifacts/
 TestResults/
 .claude/
+.agents/
+.superpowers/
+
+# Local runtime databases, vaults, and migration backups (never commit user state)
+secrets.vault
+*.db-wal
+*.db-shm
+*.migrated.bak

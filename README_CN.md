@@ -1,5 +1,11 @@
 # Aemeath 桌面宠物与个人 AI 助手
 
+[![CI](https://github.com/RickyT715/Aemeath_Desktop_Pet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/RickyT715/Aemeath_Desktop_Pet/actions/workflows/ci.yml)
+[![Security & Supply Chain](https://github.com/RickyT715/Aemeath_Desktop_Pet/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/RickyT715/Aemeath_Desktop_Pet/actions/workflows/security.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![.NET 8](https://img.shields.io/badge/.NET-8.0-512BD4.svg)](https://dotnet.microsoft.com/download/dotnet/8.0)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](python-backend/pyproject.toml)
+
 [English](README.md) | 中文
 
 Aemeath 是一款以 Windows 为首要平台、坚持**本地优先与隐私可控**的个人 AI 助手与桌面陪伴应用，基于 **.NET 8 / WPF** 构建，并支持可选的 **FastAPI / LangGraph** Python 边车。它整合了可随时关闭的桌面宠物（支持一键切换**工作电脑模式 / 隐藏桌宠**）、六大功能标签页的 **Command Center 命令中心**、**V7 单轨统一向量与隐私分级记忆系统**（L0–L3 情境完整性 + AES-256-GCM 静态加密 + 云端可逆假名化）、本地离线知识库 RAG v3、AI 每日日程规划器、即插即用插件系统（飞书助手、内置活动追踪、番茄钟）、AES-256-GCM 跨机同步、Antigravity 上下文桥接以及多引擎语音合成/识别。
@@ -22,6 +28,7 @@ Aemeath 是一款以 Windows 为首要平台、坚持**本地优先与隐私可�
 - [测试与 CI/CD](#测试与-cicd)
 - [当前边界说明](#当前边界说明)
 - [设计文档](#设计文档)
+- [贡献、开源协议与版权声明](#贡献开源协议与版权声明)
 
 ## 核心亮点
 
@@ -212,6 +219,8 @@ docs/
   Aemeath_V7_Memory_System_Guide.pdf  6 页图文版 V7 记忆系统白皮书（PDF）
   architecture.md                     当前运行时架构权威说明
   memory_system_design.md             记忆系统历史设计台账与 V7 演进说明
+  archive/                            归档的早期设计草稿与动画指南
+Directory.Build.props / Directory.Packages.props  共享 .NET 构建配置与集中式 NuGet 包版本管理
 ```
 
 ## 测试与 CI/CD
@@ -232,7 +241,7 @@ ruff check .
 pytest -v --cov=aemeath_agent
 ```
 
-GitHub Actions 在每次 PR 与 `main` 推送上强制执行 **13 项检查**：Delivery Contract、Delivery Environment、Verification Contracts、Dependency Qualification、`.NET Release Build`、`.NET Format, Unit & Stress Tests`、`Python Clean-Venv Lint & Tests`、`Live Sidecar E2E & Real WPF GUI Verification`、`CodeQL (C# & Python)`、`Dependency CVE, SBOM & Secret Hygiene Audit` 与 `PR Governance`（当前 `f5cd417` 本地全套 **1,348 项测试 100% 通过**）。
+GitHub Actions 在每次 PR 与 `main` 推送上强制执行 **13 项检查**：Delivery Contract、Delivery Environment、Verification Contracts、Dependency Qualification、`.NET Release Build`（零编译/分析器警告）、`.NET Format, Unit & Stress Tests`、`Python Clean-Venv Lint & Tests`、`Live Sidecar E2E & Real WPF GUI Verification`、`CodeQL (C# & Python)`、`Dependency CVE, SBOM & Secret Hygiene Audit` 与 `PR Governance`（本地全套 **1,348 项测试 100% 通过**）。
 
 ## 当前边界说明
 
@@ -245,7 +254,15 @@ GitHub Actions 在每次 PR 与 `main` 推送上强制执行 **13 项检查**：
 - **[`docs/Aemeath_V7_Memory_System_Guide.pdf`](docs/Aemeath_V7_Memory_System_Guide.pdf)** — 当前 V7 统一向量与隐私分级记忆系统图文白皮书（6 页 PDF）
 - [`docs/architecture.md`](docs/architecture.md) — 当前运行时架构说明
 - [`docs/memory_system_design.md`](docs/memory_system_design.md) — 记忆系统历史设计台账与 V7 演进说明
+- [`docs/archive/`](docs/archive/README.md) — 早期设计草稿与动画指南归档
 - [`REQUIREMENTS.md`](REQUIREMENTS.md) — 产品范围与需求台账
 - [`CHECKLIST.md`](CHECKLIST.md) — 基于证据的实现台账
-- [`SECURITY.md`](SECURITY.md) — 安全策略与漏洞反馈渠道
-- [`AGENTS.md`](AGENTS.md) — 仓库工程与贡献指南
+- [`CHANGELOG.md`](CHANGELOG.md) — 版本变更记录
+- [`AGENTS.md`](AGENTS.md) — 仓库工程与编码规范
+
+## 贡献、开源协议与版权声明
+
+- **参与贡献**：欢迎提交 Issue、功能建议与 Pull Request！提交前请参阅 [`CONTRIBUTING.md`](CONTRIBUTING.md)、[`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) 与 [`.github/SUPPORT.md`](.github/SUPPORT.md)。
+- **安全反馈**：如发现潜在安全或隐私漏洞，请按 [`SECURITY.md`](SECURITY.md) 指引负责任地披露。
+- **源代码开源协议**：本仓库原创源代码采用 **[MIT License](LICENSE)** 开源；第三方 NuGet 包、Python 依赖及可选本地 AI 模型权重各自遵循其原始许可证，详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+- **非官方二创版权声明**：本项目为**非官方、非商业性质的同人技术项目**，与 **库洛游戏（Kuro Games）** 及 ***《鸣潮》（Wuthering Waves）*** 没有任何官方关联、授权或背书。相关角色名称、形象、美术与语音衍生素材的一切知识产权均归原著作权方所有。MIT 协议仅适用于本项目原创程序源代码，不涵盖且不授予任何第三方商标、角色 IP 或受版权保护的视听素材授权。完整声明与权利人联系渠道请参阅 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。

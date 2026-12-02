@@ -25,6 +25,7 @@ internal sealed record BackupManifest(
 /// </summary>
 public sealed class DataBackupService
 {
+    private static readonly JsonSerializerOptions IndentedManifestJson = new() { WriteIndented = true };
     private readonly IDataRoot _dataRoot;
     private readonly AssistantDatabase _db;
 
@@ -80,7 +81,7 @@ public sealed class DataBackupService
             var manifestPath = Path.Combine(stagingDir, "manifest.json");
             File.WriteAllText(
                 manifestPath,
-                JsonSerializer.Serialize(manifest, new JsonSerializerOptions { WriteIndented = true }),
+                JsonSerializer.Serialize(manifest, IndentedManifestJson),
                 Encoding.UTF8);
 
             // 5. Pack ZIP atomically

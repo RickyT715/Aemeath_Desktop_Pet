@@ -391,11 +391,13 @@ public sealed partial class ScratchNoteCapabilityHandler : ICapabilityHandler
         return cleaned.Length > 48 ? cleaned[..48] : cleaned;
     }
 
+    private static readonly JsonSerializerOptions CaseInsensitiveJson = new() { PropertyNameCaseInsensitive = true };
+
     private static ScratchNotePayload ParsePayload(string payloadJson)
     {
         var payload = JsonSerializer.Deserialize<ScratchNotePayload>(
             payloadJson,
-            new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            CaseInsensitiveJson);
         if (payload == null || string.IsNullOrWhiteSpace(payload.Title))
             throw new InvalidOperationException("Scratch note payload requires a non-empty Title.");
         return payload;
