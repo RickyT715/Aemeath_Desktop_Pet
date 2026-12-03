@@ -421,5 +421,90 @@ mod tests {
         assert!(!work_win.messages[0].1.contains("林晓明"));
         assert!(!work_win.messages[0].1.contains("花生"));
         assert!(work_win.messages[0].1.contains("Work Mode"));
+
+        // Verifier Fix 1: [CONTACT_], [ORG_], and mixed "work"+L2 history & compacted summaries
+        // MUST ALL be redacted under Work Mode!
+        let db2 = Arc::new(AssistantDatabase::open_in_memory().unwrap());
+        let base_t = Utc::now();
+        db2.append_message(&ConversationMessage {
+            id: "m0".into(),
+            thread_id: "t-wm".into(),
+            role: "user".into(),
+            content: "初始对话".into(),
+            llm_safe_content: "初始对话".into(),
+            provider_label: "User".into(),
+            latency_ms: 0,
+            citations_json: "[]".into(),
+            created_at_utc: base_t.to_rfc3339(),
+        })
+        .unwrap();
+        db2.upsert_thread_compaction(&aemeath_core::ThreadCompaction {
+            thread_id: "t-wm".into(),
+            compacted_up_to_message_id: "m0".into(),
+            summary_json: "{}".into(),
+            summary_markdown: "历史摘要：联系人[CONTACT_1]，就职于[ORG_1]".into(),
+            original_token_estimate: 50,
+            compacted_token_estimate: 20,
+            compaction_count: 1,
+            updated_at_utc: base_t.to_rfc3339(),
+        })
+        .unwrap();
+        db2.append_message(&ConversationMessage {
+            id: "m1".into(),
+            thread_id: "t-wm".into(),
+            role: "assistant".into(),
+            content: "工作压力导致血压150/90，建议去协和医院复查".into(),
+            llm_safe_content: "工作压力导致血压150/90，建议去[ORG_1]复查".into(),
+            provider_label: "Cloud".into(),
+            latency_ms: 10,
+            citations_json: "[]".into(),
+            created_at_utc: (base_t + chrono::Duration::seconds(1)).to_rfc3339(),
+        })
+        .unwrap();
+        db2.append_message(&ConversationMessage {
+            id: "m2".into(),
+            thread_id: "t-wm".into(),
+            role: "assistant".into(),
+            content: "已记下邮箱 alice@example.com".into(),
+            llm_safe_content: "已记下邮箱 [CONTACT_1]".into(),
+            provider_label: "Cloud".into(),
+            latency_ms: 10,
+            citations_json: "[]".into(),
+            created_at_utc: (base_t + chrono::Duration::seconds(2)).to_rfc3339(),
+        })
+        .unwrap();
+        db2.append_message(&ConversationMessage {
+            id: "m3".into(),
+            thread_id: "t-wm".into(),
+            role: "user".into(),
+            content: "查看今天的项目代码评审".into(),
+            llm_safe_content: "查看今天的项目代码评审".into(),
+            provider_label: "User".into(),
+            latency_ms: 0,
+            citations_json: "[]".into(),
+            created_at_utc: (base_t + chrono::Duration::seconds(3)).to_rfc3339(),
+        })
+        .unwrap();
+
+        let ctx2 = ContextWindowManager::new(db2, 8000);
+        let wm_win = ctx2
+            .build_window_for_destination(
+                "t-wm",
+                "prefix",
+                None,
+                aemeath_core::MemoryEgressDestination::CloudLlm,
+                true,
+            )
+            .unwrap();
+        // Compacted summary with [CONTACT_1]/[ORG_1] is redacted in Work Mode
+        assert!(wm_win.messages[0].1.contains("Work Mode"));
+        assert!(!wm_win.messages[0].1.contains("[CONTACT_1]"));
+        assert!(!wm_win.messages[0].1.contains("[ORG_1]"));
+        // Mixed work+L2 message is redacted in Work Mode
+        assert!(wm_win.messages[1].1.contains("Work Mode"));
+        assert!(!wm_win.messages[1].1.contains("血压"));
+        // Message carrying [CONTACT_1] is redacted in Work Mode
+        assert!(wm_win.messages[2].1.contains("Work Mode"));
+        assert!(!wm_win.messages[2].1.contains("[CONTACT_1]"));
     }
 }

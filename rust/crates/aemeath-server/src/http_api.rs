@@ -269,29 +269,50 @@ async fn memory_retrieve(
     check_auth(&headers, &st)?;
     let query = q.q.unwrap_or_default();
     let top_k = q.top_k.unwrap_or(5).clamp(1, 20);
+    let work_mode = st.config.lock().unwrap().work_mode;
+    let query_scopes =
+        aemeath_memory::PrivacySensitivityClassifier::infer_scopes(&query.to_lowercase(), "");
+    let qscopes_opt = if query.trim().is_empty() {
+        None
+    } else {
+        Some(query_scopes.as_slice())
+    };
     match st.memory.recall_sync(&query, top_k) {
         Ok(res) => {
+            let mut blocked_count = 0usize;
             let memories: Vec<Value> = res
                 .items
                 .iter()
-                .map(|m| {
+                .filter_map(|m| {
+                    let decision = aemeath_memory::ContextualIntegrityGate::evaluate(
+                        m,
+                        MemoryEgressDestination::LocalUi,
+                        qscopes_opt,
+                        work_mode,
+                    );
+                    if decision.kind == aemeath_core::EgressDecisionKind::Block {
+                        blocked_count += 1;
+                        return None;
+                    }
                     let safe = if m.is_encrypted {
                         m.search_summary.clone()
                     } else {
                         m.content.clone()
                     };
-                    json!({
+                    Some(json!({
                         "id": m.id,
                         "content": safe,
                         "type": m.memory_type,
                         "tier": m.sensitivity_tier,
                         "created_at": m.created_at_utc,
                         "importance": m.importance
-                    })
+                    }))
                 })
                 .collect();
             Ok(Json(json!({
                 "memories": memories,
+                "blocked_count": blocked_count,
+                "work_mode": work_mode,
                 "telemetry": res.telemetry
             })))
         }

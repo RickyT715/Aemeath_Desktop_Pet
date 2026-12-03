@@ -365,22 +365,35 @@ impl CrossDeviceSyncService {
                 continue;
             }
 
-            // Replay / downgrade check via persisted sync_peer_cursors
-            if env.seq > 0 {
-                let last_seq = self.memory.db().get_sync_peer_cursor(&env.device_id)?;
-                if env.seq <= last_seq {
-                    report.rejected_replayed_envelopes += 1;
-                    let _ = self.memory.db().append_audit_log(
-                        "sync",
-                        "reject_replay_envelope",
-                        "blocked",
-                        &format!(
-                            "Rejected replayed/stale sync envelope from '{}' (seq={} <= last_seq={})",
-                            env.device_id, env.seq, last_seq
-                        ),
-                    );
-                    continue;
-                }
+            // Replay / downgrade check via persisted sync_peer_cursors:
+            // Always consult last_seq so a peer that has already synced Wire v2 (seq >= 1)
+            // CANNOT be downgraded/replayed with an older V1 envelope (seq == 0, aad_version == 0).
+            let last_seq = self.memory.db().get_sync_peer_cursor(&env.device_id)?;
+            if env.seq < 0 || (last_seq > 0 && env.seq <= last_seq) {
+                report.rejected_replayed_envelopes += 1;
+                let _ = self.memory.db().append_audit_log(
+                    "sync",
+                    "reject_replay_envelope",
+                    "blocked",
+                    &format!(
+                        "Rejected replayed/downgraded sync envelope from '{}' (seq={} <= last_seq={})",
+                        env.device_id, env.seq, last_seq
+                    ),
+                );
+                continue;
+            }
+            if encrypt_e2ee && last_seq > 0 && env.envelope_aad_version < 1 {
+                report.rejected_invalid_envelopes += 1;
+                let _ = self.memory.db().append_audit_log(
+                    "sync",
+                    "reject_downgraded_aad_envelope",
+                    "blocked",
+                    &format!(
+                        "Rejected downgraded E2EE envelope from '{}' (envelope_aad_version={} after last_seq={})",
+                        env.device_id, env.envelope_aad_version, last_seq
+                    ),
+                );
+                continue;
             }
 
             let payload_bytes = if env.encrypted {

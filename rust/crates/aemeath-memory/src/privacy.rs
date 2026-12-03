@@ -703,12 +703,14 @@ impl ContextualIntegrityGate {
         }
 
         if is_work_mode
-            && tier >= MemorySensitivityTier::L1PersonalPreference
-            && !item_scopes.iter().any(|s| s == "work")
+            && (tier >= MemorySensitivityTier::L2SensitivePrivate
+                || (tier == MemorySensitivityTier::L1PersonalPreference
+                    && !item_scopes.iter().any(|s| s == "work")))
         {
             return MemoryEgressDecision {
                 kind: EgressDecisionKind::Block,
-                reason: "Work PC Mode blocks personal L1/L2 memories.".into(),
+                reason: "Work PC Mode blocks all L2+ sensitive memories and non-work L1 memories."
+                    .into(),
             };
         }
 

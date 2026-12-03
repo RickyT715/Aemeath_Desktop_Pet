@@ -356,7 +356,9 @@ impl CanonicalMemoryManager {
         }
 
         let classified = PrivacySensitivityClassifier::classify(trimmed, category);
-        let tier = explicit_tier.unwrap_or(classified.tier);
+        let tier = explicit_tier
+            .map(|t| t.max(classified.tier))
+            .unwrap_or(classified.tier);
 
         // L3 Vault secrets NEVER enter memory_items, FTS5, or memory_vectors
         if tier == MemorySensitivityTier::L3VaultSecret {
@@ -417,7 +419,9 @@ impl CanonicalMemoryManager {
         // 2. Conflict-review guard:
         //    - Generic allergy without specific allergen when an active `diet.allergy*` memory exists -> queue conflict_review!
         //    - Unkeyed L2 summary collision across distinct values -> queue conflict_review instead of blind overwrite!
-        let conflict_target = if resolved_key.is_empty() {
+        //    - Bypass re-queuing when committing an explicitly user-approved proposal so approval actually commits!
+        let bypass_conflict_review = provenance == "user_approved_proposal";
+        let conflict_target = if resolved_key.is_empty() && !bypass_conflict_review {
             if SlotKeyResolver::is_generic_allergy_mention(trimmed) {
                 active_items
                     .iter()

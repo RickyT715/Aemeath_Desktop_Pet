@@ -323,4 +323,89 @@ mod tests {
             "active"
         );
     }
+
+    #[tokio::test]
+    async fn v81_http_memory_retrieve_enforces_work_mode_gate() {
+        let (_dir, state, _mcp) = build_test_stack();
+        state.config.lock().unwrap().work_mode = true;
+
+        // Seed: work L0, personal L1, and mixed work+L2
+        state
+            .memory
+            .add_or_evolve_memory(
+                "项目代码仓库使用 Rust workspace",
+                "work",
+                "semantic",
+                "work.repo",
+                Some(MemorySensitivityTier::L0General),
+                "user",
+                0.9,
+                0.8,
+            )
+            .unwrap()
+            .unwrap();
+        state
+            .memory
+            .add_or_evolve_memory(
+                "周末喜欢吃香辣火锅",
+                "dining",
+                "belief",
+                "diet.hotpot",
+                Some(MemorySensitivityTier::L1PersonalPreference),
+                "user",
+                0.9,
+                0.8,
+            )
+            .unwrap()
+            .unwrap();
+        state
+            .memory
+            .add_or_evolve_memory(
+                "工作压力导致血压150/90需要体检",
+                "work",
+                "belief",
+                "health.work_bp",
+                None,
+                "user",
+                0.95,
+                0.9,
+            )
+            .unwrap()
+            .unwrap();
+
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let token = "test-secret-token-48hex";
+        let resp: serde_json::Value = client
+            .get(format!("http://{addr}/memory/retrieve?top_k=10"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        assert_eq!(resp["work_mode"], true);
+        let items = resp["memories"].as_array().unwrap();
+        assert_eq!(
+            items.len(),
+            1,
+            "Work Mode must return ONLY work-safe L0 memory"
+        );
+        assert!(items[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Rust workspace"));
+        assert!(
+            resp["blocked_count"].as_u64().unwrap() >= 2,
+            "Personal L1 and mixed work+L2 must both be blocked in Work Mode"
+        );
+    }
 }

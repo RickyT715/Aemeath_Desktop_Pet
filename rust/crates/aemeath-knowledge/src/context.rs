@@ -330,7 +330,10 @@ impl ContextWindowManager {
 fn sanitize_history_for_egress(text: &str, is_work_mode: bool, map: &mut PseudonymMap) -> String {
     let scrubbed = ReversiblePseudonymizer::pseudonymize(text, map);
     if is_work_mode
-        && (contains_option_b_placeholder(&scrubbed) || is_non_work_sensitive(&scrubbed))
+        && (contains_option_b_placeholder(text)
+            || contains_option_b_placeholder(&scrubbed)
+            || is_non_work_sensitive(text)
+            || is_non_work_sensitive(&scrubbed))
     {
         return "[Redacted non-work sensitive history in Work Mode]".to_string();
     }
@@ -342,6 +345,8 @@ fn contains_option_b_placeholder(text: &str) -> bool {
         "[PERSON_",
         "[ADDRESS_",
         "[AMOUNT_",
+        "[CONTACT_",
+        "[ORG_",
         "[PHONE_",
         "[EMAIL_",
         "[ID_",
@@ -353,5 +358,4 @@ fn contains_option_b_placeholder(text: &str) -> bool {
 fn is_non_work_sensitive(text: &str) -> bool {
     let classified = PrivacySensitivityClassifier::classify(text, "");
     classified.tier >= MemorySensitivityTier::L2SensitivePrivate
-        && !classified.scopes.iter().any(|s| s == "work")
 }

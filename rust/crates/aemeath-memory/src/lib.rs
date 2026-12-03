@@ -1959,4 +1959,261 @@ mod tests {
             .iter()
             .all(|a| !a.details.contains("林晓明") && !a.details.contains("学院路88号")));
     }
+
+    #[test]
+    fn v81_verifier_regressions_conflict_approval_seq0_downgrade_work_mode_l2_and_tier_floor() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(AssistantDatabase::open(dir.path()).unwrap());
+        let vault = Arc::new(InMemorySecretStore::new());
+        let crypto = Arc::new(MemoryCryptoService::new(vault));
+        let vectors = Arc::new(MemoryVectorIndexService::new(db.clone(), None));
+        let mgr = Arc::new(CanonicalMemoryManager::new(
+            db.clone(),
+            crypto.clone(),
+            vectors,
+        ));
+        let extractor = PreferenceExtractionService::new(mgr.clone());
+
+        // Fix 2a: Approving a generic-allergy conflict_review proposal commits cleanly without re-queuing
+        mgr.add_or_evolve_memory(
+            "我对花生严重过敏",
+            "health",
+            "belief",
+            "",
+            Some(MemorySensitivityTier::L2SensitivePrivate),
+            "user",
+            0.95,
+            0.95,
+        )
+        .unwrap()
+        .unwrap();
+        let queued = mgr
+            .add_or_evolve_memory(
+                "我有食物过敏史需要小心",
+                "health",
+                "belief",
+                "",
+                Some(MemorySensitivityTier::L2SensitivePrivate),
+                "user",
+                0.9,
+                0.9,
+            )
+            .unwrap();
+        assert!(queued.is_none());
+        let pending_before = db.list_pending_proposals(true).unwrap();
+        assert_eq!(pending_before.len(), 1);
+        assert_eq!(pending_before[0].proposal_kind, "conflict_review");
+        let committed_id = extractor
+            .approve_proposal(&pending_before[0].id)
+            .unwrap()
+            .expect("Approving conflict_review proposal MUST save memory cleanly!");
+        assert!(db.get_memory_by_id(&committed_id).unwrap().is_some());
+        assert!(
+            db.list_pending_proposals(true).unwrap().is_empty(),
+            "Approval MUST NOT spawn a duplicate conflict_review proposal!"
+        );
+
+        // Fix 2b: Approving an unkeyed L2 search_summary collision conflict_review proposal commits cleanly
+        mgr.add_or_evolve_memory(
+            "我在协和医院挂号复诊",
+            "health",
+            "belief",
+            "",
+            Some(MemorySensitivityTier::L2SensitivePrivate),
+            "user",
+            0.9,
+            0.9,
+        )
+        .unwrap()
+        .unwrap();
+        let l2_collision = mgr
+            .add_or_evolve_memory(
+                "我在华山医院挂号复诊",
+                "health",
+                "belief",
+                "",
+                Some(MemorySensitivityTier::L2SensitivePrivate),
+                "user",
+                0.9,
+                0.9,
+            )
+            .unwrap();
+        assert!(l2_collision.is_none());
+        let pending_l2 = db.list_pending_proposals(true).unwrap();
+        assert_eq!(pending_l2.len(), 1);
+        let committed_l2_id = extractor
+            .approve_proposal(&pending_l2[0].id)
+            .unwrap()
+            .expect("Approving unkeyed L2 collision proposal MUST commit!");
+        assert!(db.get_memory_by_id(&committed_l2_id).unwrap().is_some());
+        assert!(db.list_pending_proposals(true).unwrap().is_empty());
+
+        // Fix 4: Work Mode unconditionally blocks mixed-scope ("work" + L2) memories
+        let mixed_l2 = mgr
+            .add_or_evolve_memory(
+                "工作压力导致血压150/90需要降压药",
+                "work",
+                "belief",
+                "health.work_bp",
+                None,
+                "user",
+                0.95,
+                0.9,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(mixed_l2.scope_tags.contains("\"work\""));
+        assert_eq!(mixed_l2.sensitivity_tier, "L2");
+        let work_decision = ContextualIntegrityGate::evaluate(
+            &mixed_l2,
+            MemoryEgressDestination::LocalOllama,
+            Some(&["work".to_string(), "health".to_string()]),
+            true,
+        );
+        assert_eq!(
+            work_decision.kind,
+            aemeath_core::EgressDecisionKind::Block,
+            "Work Mode MUST block mixed-scope work+L2 memories unconditionally!"
+        );
+
+        // Fix 5: explicit_tier = Some(L0General) MUST NOT downgrade auto-classified L2 or L3 content!
+        let forced_l2 = mgr
+            .add_or_evolve_memory(
+                "我的血压160/95需要持续监测",
+                "health",
+                "belief",
+                "health.bp_floor",
+                Some(MemorySensitivityTier::L0General),
+                "user",
+                0.9,
+                0.8,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(forced_l2.sensitivity_tier, "L2");
+        assert!(forced_l2.is_encrypted);
+
+        let forced_l3 = mgr
+            .add_or_evolve_memory(
+                "OpenAI secret key sk-proj-tierfloor1234567890abcdef",
+                "work",
+                "semantic",
+                "work.key_floor",
+                Some(MemorySensitivityTier::L0General),
+                "user",
+                0.9,
+                0.8,
+            )
+            .unwrap();
+        assert!(
+            forced_l3.is_none(),
+            "L3 secret MUST stay isolated in vault even when caller requests Some(L0General)!"
+        );
+
+        // Fix 3: Sync seq==0 V1 downgrade AND aad_version==0 E2EE downgrade rejected after last_seq >= 1!
+        use base64::Engine as _;
+        let sync_dir = tempdir().unwrap();
+        let sync_svc = CrossDeviceSyncService::new(mgr.clone());
+        let pass = "VerifierDowngradePass#2026!";
+
+        // Peer B exports seq=1 with E2EE + AAD v1
+        let db_b = Arc::new(AssistantDatabase::open_in_memory().unwrap());
+        let vault_b = Arc::new(InMemorySecretStore::new());
+        let crypto_b = Arc::new(MemoryCryptoService::new(vault_b));
+        let vec_b = Arc::new(MemoryVectorIndexService::new(db_b.clone(), None));
+        let mgr_b = Arc::new(CanonicalMemoryManager::new(db_b.clone(), crypto_b, vec_b));
+        mgr_b
+            .add_or_evolve_memory(
+                "Peer B uses Rust nightly",
+                "work",
+                "semantic",
+                "peerb.rust",
+                Some(MemorySensitivityTier::L0General),
+                "user",
+                0.9,
+                0.8,
+            )
+            .unwrap();
+        let sync_b = CrossDeviceSyncService::new(mgr_b);
+        sync_b
+            .sync_now_with_name(sync_dir.path(), "peer-b", "PeerB", Some(pass))
+            .unwrap();
+
+        // Local device A imports peer-b seq=1 -> cursor advances to 1
+        let r1 = sync_svc
+            .sync_now_with_name(sync_dir.path(), "dev-a", "DevA", Some(pass))
+            .unwrap();
+        assert_eq!(r1.imported_memories, 1);
+        assert_eq!(db.get_sync_peer_cursor("peer-b").unwrap(), 1);
+
+        // Attacker replaces peer-b file with a downgraded V1 seq=0 envelope
+        let downgraded_payload = serde_json::json!({
+            "memories": [{
+                "id": "downgrade-injected-1",
+                "category": "work",
+                "memoryKey": "peerb.downgrade",
+                "content": "Injected via seq=0 downgrade",
+                "sensitivityTier": "L0_GENERAL",
+                "scopeTagsJson": "[\"work\"]",
+                "sceneKey": "work_and_engineering",
+                "memoryType": "semantic",
+                "confidence": 0.9,
+                "importance": 0.8,
+                "status": "active",
+                "preventRelearn": false,
+                "contentHash": "downgrade-hash-1",
+                "updatedAtUtc": chrono::Utc::now().to_rfc3339(),
+                "revision": 1
+            }],
+            "reminders": []
+        });
+        let peer_file = sync_dir.path().join("devices").join("peer-b.jsonl");
+        let seq0_env = serde_json::json!({
+            "schemaVersion": 1,
+            "deviceId": "peer-b",
+            "deviceName": "PeerB",
+            "exportedAtUtc": chrono::Utc::now().to_rfc3339(),
+            "seq": 0,
+            "envelopeAadVersion": 0,
+            "encrypted": true,
+            "payloadJson": "",
+            "saltBase64": "AAAAAAAAAAAAAAAAAAAAAA==",
+            "nonceBase64": "AAAAAAAAAAAAAAAA",
+            "ciphertextBase64": base64::engine::general_purpose::STANDARD.encode(downgraded_payload.to_string()),
+            "tagBase64": "AAAAAAAAAAAAAAAAAAAAAA=="
+        });
+        std::fs::write(&peer_file, format!("{seq0_env}\n")).unwrap();
+        let r_seq0 = sync_svc
+            .sync_now_with_name(sync_dir.path(), "dev-a", "DevA", Some(pass))
+            .unwrap();
+        assert_eq!(r_seq0.rejected_replayed_envelopes, 1);
+        assert_eq!(r_seq0.imported_memories, 0);
+        assert!(db
+            .get_memory_by_id("downgrade-injected-1")
+            .unwrap()
+            .is_none());
+
+        // Attacker tries seq=2 with downgraded envelopeAadVersion=0 while E2EE & last_seq=1
+        let aad0_env = serde_json::json!({
+            "schemaVersion": 2,
+            "deviceId": "peer-b",
+            "deviceName": "PeerB",
+            "exportedAtUtc": chrono::Utc::now().to_rfc3339(),
+            "seq": 2,
+            "envelopeAadVersion": 0,
+            "encrypted": true,
+            "payloadJson": "",
+            "saltBase64": "AAAAAAAAAAAAAAAAAAAAAA==",
+            "nonceBase64": "AAAAAAAAAAAAAAAA",
+            "ciphertextBase64": base64::engine::general_purpose::STANDARD.encode(downgraded_payload.to_string()),
+            "tagBase64": "AAAAAAAAAAAAAAAAAAAAAA=="
+        });
+        std::fs::write(&peer_file, format!("{aad0_env}\n")).unwrap();
+        let r_aad0 = sync_svc
+            .sync_now_with_name(sync_dir.path(), "dev-a", "DevA", Some(pass))
+            .unwrap();
+        assert_eq!(r_aad0.rejected_invalid_envelopes, 1);
+        assert_eq!(r_aad0.imported_memories, 0);
+        assert_eq!(db.get_sync_peer_cursor("peer-b").unwrap(), 1);
+    }
 }

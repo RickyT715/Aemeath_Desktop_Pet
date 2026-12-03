@@ -1882,20 +1882,18 @@ impl AssistantDatabase {
         self.with_write_conn(|guard| {
             let tx = guard.transaction()?;
 
-            if peer_seq > 0 {
-                let last_seq: i64 = tx
-                    .query_row(
-                        "SELECT last_seq FROM sync_peer_cursors WHERE device_id = ?1",
-                        params![peer_device_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?
-                    .unwrap_or(0);
-                if peer_seq <= last_seq {
-                    anyhow::bail!(
-                        "Replayed sync envelope rejected for '{peer_device_id}': seq {peer_seq} <= last_seq {last_seq}"
-                    );
-                }
+            let last_seq: i64 = tx
+                .query_row(
+                    "SELECT last_seq FROM sync_peer_cursors WHERE device_id = ?1",
+                    params![peer_device_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            if peer_seq < 0 || (last_seq > 0 && peer_seq <= last_seq) {
+                anyhow::bail!(
+                    "Replayed/downgraded sync envelope rejected for '{peer_device_id}': seq {peer_seq} <= last_seq {last_seq}"
+                );
             }
 
             for (id, prevent_relearn) in forget_ids {
