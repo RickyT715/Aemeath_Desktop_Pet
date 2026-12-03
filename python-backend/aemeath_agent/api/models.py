@@ -10,6 +10,9 @@ class AgentRequest(BaseModel):
 
     message: str
     thread_id: str = "default"
+    is_incognito: bool = False
+    is_work_mode: bool = False
+    destination: str = "cloud_llm"
     context: dict[str, Any] = Field(default_factory=dict)
     screenshot: str | None = Field(default=None, max_length=20_000_000)
 
@@ -126,6 +129,9 @@ class MemoryExtractRequest(BaseModel):
     user_message: str
     assistant_response: str
     thread_id: str = "default"
+    is_incognito: bool = False
+    is_work_mode: bool = False
+    tainted: bool = False
 
 
 class ExtractedFact(BaseModel):
@@ -217,6 +223,8 @@ class MemoryForgetRequest(BaseModel):
     """Request to forget/delete memories."""
 
     query: str | None = None
+    memory_id: str | None = None
+    content_hash: str | None = None
     time_range: dict[str, str] | None = None
 
 

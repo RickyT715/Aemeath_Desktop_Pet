@@ -44,6 +44,9 @@ def search_web(query: str, num_results: int = 5) -> str:
                 "snippet": r.get("content", "")[:300],
             })
 
+        from aemeath_agent.agent.request_context import mark_request_tainted
+
+        mark_request_tainted("web_search")
         return json.dumps({"status": "success", "results": formatted})
     except Exception as e:
         logger.exception("Web search failed")

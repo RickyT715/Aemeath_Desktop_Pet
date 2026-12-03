@@ -426,6 +426,7 @@ public sealed partial class AgenticToolOrchestrator
         var egressDestination = ResolveEgressDestination(modelClient.ProviderName);
         var turnSpotlightingNonce = ContextWindowManager.GenerateSpotlightingNonce();
         var pseudonymMaps = new List<PseudonymMap>();
+        var recalledMemories = new List<CanonicalMemoryItem>();
 
         var profile = ContextWindowManager.ResolveProfile(modelClient.ProviderName, modelClient.ModelName);
         var skillCatalog = _skills.BuildCompactCatalogIndex();
@@ -437,7 +438,8 @@ public sealed partial class AgenticToolOrchestrator
             attachments: attachments,
             ragHits: null,
             toolCatalogSummary: skillCatalog,
-            isWorkModeOverride: effectiveWorkMode);
+            isWorkModeOverride: effectiveWorkMode,
+            destination: egressDestination);
 
         var messages = prepared.WindowedHistory.Select(m => (m.Role, m.Content)).ToList();
 
@@ -527,6 +529,16 @@ public sealed partial class AgenticToolOrchestrator
                 foreach (var pmap in pseudonymMaps)
                     safeReply = pmap.Restore(safeReply);
 
+                if (recalledMemories.Count > 0)
+                {
+                    var citedIds = CanonicalMemoryManager.DetectCitedMemoryIds(
+                        recalledMemories,
+                        safeReply,
+                        pseudonymMaps.FirstOrDefault());
+                    if (citedIds.Count > 0)
+                        _memory.RecordCitedUsage(citedIds);
+                }
+
                 return new AgentOrchestrationResult(
                     FinalReply: safeReply,
                     Trace: trace,
@@ -558,7 +570,7 @@ public sealed partial class AgenticToolOrchestrator
                     continue;
                 }
 
-                var (output, newlyTainted, taintTag, blockedByTaint, createdTask, newCites, turnPseudonymMap) =
+                var (output, newlyTainted, taintTag, blockedByTaint, createdTask, newCites, turnPseudonymMap, turnRecalled) =
                     await ExecuteToolCallWithCamelGuardAsync(
                         call,
                         isTainted,
@@ -569,6 +581,8 @@ public sealed partial class AgenticToolOrchestrator
 
                 if (turnPseudonymMap is { Count: > 0 })
                     pseudonymMaps.Add(turnPseudonymMap);
+                if (turnRecalled is { Count: > 0 })
+                    recalledMemories.AddRange(turnRecalled);
 
                 if (newlyTainted)
                 {
@@ -628,7 +642,7 @@ public sealed partial class AgenticToolOrchestrator
         return MemoryEgressDestination.CloudLlm;
     }
 
-    private async Task<(string Output, bool NewlyTainted, string TaintTag, bool BlockedByTaint, AssistantTaskRecord? CreatedTask, List<string> Citations, PseudonymMap? Pseudonyms)>
+    private async Task<(string Output, bool NewlyTainted, string TaintTag, bool BlockedByTaint, AssistantTaskRecord? CreatedTask, List<string> Citations, PseudonymMap? Pseudonyms, IReadOnlyList<CanonicalMemoryItem>? RecalledMemories)>
         ExecuteToolCallWithCamelGuardAsync(
             AgentToolCallRequest call,
             bool isTainted,
@@ -655,7 +669,7 @@ public sealed partial class AgenticToolOrchestrator
                     $"Blocked mutating tool '{call.ToolName}' triggered under untrusted data taint ({string.Join(",", taintSources)}).");
                 return (
                     $"BLOCKED by CaMeL Taint Guard: refusing to propose '{call.ToolName}' with suspicious exfiltration/override payload while processing untrusted data ({string.Join(", ", taintSources)}).",
-                    false, "", true, null, cites, null);
+                    false, "", true, null, cites, null, null);
             }
         }
 
@@ -671,16 +685,16 @@ public sealed partial class AgenticToolOrchestrator
                     var lim = args.TryGetProperty("limit", out var l) && l.TryGetInt32(out var v) ? Math.Clamp(v, 1, 10) : 5;
                     var hits = await _knowledge.SearchAsync(q, lim, ct).ConfigureAwait(false);
                     if (hits.Count == 0)
-                        return ("No local knowledge documents matched.", true, "local_knowledge_rag", false, null, cites, null);
+                        return ("No local knowledge documents matched.", true, "local_knowledge_rag", false, null, cites, null, null);
                     var sb = new StringBuilder();
                     foreach (var h in hits)
                     {
                         cites.Add(h.CitationLabel);
-                        sb.AppendLine(h.CitationLabel);
+                        sb.AppendLine($"{h.CitationLabel} (doc_id={h.DocumentId}, lines={h.StartLine}-{h.EndLine})");
                         sb.AppendLine(h.Snippet);
                         sb.AppendLine("---");
                     }
-                    return (sb.ToString().TrimEnd(), true, "local_knowledge_rag", false, null, cites, null);
+                    return (sb.ToString().TrimEnd(), true, "local_knowledge_rag", false, null, cites, null, null);
                 }
 
             case "kb.expand_lines":
@@ -691,9 +705,9 @@ public sealed partial class AgenticToolOrchestrator
                     var padLines = args.TryGetProperty("pad_lines", out var pl) && pl.TryGetInt32(out var pv) ? Math.Clamp(pv, 0, 60) : 12;
                     var expanded = _knowledge.ExpandChunkContext(docId, startLine, endLine, padLines);
                     if (expanded == null)
-                        return ("Document or line range not found.", true, "local_knowledge_rag", false, null, cites, null);
+                        return ("Document or line range not found.", true, "local_knowledge_rag", false, null, cites, null, null);
                     cites.Add(expanded.CitationLabel);
-                    return ($"{expanded.CitationLabel}\n{expanded.Content}", true, "local_knowledge_rag", false, null, cites, null);
+                    return ($"{expanded.CitationLabel}\n{expanded.Content}", true, "local_knowledge_rag", false, null, cites, null, null);
                 }
 
             case "recall_memory":
@@ -710,16 +724,16 @@ public sealed partial class AgenticToolOrchestrator
                         ct: ct).ConfigureAwait(false);
 
                     if (string.IsNullOrWhiteSpace(memBlock.PromptMarkdown))
-                        return ("No matching canonical memories.", false, "", false, null, cites, null);
+                        return ("No matching canonical memories.", false, "", false, null, cites, null, null);
 
                     cites.Add("[Source: Local Memory Center]");
-                    return (memBlock.PromptMarkdown, false, "", false, null, cites, memBlock.PseudonymMap);
+                    return (memBlock.PromptMarkdown, false, "", false, null, cites, memBlock.PseudonymMap, memBlock.IncludedMemories);
                 }
 
             case "get_daily_brief":
                 {
                     var brief = _reminders.BuildDailyBrief();
-                    return (brief.ToMarkdownSummary(), false, "", false, null, cites, null);
+                    return (brief.ToMarkdownSummary(), false, "", false, null, cites, null, null);
                 }
 
             case "discover_tools":
@@ -743,7 +757,7 @@ public sealed partial class AgenticToolOrchestrator
                         if (string.IsNullOrWhiteSpace(q) || p.ToolName.Contains(q, StringComparison.OrdinalIgnoreCase))
                             sb.AppendLine($"- {p.ServerId}/{p.ToolName} (policy={p.PolicyMode}, sha256={p.SchemaSha256[..Math.Min(12, p.SchemaSha256.Length)]})");
                     }
-                    return (sb.ToString().TrimEnd(), false, "", false, null, cites, null);
+                    return (sb.ToString().TrimEnd(), false, "", false, null, cites, null, null);
                 }
 
             case "propose_note_action":
@@ -752,7 +766,7 @@ public sealed partial class AgenticToolOrchestrator
                     var content = GetString(args, "content");
                     var payload = JsonSerializer.Serialize(new ScratchNotePayload(title, content));
                     var sub = await _broker.SubmitAsync(ScratchNoteCapabilityHandler.Id, $"{taintBanner}Agent Note: {title}", payload, ct: ct).ConfigureAwait(false);
-                    return ($"Queued reversible note approval task {sub.Task.Id} for \"{title}\".", false, "", false, sub.Task, cites, null);
+                    return ($"Queued reversible note approval task {sub.Task.Id} for \"{title}\".", false, "", false, sub.Task, cites, null, null);
                 }
 
             case "propose_email_draft":
@@ -762,7 +776,7 @@ public sealed partial class AgenticToolOrchestrator
                     var body = GetString(args, "body");
                     var payload = JsonSerializer.Serialize(new EmailDraftPayload(to, subject, body));
                     var sub = await _broker.SubmitAsync(EmailDraftCapabilityHandler.Id, $"{taintBanner}Email draft: {subject}", payload, ct: ct).ConfigureAwait(false);
-                    return ($"Queued reversible .eml draft approval task {sub.Task.Id} to \"{to}\" (never auto-sends).", false, "", false, sub.Task, cites, null);
+                    return ($"Queued reversible .eml draft approval task {sub.Task.Id} to \"{to}\" (never auto-sends).", false, "", false, sub.Task, cites, null, null);
                 }
 
             case "propose_calendar_export":
@@ -773,7 +787,7 @@ public sealed partial class AgenticToolOrchestrator
                     var due = DateTime.TryParse(dueIso, out var parsed) ? parsed.ToUniversalTime() : DateTime.UtcNow.AddHours(1);
                     var payload = JsonSerializer.Serialize(new CalendarEventExportPayload(title, due, 30, loc, "Proposed by Aemeath Agent"));
                     var sub = await _broker.SubmitAsync(CalendarEventExportCapabilityHandler.Id, $"{taintBanner}Calendar event: {title}", payload, ct: ct).ConfigureAwait(false);
-                    return ($"Queued reversible calendar export task {sub.Task.Id} for \"{title}\".", false, "", false, sub.Task, cites, null);
+                    return ($"Queued reversible calendar export task {sub.Task.Id} for \"{title}\".", false, "", false, sub.Task, cites, null, null);
                 }
 
             case "propose_mcp_tool":
@@ -788,11 +802,11 @@ public sealed partial class AgenticToolOrchestrator
                     }
                     var payload = JsonSerializer.Serialize(new McpToolInvokePayload(serverId, toolName, argDict));
                     var sub = await _broker.SubmitAsync(McpToolCapabilityHandler.Id, $"{taintBanner}MCP {serverId}/{toolName}", payload, ct: ct).ConfigureAwait(false);
-                    return ($"Queued policy-gated MCP invocation task {sub.Task.Id} for {serverId}/{toolName}.", true, "mcp_output", false, sub.Task, cites, null);
+                    return ($"Queued policy-gated MCP invocation task {sub.Task.Id} for {serverId}/{toolName}.", true, "mcp_output", false, sub.Task, cites, null, null);
                 }
 
             default:
-                return ($"Unknown tool '{call.ToolName}'.", false, "", false, null, cites, null);
+                return ($"Unknown tool '{call.ToolName}'.", false, "", false, null, cites, null, null);
         }
     }
 

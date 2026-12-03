@@ -120,6 +120,10 @@ public sealed class MemoryConsolidationService
                 if (!isDup)
                     continue;
 
+                // V8.1 Double-Pin Protection: NEVER archive either duplicate when both are explicitly pinned!
+                if (keeper.IsPinned && candidate.IsPinned)
+                    continue;
+
                 if (candidate.IsPinned && !keeper.IsPinned)
                 {
                     (keeper, candidate) = (candidate, keeper);

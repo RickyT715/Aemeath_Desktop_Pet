@@ -56,8 +56,8 @@ public sealed class AssistantDatabase : IDisposable
         conn.Open();
         using var pragma = conn.CreateCommand();
         pragma.CommandText = enableWalMode
-            ? "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;"
-            : "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;";
+            ? "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA secure_delete=ON;"
+            : "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA secure_delete=ON;";
         pragma.ExecuteNonQuery();
         return conn;
     }
@@ -550,6 +550,37 @@ public sealed class AssistantDatabase : IDisposable
                 v8Cmd.ExecuteNonQuery();
             }
 
+            // Schema v9: Option B Turn-2 safe history, FSRS last_cited_utc, Revision-guarded Vector Queue,
+            // Replay-safe Sync Peer Cursors, and Durable Sidecar Delete Retry Queue.
+            EnsureColumnExists(conn, tx, "conversation_messages", "llm_safe_content", "TEXT NOT NULL DEFAULT ''");
+            EnsureColumnExists(conn, tx, "memory_items", "last_cited_utc", "TEXT NOT NULL DEFAULT ''");
+            EnsureColumnExists(conn, tx, "vector_index_queue", "target_revision", "INTEGER NOT NULL DEFAULT 0");
+
+            using (var v9Cmd = conn.CreateCommand())
+            {
+                v9Cmd.Transaction = tx;
+                v9Cmd.CommandText = """
+                    CREATE TABLE IF NOT EXISTS sync_peer_cursors (
+                        device_id TEXT PRIMARY KEY,
+                        last_seq INTEGER NOT NULL DEFAULT 0,
+                        updated_at_utc TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS pending_sidecar_deletes (
+                        memory_id TEXT PRIMARY KEY,
+                        content_hash TEXT NOT NULL DEFAULT '',
+                        queued_at_utc TEXT NOT NULL,
+                        attempts INTEGER NOT NULL DEFAULT 0,
+                        last_error TEXT NOT NULL DEFAULT ''
+                    );
+
+                    INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc)
+                    VALUES (9, @now);
+                    """;
+                v9Cmd.Parameters.AddWithValue("@now", FormatIso(DateTime.UtcNow));
+                v9Cmd.ExecuteNonQuery();
+            }
+
             tx.Commit();
         }
     }
@@ -628,11 +659,12 @@ public sealed class AssistantDatabase : IDisposable
 
     // --- Reminders ---
 
-    public void UpsertReminder(ReminderItem item)
+    public void UpsertReminder(ReminderItem item, bool preserveUpdatedAt = false)
     {
         lock (_writeLock)
         {
-            item.UpdatedAtUtc = DateTime.UtcNow;
+            if (!preserveUpdatedAt || item.UpdatedAtUtc == default)
+                item.UpdatedAtUtc = DateTime.UtcNow;
             using var conn = OpenConnection();
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
@@ -768,191 +800,208 @@ public sealed class AssistantDatabase : IDisposable
 
     // --- Canonical Memory ---
 
-    public long UpsertMemoryItem(CanonicalMemoryItem item)
+    public long UpsertMemoryItem(CanonicalMemoryItem item, bool preserveMetadata = false)
     {
         lock (_writeLock)
         {
-            item.UpdatedAtUtc = DateTime.UtcNow;
-            if (string.IsNullOrWhiteSpace(item.ContentHash) && !item.IsEncrypted)
-                item.ContentHash = MemoryCryptoService.ComputeNormalizedContentHash(item.Content);
-
             using var conn = OpenConnection();
             using var tx = conn.BeginTransaction();
+            var rev = UpsertMemoryItemInTx(conn, tx, item, preserveMetadata);
+            tx.Commit();
+            return rev;
+        }
+    }
 
-            // Check prevent_relearn tombstone for matching normalized content or SHA-256 content_hash (supports encrypted L2)
-            if (item.Status == "active")
+    private static long UpsertMemoryItemInTx(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        CanonicalMemoryItem item,
+        bool preserveMetadata)
+    {
+        if (!preserveMetadata || item.UpdatedAtUtc == default)
+            item.UpdatedAtUtc = DateTime.UtcNow;
+        if (string.IsNullOrWhiteSpace(item.ContentHash) && !item.IsEncrypted)
+            item.ContentHash = MemoryCryptoService.ComputeNormalizedContentHash(item.Content);
+
+        // Check prevent_relearn tombstone for matching normalized content or SHA-256 content_hash (supports encrypted L2)
+        if (item.Status == "active")
+        {
+            using var checkCmd = conn.CreateCommand();
+            checkCmd.Transaction = tx;
+            if (item.IsEncrypted)
             {
-                using var checkCmd = conn.CreateCommand();
-                checkCmd.Transaction = tx;
-                if (item.IsEncrypted)
-                {
-                    checkCmd.CommandText = """
-                        SELECT COUNT(1) FROM memory_items
-                        WHERE status = 'forgotten' AND prevent_relearn = 1
-                          AND @hash != '' AND content_hash = @hash;
-                        """;
-                    checkCmd.Parameters.AddWithValue("@hash", item.ContentHash ?? "");
-                }
-                else
-                {
-                    checkCmd.CommandText = """
-                        SELECT COUNT(1) FROM memory_items
-                        WHERE status = 'forgotten' AND prevent_relearn = 1
-                          AND ((content != '' AND LOWER(TRIM(content)) = LOWER(TRIM(@content)))
-                               OR (@hash != '' AND content_hash = @hash));
-                        """;
-                    checkCmd.Parameters.AddWithValue("@content", item.Content);
-                    checkCmd.Parameters.AddWithValue("@hash", item.ContentHash ?? "");
-                }
-
-                var blocked = Convert.ToInt64(checkCmd.ExecuteScalar(), CultureInfo.InvariantCulture) > 0;
-                if (blocked)
-                {
-                    tx.Commit();
-                    return -1;
-                }
+                checkCmd.CommandText = """
+                    SELECT COUNT(1) FROM memory_items
+                    WHERE status = 'forgotten' AND prevent_relearn = 1
+                      AND @hash != '' AND content_hash = @hash;
+                    """;
+                checkCmd.Parameters.AddWithValue("@hash", item.ContentHash ?? "");
+            }
+            else
+            {
+                checkCmd.CommandText = """
+                    SELECT COUNT(1) FROM memory_items
+                    WHERE status = 'forgotten' AND prevent_relearn = 1
+                      AND ((content != '' AND LOWER(TRIM(content)) = LOWER(TRIM(@content)))
+                           OR (@hash != '' AND content_hash = @hash));
+                    """;
+                checkCmd.Parameters.AddWithValue("@content", item.Content);
+                checkCmd.Parameters.AddWithValue("@hash", item.ContentHash ?? "");
             }
 
-            // Compute monotonic revision
+            var blocked = Convert.ToInt64(checkCmd.ExecuteScalar(), CultureInfo.InvariantCulture) > 0;
+            if (blocked)
+                return -1;
+        }
+
+        // Compute monotonic revision unless preserving remote peer revision during sync import
+        long nextRev;
+        if (preserveMetadata && item.Revision > 0)
+        {
+            nextRev = item.Revision;
+        }
+        else
+        {
             using var revCmd = conn.CreateCommand();
             revCmd.Transaction = tx;
             revCmd.CommandText = "SELECT COALESCE(MAX(revision), 0) + 1 FROM memory_items;";
-            var nextRev = Convert.ToInt64(revCmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+            nextRev = Convert.ToInt64(revCmd.ExecuteScalar(), CultureInfo.InvariantCulture);
             item.Revision = nextRev;
-
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = tx;
-            cmd.CommandText = """
-                INSERT INTO memory_items(
-                    id, category, memory_type, memory_key, content, confidence, importance,
-                    access_count, last_accessed_utc, entities_json, provenance, revision, status,
-                    prevent_relearn, expires_at_utc, valid_from_utc, valid_until_utc, superseded_by_id,
-                    sensitivity_tier, scope_tags, scene_key, is_encrypted, ciphertext_blob,
-                    nonce_b64, tag_b64, search_summary, evidence_quote, content_hash, ttl_days,
-                    aad_version, stability_days, cited_used_count, is_pinned, polarity, speaker_source, invalidated_at_utc,
-                    created_at_utc, updated_at_utc)
-                VALUES(
-                    @id, @cat, @mtype, @key, @content, @conf, @imp,
-                    @acc, @lastAcc, @ents, @prov, @rev, @status,
-                    @prevent, @exp, @vfrom, @vuntil, @sup,
-                    @tier, @scopes, @scene, @enc, @cipher,
-                    @nonce, @tag, @summary, @quote, @hash, @ttl,
-                    @aadVer, @stabDays, @citedCnt, @pinned, @polarity, @speaker, @invAt,
-                    @created, @updated)
-                ON CONFLICT(id) DO UPDATE SET
-                    category = excluded.category,
-                    memory_type = excluded.memory_type,
-                    memory_key = excluded.memory_key,
-                    content = excluded.content,
-                    confidence = excluded.confidence,
-                    importance = excluded.importance,
-                    access_count = excluded.access_count,
-                    last_accessed_utc = excluded.last_accessed_utc,
-                    entities_json = excluded.entities_json,
-                    provenance = excluded.provenance,
-                    revision = excluded.revision,
-                    status = excluded.status,
-                    prevent_relearn = excluded.prevent_relearn,
-                    expires_at_utc = excluded.expires_at_utc,
-                    valid_from_utc = excluded.valid_from_utc,
-                    valid_until_utc = excluded.valid_until_utc,
-                    superseded_by_id = excluded.superseded_by_id,
-                    sensitivity_tier = excluded.sensitivity_tier,
-                    scope_tags = excluded.scope_tags,
-                    scene_key = excluded.scene_key,
-                    is_encrypted = excluded.is_encrypted,
-                    ciphertext_blob = excluded.ciphertext_blob,
-                    nonce_b64 = excluded.nonce_b64,
-                    tag_b64 = excluded.tag_b64,
-                    search_summary = excluded.search_summary,
-                    evidence_quote = excluded.evidence_quote,
-                    content_hash = excluded.content_hash,
-                    ttl_days = excluded.ttl_days,
-                    aad_version = excluded.aad_version,
-                    stability_days = excluded.stability_days,
-                    cited_used_count = excluded.cited_used_count,
-                    is_pinned = excluded.is_pinned,
-                    polarity = excluded.polarity,
-                    speaker_source = excluded.speaker_source,
-                    invalidated_at_utc = excluded.invalidated_at_utc,
-                    updated_at_utc = excluded.updated_at_utc;
-                """;
-            cmd.Parameters.AddWithValue("@id", item.Id);
-            cmd.Parameters.AddWithValue("@cat", item.Category);
-            cmd.Parameters.AddWithValue("@mtype", string.IsNullOrWhiteSpace(item.MemoryType) ? "semantic" : item.MemoryType);
-            cmd.Parameters.AddWithValue("@key", item.MemoryKey);
-            cmd.Parameters.AddWithValue("@content", item.Content);
-            cmd.Parameters.AddWithValue("@conf", item.Confidence);
-            cmd.Parameters.AddWithValue("@imp", Math.Clamp(item.Importance, 0.05, 1.0));
-            cmd.Parameters.AddWithValue("@acc", Math.Max(0, item.AccessCount));
-            cmd.Parameters.AddWithValue("@lastAcc", item.LastAccessedUtc.HasValue ? FormatIso(item.LastAccessedUtc.Value) : DBNull.Value);
-            cmd.Parameters.AddWithValue("@ents", string.IsNullOrWhiteSpace(item.EntitiesJson) ? "[]" : item.EntitiesJson);
-            cmd.Parameters.AddWithValue("@prov", item.Provenance);
-            cmd.Parameters.AddWithValue("@rev", item.Revision);
-            cmd.Parameters.AddWithValue("@status", item.Status);
-            cmd.Parameters.AddWithValue("@prevent", item.PreventRelearn ? 1 : 0);
-            cmd.Parameters.AddWithValue("@exp", item.ExpiresAtUtc.HasValue ? FormatIso(item.ExpiresAtUtc.Value) : DBNull.Value);
-            cmd.Parameters.AddWithValue("@vfrom", FormatIso(item.ValidFromUtc == default ? item.CreatedAtUtc : item.ValidFromUtc));
-            cmd.Parameters.AddWithValue("@vuntil", item.ValidUntilUtc.HasValue ? FormatIso(item.ValidUntilUtc.Value) : DBNull.Value);
-            cmd.Parameters.AddWithValue("@sup", item.SupersededById ?? "");
-            cmd.Parameters.AddWithValue("@tier", string.IsNullOrWhiteSpace(item.SensitivityTier) ? "L0" : item.SensitivityTier.ToUpperInvariant());
-            cmd.Parameters.AddWithValue("@scopes", string.IsNullOrWhiteSpace(item.ScopeTagsJson) ? "[\"general\"]" : item.ScopeTagsJson);
-            cmd.Parameters.AddWithValue("@scene", item.SceneKey ?? "");
-            cmd.Parameters.AddWithValue("@enc", item.IsEncrypted ? 1 : 0);
-            cmd.Parameters.AddWithValue("@cipher", item.CiphertextBlob != null ? item.CiphertextBlob : DBNull.Value);
-            cmd.Parameters.AddWithValue("@nonce", item.NonceB64 ?? "");
-            cmd.Parameters.AddWithValue("@tag", item.TagB64 ?? "");
-            cmd.Parameters.AddWithValue("@summary", item.SearchSummary ?? "");
-            cmd.Parameters.AddWithValue("@quote", item.EvidenceQuote ?? "");
-            cmd.Parameters.AddWithValue("@hash", item.ContentHash ?? "");
-            cmd.Parameters.AddWithValue("@ttl", item.TtlDays.HasValue ? item.TtlDays.Value : DBNull.Value);
-            cmd.Parameters.AddWithValue("@aadVer", item.AadVersion);
-            cmd.Parameters.AddWithValue("@stabDays", item.StabilityDays > 0 ? item.StabilityDays : 14.0);
-            cmd.Parameters.AddWithValue("@citedCnt", Math.Max(0, item.CitedUsedCount));
-            cmd.Parameters.AddWithValue("@pinned", item.IsPinned ? 1 : 0);
-            cmd.Parameters.AddWithValue("@polarity", item.Polarity < 0 ? -1 : 1);
-            cmd.Parameters.AddWithValue("@speaker", string.IsNullOrWhiteSpace(item.SpeakerSource) ? "user" : item.SpeakerSource);
-            cmd.Parameters.AddWithValue("@invAt", item.InvalidatedAtUtc.HasValue ? FormatIso(item.InvalidatedAtUtc.Value) : DBNull.Value);
-            cmd.Parameters.AddWithValue("@created", FormatIso(item.CreatedAtUtc));
-            cmd.Parameters.AddWithValue("@updated", FormatIso(item.UpdatedAtUtc));
-            cmd.ExecuteNonQuery();
-
-            // Synchronize memory_fts (CJK bigram expanded). NEVER index L3 secrets or non-active rows.
-            using (var delFts = conn.CreateCommand())
-            {
-                delFts.Transaction = tx;
-                delFts.CommandText = "DELETE FROM memory_fts WHERE memory_id = @id;";
-                delFts.Parameters.AddWithValue("@id", item.Id);
-                delFts.ExecuteNonQuery();
-            }
-
-            if (item.Status == "active" && !string.Equals(item.SensitivityTier, "L3", StringComparison.OrdinalIgnoreCase))
-            {
-                var rawIndexable = item.IsEncrypted
-                    ? $"{item.Category} {item.ScopeTagsJson} {item.SearchSummary}"
-                    : $"{item.Category} {item.MemoryKey} {item.ScopeTagsJson} {item.Content}";
-                if (!string.IsNullOrWhiteSpace(rawIndexable))
-                {
-                    using var insFts = conn.CreateCommand();
-                    insFts.Transaction = tx;
-                    insFts.CommandText = "INSERT INTO memory_fts(memory_id, content_text) VALUES(@id, @text);";
-                    insFts.Parameters.AddWithValue("@id", item.Id);
-                    insFts.Parameters.AddWithValue("@text", BuildFtsIndexableText(item.SceneKey ?? "", rawIndexable));
-                    insFts.ExecuteNonQuery();
-                }
-            }
-            else if (item.Status != "active")
-            {
-                using var delVec = conn.CreateCommand();
-                delVec.Transaction = tx;
-                delVec.CommandText = "DELETE FROM memory_vectors WHERE memory_id = @id;";
-                delVec.Parameters.AddWithValue("@id", item.Id);
-                delVec.ExecuteNonQuery();
-            }
-
-            tx.Commit();
-            return nextRev;
         }
+
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO memory_items(
+                id, category, memory_type, memory_key, content, confidence, importance,
+                access_count, last_accessed_utc, entities_json, provenance, revision, status,
+                prevent_relearn, expires_at_utc, valid_from_utc, valid_until_utc, superseded_by_id,
+                sensitivity_tier, scope_tags, scene_key, is_encrypted, ciphertext_blob,
+                nonce_b64, tag_b64, search_summary, evidence_quote, content_hash, ttl_days,
+                aad_version, stability_days, cited_used_count, last_cited_utc, is_pinned, polarity, speaker_source, invalidated_at_utc,
+                created_at_utc, updated_at_utc)
+            VALUES(
+                @id, @cat, @mtype, @key, @content, @conf, @imp,
+                @acc, @lastAcc, @ents, @prov, @rev, @status,
+                @prevent, @exp, @vfrom, @vuntil, @sup,
+                @tier, @scopes, @scene, @enc, @cipher,
+                @nonce, @tag, @summary, @quote, @hash, @ttl,
+                @aadVer, @stabDays, @citedCnt, @lastCited, @pinned, @polarity, @speaker, @invAt,
+                @created, @updated)
+            ON CONFLICT(id) DO UPDATE SET
+                category = excluded.category,
+                memory_type = excluded.memory_type,
+                memory_key = excluded.memory_key,
+                content = excluded.content,
+                confidence = excluded.confidence,
+                importance = excluded.importance,
+                access_count = excluded.access_count,
+                last_accessed_utc = excluded.last_accessed_utc,
+                entities_json = excluded.entities_json,
+                provenance = excluded.provenance,
+                revision = excluded.revision,
+                status = excluded.status,
+                prevent_relearn = excluded.prevent_relearn,
+                expires_at_utc = excluded.expires_at_utc,
+                valid_from_utc = excluded.valid_from_utc,
+                valid_until_utc = excluded.valid_until_utc,
+                superseded_by_id = excluded.superseded_by_id,
+                sensitivity_tier = excluded.sensitivity_tier,
+                scope_tags = excluded.scope_tags,
+                scene_key = excluded.scene_key,
+                is_encrypted = excluded.is_encrypted,
+                ciphertext_blob = excluded.ciphertext_blob,
+                nonce_b64 = excluded.nonce_b64,
+                tag_b64 = excluded.tag_b64,
+                search_summary = excluded.search_summary,
+                evidence_quote = excluded.evidence_quote,
+                content_hash = excluded.content_hash,
+                ttl_days = excluded.ttl_days,
+                aad_version = excluded.aad_version,
+                stability_days = excluded.stability_days,
+                cited_used_count = excluded.cited_used_count,
+                last_cited_utc = excluded.last_cited_utc,
+                is_pinned = excluded.is_pinned,
+                polarity = excluded.polarity,
+                speaker_source = excluded.speaker_source,
+                invalidated_at_utc = excluded.invalidated_at_utc,
+                updated_at_utc = excluded.updated_at_utc;
+            """;
+        cmd.Parameters.AddWithValue("@id", item.Id);
+        cmd.Parameters.AddWithValue("@cat", item.Category);
+        cmd.Parameters.AddWithValue("@mtype", string.IsNullOrWhiteSpace(item.MemoryType) ? "semantic" : item.MemoryType);
+        cmd.Parameters.AddWithValue("@key", item.MemoryKey);
+        cmd.Parameters.AddWithValue("@content", item.Content);
+        cmd.Parameters.AddWithValue("@conf", item.Confidence);
+        cmd.Parameters.AddWithValue("@imp", Math.Clamp(item.Importance, 0.05, 1.0));
+        cmd.Parameters.AddWithValue("@acc", Math.Max(0, item.AccessCount));
+        cmd.Parameters.AddWithValue("@lastAcc", item.LastAccessedUtc.HasValue ? FormatIso(item.LastAccessedUtc.Value) : DBNull.Value);
+        cmd.Parameters.AddWithValue("@ents", string.IsNullOrWhiteSpace(item.EntitiesJson) ? "[]" : item.EntitiesJson);
+        cmd.Parameters.AddWithValue("@prov", item.Provenance);
+        cmd.Parameters.AddWithValue("@rev", item.Revision);
+        cmd.Parameters.AddWithValue("@status", item.Status);
+        cmd.Parameters.AddWithValue("@prevent", item.PreventRelearn ? 1 : 0);
+        cmd.Parameters.AddWithValue("@exp", item.ExpiresAtUtc.HasValue ? FormatIso(item.ExpiresAtUtc.Value) : DBNull.Value);
+        cmd.Parameters.AddWithValue("@vfrom", FormatIso(item.ValidFromUtc == default ? item.CreatedAtUtc : item.ValidFromUtc));
+        cmd.Parameters.AddWithValue("@vuntil", item.ValidUntilUtc.HasValue ? FormatIso(item.ValidUntilUtc.Value) : DBNull.Value);
+        cmd.Parameters.AddWithValue("@sup", item.SupersededById ?? "");
+        cmd.Parameters.AddWithValue("@tier", string.IsNullOrWhiteSpace(item.SensitivityTier) ? "L0" : item.SensitivityTier.ToUpperInvariant());
+        cmd.Parameters.AddWithValue("@scopes", string.IsNullOrWhiteSpace(item.ScopeTagsJson) ? "[\"general\"]" : item.ScopeTagsJson);
+        cmd.Parameters.AddWithValue("@scene", item.SceneKey ?? "");
+        cmd.Parameters.AddWithValue("@enc", item.IsEncrypted ? 1 : 0);
+        cmd.Parameters.AddWithValue("@cipher", item.CiphertextBlob != null ? item.CiphertextBlob : DBNull.Value);
+        cmd.Parameters.AddWithValue("@nonce", item.NonceB64 ?? "");
+        cmd.Parameters.AddWithValue("@tag", item.TagB64 ?? "");
+        cmd.Parameters.AddWithValue("@summary", item.SearchSummary ?? "");
+        cmd.Parameters.AddWithValue("@quote", item.EvidenceQuote ?? "");
+        cmd.Parameters.AddWithValue("@hash", item.ContentHash ?? "");
+        cmd.Parameters.AddWithValue("@ttl", item.TtlDays.HasValue ? item.TtlDays.Value : DBNull.Value);
+        cmd.Parameters.AddWithValue("@aadVer", item.AadVersion);
+        cmd.Parameters.AddWithValue("@stabDays", item.StabilityDays > 0 ? item.StabilityDays : 14.0);
+        cmd.Parameters.AddWithValue("@citedCnt", Math.Max(0, item.CitedUsedCount));
+        cmd.Parameters.AddWithValue("@lastCited", item.LastCitedUtc.HasValue ? FormatIso(item.LastCitedUtc.Value) : "");
+        cmd.Parameters.AddWithValue("@pinned", item.IsPinned ? 1 : 0);
+        cmd.Parameters.AddWithValue("@polarity", item.Polarity < 0 ? -1 : 1);
+        cmd.Parameters.AddWithValue("@speaker", string.IsNullOrWhiteSpace(item.SpeakerSource) ? "user" : item.SpeakerSource);
+        cmd.Parameters.AddWithValue("@invAt", item.InvalidatedAtUtc.HasValue ? FormatIso(item.InvalidatedAtUtc.Value) : DBNull.Value);
+        cmd.Parameters.AddWithValue("@created", FormatIso(item.CreatedAtUtc));
+        cmd.Parameters.AddWithValue("@updated", FormatIso(item.UpdatedAtUtc));
+        cmd.ExecuteNonQuery();
+
+        // Synchronize memory_fts (CJK bigram expanded). NEVER index L3 secrets or non-active rows.
+        using (var delFts = conn.CreateCommand())
+        {
+            delFts.Transaction = tx;
+            delFts.CommandText = "DELETE FROM memory_fts WHERE memory_id = @id;";
+            delFts.Parameters.AddWithValue("@id", item.Id);
+            delFts.ExecuteNonQuery();
+        }
+
+        if (item.Status == "active" && !string.Equals(item.SensitivityTier, "L3", StringComparison.OrdinalIgnoreCase))
+        {
+            var rawIndexable = item.IsEncrypted
+                ? $"{item.Category} {item.ScopeTagsJson} {item.SearchSummary}"
+                : $"{item.Category} {item.MemoryKey} {item.ScopeTagsJson} {item.Content}";
+            if (!string.IsNullOrWhiteSpace(rawIndexable))
+            {
+                using var insFts = conn.CreateCommand();
+                insFts.Transaction = tx;
+                insFts.CommandText = "INSERT INTO memory_fts(memory_id, content_text) VALUES(@id, @text);";
+                insFts.Parameters.AddWithValue("@id", item.Id);
+                insFts.Parameters.AddWithValue("@text", BuildFtsIndexableText(item.SceneKey ?? "", rawIndexable));
+                insFts.ExecuteNonQuery();
+            }
+        }
+        else if (item.Status != "active")
+        {
+            using var delVec = conn.CreateCommand();
+            delVec.Transaction = tx;
+            delVec.CommandText = "DELETE FROM memory_vectors WHERE memory_id = @id;";
+            delVec.Parameters.AddWithValue("@id", item.Id);
+            delVec.ExecuteNonQuery();
+        }
+
+        return nextRev;
     }
 
     private const string MemorySelectColumns = """
@@ -962,7 +1011,8 @@ public sealed class AssistantDatabase : IDisposable
         memory_type, importance, access_count, last_accessed_utc, entities_json,
         sensitivity_tier, scope_tags, scene_key, is_encrypted, ciphertext_blob,
         nonce_b64, tag_b64, search_summary, evidence_quote, content_hash, ttl_days,
-        aad_version, stability_days, cited_used_count, is_pinned, polarity, speaker_source, invalidated_at_utc
+        aad_version, stability_days, cited_used_count, is_pinned, polarity, speaker_source, invalidated_at_utc,
+        COALESCE(last_cited_utc, '')
         """;
 
     public List<CanonicalMemoryItem> ListMemoryItems(string? statusFilter = "active", string? query = null)
@@ -1036,7 +1086,8 @@ public sealed class AssistantDatabase : IDisposable
             IsPinned = !reader.IsDBNull(34) && reader.GetInt32(34) == 1,
             Polarity = reader.IsDBNull(35) ? 1 : (reader.GetInt32(35) < 0 ? -1 : 1),
             SpeakerSource = reader.IsDBNull(36) || string.IsNullOrWhiteSpace(reader.GetString(36)) ? "user" : reader.GetString(36),
-            InvalidatedAtUtc = reader.IsDBNull(37) ? null : ParseIso(reader.GetString(37))
+            InvalidatedAtUtc = reader.IsDBNull(37) ? null : ParseIso(reader.GetString(37)),
+            LastCitedUtc = reader.IsDBNull(38) || string.IsNullOrWhiteSpace(reader.GetString(38)) ? null : ParseIso(reader.GetString(38))
         };
     }
 
@@ -1046,117 +1097,163 @@ public sealed class AssistantDatabase : IDisposable
         {
             using var conn = OpenConnection();
             using var tx = conn.BeginTransaction();
-
-            // Read existing scene_key, content, content_hash before wiping so we preserve content_hash tombstone
-            // and synchronously rebuild any affected memory_scenes!
-            var affectedSceneKey = "";
-            var existingContent = "";
-            var existingHash = "";
-            var existingEncrypted = false;
-            using (var sel = conn.CreateCommand())
-            {
-                sel.Transaction = tx;
-                sel.CommandText = "SELECT scene_key, content, content_hash, is_encrypted FROM memory_items WHERE id = @id LIMIT 1;";
-                sel.Parameters.AddWithValue("@id", id);
-                using var reader = sel.ExecuteReader();
-                if (reader.Read())
-                {
-                    affectedSceneKey = reader.IsDBNull(0) ? "" : reader.GetString(0);
-                    existingContent = reader.IsDBNull(1) ? "" : reader.GetString(1);
-                    existingHash = reader.IsDBNull(2) ? "" : reader.GetString(2);
-                    existingEncrypted = !reader.IsDBNull(3) && reader.GetInt32(3) == 1;
-                }
-            }
-
-            if (string.IsNullOrWhiteSpace(existingHash) && !existingEncrypted && !string.IsNullOrWhiteSpace(existingContent))
-                existingHash = MemoryCryptoService.ComputeNormalizedContentHash(existingContent);
-
-            using var revCmd = conn.CreateCommand();
-            revCmd.Transaction = tx;
-            revCmd.CommandText = "SELECT COALESCE(MAX(revision), 0) + 1 FROM memory_items;";
-            var nextRev = Convert.ToInt64(revCmd.ExecuteScalar(), CultureInfo.InvariantCulture);
-
-            // Always remove from FTS5, Vector DB, Foresights, Vector Queue & Links immediately on forget
-            using (var delFts = conn.CreateCommand())
-            {
-                delFts.Transaction = tx;
-                delFts.CommandText = "DELETE FROM memory_fts WHERE memory_id = @id;";
-                delFts.Parameters.AddWithValue("@id", id);
-                delFts.ExecuteNonQuery();
-            }
-            using (var delVec = conn.CreateCommand())
-            {
-                delVec.Transaction = tx;
-                delVec.CommandText = "DELETE FROM memory_vectors WHERE memory_id = @id;";
-                delVec.Parameters.AddWithValue("@id", id);
-                delVec.ExecuteNonQuery();
-            }
-            using (var delForesights = conn.CreateCommand())
-            {
-                delForesights.Transaction = tx;
-                delForesights.CommandText = "DELETE FROM memory_foresights WHERE memory_id = @id;";
-                delForesights.Parameters.AddWithValue("@id", id);
-                delForesights.ExecuteNonQuery();
-            }
-            using (var delQueue = conn.CreateCommand())
-            {
-                delQueue.Transaction = tx;
-                delQueue.CommandText = "DELETE FROM vector_index_queue WHERE target_kind = 'memory' AND target_id = @id;";
-                delQueue.Parameters.AddWithValue("@id", id);
-                delQueue.ExecuteNonQuery();
-            }
-            using (var delLinks = conn.CreateCommand())
-            {
-                delLinks.Transaction = tx;
-                delLinks.CommandText = "DELETE FROM memory_links WHERE source_memory_id = @id OR target_memory_id = @id;";
-                delLinks.Parameters.AddWithValue("@id", id);
-                delLinks.ExecuteNonQuery();
-            }
-
-            if (preventRelearn)
-            {
-                using var cmd = conn.CreateCommand();
-                cmd.Transaction = tx;
-                // V8 Zero-Residue Cryptographic Erasure: wipe ALL sensitive text & ciphertext fields,
-                // keeping ONLY SHA-256 content_hash for tombstone prevent_relearn matching!
-                cmd.CommandText = """
-                    UPDATE memory_items
-                    SET status = 'forgotten',
-                        prevent_relearn = 1,
-                        memory_key = '',
-                        content = '',
-                        search_summary = '',
-                        evidence_quote = '',
-                        entities_json = '[]',
-                        ciphertext_blob = NULL,
-                        nonce_b64 = '',
-                        tag_b64 = '',
-                        content_hash = @hash,
-                        revision = @rev,
-                        updated_at_utc = @now
-                    WHERE id = @id;
-                    """;
-                cmd.Parameters.AddWithValue("@hash", existingHash);
-                cmd.Parameters.AddWithValue("@rev", nextRev);
-                cmd.Parameters.AddWithValue("@now", FormatIso(DateTime.UtcNow));
-                cmd.Parameters.AddWithValue("@id", id);
-                cmd.ExecuteNonQuery();
-            }
-            else
-            {
-                using var cmd = conn.CreateCommand();
-                cmd.Transaction = tx;
-                cmd.CommandText = "DELETE FROM memory_items WHERE id = @id;";
-                cmd.Parameters.AddWithValue("@id", id);
-                cmd.ExecuteNonQuery();
-            }
-
-            // Synchronously rebuild any affected memory_scenes so zero trace persists after erasure
-            RebuildAffectedMemoryScenesInTx(conn, tx, id, affectedSceneKey);
-
+            var nextRev = ForgetMemoryItemInTx(conn, tx, id, preventRelearn);
             tx.Commit();
+
+            // A3 Online Secure Erasure: truncate WAL after commit so deleted pages do not linger in WAL
+            try
+            {
+                using var ckpt = conn.CreateCommand();
+                ckpt.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+                ckpt.ExecuteNonQuery();
+            }
+            catch
+            {
+                // Best-effort when a concurrent reader snapshot is active
+            }
+
             return nextRev;
         }
+    }
+
+    private static long ForgetMemoryItemInTx(SqliteConnection conn, SqliteTransaction tx, string id, bool preventRelearn)
+    {
+        // Read existing scene_key, content, content_hash, memory_key before wiping so we preserve
+        // content_hash tombstone, clean associated proposals, and synchronously rebuild memory_scenes.
+        var affectedSceneKey = "";
+        var existingContent = "";
+        var existingHash = "";
+        var existingEncrypted = false;
+        var existingMemoryKey = "";
+        using (var sel = conn.CreateCommand())
+        {
+            sel.Transaction = tx;
+            sel.CommandText = "SELECT scene_key, content, content_hash, is_encrypted, memory_key FROM memory_items WHERE id = @id LIMIT 1;";
+            sel.Parameters.AddWithValue("@id", id);
+            using var reader = sel.ExecuteReader();
+            if (reader.Read())
+            {
+                affectedSceneKey = reader.IsDBNull(0) ? "" : reader.GetString(0);
+                existingContent = reader.IsDBNull(1) ? "" : reader.GetString(1);
+                existingHash = reader.IsDBNull(2) ? "" : reader.GetString(2);
+                existingEncrypted = !reader.IsDBNull(3) && reader.GetInt32(3) == 1;
+                existingMemoryKey = reader.IsDBNull(4) ? "" : reader.GetString(4);
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(existingHash) && !existingEncrypted && !string.IsNullOrWhiteSpace(existingContent))
+            existingHash = MemoryCryptoService.ComputeNormalizedContentHash(existingContent);
+
+        using var revCmd = conn.CreateCommand();
+        revCmd.Transaction = tx;
+        revCmd.CommandText = "SELECT COALESCE(MAX(revision), 0) + 1 FROM memory_items;";
+        var nextRev = Convert.ToInt64(revCmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+        var nowIso = FormatIso(DateTime.UtcNow);
+
+        // Always remove from FTS5, Vector DB, Foresights, Vector Queue & Links immediately on forget
+        using (var delFts = conn.CreateCommand())
+        {
+            delFts.Transaction = tx;
+            delFts.CommandText = "DELETE FROM memory_fts WHERE memory_id = @id;";
+            delFts.Parameters.AddWithValue("@id", id);
+            delFts.ExecuteNonQuery();
+        }
+        using (var delVec = conn.CreateCommand())
+        {
+            delVec.Transaction = tx;
+            delVec.CommandText = "DELETE FROM memory_vectors WHERE memory_id = @id;";
+            delVec.Parameters.AddWithValue("@id", id);
+            delVec.ExecuteNonQuery();
+        }
+        using (var delForesights = conn.CreateCommand())
+        {
+            delForesights.Transaction = tx;
+            delForesights.CommandText = "DELETE FROM memory_foresights WHERE memory_id = @id;";
+            delForesights.Parameters.AddWithValue("@id", id);
+            delForesights.ExecuteNonQuery();
+        }
+        using (var delQueue = conn.CreateCommand())
+        {
+            delQueue.Transaction = tx;
+            delQueue.CommandText = "DELETE FROM vector_index_queue WHERE target_kind = 'memory' AND target_id = @id;";
+            delQueue.Parameters.AddWithValue("@id", id);
+            delQueue.ExecuteNonQuery();
+        }
+        using (var delLinks = conn.CreateCommand())
+        {
+            delLinks.Transaction = tx;
+            delLinks.CommandText = "DELETE FROM memory_links WHERE source_memory_id = @id OR target_memory_id = @id;";
+            delLinks.Parameters.AddWithValue("@id", id);
+            delLinks.ExecuteNonQuery();
+        }
+
+        // A3 Logic Zero-Residue: wipe associated pending_memory_proposals ciphertext & content
+        using (var wipeProps = conn.CreateCommand())
+        {
+            wipeProps.Transaction = tx;
+            wipeProps.CommandText = """
+                UPDATE pending_memory_proposals
+                SET status = CASE WHEN status = 'pending' THEN 'rejected' ELSE status END,
+                    resolved_at_utc = COALESCE(resolved_at_utc, @now),
+                    proposed_content = '',
+                    evidence_quote = '',
+                    ciphertext_blob = NULL,
+                    nonce_b64 = '',
+                    tag_b64 = ''
+                WHERE conflicting_memory_id = @id
+                   OR (@mkey != '' AND LOWER(TRIM(memory_key)) = LOWER(TRIM(@mkey)))
+                   OR (@content != '' AND LOWER(TRIM(proposed_content)) = LOWER(TRIM(@content)));
+                """;
+            wipeProps.Parameters.AddWithValue("@now", nowIso);
+            wipeProps.Parameters.AddWithValue("@id", id);
+            wipeProps.Parameters.AddWithValue("@mkey", existingMemoryKey);
+            wipeProps.Parameters.AddWithValue("@content", existingEncrypted ? "" : existingContent);
+            wipeProps.ExecuteNonQuery();
+        }
+
+        if (preventRelearn)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            // V8.1 Zero-Residue Cryptographic Erasure: wipe ALL sensitive text, ciphertext, scene_key & scope_tags,
+            // keeping ONLY SHA-256 content_hash for tombstone prevent_relearn matching!
+            cmd.CommandText = """
+                UPDATE memory_items
+                SET status = 'forgotten',
+                    prevent_relearn = 1,
+                    memory_key = '',
+                    content = '',
+                    search_summary = '',
+                    evidence_quote = '',
+                    entities_json = '[]',
+                    scene_key = '',
+                    scope_tags = '[]',
+                    ciphertext_blob = NULL,
+                    nonce_b64 = '',
+                    tag_b64 = '',
+                    content_hash = @hash,
+                    revision = @rev,
+                    updated_at_utc = @now
+                WHERE id = @id;
+                """;
+            cmd.Parameters.AddWithValue("@hash", existingHash);
+            cmd.Parameters.AddWithValue("@rev", nextRev);
+            cmd.Parameters.AddWithValue("@now", nowIso);
+            cmd.Parameters.AddWithValue("@id", id);
+            cmd.ExecuteNonQuery();
+        }
+        else
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = "DELETE FROM memory_items WHERE id = @id;";
+            cmd.Parameters.AddWithValue("@id", id);
+            cmd.ExecuteNonQuery();
+        }
+
+        // Synchronously rebuild any affected memory_scenes so zero trace persists after erasure
+        RebuildAffectedMemoryScenesInTx(conn, tx, id, affectedSceneKey);
+        return nextRev;
     }
 
     private static void RebuildAffectedMemoryScenesInTx(
@@ -1346,7 +1443,9 @@ public sealed class AssistantDatabase : IDisposable
                 using (var sel = conn.CreateCommand())
                 {
                     sel.Transaction = tx;
-                    sel.CommandText = "SELECT stability_days, last_accessed_utc, created_at_utc FROM memory_items WHERE id = @id LIMIT 1;";
+                    // V8.1 FSRS fix: compute spacing strictly from last_cited_utc (fallback created_at_utc),
+                    // NEVER last_accessed_utc, so passive recall before citation never resets the interval!
+                    sel.CommandText = "SELECT stability_days, COALESCE(last_cited_utc, ''), created_at_utc FROM memory_items WHERE id = @id LIMIT 1;";
                     sel.Parameters.AddWithValue("@id", id);
                     using var reader = sel.ExecuteReader();
                     if (!reader.Read())
@@ -1369,6 +1468,7 @@ public sealed class AssistantDatabase : IDisposable
                     UPDATE memory_items
                     SET cited_used_count = COALESCE(cited_used_count, 0) + 1,
                         stability_days = @stab,
+                        last_cited_utc = @now,
                         last_accessed_utc = @now,
                         updated_at_utc = @now
                     WHERE id = @id;
@@ -2613,13 +2713,149 @@ public sealed class AssistantDatabase : IDisposable
         }
     }
 
-    // --- Schema v3/v8: Multi-Thread Conversations (incl. is_incognito) ---
-
-    public void UpsertConversationThread(ConversationThreadRecord thread)
+    /// <summary>
+    /// V8.1 Single-Transaction Atomic Supersede: verifies old row is still active, checks
+    /// prevent_relearn tombstones, retires old row with invalidated_at_utc, deletes old
+    /// FTS/vectors/queue items, inserts new active row + FTS + supersedes link, and optionally
+    /// enqueues revision-guarded vector indexing — all inside ONE SQLite transaction!
+    /// </summary>
+    public long AtomicSupersedeMemoryItem(
+        string oldMemoryId,
+        CanonicalMemoryItem newDiskItem,
+        IEnumerable<MemoryLinkRecord>? extraLinks = null,
+        bool enqueueVector = false)
     {
         lock (_writeLock)
         {
-            thread.UpdatedAtUtc = DateTime.UtcNow;
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+
+            // 1. Verify oldMemoryId is still active
+            using (var checkOld = conn.CreateCommand())
+            {
+                checkOld.Transaction = tx;
+                checkOld.CommandText = "SELECT COUNT(1) FROM memory_items WHERE id = @oldId AND status = 'active';";
+                checkOld.Parameters.AddWithValue("@oldId", oldMemoryId);
+                if (Convert.ToInt64(checkOld.ExecuteScalar(), CultureInfo.InvariantCulture) == 0)
+                {
+                    tx.Rollback();
+                    return -1;
+                }
+            }
+
+            // 2. Insert new item (checks prevent_relearn tombstones & assigns monotonic revision)
+            var nextRev = UpsertMemoryItemInTx(conn, tx, newDiskItem, preserveMetadata: false);
+            if (nextRev < 0)
+            {
+                tx.Rollback();
+                return -1;
+            }
+
+            // 3. Retire old row atomically in the same transaction
+            var nowIso = FormatIso(DateTime.UtcNow);
+            using (var retire = conn.CreateCommand())
+            {
+                retire.Transaction = tx;
+                retire.CommandText = """
+                    UPDATE memory_items
+                    SET status = 'superseded',
+                        valid_until_utc = @now,
+                        invalidated_at_utc = @now,
+                        superseded_by_id = @newId,
+                        updated_at_utc = @now
+                    WHERE id = @oldId AND status = 'active';
+                    """;
+                retire.Parameters.AddWithValue("@oldId", oldMemoryId);
+                retire.Parameters.AddWithValue("@newId", newDiskItem.Id);
+                retire.Parameters.AddWithValue("@now", nowIso);
+                if (retire.ExecuteNonQuery() == 0)
+                {
+                    tx.Rollback();
+                    return -1;
+                }
+            }
+
+            // 4. Clean old FTS, vectors, and stale queue entries
+            foreach (var sql in new[]
+            {
+                "DELETE FROM memory_fts WHERE memory_id = @oldId;",
+                "DELETE FROM memory_vectors WHERE memory_id = @oldId;",
+                "DELETE FROM vector_index_queue WHERE target_kind = 'memory' AND target_id = @oldId;"
+            })
+            {
+                using var del = conn.CreateCommand();
+                del.Transaction = tx;
+                del.CommandText = sql;
+                del.Parameters.AddWithValue("@oldId", oldMemoryId);
+                del.ExecuteNonQuery();
+            }
+
+            // 5. Record supersedes relation + optional entity links
+            var links = new List<MemoryLinkRecord>
+            {
+                new()
+                {
+                    SourceMemoryId = newDiskItem.Id,
+                    TargetMemoryId = oldMemoryId,
+                    RelationType = "supersedes",
+                    Weight = 1.0
+                }
+            };
+            if (extraLinks != null)
+                links.AddRange(extraLinks);
+
+            foreach (var link in links)
+            {
+                using var linkCmd = conn.CreateCommand();
+                linkCmd.Transaction = tx;
+                linkCmd.CommandText = """
+                    INSERT INTO memory_links(id, source_memory_id, target_memory_id, relation_type, weight, created_at_utc)
+                    VALUES(@id, @src, @dst, @rel, @w, @created)
+                    ON CONFLICT(source_memory_id, target_memory_id, relation_type) DO UPDATE SET
+                        weight = MAX(memory_links.weight, excluded.weight);
+                    """;
+                linkCmd.Parameters.AddWithValue("@id", link.Id);
+                linkCmd.Parameters.AddWithValue("@src", link.SourceMemoryId);
+                linkCmd.Parameters.AddWithValue("@dst", link.TargetMemoryId);
+                linkCmd.Parameters.AddWithValue("@rel", link.RelationType);
+                linkCmd.Parameters.AddWithValue("@w", Math.Clamp(link.Weight, 0.05, 1.0));
+                linkCmd.Parameters.AddWithValue("@created", FormatIso(link.CreatedAtUtc));
+                linkCmd.ExecuteNonQuery();
+            }
+
+            // 6. Optional revision-bound vector queue entry
+            if (enqueueVector && newDiskItem.Status == "active")
+            {
+                using var qCmd = conn.CreateCommand();
+                qCmd.Transaction = tx;
+                qCmd.CommandText = """
+                    INSERT INTO vector_index_queue(id, target_kind, target_id, target_revision, attempts, next_retry_utc, created_at_utc)
+                    VALUES(@id, 'memory', @tid, @rev, 0, @now, @now)
+                    ON CONFLICT(target_kind, target_id) DO UPDATE SET
+                        target_revision = excluded.target_revision,
+                        attempts = 0,
+                        next_retry_utc = excluded.next_retry_utc;
+                    """;
+                qCmd.Parameters.AddWithValue("@id", Guid.NewGuid().ToString("N")[..12]);
+                qCmd.Parameters.AddWithValue("@tid", newDiskItem.Id);
+                qCmd.Parameters.AddWithValue("@rev", nextRev);
+                qCmd.Parameters.AddWithValue("@now", nowIso);
+                qCmd.ExecuteNonQuery();
+            }
+
+            tx.Commit();
+            return nextRev;
+        }
+    }
+
+    // --- Schema v3/v8: Multi-Thread Conversations (incl. is_incognito) ---
+
+    public void UpsertConversationThread(ConversationThreadRecord thread, bool preserveUpdatedAt = false)
+    {
+        lock (_writeLock)
+        {
+            if (!preserveUpdatedAt || thread.UpdatedAtUtc == default)
+                thread.UpdatedAtUtc = DateTime.UtcNow;
             using var conn = OpenConnection();
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
@@ -2703,7 +2939,8 @@ public sealed class AssistantDatabase : IDisposable
                 SELECT DISTINCT t.id, t.title, t.is_pinned, COALESCE(t.is_incognito, 0), t.created_at_utc, t.updated_at_utc
                 FROM conversation_threads t
                 LEFT JOIN conversation_messages m ON m.thread_id = t.id
-                WHERE LOWER(t.title) LIKE LOWER(@q) OR LOWER(COALESCE(m.content, '')) LIKE LOWER(@q)
+                WHERE COALESCE(t.is_incognito, 0) = 0
+                  AND (LOWER(t.title) LIKE LOWER(@q) OR LOWER(COALESCE(m.content, '')) LIKE LOWER(@q))
                 ORDER BY t.is_pinned DESC, t.updated_at_utc DESC
                 LIMIT @lim;
                 """;
@@ -2748,13 +2985,14 @@ public sealed class AssistantDatabase : IDisposable
             using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText = """
-                INSERT INTO conversation_messages(id, thread_id, role, content, provider_label, latency_ms, citations_json, created_at_utc)
-                VALUES(@id, @tid, @role, @content, @prov, @lat, @cit, @created);
+                INSERT INTO conversation_messages(id, thread_id, role, content, llm_safe_content, provider_label, latency_ms, citations_json, created_at_utc)
+                VALUES(@id, @tid, @role, @content, @safeContent, @prov, @lat, @cit, @created);
                 """;
             cmd.Parameters.AddWithValue("@id", msg.Id);
             cmd.Parameters.AddWithValue("@tid", msg.ThreadId);
             cmd.Parameters.AddWithValue("@role", msg.Role);
             cmd.Parameters.AddWithValue("@content", msg.Content);
+            cmd.Parameters.AddWithValue("@safeContent", msg.LlmSafeContent ?? "");
             cmd.Parameters.AddWithValue("@prov", msg.ProviderLabel);
             cmd.Parameters.AddWithValue("@lat", msg.LatencyMs);
             cmd.Parameters.AddWithValue("@cit", msg.CitationsJson);
@@ -2777,9 +3015,9 @@ public sealed class AssistantDatabase : IDisposable
         using var cmd = conn.CreateCommand();
         // Select the LATEST @lim messages, then return them in chronological ASC order
         cmd.CommandText = """
-            SELECT id, thread_id, role, content, provider_label, latency_ms, citations_json, created_at_utc
+            SELECT id, thread_id, role, content, COALESCE(llm_safe_content, ''), provider_label, latency_ms, citations_json, created_at_utc
             FROM (
-                SELECT id, thread_id, role, content, provider_label, latency_ms, citations_json, created_at_utc, rowid
+                SELECT id, thread_id, role, content, COALESCE(llm_safe_content, '') AS llm_safe_content, provider_label, latency_ms, citations_json, created_at_utc, rowid
                 FROM conversation_messages
                 WHERE thread_id = @tid
                 ORDER BY created_at_utc DESC, rowid DESC
@@ -2799,10 +3037,11 @@ public sealed class AssistantDatabase : IDisposable
                 ThreadId = reader.GetString(1),
                 Role = reader.GetString(2),
                 Content = reader.GetString(3),
-                ProviderLabel = reader.GetString(4),
-                LatencyMs = reader.GetInt32(5),
-                CitationsJson = reader.GetString(6),
-                CreatedAtUtc = ParseIso(reader.GetString(7))
+                LlmSafeContent = reader.GetString(4),
+                ProviderLabel = reader.GetString(5),
+                LatencyMs = reader.GetInt32(6),
+                CitationsJson = reader.GetString(7),
+                CreatedAtUtc = ParseIso(reader.GetString(8))
             });
         }
         return list;
@@ -3467,13 +3706,14 @@ public sealed class AssistantDatabase : IDisposable
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
                 INSERT OR IGNORE INTO conversation_messages(
-                    id, thread_id, role, content, provider_label, latency_ms, citations_json, created_at_utc)
-                VALUES(@id, @tid, @role, @content, @prov, @lat, @cites, @created);
+                    id, thread_id, role, content, llm_safe_content, provider_label, latency_ms, citations_json, created_at_utc)
+                VALUES(@id, @tid, @role, @content, @safeContent, @prov, @lat, @cites, @created);
                 """;
             cmd.Parameters.AddWithValue("@id", msg.Id);
             cmd.Parameters.AddWithValue("@tid", msg.ThreadId);
             cmd.Parameters.AddWithValue("@role", msg.Role);
             cmd.Parameters.AddWithValue("@content", msg.Content);
+            cmd.Parameters.AddWithValue("@safeContent", msg.LlmSafeContent ?? "");
             cmd.Parameters.AddWithValue("@prov", msg.ProviderLabel ?? "Local");
             cmd.Parameters.AddWithValue("@lat", msg.LatencyMs);
             cmd.Parameters.AddWithValue("@cites", msg.CitationsJson ?? "[]");
@@ -3612,6 +3852,110 @@ public sealed class AssistantDatabase : IDisposable
                 cmd.ExecuteNonQuery();
             }
             tx.Commit();
+        }
+    }
+
+    /// <summary>
+    /// V8.1 Revision-Guarded Vector Commit: atomically verifies `memory_items.status == 'active'`,
+    /// `sensitivity_tier != 'L3'`, and (when expectedRevision &gt; 0) `revision == expectedRevision`
+    /// BEFORE writing vectors, preventing late async indexing from resurrecting forgotten/superseded tombstones!
+    /// </summary>
+    public bool UpsertMemoryVectorsIfRevisionMatches(
+        string memoryId,
+        long expectedRevision,
+        IEnumerable<MemoryVectorRecord> vectors,
+        bool completeQueueItem = false)
+    {
+        var list = vectors.ToList();
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+
+            string? status = null;
+            long currentRevision = 0;
+            string? tier = null;
+            using (var check = conn.CreateCommand())
+            {
+                check.Transaction = tx;
+                check.CommandText = "SELECT status, revision, COALESCE(sensitivity_tier, 'L0') FROM memory_items WHERE id = @id LIMIT 1;";
+                check.Parameters.AddWithValue("@id", memoryId);
+                using var reader = check.ExecuteReader();
+                if (reader.Read())
+                {
+                    status = reader.GetString(0);
+                    currentRevision = reader.GetInt64(1);
+                    tier = reader.GetString(2);
+                }
+            }
+
+            var isStaleOrInactive = !string.Equals(status, "active", StringComparison.OrdinalIgnoreCase)
+                                    || string.Equals(tier, "L3", StringComparison.OrdinalIgnoreCase)
+                                    || (expectedRevision > 0 && currentRevision != expectedRevision);
+            if (isStaleOrInactive)
+            {
+                // Clean obsolete queue entries for forgotten/non-active rows or stale revisions
+                if (!string.Equals(status, "active", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(tier, "L3", StringComparison.OrdinalIgnoreCase))
+                {
+                    using var delQ = conn.CreateCommand();
+                    delQ.Transaction = tx;
+                    delQ.CommandText = "DELETE FROM vector_index_queue WHERE target_kind = 'memory' AND target_id = @id;";
+                    delQ.Parameters.AddWithValue("@id", memoryId);
+                    delQ.ExecuteNonQuery();
+                }
+                else if (expectedRevision > 0 && currentRevision > expectedRevision)
+                {
+                    using var delQ = conn.CreateCommand();
+                    delQ.Transaction = tx;
+                    delQ.CommandText = "DELETE FROM vector_index_queue WHERE target_kind = 'memory' AND target_id = @id AND target_revision > 0 AND target_revision <= @rev;";
+                    delQ.Parameters.AddWithValue("@id", memoryId);
+                    delQ.Parameters.AddWithValue("@rev", expectedRevision);
+                    delQ.ExecuteNonQuery();
+                }
+
+                tx.Commit();
+                return false;
+            }
+
+            foreach (var vec in list)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT INTO memory_vectors(memory_id, model, dimensions, vector_blob, quantization, scale)
+                    VALUES(@mid, @model, @dims, @blob, @quant, @scale)
+                    ON CONFLICT(memory_id, model) DO UPDATE SET
+                        dimensions = excluded.dimensions,
+                        vector_blob = excluded.vector_blob,
+                        quantization = excluded.quantization,
+                        scale = excluded.scale;
+                    """;
+                cmd.Parameters.AddWithValue("@mid", vec.MemoryId);
+                cmd.Parameters.AddWithValue("@model", vec.Model);
+                cmd.Parameters.AddWithValue("@dims", vec.Dimensions);
+                cmd.Parameters.AddWithValue("@blob", vec.VectorBlob);
+                cmd.Parameters.AddWithValue("@quant", vec.Quantization);
+                cmd.Parameters.AddWithValue("@scale", vec.Scale);
+                cmd.ExecuteNonQuery();
+            }
+
+            if (completeQueueItem)
+            {
+                using var delQ = conn.CreateCommand();
+                delQ.Transaction = tx;
+                delQ.CommandText = """
+                    DELETE FROM vector_index_queue
+                    WHERE target_kind = 'memory' AND target_id = @id
+                      AND (target_revision = 0 OR target_revision <= @rev);
+                    """;
+                delQ.Parameters.AddWithValue("@id", memoryId);
+                delQ.Parameters.AddWithValue("@rev", currentRevision);
+                delQ.ExecuteNonQuery();
+            }
+
+            tx.Commit();
+            return true;
         }
     }
 
@@ -3819,13 +4163,17 @@ public sealed class AssistantDatabase : IDisposable
         {
             using var conn = OpenConnection();
             using var cmd = conn.CreateCommand();
+            // A3 Logic Zero-Residue: immediately scrub redundant proposal ciphertext & preview
+            // once resolved (both approved AND rejected)!
             cmd.CommandText = """
                 UPDATE pending_memory_proposals
                 SET status = @status,
                     resolved_at_utc = @now,
-                    ciphertext_blob = CASE WHEN @status = 'rejected' THEN NULL ELSE ciphertext_blob END,
-                    nonce_b64 = CASE WHEN @status = 'rejected' THEN '' ELSE nonce_b64 END,
-                    tag_b64 = CASE WHEN @status = 'rejected' THEN '' ELSE tag_b64 END
+                    proposed_content = CASE WHEN @status IN ('approved', 'rejected') THEN '' ELSE proposed_content END,
+                    evidence_quote = CASE WHEN @status IN ('approved', 'rejected') THEN '' ELSE evidence_quote END,
+                    ciphertext_blob = CASE WHEN @status IN ('approved', 'rejected') THEN NULL ELSE ciphertext_blob END,
+                    nonce_b64 = CASE WHEN @status IN ('approved', 'rejected') THEN '' ELSE nonce_b64 END,
+                    tag_b64 = CASE WHEN @status IN ('approved', 'rejected') THEN '' ELSE tag_b64 END
                 WHERE id = @id;
                 """;
             cmd.Parameters.AddWithValue("@status", status);
@@ -4027,7 +4375,11 @@ public sealed class AssistantDatabase : IDisposable
 
     // --- Schema v8: Vector Index Queue & Prospective Memory Foresights ---
 
-    public void EnqueueVectorIndex(string targetKind, string targetId, DateTime? nextRetryUtc = null)
+    public void EnqueueVectorIndex(
+        string targetKind,
+        string targetId,
+        DateTime? nextRetryUtc = null,
+        long targetRevision = 0)
     {
         if (string.IsNullOrWhiteSpace(targetKind) || string.IsNullOrWhiteSpace(targetId))
             return;
@@ -4038,14 +4390,16 @@ public sealed class AssistantDatabase : IDisposable
             using var conn = OpenConnection();
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
-                INSERT INTO vector_index_queue(id, target_kind, target_id, attempts, next_retry_utc, created_at_utc)
-                VALUES(@id, @kind, @tid, 0, @retry, @created)
+                INSERT INTO vector_index_queue(id, target_kind, target_id, target_revision, attempts, next_retry_utc, created_at_utc)
+                VALUES(@id, @kind, @tid, @rev, 0, @retry, @created)
                 ON CONFLICT(target_kind, target_id) DO UPDATE SET
+                    target_revision = CASE WHEN excluded.target_revision > 0 THEN excluded.target_revision ELSE vector_index_queue.target_revision END,
                     next_retry_utc = excluded.next_retry_utc;
                 """;
             cmd.Parameters.AddWithValue("@id", Guid.NewGuid().ToString("N")[..12]);
             cmd.Parameters.AddWithValue("@kind", targetKind);
             cmd.Parameters.AddWithValue("@tid", targetId);
+            cmd.Parameters.AddWithValue("@rev", Math.Max(0, targetRevision));
             cmd.Parameters.AddWithValue("@retry", FormatIso(nextRetryUtc ?? now));
             cmd.Parameters.AddWithValue("@created", FormatIso(now));
             cmd.ExecuteNonQuery();
@@ -4058,7 +4412,7 @@ public sealed class AssistantDatabase : IDisposable
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT id, target_kind, target_id, attempts, next_retry_utc, created_at_utc
+            SELECT id, target_kind, target_id, COALESCE(target_revision, 0), attempts, next_retry_utc, created_at_utc
             FROM vector_index_queue
             WHERE attempts < @maxAtt AND next_retry_utc <= @now
             ORDER BY next_retry_utc ASC
@@ -4076,9 +4430,10 @@ public sealed class AssistantDatabase : IDisposable
                 Id = reader.GetString(0),
                 TargetKind = reader.GetString(1),
                 TargetId = reader.GetString(2),
-                Attempts = reader.GetInt32(3),
-                NextRetryUtc = ParseIso(reader.GetString(4)),
-                CreatedAtUtc = ParseIso(reader.GetString(5))
+                TargetRevision = reader.GetInt64(3),
+                Attempts = reader.GetInt32(4),
+                NextRetryUtc = ParseIso(reader.GetString(5)),
+                CreatedAtUtc = ParseIso(reader.GetString(6))
             });
         }
         return list;
@@ -4173,5 +4528,334 @@ public sealed class AssistantDatabase : IDisposable
             });
         }
         return list;
+    }
+
+    // --- Schema v9: Sync Peer Cursors (Anti-Replay), Atomic Peer Import & Pending Sidecar Deletes ---
+
+    public long GetSyncPeerCursor(string deviceId)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId))
+            return 0;
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT last_seq FROM sync_peer_cursors WHERE device_id = @did LIMIT 1;";
+        cmd.Parameters.AddWithValue("@did", deviceId.Trim());
+        var scalar = cmd.ExecuteScalar();
+        return scalar == null || scalar == DBNull.Value ? 0 : Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+    }
+
+    public void SetSyncPeerCursor(string deviceId, long lastSeq)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId))
+            return;
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO sync_peer_cursors(device_id, last_seq, updated_at_utc)
+                VALUES(@did, @seq, @now)
+                ON CONFLICT(device_id) DO UPDATE SET
+                    last_seq = MAX(sync_peer_cursors.last_seq, excluded.last_seq),
+                    updated_at_utc = excluded.updated_at_utc;
+                """;
+            cmd.Parameters.AddWithValue("@did", deviceId.Trim());
+            cmd.Parameters.AddWithValue("@seq", Math.Max(0, lastSeq));
+            cmd.Parameters.AddWithValue("@now", FormatIso(DateTime.UtcNow));
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    /// <summary>
+    /// Atomically increments and returns the local monotonic export sequence stored under
+    /// `self:&lt;deviceId&gt;` in `sync_peer_cursors` (shared C# &amp; Rust Wire v2 contract).
+    /// </summary>
+    public long NextLocalSyncSeq(string localDeviceId)
+    {
+        var key = $"self:{localDeviceId.Trim()}";
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+            long current = 0;
+            using (var sel = conn.CreateCommand())
+            {
+                sel.Transaction = tx;
+                sel.CommandText = "SELECT last_seq FROM sync_peer_cursors WHERE device_id = @did LIMIT 1;";
+                sel.Parameters.AddWithValue("@did", key);
+                var scalar = sel.ExecuteScalar();
+                if (scalar != null && scalar != DBNull.Value)
+                    current = Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+            }
+            var next = current + 1;
+            using (var upd = conn.CreateCommand())
+            {
+                upd.Transaction = tx;
+                upd.CommandText = """
+                    INSERT INTO sync_peer_cursors(device_id, last_seq, updated_at_utc)
+                    VALUES(@did, @seq, @now)
+                    ON CONFLICT(device_id) DO UPDATE SET
+                        last_seq = excluded.last_seq,
+                        updated_at_utc = excluded.updated_at_utc;
+                    """;
+                upd.Parameters.AddWithValue("@did", key);
+                upd.Parameters.AddWithValue("@seq", next);
+                upd.Parameters.AddWithValue("@now", FormatIso(DateTime.UtcNow));
+                upd.ExecuteNonQuery();
+            }
+            tx.Commit();
+            return next;
+        }
+    }
+
+    /// <summary>
+    /// Atomically applies a verified peer sync import (memories, tombstones, reminders,
+    /// non-incognito threads/messages) and advances `sync_peer_cursors` in ONE SQLite transaction.
+    /// Any failure rolls back the entire peer batch cleanly without advancing the peer cursor!
+    /// </summary>
+    internal (int MemoriesChanged, int RemindersChanged, int ThreadsChanged, int MessagesChanged) ApplySyncPeerImportAtomic(
+        string peerCursorKey,
+        long peerSeq,
+        IReadOnlyList<(CanonicalMemoryItem Item, bool IsForgetAction, bool PreventRelearn)> memoryOps,
+        IReadOnlyList<ReminderItem> remindersToUpsert,
+        IReadOnlyList<ConversationThreadRecord> threadsToUpsert,
+        IReadOnlyList<ConversationMessageRecord> messagesToInsert)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+
+            // Atomic anti-replay / anti-downgrade check inside the commit transaction
+            if (!string.IsNullOrWhiteSpace(peerCursorKey))
+            {
+                using var curCmd = conn.CreateCommand();
+                curCmd.Transaction = tx;
+                curCmd.CommandText = "SELECT last_seq FROM sync_peer_cursors WHERE device_id = @id;";
+                curCmd.Parameters.AddWithValue("@id", peerCursorKey.Trim());
+                var curObj = curCmd.ExecuteScalar();
+                var curSeq = curObj != null && curObj != DBNull.Value ? Convert.ToInt64(curObj) : 0L;
+                if (peerSeq < 0 || (curSeq > 0 && peerSeq <= curSeq))
+                {
+                    tx.Rollback();
+                    return (0, 0, 0, 0);
+                }
+            }
+
+            var memChanged = 0;
+            var remChanged = 0;
+            var threadChanged = 0;
+            var msgChanged = 0;
+            var hadForget = false;
+
+            foreach (var (item, isForgetAction, preventRelearn) in memoryOps)
+            {
+                if (isForgetAction)
+                {
+                    ForgetMemoryItemInTx(conn, tx, item.Id, preventRelearn);
+                    hadForget = true;
+                    memChanged++;
+                }
+                else
+                {
+                    UpsertMemoryItemInTx(conn, tx, item, preserveMetadata: true);
+                    memChanged++;
+                }
+            }
+
+            foreach (var rem in remindersToUpsert)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT INTO reminders(id, title, notes, due_at_utc, recurrence, status, snoozed_until_utc, source, created_at_utc, updated_at_utc)
+                    VALUES(@id, @title, @notes, @due, @rec, @status, @snooze, @source, @created, @updated)
+                    ON CONFLICT(id) DO UPDATE SET
+                        title = excluded.title,
+                        notes = excluded.notes,
+                        due_at_utc = excluded.due_at_utc,
+                        recurrence = excluded.recurrence,
+                        status = excluded.status,
+                        snoozed_until_utc = excluded.snoozed_until_utc,
+                        source = excluded.source,
+                        updated_at_utc = excluded.updated_at_utc;
+                    """;
+                cmd.Parameters.AddWithValue("@id", rem.Id);
+                cmd.Parameters.AddWithValue("@title", rem.Title);
+                cmd.Parameters.AddWithValue("@notes", rem.Notes);
+                cmd.Parameters.AddWithValue("@due", FormatIso(rem.DueAtUtc));
+                cmd.Parameters.AddWithValue("@rec", rem.Recurrence);
+                cmd.Parameters.AddWithValue("@status", rem.Status);
+                cmd.Parameters.AddWithValue("@snooze", rem.SnoozedUntilUtc.HasValue ? FormatIso(rem.SnoozedUntilUtc.Value) : DBNull.Value);
+                cmd.Parameters.AddWithValue("@source", rem.Source);
+                cmd.Parameters.AddWithValue("@created", FormatIso(rem.CreatedAtUtc));
+                cmd.Parameters.AddWithValue("@updated", FormatIso(rem.UpdatedAtUtc == default ? DateTime.UtcNow : rem.UpdatedAtUtc));
+                cmd.ExecuteNonQuery();
+                remChanged++;
+            }
+
+            foreach (var thread in threadsToUpsert)
+            {
+                if (thread.IsIncognito)
+                    continue;
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT INTO conversation_threads(id, title, is_pinned, is_incognito, created_at_utc, updated_at_utc)
+                    VALUES(@id, @title, @pinned, 0, @created, @updated)
+                    ON CONFLICT(id) DO UPDATE SET
+                        title = excluded.title,
+                        is_pinned = excluded.is_pinned,
+                        updated_at_utc = excluded.updated_at_utc;
+                    """;
+                cmd.Parameters.AddWithValue("@id", thread.Id);
+                cmd.Parameters.AddWithValue("@title", thread.Title);
+                cmd.Parameters.AddWithValue("@pinned", thread.IsPinned ? 1 : 0);
+                cmd.Parameters.AddWithValue("@created", FormatIso(thread.CreatedAtUtc));
+                cmd.Parameters.AddWithValue("@updated", FormatIso(thread.UpdatedAtUtc == default ? DateTime.UtcNow : thread.UpdatedAtUtc));
+                cmd.ExecuteNonQuery();
+                threadChanged++;
+            }
+
+            foreach (var msg in messagesToInsert)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT OR IGNORE INTO conversation_messages(
+                        id, thread_id, role, content, llm_safe_content, provider_label, latency_ms, citations_json, created_at_utc)
+                    VALUES(@id, @tid, @role, @content, @safeContent, @prov, @lat, @cites, @created);
+                    """;
+                cmd.Parameters.AddWithValue("@id", msg.Id);
+                cmd.Parameters.AddWithValue("@tid", msg.ThreadId);
+                cmd.Parameters.AddWithValue("@role", msg.Role);
+                cmd.Parameters.AddWithValue("@content", msg.Content);
+                cmd.Parameters.AddWithValue("@safeContent", msg.LlmSafeContent ?? "");
+                cmd.Parameters.AddWithValue("@prov", msg.ProviderLabel ?? "Local");
+                cmd.Parameters.AddWithValue("@lat", msg.LatencyMs);
+                cmd.Parameters.AddWithValue("@cites", msg.CitationsJson ?? "[]");
+                cmd.Parameters.AddWithValue("@created", FormatIso(msg.CreatedAtUtc));
+                if (cmd.ExecuteNonQuery() > 0)
+                    msgChanged++;
+            }
+
+            if (peerSeq > 0 && !string.IsNullOrWhiteSpace(peerCursorKey))
+            {
+                using var curCmd = conn.CreateCommand();
+                curCmd.Transaction = tx;
+                curCmd.CommandText = """
+                    INSERT INTO sync_peer_cursors(device_id, last_seq, updated_at_utc)
+                    VALUES(@did, @seq, @now)
+                    ON CONFLICT(device_id) DO UPDATE SET
+                        last_seq = MAX(sync_peer_cursors.last_seq, excluded.last_seq),
+                        updated_at_utc = excluded.updated_at_utc;
+                    """;
+                curCmd.Parameters.AddWithValue("@did", peerCursorKey.Trim());
+                curCmd.Parameters.AddWithValue("@seq", peerSeq);
+                curCmd.Parameters.AddWithValue("@now", FormatIso(DateTime.UtcNow));
+                curCmd.ExecuteNonQuery();
+            }
+
+            tx.Commit();
+
+            if (hadForget)
+            {
+                try
+                {
+                    using var ckpt = conn.CreateCommand();
+                    ckpt.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+                    ckpt.ExecuteNonQuery();
+                }
+                catch
+                {
+                    // Best-effort WAL truncate
+                }
+            }
+
+            return (memChanged, remChanged, threadChanged, msgChanged);
+        }
+    }
+
+    public void EnqueuePendingSidecarDelete(string memoryId, string contentHash = "", string lastError = "")
+    {
+        if (string.IsNullOrWhiteSpace(memoryId))
+            return;
+
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO pending_sidecar_deletes(memory_id, content_hash, queued_at_utc, attempts, last_error)
+                VALUES(@mid, @hash, @now, 0, @err)
+                ON CONFLICT(memory_id) DO UPDATE SET
+                    content_hash = CASE WHEN excluded.content_hash != '' THEN excluded.content_hash ELSE pending_sidecar_deletes.content_hash END,
+                    last_error = excluded.last_error;
+                """;
+            cmd.Parameters.AddWithValue("@mid", memoryId);
+            cmd.Parameters.AddWithValue("@hash", contentHash ?? "");
+            cmd.Parameters.AddWithValue("@now", FormatIso(DateTime.UtcNow));
+            cmd.Parameters.AddWithValue("@err", lastError ?? "");
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public List<PendingSidecarDeleteRecord> ListPendingSidecarDeletes(int maxAttempts = 20, int limit = 50)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT memory_id, content_hash, queued_at_utc, attempts, last_error
+            FROM pending_sidecar_deletes
+            WHERE attempts < @maxAtt
+            ORDER BY queued_at_utc ASC
+            LIMIT @lim;
+            """;
+        cmd.Parameters.AddWithValue("@maxAtt", Math.Max(1, maxAttempts));
+        cmd.Parameters.AddWithValue("@lim", Math.Clamp(limit, 1, 200));
+        var list = new List<PendingSidecarDeleteRecord>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(new PendingSidecarDeleteRecord
+            {
+                MemoryId = reader.GetString(0),
+                ContentHash = reader.GetString(1),
+                QueuedAtUtc = ParseIso(reader.GetString(2)),
+                Attempts = reader.GetInt32(3),
+                LastError = reader.GetString(4)
+            });
+        }
+        return list;
+    }
+
+    public void CompletePendingSidecarDelete(string memoryId)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM pending_sidecar_deletes WHERE memory_id = @mid;";
+            cmd.Parameters.AddWithValue("@mid", memoryId);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public void FailPendingSidecarDelete(string memoryId, string lastError)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                UPDATE pending_sidecar_deletes
+                SET attempts = attempts + 1,
+                    last_error = @err
+                WHERE memory_id = @mid;
+                """;
+            cmd.Parameters.AddWithValue("@err", lastError ?? "");
+            cmd.Parameters.AddWithValue("@mid", memoryId);
+            cmd.ExecuteNonQuery();
+        }
     }
 }

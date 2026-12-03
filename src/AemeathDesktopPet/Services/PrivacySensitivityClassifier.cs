@@ -54,7 +54,7 @@ public static class PrivacySensitivityClassifier
         RegexOptions.Compiled);
 
     private static readonly Regex WorkScopeRegex = new(
-        @"(?i)(?:工作|项目|代码|编程|开发|架构|会议|周报|飞书|同事|老板|客户|需求|上线|发布|测试|调试|仓库|分支|commit|pr|ci/cd|c#|dotnet|wpf|python|typescript|react|sql|work|project|coding|meeting|deadline|sprint|deploy|office|colleague|feishu|lark)",
+        @"(?i)(?:工作|项目|代码|编程|开发|架构|会议|周报|飞书|同事|老板|客户|需求|上线|发布|测试|调试|仓库|分支|\bcommit\b|\bpr\b|ci/cd|c#|\bdotnet\b|\bwpf\b|\bpython\b|\btypescript\b|\breact\b|\bsql\b|\bwork\b|\bproject\b|\bcoding\b|\bmeeting\b|\bdeadline\b|\bsprint\b|\bdeploy\b|\boffice\b|\bcolleague\b|\bfeishu\b|\blark\b)",
         RegexOptions.Compiled);
 
     private static readonly Regex DiningScopeRegex = new(
@@ -194,17 +194,12 @@ public static class PrivacySensitivityClassifier
         var cat = (category ?? "").Trim().ToLowerInvariant();
         var scopes = InferScopes(text, cat);
 
-        MemorySensitivityTier tier;
-        if (!string.IsNullOrWhiteSpace(explicitTier)
-            && !string.Equals(explicitTier, "auto", StringComparison.OrdinalIgnoreCase))
+        MemorySensitivityTier autoTier;
+        if (L3SecretRegex.IsMatch(text)
+            || ContainsValidatedL3Identifier(text)
+            || cat is "secret" or "credential" or "vault")
         {
-            tier = MemorySensitivityHelper.Parse(explicitTier);
-        }
-        else if (L3SecretRegex.IsMatch(text)
-                 || ContainsValidatedL3Identifier(text)
-                 || cat is "secret" or "credential" or "vault")
-        {
-            tier = MemorySensitivityTier.L3_VaultSecret;
+            autoTier = MemorySensitivityTier.L3_VaultSecret;
         }
         else if (L2HealthRegex.IsMatch(text)
                  || L2FinanceRegex.IsMatch(text)
@@ -212,7 +207,7 @@ public static class PrivacySensitivityClassifier
                  || L2RelationshipIdentityRegex.IsMatch(text)
                  || cat is "health" or "finance" or "private" or "medical")
         {
-            tier = MemorySensitivityTier.L2_SensitivePrivate;
+            autoTier = MemorySensitivityTier.L2_SensitivePrivate;
         }
         else if (L1PreferenceRegex.IsMatch(text)
                  || cat is "preference" or "profile" or "lifestyle" or "hobby")
@@ -226,13 +221,22 @@ public static class PrivacySensitivityClassifier
                                  && !FitnessScopeRegex.IsMatch(text)
                                  && !L2HealthRegex.IsMatch(text)
                                  && !L2RelationshipIdentityRegex.IsMatch(text);
-            tier = isPureWorkTech
+            autoTier = isPureWorkTech
                 ? MemorySensitivityTier.L0_General
                 : MemorySensitivityTier.L1_PersonalPreference;
         }
         else
         {
-            tier = MemorySensitivityTier.L0_General;
+            autoTier = MemorySensitivityTier.L0_General;
+        }
+
+        // Enforce monotonic sensitivity floor: explicitTier can raise sensitivity, never silently downgrade L2/L3 to L0/L1.
+        MemorySensitivityTier tier = autoTier;
+        if (!string.IsNullOrWhiteSpace(explicitTier)
+            && !string.Equals(explicitTier, "auto", StringComparison.OrdinalIgnoreCase))
+        {
+            var requested = MemorySensitivityHelper.Parse(explicitTier);
+            tier = (MemorySensitivityTier)Math.Max((int)autoTier, (int)requested);
         }
 
         var sceneKey = DetermineSceneKey(tier, scopes, cat);

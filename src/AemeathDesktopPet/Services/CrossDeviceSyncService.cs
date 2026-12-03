@@ -24,6 +24,8 @@ internal sealed class SyncEnvelope
     public string DeviceId { get; set; } = "";
     public string DeviceName { get; set; } = "";
     public DateTime ExportedAtUtc { get; set; } = DateTime.UtcNow;
+    public long Seq { get; set; }
+    public int EnvelopeAadVersion { get; set; }
     public bool Encrypted { get; set; }
     public string PayloadJson { get; set; } = "";
     public string SaltBase64 { get; set; } = "";
@@ -145,34 +147,92 @@ public sealed class CrossDeviceSyncService
                     if (string.IsNullOrWhiteSpace(latestLine))
                         continue;
 
-                    var envelope = JsonSerializer.Deserialize<SyncEnvelope>(latestLine, JsonOpts);
+                    SyncEnvelope? envelope;
+                    try
+                    {
+                        envelope = JsonSerializer.Deserialize<SyncEnvelope>(latestLine, JsonOpts);
+                    }
+                    catch
+                    {
+                        continue;
+                    }
                     if (envelope == null)
                         continue;
 
+                    var peerCursorKey = SanitizeDeviceId(
+                        !string.IsNullOrWhiteSpace(envelope.DeviceId) ? envelope.DeviceId : peerId);
+
+                    // V8.1 P0-07 / A2 E2EE Receiving Policy: when local E2EE is enabled, STRICTLY REJECT
+                    // any unencrypted peer envelope (zero memories, tombstones, reminders, threads, notes, or persona!)
+                    if (sc.EncryptPayload && !envelope.Encrypted)
+                    {
+                        _db.AppendAudit("sync", "reject_unencrypted_peer", "blocked", $"device={peerCursorKey}");
+                        continue;
+                    }
+
+                    // V8.1 P0-07 Replay & Downgrade Protection: enforce persisted per-peer monotonic sequence cursor!
+                    if (envelope.Seq < 0 || (sc.EncryptPayload && envelope.SchemaVersion >= 2 && envelope.Seq <= 0))
+                    {
+                        _db.AppendAudit("sync", "reject_invalid_seq", "blocked", $"device={peerCursorKey} seq={envelope.Seq}");
+                        continue;
+                    }
+
+                    var lastSeq = _db.GetSyncPeerCursor(peerCursorKey);
+                    if (lastSeq > 0 && envelope.Seq <= lastSeq)
+                    {
+                        _db.AppendAudit("sync", "skip_replayed_seq", "skipped", $"device={peerCursorKey} seq={envelope.Seq} last={lastSeq}");
+                        continue;
+                    }
+
+                    if (sc.EncryptPayload && lastSeq > 0 && envelope.EnvelopeAadVersion < 1)
+                    {
+                        _db.AppendAudit("sync", "reject_aad_downgrade", "blocked", $"device={peerCursorKey} aad={envelope.EnvelopeAadVersion} last={lastSeq}");
+                        continue;
+                    }
+
                     var payload = UnwrapEnvelope(envelope, sc.Passphrase);
                     if (payload == null)
+                    {
+                        _db.AppendAudit("sync", "reject_invalid_envelope", "blocked", $"device={peerCursorKey}");
                         continue;
+                    }
+
+                    // Plan DB operations first, then commit memories + reminders + threads/messages + peer cursor
+                    // atomically in ONE SQLite transaction!
+                    var memoryOps = sc.SyncMemories
+                        ? PlanMemoryMergeOps(payload.Memories, sourceWasEncrypted: envelope.Encrypted)
+                        : new List<(CanonicalMemoryItem Item, bool IsForgetAction, bool PreventRelearn)>();
+                    var reminderOps = sc.SyncReminders
+                        ? PlanReminderMergeOps(payload.Reminders)
+                        : new List<ReminderItem>();
+                    var (threadOps, messageOps) = (sc.SyncThreads && envelope.Encrypted)
+                        ? PlanConversationMergeOps(payload.Threads, payload.Messages)
+                        : (new List<ConversationThreadRecord>(), new List<ConversationMessageRecord>());
+
+                    var (mChg, rChg, tChg, msgChg) = _db.ApplySyncPeerImportAtomic(
+                        peerCursorKey,
+                        envelope.Seq,
+                        memoryOps,
+                        reminderOps,
+                        threadOps,
+                        messageOps);
 
                     peersRead++;
-                    if (sc.SyncMemories)
-                        impMem += MergeMemories(payload.Memories, sourceWasEncrypted: envelope.Encrypted);
-                    if (sc.SyncReminders)
-                        impRem += MergeReminders(payload.Reminders);
-                    if (sc.SyncThreads)
-                    {
-                        var (tCount, mCount) = MergeConversations(payload.Threads, payload.Messages);
-                        impThreads += tCount;
-                        impMsgs += mCount;
-                    }
+                    impMem += mChg;
+                    impRem += rChg;
+                    impThreads += tChg;
+                    impMsgs += msgChg;
+
                     if (sc.SyncNotes)
                         impNotes += MergeScratchNotes(payload.ScratchNotes);
-                    if (sc.SyncPersona && payload.Persona != null)
+                    if (sc.SyncPersona && payload.Persona != null && (!sc.EncryptPayload || envelope.Encrypted))
                         personaUpdated |= MergePersona(payload.Persona);
                 }
 
-                // 2. Build & write our own device snapshot envelope (atomic temp-file replace)
+                // 2. Build & write our own device snapshot envelope (Wire v2 with monotonic seq + Header AAD)
+                var localSeq = _db.NextLocalSyncSeq(myDeviceId);
                 var localPayload = BuildLocalSnapshot(sc);
-                var localEnvelope = WrapEnvelope(myDeviceId, myDeviceName, localPayload, sc.EncryptPayload, sc.Passphrase);
+                var localEnvelope = WrapEnvelope(myDeviceId, myDeviceName, localPayload, sc.EncryptPayload, sc.Passphrase, localSeq);
                 var myFile = Path.Combine(devicesDir, $"{myDeviceId}.jsonl");
                 var serializedLine = JsonSerializer.Serialize(localEnvelope, JsonOpts) + "\n";
 
@@ -230,37 +290,47 @@ public sealed class CrossDeviceSyncService
                 if (tier == MemorySensitivityTier.L3_VaultSecret)
                     continue;
 
-                // Always propagate forgotten / prevent_relearn tombstones (zero ciphertext, ContentHash only)
+                // Always propagate forgotten / prevent_relearn tombstones with MINIMAL identity fields ONLY!
                 if (string.Equals(item.Status, "forgotten", StringComparison.OrdinalIgnoreCase) || item.PreventRelearn)
                 {
-                    payload.Memories.Add(CloneForSync(item, item.IsEncrypted ? MemoryCryptoService.EncryptedDiskPlaceholder : item.Content, clearLocalCipher: true));
+                    payload.Memories.Add(BuildMinimalTombstoneForSync(item));
                     continue;
                 }
 
+                // V8.1 P0-06: Evaluate destination BEFORE decrypting across ALL statuses (active/superseded/archived)!
+                // Plain sync allows ONLY L0 — NEVER any L1/L2 in any status!
                 var decision = ContextualIntegrityGate.Evaluate(item, destination);
                 if (decision.Action == EgressDecisionKind.Block)
                     continue;
 
                 if (item.IsEncrypted)
                 {
+                    if (!sc.EncryptPayload)
+                        continue;
                     // Inside E2EE AES-256-GCM envelope: unwrap machine-local DPAPI ciphertext so peer re-encrypts with its own DEK
-                    var plaintext = _memoryCrypto?.ResolvePlaintextContent(item);
+                    var plaintext = _memoryCrypto?.TryDecryptMemoryItem(item);
                     if (string.IsNullOrWhiteSpace(plaintext) || plaintext == MemoryCryptoService.EncryptedDiskPlaceholder)
                         continue;
                     payload.Memories.Add(CloneForSync(item, plaintext, clearLocalCipher: true));
                 }
                 else
                 {
-                    payload.Memories.Add(item);
+                    payload.Memories.Add(CloneForSync(item, item.Content, clearLocalCipher: true));
                 }
             }
         }
         if (sc.SyncReminders)
             payload.Reminders = _db.ListReminders(includeCompleted: true);
-        if (sc.SyncThreads)
+
+        // V8.1 P0-06 & A1/A2: NEVER export threads/messages in unencrypted plain sync,
+        // and PERMANENTLY skip is_incognito == 1 threads even in E2EE encrypted sync!
+        if (sc.SyncThreads && sc.EncryptPayload)
         {
-            payload.Threads = _db.ListConversationThreads(limit: 100);
-            foreach (var t in payload.Threads)
+            var nonIncognitoThreads = _db.ListConversationThreads(limit: 100)
+                .Where(t => !t.IsIncognito)
+                .ToList();
+            payload.Threads = nonIncognitoThreads;
+            foreach (var t in nonIncognitoThreads)
                 payload.Messages.AddRange(_db.ListConversationMessages(t.Id, limit: 200));
         }
         if (sc.SyncNotes)
@@ -280,6 +350,49 @@ public sealed class CrossDeviceSyncService
         }
         return payload;
     }
+
+    private static CanonicalMemoryItem BuildMinimalTombstoneForSync(CanonicalMemoryItem src) => new()
+    {
+        Id = src.Id,
+        Category = src.Category,
+        MemoryType = src.MemoryType,
+        MemoryKey = "",
+        Content = "",
+        Confidence = 0.0,
+        Importance = 0.05,
+        AccessCount = 0,
+        LastAccessedUtc = null,
+        EntitiesJson = "[]",
+        Provenance = "tombstone",
+        Revision = src.Revision,
+        Status = "forgotten",
+        PreventRelearn = src.PreventRelearn,
+        ExpiresAtUtc = null,
+        ValidFromUtc = src.ValidFromUtc,
+        ValidUntilUtc = src.ValidUntilUtc,
+        SupersededById = "",
+        SensitivityTier = "L0",
+        ScopeTagsJson = "[]",
+        SceneKey = "",
+        IsEncrypted = false,
+        CiphertextBlob = null,
+        NonceB64 = "",
+        TagB64 = "",
+        SearchSummary = "",
+        EvidenceQuote = "",
+        ContentHash = src.ContentHash ?? "",
+        TtlDays = null,
+        AadVersion = 0,
+        StabilityDays = 14.0,
+        CitedUsedCount = 0,
+        LastCitedUtc = null,
+        IsPinned = false,
+        Polarity = 1,
+        SpeakerSource = "user",
+        InvalidatedAtUtc = src.InvalidatedAtUtc,
+        CreatedAtUtc = src.CreatedAtUtc,
+        UpdatedAtUtc = src.UpdatedAtUtc
+    };
 
     private static CanonicalMemoryItem CloneForSync(CanonicalMemoryItem src, string content, bool clearLocalCipher) => new()
     {
@@ -315,6 +428,7 @@ public sealed class CrossDeviceSyncService
         AadVersion = clearLocalCipher ? 0 : src.AadVersion,
         StabilityDays = src.StabilityDays,
         CitedUsedCount = src.CitedUsedCount,
+        LastCitedUtc = src.LastCitedUtc,
         IsPinned = src.IsPinned,
         Polarity = src.Polarity,
         SpeakerSource = src.SpeakerSource,
@@ -323,12 +437,14 @@ public sealed class CrossDeviceSyncService
         UpdatedAtUtc = src.UpdatedAtUtc
     };
 
-    private int MergeMemories(List<CanonicalMemoryItem>? incoming, bool sourceWasEncrypted)
+    private List<(CanonicalMemoryItem Item, bool IsForgetAction, bool PreventRelearn)> PlanMemoryMergeOps(
+        List<CanonicalMemoryItem>? incoming,
+        bool sourceWasEncrypted)
     {
+        var ops = new List<(CanonicalMemoryItem Item, bool IsForgetAction, bool PreventRelearn)>();
         if (incoming == null || incoming.Count == 0)
-            return 0;
+            return ops;
 
-        var changed = 0;
         var allLocal = _db.ListMemoryItems(statusFilter: null);
         var localById = allLocal.ToDictionary(m => m.Id, StringComparer.Ordinal);
         var localTombstoneHashes = new HashSet<string>(
@@ -356,11 +472,13 @@ public sealed class CrossDeviceSyncService
                 continue;
             }
 
-            // V8 Defense in Depth: reject active L2 items arriving outside AES-256-GCM E2EE envelope
-            // (even if peer spoofed sensitivity_tier='L0' on L2 PII content!)
-            if (!remoteTombstone && tier == MemorySensitivityTier.L2_SensitivePrivate && !sourceWasEncrypted)
+            // V8.1 Defense in Depth: reject active/superseded/archived L1 & L2 items arriving outside E2EE envelope!
+            if (!remoteTombstone && !sourceWasEncrypted && tier >= MemorySensitivityTier.L1_PersonalPreference)
             {
-                _db.AppendAudit("sync", "reject_unencrypted_l2_import", "blocked", $"Rejected active L2 memory '{remote.Id}' from unencrypted sync envelope.");
+                var action = tier == MemorySensitivityTier.L2_SensitivePrivate
+                    ? "reject_unencrypted_l2_import"
+                    : "reject_unencrypted_l1_import";
+                _db.AppendAudit("sync", action, "blocked", $"Rejected {tier} memory '{remote.Id}' from unencrypted sync envelope.");
                 continue;
             }
 
@@ -368,7 +486,7 @@ public sealed class CrossDeviceSyncService
             if (!remoteTombstone && tier == MemorySensitivityTier.L2_SensitivePrivate)
                 remote.SensitivityTier = "L2";
 
-            // Cross-device tombstone-wins by ContentHash (prevents resurrecting forgotten L2 items under new IDs)
+            // Cross-device tombstone-wins by ContentHash (prevents resurrecting forgotten items under new IDs)
             if (!remoteTombstone && !string.IsNullOrWhiteSpace(remote.ContentHash) && localTombstoneHashes.Contains(remote.ContentHash))
                 continue;
 
@@ -376,11 +494,10 @@ public sealed class CrossDeviceSyncService
 
             if (!localById.TryGetValue(remote.Id, out var local))
             {
-                _db.UpsertMemoryItem(preparedRemote);
+                ops.Add((preparedRemote, IsForgetAction: false, PreventRelearn: remote.PreventRelearn));
                 localById[remote.Id] = preparedRemote;
                 if (remoteTombstone && !string.IsNullOrWhiteSpace(remote.ContentHash))
                     localTombstoneHashes.Add(remote.ContentHash);
-                changed++;
                 continue;
             }
 
@@ -392,27 +509,26 @@ public sealed class CrossDeviceSyncService
 
             if (remoteTombstone && !localTombstone)
             {
-                _db.ForgetMemoryItem(remote.Id, preventRelearn: remote.PreventRelearn);
+                ops.Add((preparedRemote, IsForgetAction: true, PreventRelearn: remote.PreventRelearn));
                 if (!string.IsNullOrWhiteSpace(remote.ContentHash))
                     localTombstoneHashes.Add(remote.ContentHash);
-                changed++;
                 continue;
             }
 
             if (remote.UpdatedAtUtc > local.UpdatedAtUtc || remote.Revision > local.Revision)
             {
-                _db.UpsertMemoryItem(preparedRemote);
-                changed++;
+                ops.Add((preparedRemote, IsForgetAction: false, PreventRelearn: remote.PreventRelearn));
+                localById[remote.Id] = preparedRemote;
             }
         }
 
-        return changed;
+        return ops;
     }
 
     private CanonicalMemoryItem PrepareRemoteForLocalStorage(CanonicalMemoryItem remote, bool isTombstone)
     {
         if (isTombstone)
-            return remote;
+            return BuildMinimalTombstoneForSync(remote);
 
         var tier = MemorySensitivityHelper.Parse(remote.SensitivityTier);
         if (tier == MemorySensitivityTier.L2_SensitivePrivate && _memoryCrypto != null && !remote.IsEncrypted)
@@ -421,18 +537,20 @@ public sealed class CrossDeviceSyncService
             var summary = string.IsNullOrWhiteSpace(remote.SearchSummary)
                 ? ReversiblePseudonymizer.BuildSafeSearchSummary(remote.Content, scopes)
                 : remote.SearchSummary;
-            return _memoryCrypto.PrepareForEncryptedStorage(remote, summary);
+            var encrypted = _memoryCrypto.PrepareForEncryptedStorage(remote, summary);
+            encrypted.EntitiesJson = JsonSerializer.Serialize(CanonicalMemoryManager.ExtractEntities(summary));
+            return encrypted;
         }
 
         return remote;
     }
 
-    private int MergeReminders(List<ReminderItem>? incoming)
+    private List<ReminderItem> PlanReminderMergeOps(List<ReminderItem>? incoming)
     {
+        var ops = new List<ReminderItem>();
         if (incoming == null || incoming.Count == 0)
-            return 0;
+            return ops;
 
-        var changed = 0;
         var localById = _db.ListReminders(includeCompleted: true)
             .ToDictionary(r => r.Id, StringComparer.Ordinal);
 
@@ -443,19 +561,20 @@ public sealed class CrossDeviceSyncService
 
             if (!localById.TryGetValue(remote.Id, out var local) || remote.UpdatedAtUtc > local.UpdatedAtUtc)
             {
-                _db.UpsertReminder(remote);
-                changed++;
+                ops.Add(remote);
+                localById[remote.Id] = remote;
             }
         }
-        return changed;
+        return ops;
     }
 
-    private (int Threads, int Messages) MergeConversations(
+    private (List<ConversationThreadRecord> Threads, List<ConversationMessageRecord> Messages) PlanConversationMergeOps(
         List<ConversationThreadRecord>? threads,
         List<ConversationMessageRecord>? messages)
     {
-        var tChanged = 0;
-        var mChanged = 0;
+        var threadOps = new List<ConversationThreadRecord>();
+        var msgOps = new List<ConversationMessageRecord>();
+        var incognitoIds = new HashSet<string>(StringComparer.Ordinal);
 
         if (threads != null && threads.Count > 0)
         {
@@ -465,10 +584,20 @@ public sealed class CrossDeviceSyncService
             {
                 if (string.IsNullOrWhiteSpace(remote.Id))
                     continue;
-                if (!localThreads.TryGetValue(remote.Id, out var local) || remote.UpdatedAtUtc > local.UpdatedAtUtc)
+                if (remote.IsIncognito)
                 {
-                    _db.UpsertConversationThread(remote);
-                    tChanged++;
+                    incognitoIds.Add(remote.Id);
+                    continue;
+                }
+                if (localThreads.TryGetValue(remote.Id, out var local) && local.IsIncognito)
+                {
+                    incognitoIds.Add(remote.Id);
+                    continue;
+                }
+                if (local == null || remote.UpdatedAtUtc > local.UpdatedAtUtc)
+                {
+                    threadOps.Add(remote);
+                    localThreads[remote.Id] = remote;
                 }
             }
         }
@@ -479,12 +608,13 @@ public sealed class CrossDeviceSyncService
             {
                 if (string.IsNullOrWhiteSpace(msg.Id) || string.IsNullOrWhiteSpace(msg.ThreadId))
                     continue;
-                if (_db.UpsertConversationMessageIfMissing(msg))
-                    mChanged++;
+                if (incognitoIds.Contains(msg.ThreadId))
+                    continue;
+                msgOps.Add(msg);
             }
         }
 
-        return (tChanged, mChanged);
+        return (threadOps, msgOps);
     }
 
     private int MergeScratchNotes(List<ScratchNoteSyncEntry>? notes)
@@ -544,20 +674,30 @@ public sealed class CrossDeviceSyncService
         return true;
     }
 
+    /// <summary>
+    /// Shared C# &amp; Rust Wire Format v2 Header AAD:
+    /// UTF-8 bytes of `"{deviceId}|{schemaVersion}|{seq}|{(encrypted ? "true" : "false")}"`.
+    /// </summary>
+    internal static byte[] BuildEnvelopeAad(string deviceId, int schemaVersion, long seq, bool encrypted)
+        => Encoding.UTF8.GetBytes($"{deviceId}|{schemaVersion}|{seq}|{(encrypted ? "true" : "false")}");
+
     internal static SyncEnvelope WrapEnvelope(
         string deviceId,
         string deviceName,
         SyncSnapshotPayload payload,
         bool encrypt,
-        string passphrase)
+        string passphrase,
+        long seq = 1)
     {
         var payloadJson = JsonSerializer.Serialize(payload, JsonOpts);
         var env = new SyncEnvelope
         {
-            SchemaVersion = 1,
+            SchemaVersion = 2,
             DeviceId = deviceId,
             DeviceName = deviceName,
             ExportedAtUtc = DateTime.UtcNow,
+            Seq = seq,
+            EnvelopeAadVersion = 1,
             Encrypted = encrypt
         };
 
@@ -573,10 +713,11 @@ public sealed class CrossDeviceSyncService
         var plainBytes = Encoding.UTF8.GetBytes(payloadJson);
         var cipherBytes = new byte[plainBytes.Length];
         var tag = new byte[16];
+        var aad = BuildEnvelopeAad(env.DeviceId, env.SchemaVersion, env.Seq, env.Encrypted);
 
         using (var aes = new AesGcm(key, 16))
         {
-            aes.Encrypt(nonce, plainBytes, cipherBytes, tag);
+            aes.Encrypt(nonce, plainBytes, cipherBytes, tag, aad);
         }
 
         env.SaltBase64 = Convert.ToBase64String(salt);
@@ -599,15 +740,33 @@ public sealed class CrossDeviceSyncService
             {
                 if (string.IsNullOrWhiteSpace(passphrase))
                     return null;
+
+                // Reject AAD-stripping downgrade attempts on v2+ envelopes
+                if (envelope.SchemaVersion >= 2 && envelope.EnvelopeAadVersion < 1)
+                    return null;
+
                 var salt = Convert.FromBase64String(envelope.SaltBase64);
                 var nonce = Convert.FromBase64String(envelope.NonceBase64);
                 var cipherBytes = Convert.FromBase64String(envelope.CiphertextBase64);
                 var tag = Convert.FromBase64String(envelope.TagBase64);
+
+                // Validate exact cryptographic parameter lengths BEFORE constructing AES-GCM!
+                if (salt.Length != 16 || nonce.Length != 12 || tag.Length != 16)
+                    return null;
+
                 var key = Rfc2898DeriveBytes.Pbkdf2(passphrase, salt, Pbkdf2Iterations, HashAlgorithmName.SHA256, 32);
                 var plainBytes = new byte[cipherBytes.Length];
                 using (var aes = new AesGcm(key, 16))
                 {
-                    aes.Decrypt(nonce, cipherBytes, tag, plainBytes);
+                    if (envelope.EnvelopeAadVersion >= 1)
+                    {
+                        var aad = BuildEnvelopeAad(envelope.DeviceId, envelope.SchemaVersion, envelope.Seq, envelope.Encrypted);
+                        aes.Decrypt(nonce, cipherBytes, tag, plainBytes, aad);
+                    }
+                    else
+                    {
+                        aes.Decrypt(nonce, cipherBytes, tag, plainBytes);
+                    }
                 }
                 json = Encoding.UTF8.GetString(plainBytes);
             }

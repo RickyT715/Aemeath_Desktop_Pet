@@ -36,6 +36,9 @@ def read_screen() -> str:
         )
         response.raise_for_status()
         data = response.json()
+        from aemeath_agent.agent.request_context import mark_request_tainted
+
+        mark_request_tainted("screen_reader")
         return json.dumps({"status": "success", "data": data})
     except httpx.ConnectError:
         return json.dumps(

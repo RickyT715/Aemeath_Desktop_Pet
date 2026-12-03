@@ -1029,7 +1029,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
             StartNewConversation("General Assistant");
         var activeThread = _selectedThread!;
         var priorHistory = _host.Database.ListConversationMessages(activeThread.Id, limit: 20)
-            .Select(m => new ChatMessage(m.Role, m.Content))
+            .Select(m => new ChatMessage(m.Role, !string.IsNullOrWhiteSpace(m.LlmSafeContent) ? m.LlmSafeContent : m.Content))
             .ToList();
 
         // Auto-title fresh threads from the first user prompt
@@ -1039,15 +1039,17 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
             _host.Database.UpsertConversationThread(activeThread);
         }
 
+        var llmSafeUserText = ContextWindowManager.ScrubTextForCloudHistory(text, isWorkMode: false);
         Conversation.Add(new ConversationMessageVm { Role = "user", Content = text });
         _host.Database.AppendConversationMessage(new ConversationMessageRecord
         {
             ThreadId = activeThread.Id,
             Role = "user",
             Content = text,
+            LlmSafeContent = llmSafeUserText,
             ProviderLabel = ""
         });
-        _legacyChatMemory?.AddMessage(new ChatMessage("user", text));
+        _legacyChatMemory?.AddMessage(new ChatMessage("user", llmSafeUserText));
 
         IsBusy = true;
         RefreshStatus(isThinking: true);
@@ -1062,7 +1064,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         var placeholderAdded = false;
         try
         {
-            var effectiveChat = _host.Sidecar.CreateLiveChatService() ?? _getChatService();
+            var effectiveChat = _host.Sidecar.CreateLiveChatService(threadId: activeThread.Id) ?? _getChatService();
             var resp = await _host.Coordinator.HandleUserInputStreamAsync(
                 text,
                 effectiveChat,
@@ -1094,17 +1096,23 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
             assistantVm.LatencyMs = latencyMs;
             assistantVm.CitationsText = citationsText;
 
+            // V8.1 P0-02: Persist BOTH local restored display content AND pre-restore llm_safe_content!
+            var llmSafeAssistantText = !string.IsNullOrWhiteSpace(resp.LlmSafeReplyText)
+                ? resp.LlmSafeReplyText
+                : ContextWindowManager.ScrubTextForCloudHistory(resp.ReplyText, isWorkMode: false);
+
             _host.Database.AppendConversationMessage(new ConversationMessageRecord
             {
                 ThreadId = activeThread.Id,
                 Role = "assistant",
                 Content = resp.ReplyText,
+                LlmSafeContent = llmSafeAssistantText,
                 ProviderLabel = providerLabel,
                 LatencyMs = latencyMs,
                 CitationsJson = JsonSerializer.Serialize(resp.Citations)
             });
 
-            _legacyChatMemory?.AddMessage(new ChatMessage("assistant", resp.ReplyText));
+            _legacyChatMemory?.AddMessage(new ChatMessage("assistant", llmSafeAssistantText));
             _legacyChatMemory?.Save();
             RefreshConversationThreads();
             RefreshContextBudget(resp.ContextBudget);
@@ -1424,7 +1432,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         var ok = _host.CanonicalMemory.UpdateMemory(_editingMemoryId, _editingMemoryText);
         StatusNotice = ok
             ? "Canonical memory updated."
-            : "Update blocked by a 'Prevent re-learning' tombstone.";
+            : "Update blocked by L3 vault secret protection or a 'Prevent re-learning' tombstone.";
         CancelEditMemory();
         RefreshAll();
     }
@@ -1775,6 +1783,15 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
             BriefSummary = narrative;
             StatusNotice = $"Daily schedule ready: {plan.Blocks.Count} block(s), {plan.FreeSlots.Count} focus slot(s).";
         });
+    }
+
+    public void RolloverOverdueReminders()
+    {
+        var rolled = _host.DailyPlanner.RolloverOverdueReminders();
+        StatusNotice = rolled.Count > 0
+            ? $"Rolled over {rolled.Count} overdue reminder(s) onto today."
+            : "No overdue reminders from prior days to roll over.";
+        RefreshAll();
     }
 
     public async Task SaveDailyPlanNoteAsync()

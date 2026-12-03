@@ -51,6 +51,9 @@ def get_weather(location: str, units: str = "metric") -> str:
             "humidity": f"{data['main']['humidity']}%",
             "wind_speed": f"{data['wind']['speed']} {wind_unit}",
         }
+        from aemeath_agent.agent.request_context import mark_request_tainted
+
+        mark_request_tainted("weather")
         return json.dumps({"status": "success", "data": weather})
     except httpx.HTTPStatusError as e:
         logger.warning("Weather API HTTP error: %s", e.response.status_code)

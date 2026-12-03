@@ -1,4 +1,5 @@
 using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -9,8 +10,8 @@ namespace AemeathDesktopPet.Services;
 
 /// <summary>
 /// Strictly loopback-only OpenAI-compatible local LLM chat provider (Ollama / LM Studio / llama-server).
-/// Rejects any non-loopback URL to prevent SSRF or accidental cloud egress, supports true SSE streaming
-/// and multimodal screenshot attachments inside the LocalOnly execution profile.
+/// Rejects any non-loopback URL and disables HTTP auto-redirects to prevent SSRF or accidental cloud egress,
+/// supports true SSE streaming and multimodal screenshot attachments inside the LocalOnly execution profile.
 /// </summary>
 public sealed class OllamaChatService : IChatService, IDisposable
 {
@@ -30,23 +31,26 @@ public sealed class OllamaChatService : IChatService, IDisposable
         _getBaseUrl = getBaseUrl;
         _getModelName = getModelName;
         _ownsHttpClient = httpHandler == null;
+        // V8.1 P0-08: disable auto-redirects so a loopback endpoint can NEVER bounce to an external host!
         _http = httpHandler != null
             ? new HttpClient(httpHandler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(90) }
-            : new HttpClient { Timeout = TimeSpan.FromSeconds(90) };
+            : new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }, disposeHandler: true)
+            {
+                Timeout = TimeSpan.FromSeconds(90)
+            };
     }
 
     /// <summary>
-    /// Enforces strictly loopback-only hostnames (127.0.0.1, localhost, ::1).
+    /// Enforces strictly loopback-only hostnames (localhost, 127.0.0.0/8, ::1).
     /// </summary>
     public static bool IsLoopbackUri(Uri? uri)
     {
         if (uri == null || uri.Scheme is not ("http" or "https"))
             return false;
-        var host = uri.Host;
-        return host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
-            || host.Equals("127.0.0.1", StringComparison.Ordinal)
-            || host.Equals("::1", StringComparison.Ordinal)
-            || host.Equals("[::1]", StringComparison.Ordinal);
+        var host = uri.Host.Trim('[', ']');
+        if (host.Equals("localhost", StringComparison.OrdinalIgnoreCase))
+            return true;
+        return IPAddress.TryParse(host, out var ip) && IPAddress.IsLoopback(ip);
     }
 
     public static bool IsLoopbackEndpoint(string? url)

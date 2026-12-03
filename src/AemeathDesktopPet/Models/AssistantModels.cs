@@ -120,6 +120,7 @@ public sealed class CanonicalMemoryItem
     public int AadVersion { get; set; }
     public double StabilityDays { get; set; } = 14.0;
     public int CitedUsedCount { get; set; }
+    public DateTime? LastCitedUtc { get; set; }
     public bool IsPinned { get; set; }
     public int Polarity { get; set; } = 1;
     public string SpeakerSource { get; set; } = "user";
@@ -347,6 +348,7 @@ public sealed class ConversationMessageRecord
     public string ThreadId { get; set; } = "";
     public string Role { get; set; } = "assistant";
     public string Content { get; set; } = "";
+    public string LlmSafeContent { get; set; } = "";
     public string ProviderLabel { get; set; } = "Local";
     public int LatencyMs { get; set; }
     public string CitationsJson { get; set; } = "[]";

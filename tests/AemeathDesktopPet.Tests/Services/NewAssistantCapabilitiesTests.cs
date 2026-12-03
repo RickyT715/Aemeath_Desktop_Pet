@@ -79,7 +79,8 @@ public sealed class NewAssistantCapabilitiesTests : IDisposable
         using var host = AssistantHost.BuildAndStart(Path.Combine(_tempDir, "ollama_data"));
         host.Config.Config.ExecutionProfile = "local";
         host.Config.Save();
-        host.CanonicalMemory.AddMemory("User uses .NET 8 on Windows 11", "fact");
+        var pinnedFact = host.CanonicalMemory.AddMemory("User uses .NET 8 on Windows 11", "fact")!;
+        host.CanonicalMemory.SetPinned(pinnedFact.Id, true);
 
         using var ollama = new OllamaChatService(() => "http://127.0.0.1:11434", () => "qwen2.5:7b", handler);
         Assert.True(ollama.IsAvailable);

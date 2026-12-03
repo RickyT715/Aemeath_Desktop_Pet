@@ -1,4 +1,4 @@
-"""Save memory tool — V7 single-track canonical assistant.db writer with privacy & tombstones."""
+"""Save memory tool — V8.1 single-track canonical assistant.db writer with fail-closed privacy."""
 
 import hashlib
 import json
@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -18,13 +19,26 @@ from aemeath_agent.agent.memory_store import (
     NAMESPACE_PREFERENCES,
     get_memory_store,
 )
+from aemeath_agent.agent.request_context import RequestSecurityContext, get_request_context
 
 logger = logging.getLogger(__name__)
 
+
+@dataclass(frozen=True)
+class SaveMemoryOutcome:
+    """Structured result of canonical DB sync with mutually exclusive outcome states."""
+
+    outcome: str  # "saved" | "queued" | "blocked" | "error"
+    allowed_for_plain_cache: bool
+    message: str
+    memory_id: str = ""
+    tier: str = "L0"
+
+
 _L3_PATTERN = re.compile(
     r"(?i)(密码|银行卡号|信用卡号|身份证号|护照号|助记词|私钥|password|passcode|"
-    r"api[\s_-]?key|secret[\s_-]?key|credit[\s_-]?card|ssn|private\s+key|"
-    r"sk-(?:ant-|proj-)?[a-zA-Z0-9_\-]{12,}|AIza[0-9A-Za-z\-_]{20,})"
+    r"api[\s_-]?key|secret[\s_-]?key|credit[\s_-]?card|ssn|private\s{1,3}key|"
+    r"sk-(?:ant-|proj-)?[a-zA-Z0-9_\-]{12,128}|AIza[0-9A-Za-z\-_]{20,64})"
 )
 _CANDIDATE_CARD_RE = re.compile(r"(?<!\d)\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4}(?!\d)")
 _CANDIDATE_CN_ID_RE = re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)")
@@ -42,6 +56,34 @@ _L2_PATTERN = re.compile(
 _L1_PATTERN = re.compile(
     r"(?i)(喜欢|不喜欢|讨厌|偏好|习惯|爱吃|不吃|忌口|咖啡|奶茶|作息|早起|熬夜|游戏|音乐|"
     r"prefer|favorite|favourite|hobby|coffee|spicy|vegetarian)"
+)
+
+_WORK_SCOPE_RE = re.compile(
+    r"(?i)(工作|项目|代码|会议|飞书|文档|汇报|发布|上线|排期|研发|需求|接口|部署|"
+    r"\bwork\b|\bproject\b|\bcode\b|\bmeeting\b|\bfeishu\b|\bsprint\b|\bpr\b|"
+    r"\bcommit\b|\bdeploy\b|\brelease\b|\bapi\b|\bwpf\b|\bpython\b|\brust\b)"
+)
+_HEALTH_SCOPE_RE = re.compile(
+    r"(?i)(过敏|哮喘|糖尿病|高血压|医院|医嘱|体检|用药|焦虑|抑郁|失眠|医疗|健康|病|药|"
+    r"花生|青霉素|allergic|allergy|medical|health|doctor|diagnosis|hospital|medication|"
+    r"asthma|diabetes|peanut|penicillin)"
+)
+_DINING_SCOPE_RE = re.compile(
+    r"(?i)(花生|坚果|海鲜|牛奶|鸡蛋|忌口|过敏|素食|辣|咖啡|奶茶|吃|喝|餐饮|饮食|餐厅|食物|"
+    r"早餐|午餐|晚餐|diet|food|eat|dining|restaurant|allergy|allergic|peanut|coffee|spicy|"
+    r"vegetarian)"
+)
+_FINANCE_SCOPE_RE = re.compile(
+    r"(?i)(工资|月薪|年薪|存款|负债|房贷|预算|账单|开销|理财|报销|税务|"
+    r"salary|income|mortgage|debt|budget|finance|expense|tax)"
+)
+_IDENTITY_SCOPE_RE = re.compile(
+    r"(?i)(家庭住址|住址|住在|手机号|电话|邮箱|身份证|真名|本名|我叫|"
+    r"home\s{1,3}address|phone\s{1,3}number|email|my\s{1,3}(?:real\s{1,3})?name\s{1,3}is)"
+)
+_PERSONAL_SCOPE_RE = re.compile(
+    r"(?i)(喜欢|讨厌|习惯|爱好|兴趣|作息|早起|熬夜|游戏|音乐|电影|家人|妻子|老婆|丈夫|老公|朋友|"
+    r"prefer|favorite|favourite|hobby|lifestyle|family)"
 )
 
 _EMAIL_RE = re.compile(
@@ -150,12 +192,46 @@ def _classify_sensitivity(content: str, category: str) -> str:
     return "L0"
 
 
+def _infer_scope_tags(content: str, category: str = "") -> list[str]:
+    """Infer contextual integrity scope tags aligned with C# PrivacySensitivityClassifier."""
+    text = (content or "").strip()
+    cat = (category or "").strip().lower()
+    scopes: list[str] = []
+
+    def _add(tag: str) -> None:
+        if tag not in scopes:
+            scopes.append(tag)
+
+    if cat in ("work", "occupation") or _WORK_SCOPE_RE.search(text):
+        _add("work")
+    if cat in ("health", "medical") or _HEALTH_SCOPE_RE.search(text):
+        _add("health")
+    if cat in ("dining", "diet", "food") or _DINING_SCOPE_RE.search(text):
+        _add("dining")
+    if cat == "finance" or _FINANCE_SCOPE_RE.search(text):
+        _add("finance")
+    if cat in ("identity", "name") or _IDENTITY_SCOPE_RE.search(text):
+        _add("identity")
+    if cat in ("preference", "preferences", "hobby", "lifestyle") or _PERSONAL_SCOPE_RE.search(
+        text
+    ):
+        _add("personal")
+
+    if not scopes:
+        scopes.append("general")
+    return scopes
+
+
 def _resolve_assistant_db() -> Path | None:
     data_dir = os.environ.get("AEMEATH_DATA_DIR", "").strip()
     if not data_dir:
         return None
     candidate = Path(data_dir).expanduser().resolve() / "assistant.db"
     return candidate if candidate.exists() else None
+
+
+def _is_canonical_data_dir_configured() -> bool:
+    return bool(os.environ.get("AEMEATH_DATA_DIR", "").strip())
 
 
 def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
@@ -171,29 +247,94 @@ def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
     return bool(row and row[0] > 0)
 
 
-def _sync_to_canonical_db(
+def _sync_to_canonical_db_detailed(
     content: str,
     category: str,
     source: str = "python_agent",
-) -> tuple[bool, str]:
-    """Check prevent_relearn tombstones (text + SHA-256 content_hash), enforce V7 privacy tiers,
-    and upsert into canonical SQLite assistant.db (routing L2 extractions to Option A queue).
+    *,
+    ctx: RequestSecurityContext | None = None,
+) -> SaveMemoryOutcome:
+    """Enforce V8.1 incognito/taint/privacy rules and sync fail-closed with assistant.db.
 
-    Returns (allowed_for_plain_cache, reason_or_id).
+    - Incognito turns strictly block all writes.
+    - L3 secrets are always blocked (Vault-only).
+    - L2 items NEVER fall back to plaintext memory_items, JSON memory_store, or ChromaDB
+      when assistant.db or pending_memory_proposals is missing or SQL fails.
+    - Standalone L0/L1 tests (without AEMEATH_DATA_DIR) continue to succeed cleanly.
     """
+    active_ctx = ctx or get_request_context()
+    if active_ctx.is_incognito:
+        return SaveMemoryOutcome(
+            outcome="blocked",
+            allowed_for_plain_cache=False,
+            message="Blocked: incognito mode disables persistent memory writes.",
+            tier="L0",
+        )
+
     tier = _classify_sensitivity(content, category)
     if tier == "L3":
-        return False, "Blocked: L3 secrets must be stored exclusively via local Knowledge Vault."
+        return SaveMemoryOutcome(
+            outcome="blocked",
+            allowed_for_plain_cache=False,
+            message="Blocked: L3 secrets must be stored exclusively via local Knowledge Vault.",
+            tier="L3",
+        )
+
+    if active_ctx.tainted and tier == "L2":
+        return SaveMemoryOutcome(
+            outcome="blocked",
+            allowed_for_plain_cache=False,
+            message="Blocked: untrusted external context cannot write L2 sensitive memories.",
+            tier="L2",
+        )
 
     db_path = _resolve_assistant_db()
     if db_path is None:
-        return True, ""
+        if tier == "L2":
+            return SaveMemoryOutcome(
+                outcome="blocked",
+                allowed_for_plain_cache=False,
+                message=(
+                    "Blocked: canonical assistant.db is unavailable; "
+                    "L2 memories cannot be persisted to plain fallback stores."
+                ),
+                tier="L2",
+            )
+        if _is_canonical_data_dir_configured():
+            return SaveMemoryOutcome(
+                outcome="error",
+                allowed_for_plain_cache=False,
+                message=(
+                    "Canonical assistant.db is configured via AEMEATH_DATA_DIR "
+                    "but does not exist; refusing fallback write."
+                ),
+                tier=tier,
+            )
+        return SaveMemoryOutcome(
+            outcome="saved",
+            allowed_for_plain_cache=True,
+            message="",
+            tier=tier,
+        )
 
     content_hash = _compute_content_hash(content)
-    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    scopes = _infer_scope_tags(content, category)
+    scope_tags_json = json.dumps(scopes, ensure_ascii=False)
+
+    conn: sqlite3.Connection | None = None
     try:
+        conn = sqlite3.connect(str(db_path), timeout=5.0)
+        conn.execute("PRAGMA secure_delete=ON;")
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA busy_timeout=5000;")
+
+        if not _table_exists(conn, "memory_items"):
+            return SaveMemoryOutcome(
+                outcome="error",
+                allowed_for_plain_cache=False,
+                message="Canonical memory_items table missing; refusing fallback write.",
+                tier=tier,
+            )
 
         cols = _table_columns(conn, "memory_items")
         has_hash = "content_hash" in cols
@@ -219,15 +360,29 @@ def _sync_to_canonical_db(
             ).fetchone()
 
         if row and row[0] > 0:
-            return False, "Blocked by Memory Center prevent-relearn tombstone."
+            return SaveMemoryOutcome(
+                outcome="blocked",
+                allowed_for_plain_cache=False,
+                message="Blocked by Memory Center prevent-relearn tombstone.",
+                tier=tier,
+            )
 
         now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
         cat_map = {"facts": "fact", "preferences": "preference", "episodes": "episode"}
         canonical_cat = cat_map.get(category, category)
 
-        # Option A (V8 Security SEC-11): L2 sensitive items extracted from Python NEVER write raw
-        # PII into memory_items, ChromaDB, or pending_memory_proposals.proposed_content!
-        if tier == "L2" and _table_exists(conn, "pending_memory_proposals"):
+        # Option A + V8.1 P0-05 fail-closed: L2 NEVER writes raw PII to memory_items/JSON/Chroma.
+        if tier == "L2":
+            if not _table_exists(conn, "pending_memory_proposals"):
+                return SaveMemoryOutcome(
+                    outcome="error",
+                    allowed_for_plain_cache=False,
+                    message=(
+                        "Canonical pending_memory_proposals table missing; "
+                        "refusing plaintext L2 storage."
+                    ),
+                    tier="L2",
+                )
             prop_id = uuid.uuid4().hex[:12]
             masked_summary = _mask_l2_pii_summary(content)
             prop_cols = _table_columns(conn, "pending_memory_proposals")
@@ -241,10 +396,10 @@ def _sync_to_canonical_db(
                         tag_b64, proposal_kind, conflicting_memory_id, aad_version,
                         status, created_at_utc, resolved_at_utc
                     )
-                    VALUES(?, ?, ?, 'belief', '', 'L2', '["general"]', 'personal_private',
+                    VALUES(?, ?, ?, 'belief', '', 'L2', ?, 'personal_private',
                            0.72, '', 0, NULL, '', '', 'sensitive_l2', '', 0, 'pending', ?, NULL)
                     """,
-                    (prop_id, masked_summary, canonical_cat, now_iso),
+                    (prop_id, masked_summary, canonical_cat, scope_tags_json, now_iso),
                 )
             else:
                 conn.execute(
@@ -255,19 +410,48 @@ def _sync_to_canonical_db(
                         evidence_quote, is_encrypted, ciphertext_blob, nonce_b64,
                         tag_b64, status, created_at_utc, resolved_at_utc
                     )
-                    VALUES(?, ?, ?, 'belief', '', 'L2', '["general"]', 'personal_private',
+                    VALUES(?, ?, ?, 'belief', '', 'L2', ?, 'personal_private',
                            0.72, '', 0, NULL, '', '', 'pending', ?, NULL)
                     """,
-                    (prop_id, masked_summary, canonical_cat, now_iso),
+                    (prop_id, masked_summary, canonical_cat, scope_tags_json, now_iso),
                 )
             conn.commit()
-            return False, f"Queued L2 private memory for confirmation ({prop_id})."
+            return SaveMemoryOutcome(
+                outcome="queued",
+                allowed_for_plain_cache=False,
+                message=f"Queued L2 private memory for confirmation ({prop_id}).",
+                memory_id=prop_id,
+                tier="L2",
+            )
 
         rev_row = conn.execute("SELECT COALESCE(MAX(revision), 0) + 1 FROM memory_items").fetchone()
         next_rev = int(rev_row[0]) if rev_row else 1
         mem_id = uuid.uuid4().hex[:12]
 
-        if has_hash and "sensitivity_tier" in cols:
+        if has_hash and "sensitivity_tier" in cols and "scope_tags" in cols:
+            conn.execute(
+                """
+                INSERT INTO memory_items(
+                    id, category, memory_key, content, confidence, provenance,
+                    revision, status, prevent_relearn, expires_at_utc,
+                    sensitivity_tier, scope_tags, content_hash, created_at_utc, updated_at_utc
+                )
+                VALUES(?, ?, '', ?, 0.80, ?, ?, 'active', 0, NULL, ?, ?, ?, ?, ?)
+                """,
+                (
+                    mem_id,
+                    canonical_cat,
+                    content,
+                    source,
+                    next_rev,
+                    tier,
+                    scope_tags_json,
+                    content_hash,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+        elif has_hash and "sensitivity_tier" in cols:
             conn.execute(
                 """
                 INSERT INTO memory_items(
@@ -309,12 +493,38 @@ def _sync_to_canonical_db(
             )
 
         conn.commit()
-        return True, mem_id
+        return SaveMemoryOutcome(
+            outcome="saved",
+            allowed_for_plain_cache=True,
+            message=mem_id,
+            memory_id=mem_id,
+            tier=tier,
+        )
     except Exception:
-        logger.exception("Canonical SQLite memory sync failed (non-fatal)")
-        return True, ""
+        logger.exception(
+            "Canonical SQLite memory sync failed [tier=%s category=%s]",
+            tier,
+            category,
+        )
+        return SaveMemoryOutcome(
+            outcome="error",
+            allowed_for_plain_cache=False,
+            message="Canonical SQLite memory sync failed; refusing fallback write.",
+            tier=tier,
+        )
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
+
+
+def _sync_to_canonical_db(
+    content: str,
+    category: str,
+    source: str = "python_agent",
+) -> tuple[bool, str]:
+    """Compatibility wrapper returning (allowed_for_plain_cache, reason_or_id)."""
+    res = _sync_to_canonical_db_detailed(content, category, source=source)
+    return res.allowed_for_plain_cache, (res.memory_id if res.outcome == "saved" else res.message)
 
 
 @tool
@@ -330,13 +540,31 @@ def save_memory(content: str, category: str = "facts", tags: str = "") -> str:
         tags: Comma-separated topic tags for easier retrieval (e.g. "name,personal").
     """
     try:
-        allowed, reason = _sync_to_canonical_db(content, category, source="python_agent")
-        if not allowed:
-            status = "pending_confirmation" if reason.startswith("Queued L2") else "blocked"
-            return json.dumps({"status": status, "message": reason})
+        res = _sync_to_canonical_db_detailed(content, category, source="python_agent")
+        if not res.allowed_for_plain_cache:
+            status_map = {
+                "queued": "pending_confirmation",
+                "blocked": "blocked",
+                "error": "error",
+            }
+            status = status_map.get(res.outcome, "blocked")
+            logger.info(
+                "Memory write %s [tier=%s category=%s]",
+                res.outcome,
+                res.tier,
+                category,
+            )
+            return json.dumps(
+                {
+                    "status": status,
+                    "outcome": res.outcome,
+                    "tier": res.tier,
+                    "message": res.message,
+                }
+            )
 
-        # Keep legacy fallback store updated only when canonical SQLite is absent (isolated tests)
-        if _resolve_assistant_db() is None:
+        # Keep legacy fallback store updated only when canonical SQLite is absent (standalone L0/L1)
+        if _resolve_assistant_db() is None and not _is_canonical_data_dir_configured():
             store = get_memory_store()
             namespace_map = {
                 "facts": NAMESPACE_FACTS,
@@ -345,14 +573,36 @@ def save_memory(content: str, category: str = "facts", tags: str = "") -> str:
             }
             namespace = namespace_map.get(category, NAMESPACE_FACTS)
             tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else []
-            store.put(namespace, str(uuid.uuid4()), {"content": content, "tags": tag_list})
+            store.put(
+                namespace,
+                str(uuid.uuid4()),
+                {
+                    "content": content,
+                    "tags": tag_list,
+                    "content_hash": _compute_content_hash(content),
+                },
+            )
             _upsert_to_chromadb(content, category, tag_list)
 
-        logger.info("Saved memory [%s]: %s", category, content[:80])
-        return json.dumps({"status": "success", "message": f"Remembered: {content[:100]}"})
+        logger.info(
+            "Saved memory [outcome=%s tier=%s category=%s id=%s]",
+            res.outcome,
+            res.tier,
+            category,
+            res.memory_id or "standalone",
+        )
+        return json.dumps(
+            {
+                "status": "success",
+                "outcome": "saved",
+                "tier": res.tier,
+                "memory_id": res.memory_id,
+                "message": f"Remembered: {content[:100]}",
+            }
+        )
     except Exception as e:
-        logger.exception("Save memory failed")
-        return json.dumps({"status": "error", "message": str(e)})
+        logger.exception("Save memory failed [category=%s]", category)
+        return json.dumps({"status": "error", "outcome": "error", "message": str(e)})
 
 
 def _upsert_to_chromadb(content: str, category: str, tags: list[str]) -> None:

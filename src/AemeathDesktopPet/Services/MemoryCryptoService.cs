@@ -191,6 +191,7 @@ public sealed class MemoryCryptoService
             AadVersion = aadVer,
             StabilityDays = source.StabilityDays,
             CitedUsedCount = source.CitedUsedCount,
+            LastCitedUtc = source.LastCitedUtc,
             IsPinned = source.IsPinned,
             Polarity = source.Polarity,
             SpeakerSource = source.SpeakerSource,
@@ -250,6 +251,24 @@ public sealed class MemoryCryptoService
         return DecryptWithAad(proposal.CiphertextBlob, proposal.NonceB64, proposal.TagB64, "pending_memory_proposals", proposal.Id, proposal.AadVersion)
             ?? proposal.ProposedContent
             ?? EncryptedDiskPlaceholder;
+    }
+
+    /// <summary>
+    /// Returns authenticated plaintext for proposal approval; returns null if an encrypted
+    /// proposal fails AES-256-GCM verification so a masked preview is never committed as plaintext.
+    /// </summary>
+    public string? TryDecryptProposalPlaintext(PendingMemoryProposal proposal)
+    {
+        if (!proposal.IsEncrypted)
+            return proposal.ProposedContent ?? "";
+
+        return DecryptWithAad(
+            proposal.CiphertextBlob,
+            proposal.NonceB64,
+            proposal.TagB64,
+            "pending_memory_proposals",
+            proposal.Id,
+            proposal.AadVersion);
     }
 
     public KnowledgeVaultEntry CreateEncryptedVaultEntry(string title, string category, string secretContent)

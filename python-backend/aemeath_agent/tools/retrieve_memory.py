@@ -1,19 +1,101 @@
-"""Retrieve memory tool — V8 canonical assistant.db search (CJK FTS5 + privacy-safe)."""
+"""Retrieve memory tool — V8.1 canonical assistant.db search (WorkMode + TTL + scope-gated)."""
 
 import json
 import logging
 import os
 import re
 import sqlite3
+from datetime import UTC, datetime
 from pathlib import Path
 
 from langchain_core.tools import tool
 
+from aemeath_agent.agent.request_context import get_request_context
+
 logger = logging.getLogger(__name__)
 
 _QUERY_SPLIT_RE = re.compile(
-    r"[\s,.;:?!\"'()\[\]/\\\-_、，。：；？！（）【】“”《》—]+"
+    r"[\s,.;:?!\"'()\[\]/\\\-_、，。：；？！（）【】“”《》—]{1,16}"
 )
+_SUMMARY_SCOPE_PREFIX_RE = re.compile(r"^\[([A-Za-z0-9_,-]{1,80})\]")
+_ENCRYPTED_PLACEHOLDER = "[Encrypted Private Memory]"
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC)
+    except ValueError:
+        return None
+
+
+def _is_expired(expires_at_utc: str | None, now_utc: datetime) -> bool:
+    exp = _parse_iso_utc(expires_at_utc)
+    return exp is not None and exp <= now_utc
+
+
+def _parse_item_scopes(
+    scope_tags_json: str | None,
+    search_summary: str,
+    safe_text: str,
+    category: str,
+) -> set[str]:
+    from aemeath_agent.tools.save_memory import _infer_scope_tags
+
+    if scope_tags_json:
+        try:
+            parsed = json.loads(scope_tags_json)
+            if isinstance(parsed, list):
+                tags = {str(t).strip().lower() for t in parsed if str(t).strip()}
+                if tags:
+                    return tags
+        except (ValueError, TypeError):
+            pass
+
+    prefix_match = _SUMMARY_SCOPE_PREFIX_RE.match((search_summary or "").strip())
+    if prefix_match:
+        tags = {t.strip().lower() for t in prefix_match.group(1).split(",") if t.strip()}
+        if tags:
+            return tags
+
+    return set(_infer_scope_tags(safe_text, category))
+
+
+def _row_allowed_for_context(
+    *,
+    tier: str,
+    item_scopes: set[str],
+    query_scopes: set[str],
+    is_work_mode: bool,
+    destination: str,
+) -> bool:
+    norm_tier = (tier or "L0").strip().upper()
+    if norm_tier == "L3":
+        return False
+
+    if is_work_mode:
+        # Strict V8.1 Work Mode: ONLY L0 memories scoped to work are eligible
+        return norm_tier == "L0" and "work" in item_scopes
+
+    if destination in ("work_feishu", "feishu_message"):
+        return norm_tier == "L0"
+    if destination == "external_mcp":
+        return norm_tier in ("L0", "L1")
+
+    if norm_tier == "L2":
+        # No "general" wildcard match for L2 (V8.1 Contextual Integrity parity)
+        item_specific = {s for s in item_scopes if s != "general"}
+        query_specific = {s for s in query_scopes if s != "general"}
+        if not item_specific or not query_specific:
+            return False
+        return bool(item_specific & query_specific)
+
+    return True
 
 
 def _extract_cjk_bigrams(text: str, max_bigrams: int = 16) -> list[str]:
@@ -82,12 +164,19 @@ def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
     return bool(row and row[0] > 0)
 
 
-def _search_canonical_db(query: str, category: str = "all", limit: int = 5) -> list[dict[str, str]]:
+def _search_canonical_db(
+    query: str,
+    category: str = "all",
+    limit: int = 5,
+    *,
+    is_work_mode: bool | None = None,
+    destination: str | None = None,
+) -> list[dict[str, str]]:
     """Search host-authoritative C# SQLite assistant.db safely.
 
-    - Strictly excludes L3 Vault rows and non-active rows.
-    - For encrypted L2 rows (is_encrypted=1), returns ONLY the PII-scrubbed search_summary,
-      never leaking raw ciphertext or placeholder strings.
+    - Strictly excludes L3 Vault rows, non-active rows, and expired rows (expires_at_utc).
+    - Enforces Work Mode (L0 + work scope only) and L2 scope overlap (no general wildcard).
+    - For encrypted L2 rows (is_encrypted=1) or L2 tier, returns only PII-scrubbed search_summary.
     - Prefers memory_fts (BM25) when present, falling back to LIKE over safe content/summary.
     """
     data_dir = os.environ.get("AEMEATH_DATA_DIR", "").strip()
@@ -97,16 +186,77 @@ def _search_canonical_db(query: str, category: str = "all", limit: int = 5) -> l
     if not db_path.exists():
         return []
 
+    ctx = get_request_context()
+    work_mode = ctx.is_work_mode if is_work_mode is None else bool(is_work_mode)
+    dest = (ctx.destination if destination is None else destination or "cloud_llm").strip().lower()
+    now_utc = datetime.now(UTC)
+
+    from aemeath_agent.tools.save_memory import _infer_scope_tags
+
+    query_scopes = set(_infer_scope_tags(query, "" if category == "all" else category))
+
     conn = sqlite3.connect(str(db_path), timeout=5.0)
     conn.row_factory = sqlite3.Row
     try:
         cols = _table_columns(conn, "memory_items")
         has_v7 = "is_encrypted" in cols and "search_summary" in cols and "sensitivity_tier" in cols
+        has_scopes = "scope_tags" in cols
+        has_expires = "expires_at_utc" in cols
         cat_map = {"facts": "fact", "preferences": "preference", "episodes": "episode"}
         mapped_cat = cat_map.get(category, category)
 
+        tier_expr = "COALESCE(m.sensitivity_tier, 'L0')" if has_v7 else "'L0'"
+        enc_expr = "COALESCE(m.is_encrypted, 0)" if has_v7 else "0"
+        summary_expr = "COALESCE(m.search_summary, '')" if has_v7 else "''"
+        scopes_expr = "COALESCE(m.scope_tags, '')" if has_scopes else "''"
+        expires_expr = "m.expires_at_utc" if has_expires else "NULL"
+        safe_expr = (
+            "CASE WHEN m.is_encrypted = 1 OR COALESCE(m.sensitivity_tier, 'L0') = 'L2' "
+            "THEN COALESCE(m.search_summary, '') ELSE m.content END"
+            if has_v7
+            else "m.content"
+        )
+        fetch_limit = max(limit * 5, 25)
+
         results: list[dict[str, str]] = []
         seen_ids: set[str] = set()
+
+        def _maybe_append(r: sqlite3.Row, source_name: str) -> None:
+            if len(results) >= limit:
+                return
+            mem_id = r["id"]
+            if mem_id in seen_ids:
+                return
+            if _is_expired(r["expires_at_utc"], now_utc):
+                return
+            text = (r["safe_text"] or "").strip()
+            if not text or text == _ENCRYPTED_PLACEHOLDER:
+                return
+            tier = str(r["sensitivity_tier"] or "L0").upper()
+            item_scopes = _parse_item_scopes(
+                r["scope_tags"],
+                str(r["search_summary"] or ""),
+                text,
+                str(r["category"] or ""),
+            )
+            if not _row_allowed_for_context(
+                tier=tier,
+                item_scopes=item_scopes,
+                query_scopes=query_scopes,
+                is_work_mode=work_mode,
+                destination=dest,
+            ):
+                return
+            seen_ids.add(mem_id)
+            results.append(
+                {
+                    "id": mem_id,
+                    "content": text,
+                    "type": r["category"],
+                    "source": source_name,
+                    "created_at": r["updated_at_utc"],
+                }
+            )
 
         # 1. Try SQLite FTS5 first when available (with V8 CJK bigram expansion)
         if _table_exists(conn, "memory_fts") and query.strip():
@@ -114,66 +264,73 @@ def _search_canonical_db(query: str, category: str = "all", limit: int = 5) -> l
             if tokens:
                 expr = " OR ".join(f'"{t}"*' for t in tokens)
                 try:
-                    if has_v7:
-                        sql = """
-                            SELECT m.id, m.category, m.updated_at_utc,
-                                   CASE WHEN m.is_encrypted = 1 THEN m.search_summary
-                                        ELSE m.content END AS safe_text
-                            FROM memory_fts f
-                            INNER JOIN memory_items m ON m.id = f.memory_id
-                            WHERE memory_fts MATCH ?
-                              AND m.status = 'active'
-                              AND COALESCE(m.sensitivity_tier, 'L0') != 'L3'
-                        """
-                    else:
-                        sql = """
-                            SELECT m.id, m.category, m.updated_at_utc, m.content AS safe_text
-                            FROM memory_fts f
-                            INNER JOIN memory_items m ON m.id = f.memory_id
-                            WHERE memory_fts MATCH ? AND m.status = 'active'
-                        """
+                    sql = f"""
+                        SELECT m.id, m.category, m.updated_at_utc,
+                               {tier_expr} AS sensitivity_tier,
+                               {enc_expr} AS is_encrypted,
+                               {summary_expr} AS search_summary,
+                               {scopes_expr} AS scope_tags,
+                               {expires_expr} AS expires_at_utc,
+                               {safe_expr} AS safe_text
+                        FROM memory_fts f
+                        INNER JOIN memory_items m ON m.id = f.memory_id
+                        WHERE memory_fts MATCH ?
+                          AND m.status = 'active'
+                          AND {tier_expr} != 'L3'
+                    """
                     params: list[object] = [expr]
                     if category != "all":
                         sql += " AND m.category = ?"
                         params.append(mapped_cat)
                     sql += " ORDER BY bm25(memory_fts) ASC LIMIT ?"
-                    params.append(limit)
+                    params.append(fetch_limit)
                     for r in conn.execute(sql, params).fetchall():
-                        text = (r["safe_text"] or "").strip()
-                        if not text or r["id"] in seen_ids:
-                            continue
-                        seen_ids.add(r["id"])
-                        results.append(
-                            {
-                                "content": text,
-                                "type": r["category"],
-                                "source": "canonical_sqlite_fts",
-                                "created_at": r["updated_at_utc"],
-                            }
-                        )
+                        _maybe_append(r, "canonical_sqlite_fts")
                 except sqlite3.OperationalError:
                     pass
 
         # 2. Fallback / supplement with LIKE on safe columns
         if len(results) < limit:
-            remaining = limit - len(results)
+            like_tier = "COALESCE(sensitivity_tier, 'L0')" if has_v7 else "'L0'"
+            like_enc = "COALESCE(is_encrypted, 0)" if has_v7 else "0"
+            like_summary = "COALESCE(search_summary, '')" if has_v7 else "''"
+            like_scopes = "COALESCE(scope_tags, '')" if has_scopes else "''"
+            like_expires = "expires_at_utc" if has_expires else "NULL"
+            like_safe = (
+                "CASE WHEN is_encrypted = 1 OR COALESCE(sensitivity_tier, 'L0') = 'L2' "
+                "THEN COALESCE(search_summary, '') ELSE content END"
+                if has_v7
+                else "content"
+            )
             if has_v7:
-                sql = """
+                sql = f"""
                     SELECT id, category, updated_at_utc,
-                           CASE WHEN is_encrypted = 1 THEN search_summary
-                                ELSE content END AS safe_text
+                           {like_tier} AS sensitivity_tier,
+                           {like_enc} AS is_encrypted,
+                           {like_summary} AS search_summary,
+                           {like_scopes} AS scope_tags,
+                           {like_expires} AS expires_at_utc,
+                           {like_safe} AS safe_text
                     FROM memory_items
                     WHERE status = 'active'
-                      AND COALESCE(sensitivity_tier, 'L0') != 'L3'
+                      AND {like_tier} != 'L3'
                       AND (
-                            (is_encrypted = 0 AND LOWER(content) LIKE LOWER(?))
-                         OR (is_encrypted = 1 AND LOWER(search_summary) LIKE LOWER(?))
+                            (is_encrypted = 0 AND {like_tier} != 'L2'
+                             AND LOWER(content) LIKE LOWER(?))
+                         OR ((is_encrypted = 1 OR {like_tier} = 'L2')
+                             AND LOWER(search_summary) LIKE LOWER(?))
                       )
                 """
                 params = [f"%{query}%", f"%{query}%"]
             else:
-                sql = """
-                    SELECT id, category, updated_at_utc, content AS safe_text
+                sql = f"""
+                    SELECT id, category, updated_at_utc,
+                           {like_tier} AS sensitivity_tier,
+                           {like_enc} AS is_encrypted,
+                           {like_summary} AS search_summary,
+                           {like_scopes} AS scope_tags,
+                           {like_expires} AS expires_at_utc,
+                           {like_safe} AS safe_text
                     FROM memory_items
                     WHERE status = 'active' AND LOWER(content) LIKE LOWER(?)
                 """
@@ -183,23 +340,12 @@ def _search_canonical_db(query: str, category: str = "all", limit: int = 5) -> l
                 sql += " AND category = ?"
                 params.append(mapped_cat)
             sql += " ORDER BY revision DESC LIMIT ?"
-            params.append(remaining)
+            params.append(fetch_limit)
 
             for r in conn.execute(sql, params).fetchall():
-                text = (r["safe_text"] or "").strip()
-                if not text or r["id"] in seen_ids:
-                    continue
-                seen_ids.add(r["id"])
-                results.append(
-                    {
-                        "content": text,
-                        "type": r["category"],
-                        "source": "canonical_sqlite",
-                        "created_at": r["updated_at_utc"],
-                    }
-                )
+                _maybe_append(r, "canonical_sqlite")
 
-        return results
+        return results[:limit]
     except Exception:
         logger.exception("Canonical SQLite memory search failed")
         return []
@@ -218,19 +364,25 @@ def retrieve_memory(query: str, category: str = "all") -> str:
         query: The search query to find relevant memories.
         category: Filter by category — 'facts', 'episodes', 'preferences', or 'all'.
     """
+    ctx = get_request_context()
     results: list[dict[str, str]] = []
 
     # 0. Search host-authoritative C# SQLite memory_items first (single-track primary)
-    for hit in _search_canonical_db(query, category):
+    for hit in _search_canonical_db(
+        query,
+        category,
+        is_work_mode=ctx.is_work_mode,
+        destination=ctx.destination,
+    ):
         results.append(hit)
 
-    # When canonical assistant.db is active, avoid split-brain reads from legacy JSON files
+    # When canonical assistant.db is active or Work Mode is on, NEVER read legacy personal stores
     data_dir = os.environ.get("AEMEATH_DATA_DIR", "").strip()
     canonical_active = bool(
         data_dir and (Path(data_dir).expanduser().resolve() / "assistant.db").exists()
     )
 
-    if not canonical_active:
+    if not canonical_active and not ctx.is_work_mode:
         # 1. Search ChromaDB episodic memories (legacy fallback)
         try:
             from aemeath_agent.rag.memory_vectorstore import get_memory_vectorstore
