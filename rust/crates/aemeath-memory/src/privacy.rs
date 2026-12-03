@@ -151,9 +151,7 @@ pub fn is_valid_cn_national_id(raw: &str) -> bool {
         return false;
     }
     const WEIGHTS: [u32; 17] = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2];
-    const CHECK_MAP: [u8; 11] = [
-        b'1', b'0', b'X', b'9', b'8', b'7', b'6', b'5', b'4', b'3', b'2',
-    ];
+    const CHECK_MAP: [u8; 11] = *b"10X98765432";
     let sum: u32 = bytes[..17]
         .iter()
         .zip(WEIGHTS.iter())
