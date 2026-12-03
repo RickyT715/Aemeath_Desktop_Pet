@@ -959,4 +959,239 @@ public sealed class V81SecurityAndParityTests : IDisposable
         var rolled = host.Database.ListReminders().First(r => r.Id == overdue.Id);
         Assert.Equal(DateTime.Now.Date, rolled.DueAtUtc.ToLocalTime().Date);
     }
+
+    // -------------------------------------------------------------------------
+    // V8.1 Verifier Interop & Parity Regressions (UTC LWW, Word Boundaries, Voice LlmSafeContent)
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void V81_Sync_RustRfc3339OffsetIdempotencyOlderRevisionGuardAndLocalIncognitoSeed()
+    {
+        var dir = Path.Combine(_tempDir, "sync_rfc3339");
+        var syncDir = Path.Combine(_tempDir, "sync_rfc3339_folder");
+        var devicesDir = Path.Combine(syncDir, "devices");
+        Directory.CreateDirectory(devicesDir);
+
+        using var host = AssistantHost.BuildAndStart(dir);
+        host.Config.Config.Sync.Enabled = true;
+        host.Config.Config.Sync.SyncFolderPath = syncDir;
+        host.Config.Config.Sync.EncryptPayload = true;
+        host.Config.Config.Sync.Passphrase = "interop-rfc3339-passphrase!";
+        host.Config.Save();
+
+        // Seed a local incognito thread (will NOT appear in peer's `threads` list)
+        var localIncog = new ConversationThreadRecord { Id = "local-incog-99", Title = "Secret", IsIncognito = true };
+        host.Database.UpsertConversationThread(localIncog);
+
+        var peerId = "rust-rfc3339-peer";
+        var salt = RandomNumberGenerator.GetBytes(16);
+        var key = Rfc2898DeriveBytes.Pbkdf2(
+            Encoding.UTF8.GetBytes("interop-rfc3339-passphrase!"),
+            salt,
+            100_000,
+            HashAlgorithmName.SHA256,
+            32);
+
+        void WriteRustEnvelope(long seq, string payloadJson)
+        {
+            var nonce = RandomNumberGenerator.GetBytes(12);
+            var plain = Encoding.UTF8.GetBytes(payloadJson);
+            var cipher = new byte[plain.Length];
+            var tag = new byte[16];
+            var aad = Encoding.UTF8.GetBytes($"{peerId}|2|{seq}|true");
+            using (var gcm = new AesGcm(key, 16))
+            {
+                gcm.Encrypt(nonce, plain, cipher, tag, aad);
+            }
+            File.WriteAllText(
+                Path.Combine(devicesDir, $"{peerId}.jsonl"),
+                JsonSerializer.Serialize(new
+                {
+                    schemaVersion = 2,
+                    deviceId = peerId,
+                    deviceName = "RustPeer",
+                    exportedAtUtc = "2026-12-03T10:00:00+00:00",
+                    seq,
+                    envelopeAadVersion = 1,
+                    encrypted = true,
+                    payloadJson = "",
+                    saltBase64 = Convert.ToBase64String(salt),
+                    nonceBase64 = Convert.ToBase64String(nonce),
+                    ciphertextBase64 = Convert.ToBase64String(cipher),
+                    tagBase64 = Convert.ToBase64String(tag)
+                }) + "\n",
+                Encoding.UTF8);
+        }
+
+        // Rust emits `+00:00` RFC3339 timestamps (which STJ parses as DateTimeKind.Local)
+        var payloadV1 = JsonSerializer.Serialize(new
+        {
+            memories = new[]
+            {
+                new
+                {
+                    id = "rust-utc-mem",
+                    category = "fact",
+                    memoryKey = "",
+                    content = "Team uses Rust v9",
+                    confidence = 0.9,
+                    provenance = "rust",
+                    revision = 2,
+                    status = "active",
+                    preventRelearn = false,
+                    sensitivityTier = "L0",
+                    scopeTagsJson = "[\"work\"]",
+                    sceneKey = "work",
+                    createdAtUtc = "2026-12-01T08:00:00+00:00",
+                    updatedAtUtc = "2026-12-02T10:00:00+00:00"
+                }
+            },
+            reminders = new[]
+            {
+                new
+                {
+                    id = "rust-utc-rem",
+                    title = "Rust interop check",
+                    notes = "",
+                    dueAtUtc = "2026-12-05T09:00:00+00:00",
+                    recurrence = "",
+                    status = "pending",
+                    source = "rust",
+                    createdAtUtc = "2026-12-01T08:00:00+00:00",
+                    updatedAtUtc = "2026-12-02T10:00:00+00:00"
+                }
+            },
+            threads = Array.Empty<object>(),
+            messages = new[]
+            {
+                new
+                {
+                    id = "msg-for-local-incog",
+                    threadId = "local-incog-99",
+                    role = "user",
+                    content = "MUST_NOT_ENTER_LOCAL_INCOGNITO_THREAD",
+                    createdAtUtc = "2026-12-02T10:00:00+00:00"
+                }
+            }
+        });
+
+        // 1. First import (seq=1): imports memory + reminder, blocks message targeting local incognito thread
+        WriteRustEnvelope(1, payloadV1);
+        var rep1 = host.CrossDeviceSync.SyncNow();
+        Assert.True(rep1.Succeeded);
+        Assert.Equal(1, rep1.ImportedMemories);
+        Assert.Equal(1, rep1.ImportedReminders);
+        Assert.Equal(0, rep1.ImportedMessages);
+        Assert.Empty(host.Database.ListConversationMessages("local-incog-99"));
+
+        // 2. Re-import with bumped seq=2 and identical `+00:00` timestamps -> MUST be strictly idempotent (0 changes!)
+        WriteRustEnvelope(2, payloadV1);
+        var rep2 = host.CrossDeviceSync.SyncNow();
+        Assert.True(rep2.Succeeded);
+        Assert.Equal(0, rep2.ImportedMemories);
+        Assert.Equal(0, rep2.ImportedReminders);
+
+        // 3. Older remote timestamp with HIGHER revision MUST NOT overwrite newer local record!
+        var payloadStaleHighRev = JsonSerializer.Serialize(new
+        {
+            memories = new[]
+            {
+                new
+                {
+                    id = "rust-utc-mem",
+                    category = "fact",
+                    memoryKey = "",
+                    content = "STALE_OLD_CONTENT_MUST_NOT_WIN",
+                    confidence = 0.9,
+                    provenance = "rust",
+                    revision = 999,
+                    status = "active",
+                    preventRelearn = false,
+                    sensitivityTier = "L0",
+                    scopeTagsJson = "[\"work\"]",
+                    sceneKey = "work",
+                    createdAtUtc = "2026-12-01T08:00:00+00:00",
+                    updatedAtUtc = "2026-12-01T09:00:00+00:00"
+                }
+            },
+            reminders = Array.Empty<object>(),
+            threads = Array.Empty<object>(),
+            messages = Array.Empty<object>()
+        });
+        WriteRustEnvelope(3, payloadStaleHighRev);
+        var rep3 = host.CrossDeviceSync.SyncNow();
+        Assert.True(rep3.Succeeded);
+        Assert.Equal(0, rep3.ImportedMemories);
+        Assert.Equal("Team uses Rust v9", host.Database.GetMemoryItem("rust-utc-mem")!.Content);
+    }
+
+    [Fact]
+    public void V81_Classifier_WordBoundariesPreventFalsePositivesAndAllowPlainRustSync()
+    {
+        // "Team" / "Create" / "feature" MUST NOT match "tea"/"eat"; "Rust" MUST match work scope!
+        var rustCls = PrivacySensitivityClassifier.Classify("Team uses Rust v9", "fact");
+        Assert.Equal(MemorySensitivityTier.L0_General, rustCls.Tier);
+        Assert.Contains("work", rustCls.Scopes);
+        Assert.DoesNotContain("dining", rustCls.Scopes);
+
+        var createCls = PrivacySensitivityClassifier.Classify("Create feature for team", "fact");
+        Assert.Equal(MemorySensitivityTier.L0_General, createCls.Tier);
+        Assert.DoesNotContain("dining", createCls.Scopes);
+
+        // Verify plain sync cleanly imports "Team uses Rust v9" as L0 without false L1 rejection
+        var dir = Path.Combine(_tempDir, "sync_plain_rust");
+        var syncDir = Path.Combine(_tempDir, "sync_plain_rust_folder");
+        var devicesDir = Path.Combine(syncDir, "devices");
+        Directory.CreateDirectory(devicesDir);
+
+        using var host = AssistantHost.BuildAndStart(dir);
+        host.Config.Config.Sync.Enabled = true;
+        host.Config.Config.Sync.SyncFolderPath = syncDir;
+        host.Config.Config.Sync.EncryptPayload = false;
+        host.Config.Config.Sync.Passphrase = "";
+        host.Config.Save();
+
+        var plainEnvelope = JsonSerializer.Serialize(new
+        {
+            schemaVersion = 2,
+            deviceId = "rust-plain-peer",
+            deviceName = "RustPlain",
+            exportedAtUtc = "2026-12-03T10:00:00+00:00",
+            seq = 1L,
+            envelopeAadVersion = 1,
+            encrypted = false,
+            payloadJson = JsonSerializer.Serialize(new
+            {
+                memories = new[]
+                {
+                    new
+                    {
+                        id = "plain-rust-l0",
+                        category = "fact",
+                        memoryKey = "",
+                        content = "Team uses Rust v9",
+                        confidence = 0.9,
+                        provenance = "rust",
+                        revision = 1,
+                        status = "active",
+                        preventRelearn = false,
+                        sensitivityTier = "L0",
+                        scopeTagsJson = "[\"work\"]",
+                        sceneKey = "work",
+                        createdAtUtc = "2026-12-03T09:00:00+00:00",
+                        updatedAtUtc = "2026-12-03T09:00:00+00:00"
+                    }
+                },
+                reminders = Array.Empty<object>(),
+                threads = Array.Empty<object>(),
+                messages = Array.Empty<object>()
+            })
+        });
+        File.WriteAllText(Path.Combine(devicesDir, "rust-plain-peer.jsonl"), plainEnvelope + "\n", Encoding.UTF8);
+
+        var rep = host.CrossDeviceSync.SyncNow();
+        Assert.True(rep.Succeeded);
+        Assert.Equal(1, rep.ImportedMemories);
+        Assert.Equal("Team uses Rust v9", host.Database.GetMemoryItem("plain-rust-l0")!.Content);
+    }
 }

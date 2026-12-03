@@ -50,15 +50,15 @@ public static class PrivacySensitivityClassifier
         RegexOptions.Compiled);
 
     private static readonly Regex L1PreferenceRegex = new(
-        @"(?i)(?:喜欢|不喜欢|讨厌|偏好|习惯|爱吃|不吃|忌口|吃素|清淡|不辣|微辣|重辣|戒糖|无糖|少糖|咖啡|美式|拿铁|奶茶|茶|作息|早起|早睡|熬夜|夜猫子|运动|健身|跑步|游戏|动漫|电影|音乐|看书|猫咪|狗狗|宠物|旅行|旅游|prefer|preference|favorite|favourite|love\s+(?:eating|drinking|playing|listening|watching)|hate\s+|dislike\s+|don't\s+eat|vegetarian|vegan|spicy|coffee|tea|night\s+owl|early\s+bird|hobby|hobbies|music|anime|gaming|workout|sleep\s+around)",
+        @"(?i)(?:喜欢|不喜欢|讨厌|偏好|习惯|爱吃|不吃|忌口|吃素|清淡|不辣|微辣|重辣|戒糖|无糖|少糖|咖啡|美式|拿铁|奶茶|茶|作息|早起|早睡|熬夜|夜猫子|运动|健身|跑步|游戏|动漫|电影|音乐|看书|猫咪|狗狗|宠物|旅行|旅游|\bprefer\b|\bpreference\b|\bfavorite\b|\bfavourite\b|\blove\s+(?:eating|drinking|playing|listening|watching)\b|\bhate\b|\bdislike\b|\bdon't\s+eat\b|\bvegetarian\b|\bvegan\b|\bspicy\b|\bcoffee\b|\btea\b|\bnight\s+owl\b|\bearly\s+bird\b|\bhobby\b|\bhobbies\b|\bmusic\b|\banime\b|\bgaming\b|\bworkout\b|\bsleep\s+around\b)",
         RegexOptions.Compiled);
 
     private static readonly Regex WorkScopeRegex = new(
-        @"(?i)(?:工作|项目|代码|编程|开发|架构|会议|周报|飞书|同事|老板|客户|需求|上线|发布|测试|调试|仓库|分支|\bcommit\b|\bpr\b|ci/cd|c#|\bdotnet\b|\bwpf\b|\bpython\b|\btypescript\b|\breact\b|\bsql\b|\bwork\b|\bproject\b|\bcoding\b|\bmeeting\b|\bdeadline\b|\bsprint\b|\bdeploy\b|\boffice\b|\bcolleague\b|\bfeishu\b|\blark\b)",
+        @"(?i)(?:工作|项目|代码|编程|开发|架构|会议|周报|飞书|同事|老板|客户|需求|上线|发布|测试|调试|仓库|分支|\bcommit\b|\bpr\b|ci/cd|c#|\bdotnet\b|\bwpf\b|\bpython\b|\brust\b|\btypescript\b|\breact\b|\bsql\b|\bwork\b|\bproject\b|\bcoding\b|\bmeeting\b|\bdeadline\b|\bsprint\b|\bdeploy\b|\boffice\b|\bcolleague\b|\bfeishu\b|\blark\b)",
         RegexOptions.Compiled);
 
     private static readonly Regex DiningScopeRegex = new(
-        @"(?i)(?:吃|菜|餐|饭|点菜|聚餐|外卖|火锅|烧烤|日料|奶茶|咖啡|甜品|辣|忌口|过敏|素食|饮食|早餐|午餐|晚餐|夜宵|food|eat|dinner|lunch|breakfast|restaurant|meal|diet|spicy|coffee|tea|drink|allergy|allergic|peanut|seafood|menu)",
+        @"(?i)(?:吃|菜|餐|饭|点菜|聚餐|外卖|火锅|烧烤|日料|奶茶|咖啡|甜品|辣|忌口|过敏|素食|饮食|早餐|午餐|晚餐|夜宵|\bfood\b|\beat\b|\bdinner\b|\blunch\b|\bbreakfast\b|\brestaurant\b|\bmeal\b|\bdiet\b|\bspicy\b|\bcoffee\b|\btea\b|\bdrink\b|\ballergy\b|\ballergic\b|\bpeanut\b|\bseafood\b|\bmenu\b)",
         RegexOptions.Compiled);
 
     private static readonly Regex ScheduleScopeRegex = new(

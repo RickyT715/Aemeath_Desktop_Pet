@@ -486,6 +486,15 @@ public sealed class CrossDeviceSyncService
             if (!remoteTombstone && tier == MemorySensitivityTier.L2_SensitivePrivate)
                 remote.SensitivityTier = "L2";
 
+            // Normalize all deserialized timestamps to UTC so Rust RFC3339 `+00:00` (parsed as Local by STJ)
+            // compares identically against SQLite UTC ticks on every timezone!
+            remote.CreatedAtUtc = NormalizeUtc(remote.CreatedAtUtc);
+            remote.UpdatedAtUtc = NormalizeUtc(remote.UpdatedAtUtc);
+            remote.ExpiresAtUtc = NormalizeUtc(remote.ExpiresAtUtc);
+            remote.InvalidatedAtUtc = NormalizeUtc(remote.InvalidatedAtUtc);
+            remote.LastCitedUtc = NormalizeUtc(remote.LastCitedUtc);
+            remote.LastAccessedUtc = NormalizeUtc(remote.LastAccessedUtc);
+
             // Cross-device tombstone-wins by ContentHash (prevents resurrecting forgotten items under new IDs)
             if (!remoteTombstone && !string.IsNullOrWhiteSpace(remote.ContentHash) && localTombstoneHashes.Contains(remote.ContentHash))
                 continue;
@@ -515,7 +524,9 @@ public sealed class CrossDeviceSyncService
                 continue;
             }
 
-            if (remote.UpdatedAtUtc > local.UpdatedAtUtc || remote.Revision > local.Revision)
+            var remoteUtc = NormalizeUtc(remote.UpdatedAtUtc);
+            var localUtc = NormalizeUtc(local.UpdatedAtUtc);
+            if (remoteUtc > localUtc || (remoteUtc == localUtc && remote.Revision > local.Revision))
             {
                 ops.Add((preparedRemote, IsForgetAction: false, PreventRelearn: remote.PreventRelearn));
                 localById[remote.Id] = preparedRemote;
@@ -524,6 +535,14 @@ public sealed class CrossDeviceSyncService
 
         return ops;
     }
+
+    internal static DateTime NormalizeUtc(DateTime dt)
+        => dt.Kind == DateTimeKind.Unspecified
+            ? DateTime.SpecifyKind(dt, DateTimeKind.Utc)
+            : dt.ToUniversalTime();
+
+    internal static DateTime? NormalizeUtc(DateTime? dt)
+        => dt.HasValue ? NormalizeUtc(dt.Value) : null;
 
     private CanonicalMemoryItem PrepareRemoteForLocalStorage(CanonicalMemoryItem remote, bool isTombstone)
     {
@@ -559,7 +578,13 @@ public sealed class CrossDeviceSyncService
             if (string.IsNullOrWhiteSpace(remote.Id))
                 continue;
 
-            if (!localById.TryGetValue(remote.Id, out var local) || remote.UpdatedAtUtc > local.UpdatedAtUtc)
+            remote.CreatedAtUtc = NormalizeUtc(remote.CreatedAtUtc);
+            remote.UpdatedAtUtc = NormalizeUtc(remote.UpdatedAtUtc);
+            remote.DueAtUtc = NormalizeUtc(remote.DueAtUtc);
+            remote.SnoozedUntilUtc = NormalizeUtc(remote.SnoozedUntilUtc);
+
+            if (!localById.TryGetValue(remote.Id, out var local) ||
+                NormalizeUtc(remote.UpdatedAtUtc) > NormalizeUtc(local.UpdatedAtUtc))
             {
                 ops.Add(remote);
                 localById[remote.Id] = remote;
@@ -574,12 +599,14 @@ public sealed class CrossDeviceSyncService
     {
         var threadOps = new List<ConversationThreadRecord>();
         var msgOps = new List<ConversationMessageRecord>();
-        var incognitoIds = new HashSet<string>(StringComparer.Ordinal);
+        var localThreads = _db.ListConversationThreads(limit: 500)
+            .ToDictionary(t => t.Id, StringComparer.Ordinal);
+        var incognitoIds = new HashSet<string>(
+            localThreads.Values.Where(t => t.IsIncognito).Select(t => t.Id),
+            StringComparer.Ordinal);
 
         if (threads != null && threads.Count > 0)
         {
-            var localThreads = _db.ListConversationThreads(limit: 500)
-                .ToDictionary(t => t.Id, StringComparer.Ordinal);
             foreach (var remote in threads)
             {
                 if (string.IsNullOrWhiteSpace(remote.Id))
@@ -594,7 +621,10 @@ public sealed class CrossDeviceSyncService
                     incognitoIds.Add(remote.Id);
                     continue;
                 }
-                if (local == null || remote.UpdatedAtUtc > local.UpdatedAtUtc)
+
+                remote.CreatedAtUtc = NormalizeUtc(remote.CreatedAtUtc);
+                remote.UpdatedAtUtc = NormalizeUtc(remote.UpdatedAtUtc);
+                if (local == null || NormalizeUtc(remote.UpdatedAtUtc) > NormalizeUtc(local.UpdatedAtUtc))
                 {
                     threadOps.Add(remote);
                     localThreads[remote.Id] = remote;
@@ -610,6 +640,7 @@ public sealed class CrossDeviceSyncService
                     continue;
                 if (incognitoIds.Contains(msg.ThreadId))
                     continue;
+                msg.CreatedAtUtc = NormalizeUtc(msg.CreatedAtUtc);
                 msgOps.Add(msg);
             }
         }
@@ -631,8 +662,9 @@ public sealed class CrossDeviceSyncService
             if (string.IsNullOrWhiteSpace(remote.Slug))
                 continue;
 
+            var remoteUtc = NormalizeUtc(remote.UpdatedAtUtc);
             var local = _db.GetScratchNoteBySlug(remote.Slug);
-            if (local == null || remote.UpdatedAtUtc > local.UpdatedAtUtc)
+            if (local == null || remoteUtc > NormalizeUtc(local.UpdatedAtUtc))
             {
                 var safeSlug = SanitizeDeviceId(remote.Slug);
                 var relPath = $"notes/{safeSlug}.md";
@@ -649,7 +681,7 @@ public sealed class CrossDeviceSyncService
                 };
                 record.Title = remote.Title;
                 record.CurrentVersion = Math.Max(record.CurrentVersion + 1, remote.Version);
-                record.UpdatedAtUtc = remote.UpdatedAtUtc;
+                record.UpdatedAtUtc = remoteUtc;
                 _db.SaveScratchNoteVersion(record, remote.Content ?? "");
                 changed++;
             }
@@ -661,7 +693,8 @@ public sealed class CrossDeviceSyncService
     private bool MergePersona(PersonaConfig remote)
     {
         var local = _config.Config.Persona;
-        if (remote.UpdatedAtUtc <= local.UpdatedAtUtc)
+        var remoteUtc = NormalizeUtc(remote.UpdatedAtUtc);
+        if (remoteUtc <= NormalizeUtc(local.UpdatedAtUtc))
             return false;
 
         local.PresetId = remote.PresetId;
@@ -669,7 +702,7 @@ public sealed class CrossDeviceSyncService
         local.CustomSystemPrompt = remote.CustomSystemPrompt;
         local.UseRoleplayEmotes = remote.UseRoleplayEmotes;
         local.IncludePetStateInPrompt = remote.IncludePetStateInPrompt;
-        local.UpdatedAtUtc = remote.UpdatedAtUtc;
+        local.UpdatedAtUtc = remoteUtc;
         _config.Save();
         return true;
     }

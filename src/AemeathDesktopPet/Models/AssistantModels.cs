@@ -313,7 +313,8 @@ public sealed record VoiceTurnResult(
     string ReplyText,
     IReadOnlyList<string> Citations,
     bool SpokenOutLoud,
-    string? ErrorMessage = null);
+    string? ErrorMessage = null,
+    string? LlmSafeReplyText = null);
 
 // --- Live Sidecar Readiness Model ---
 

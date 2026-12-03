@@ -1725,6 +1725,8 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
             StartNewConversation("General Assistant");
         var activeThread = _selectedThread!;
 
+        var isWorkMode = _host.ContextWindow.IsWorkModeActive();
+
         if (!string.IsNullOrWhiteSpace(result.Transcript))
         {
             var userContent = $"[Voice] {result.Transcript}";
@@ -1738,6 +1740,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
                 ThreadId = activeThread.Id,
                 Role = "user",
                 Content = userContent,
+                LlmSafeContent = ContextWindowManager.ScrubTextForCloudHistory(userContent, isWorkMode),
                 ProviderLabel = "Voice"
             });
         }
@@ -1756,6 +1759,9 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
                 ThreadId = activeThread.Id,
                 Role = "assistant",
                 Content = result.ReplyText,
+                LlmSafeContent = !string.IsNullOrWhiteSpace(result.LlmSafeReplyText)
+                    ? result.LlmSafeReplyText
+                    : ContextWindowManager.ScrubTextForCloudHistory(result.ReplyText, isWorkMode),
                 ProviderLabel = result.SpokenOutLoud ? "Voice + TTS" : "Voice",
                 CitationsJson = JsonSerializer.Serialize(result.Citations)
             });

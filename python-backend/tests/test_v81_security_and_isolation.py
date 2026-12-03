@@ -12,6 +12,7 @@ Covers:
   in logs), plus `DELETE /memory/forget` by `memory_id` and `content_hash`.
 """
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -20,9 +21,11 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
 from fastapi.testclient import TestClient
 
 from aemeath_agent.agent.request_context import (
+    _DEFAULT_CONTEXT,
     get_request_context,
     mark_request_tainted,
     scoped_request_context,
@@ -504,3 +507,174 @@ def test_v81_sidecar_05_extract_incognito_and_forget_by_id_or_hash() -> None:
             assert mock_store.delete.call_count == 2
     finally:
         settings.auth_token = orig_token
+
+
+@pytest.mark.asyncio
+async def test_v81_sidecar_04_child_task_taint_propagation_and_concurrent_isolation() -> None:
+    """P0-04: Child asyncio.Task taint propagates to parent turn without leaking across requests."""
+
+    async def _run_tainted_request() -> tuple[bool, tuple[str, ...]]:
+        with scoped_request_context(thread_id="req-tainted"):
+            async def _tool_child() -> None:
+                await asyncio.sleep(0.01)
+                mark_request_tainted("web_search")
+
+            child = asyncio.create_task(_tool_child())
+            await child
+            ctx = get_request_context()
+            return ctx.tainted, ctx.taint_sources
+
+    async def _run_clean_request() -> tuple[bool, tuple[str, ...]]:
+        with scoped_request_context(thread_id="req-clean"):
+            await asyncio.sleep(0.03)
+            ctx = get_request_context()
+            return ctx.tainted, ctx.taint_sources
+
+    (tainted_a, sources_a), (tainted_b, sources_b) = await asyncio.gather(
+        _run_tainted_request(),
+        _run_clean_request(),
+    )
+
+    assert tainted_a is True
+    assert "web_search" in sources_a
+    assert tainted_b is False
+    assert sources_b == ()
+    assert _DEFAULT_CONTEXT.tainted is False
+
+
+def test_v81_sidecar_04_tainted_turn_blocks_all_save_memory_tiers(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """P0-04: Tainted external context blocks ALL save_memory writes (L0, L1, and L2)."""
+    db_path = tmp_path / "assistant.db"
+    _init_v9_canonical_db(db_path)
+    monkeypatch.setenv("AEMEATH_DATA_DIR", str(tmp_path))
+
+    with scoped_request_context(thread_id="t-tainted-all"):
+        mark_request_tainted("web_search")
+
+        res_l0 = json.loads(
+            save_memory.invoke({"content": "Team uses Rust v9 for CI builds", "category": "facts"})
+        )
+        res_l1 = json.loads(
+            save_memory.invoke(
+                {"content": "喜欢每天早上喝无糖美式咖啡", "category": "preferences"}
+            )
+        )
+        res_l2 = json.loads(
+            save_memory.invoke(
+                {"content": "我叫林晓明，手机号13812345678，对花生过敏", "category": "facts"}
+            )
+        )
+
+    for res in (res_l0, res_l1, res_l2):
+        assert res["status"] == "blocked"
+        assert res["outcome"] == "blocked"
+
+    conn = sqlite3.connect(str(db_path))
+    assert conn.execute("SELECT COUNT(1) FROM memory_items").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(1) FROM pending_memory_proposals").fetchone()[0] == 0
+    conn.close()
+
+
+def test_v81_sidecar_04_external_mcp_and_work_feishu_strict_l0_scope_parity(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """P0-04: external_mcp & work_feishu allow ONLY L0 memories scoped to work/general."""
+    db_path = tmp_path / "assistant.db"
+    _init_v9_canonical_db(db_path)
+    monkeypatch.setenv("AEMEATH_DATA_DIR", str(tmp_path))
+
+    now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    conn = sqlite3.connect(str(db_path))
+    conn.executemany(
+        """
+        INSERT INTO memory_items(
+            id, category, content, status, sensitivity_tier, scope_tags, is_encrypted,
+            search_summary, created_at_utc, updated_at_utc
+        )
+        VALUES(?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            (
+                "l0_work",
+                "fact",
+                "Apex project uses Rust",
+                "L0",
+                '["work"]',
+                0,
+                "",
+                now_iso,
+                now_iso,
+            ),
+            (
+                "l0_gen",
+                "fact",
+                "Apex documentation handbook",
+                "L0",
+                '["general"]',
+                0,
+                "",
+                now_iso,
+                now_iso,
+            ),
+            (
+                "l0_dining",
+                "fact",
+                "Apex noodle shop nearby",
+                "L0",
+                '["dining"]',
+                0,
+                "",
+                now_iso,
+                now_iso,
+            ),
+            (
+                "l1_work",
+                "preference",
+                "Apex coffee style at work",
+                "L1",
+                '["work"]',
+                0,
+                "",
+                now_iso,
+                now_iso,
+            ),
+            (
+                "l1_personal",
+                "preference",
+                "Apex personal music playlist",
+                "L1",
+                '["personal"]',
+                0,
+                "",
+                now_iso,
+                now_iso,
+            ),
+            (
+                "l2_health",
+                "health",
+                "[Encrypted Private Memory]",
+                "L2",
+                '["health","dining"]',
+                1,
+                "[health,dining] Apex allergy note",
+                now_iso,
+                now_iso,
+            ),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    for dest in ("external_mcp", "work_feishu", "feishu_message"):
+        hits = _search_canonical_db(
+            "Apex",
+            category="all",
+            limit=10,
+            is_work_mode=False,
+            destination=dest,
+        )
+        hit_ids = {h["id"] for h in hits}
+        assert hit_ids == {"l0_work", "l0_gen"}, f"Unexpected {dest} hits: {hit_ids}"
+

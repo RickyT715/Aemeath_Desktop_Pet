@@ -82,10 +82,8 @@ def _row_allowed_for_context(
         # Strict V8.1 Work Mode: ONLY L0 memories scoped to work are eligible
         return norm_tier == "L0" and "work" in item_scopes
 
-    if destination in ("work_feishu", "feishu_message"):
-        return norm_tier == "L0"
-    if destination == "external_mcp":
-        return norm_tier in ("L0", "L1")
+    if destination in ("work_feishu", "feishu_message", "external_mcp"):
+        return norm_tier == "L0" and bool(item_scopes & {"work", "general"})
 
     if norm_tier == "L2":
         # No "general" wildcard match for L2 (V8.1 Contextual Integrity parity)

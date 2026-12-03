@@ -55,7 +55,7 @@ _L2_PATTERN = re.compile(
 )
 _L1_PATTERN = re.compile(
     r"(?i)(喜欢|不喜欢|讨厌|偏好|习惯|爱吃|不吃|忌口|咖啡|奶茶|作息|早起|熬夜|游戏|音乐|"
-    r"prefer|favorite|favourite|hobby|coffee|spicy|vegetarian)"
+    r"\bprefer\b|\bfavorite\b|\bfavourite\b|\bhobby\b|\bcoffee\b|\bspicy\b|\bvegetarian\b)"
 )
 
 _WORK_SCOPE_RE = re.compile(
@@ -65,13 +65,13 @@ _WORK_SCOPE_RE = re.compile(
 )
 _HEALTH_SCOPE_RE = re.compile(
     r"(?i)(过敏|哮喘|糖尿病|高血压|医院|医嘱|体检|用药|焦虑|抑郁|失眠|医疗|健康|病|药|"
-    r"花生|青霉素|allergic|allergy|medical|health|doctor|diagnosis|hospital|medication|"
-    r"asthma|diabetes|peanut|penicillin)"
+    r"花生|青霉素|\ballergic\b|\ballergy\b|\bmedical\b|\bhealth\b|\bdoctor\b|\bdiagnosis\b|"
+    r"\bhospital\b|\bmedication\b|\basthma\b|\bdiabetes\b|\bpeanut\b|\bpenicillin\b)"
 )
 _DINING_SCOPE_RE = re.compile(
     r"(?i)(花生|坚果|海鲜|牛奶|鸡蛋|忌口|过敏|素食|辣|咖啡|奶茶|吃|喝|餐饮|饮食|餐厅|食物|"
-    r"早餐|午餐|晚餐|diet|food|eat|dining|restaurant|allergy|allergic|peanut|coffee|spicy|"
-    r"vegetarian)"
+    r"早餐|午餐|晚餐|\bdiet\b|\bfood\b|\beat\b|\bdining\b|\brestaurant\b|\ballergy\b|\ballergic\b|"
+    r"\bpeanut\b|\bcoffee\b|\bspicy\b|\bvegetarian\b)"
 )
 _FINANCE_SCOPE_RE = re.compile(
     r"(?i)(工资|月薪|年薪|存款|负债|房贷|预算|账单|开销|理财|报销|税务|"
@@ -280,12 +280,12 @@ def _sync_to_canonical_db_detailed(
             tier="L3",
         )
 
-    if active_ctx.tainted and tier == "L2":
+    if active_ctx.tainted:
         return SaveMemoryOutcome(
             outcome="blocked",
             allowed_for_plain_cache=False,
-            message="Blocked: untrusted external context cannot write L2 sensitive memories.",
-            tier="L2",
+            message="Blocked: untrusted external context cannot write persistent memories.",
+            tier=tier,
         )
 
     db_path = _resolve_assistant_db()
