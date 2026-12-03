@@ -171,6 +171,41 @@ public sealed class DailyPlannerService
     }
 
     /// <summary>
+    /// V8 1-click overdue reminder rollover (`planner.rollover_overdue`):
+    /// moves all active reminders overdue from prior day(s) cleanly onto `targetDateLocal` (default: today)
+    /// in place (preserving their ID and local time-of-day without creating duplicate rows).
+    /// Idempotent when called repeatedly for the same date.
+    /// </summary>
+    public List<ReminderItem> RolloverOverdueReminders(DateTime? targetDateLocal = null)
+    {
+        var dayLocal = (targetDateLocal ?? DateTime.Now).Date;
+        var rolled = new List<ReminderItem>();
+
+        foreach (var rem in _reminders.ListActiveReminders())
+        {
+            var localDue = rem.DueAtUtc.ToLocalTime();
+            if (localDue >= dayLocal)
+                continue;
+
+            var timeOfDay = localDue.TimeOfDay == TimeSpan.Zero
+                ? TimeSpan.FromHours(9)
+                : localDue.TimeOfDay;
+            var newLocalDue = DateTime.SpecifyKind(dayLocal.Add(timeOfDay), DateTimeKind.Local);
+            var newUtcDue = newLocalDue.ToUniversalTime();
+
+            if (_reminders.RescheduleReminder(rem.Id, newUtcDue))
+            {
+                rem.DueAtUtc = newUtcDue;
+                rem.Status = "pending";
+                rem.SnoozedUntilUtc = null;
+                rolled.Add(rem);
+            }
+        }
+
+        return rolled;
+    }
+
+    /// <summary>
     /// Generates an AI-refined daily schedule recommendation when an LLM is available and permitted,
     /// falling back gracefully to the deterministic schedule plan offline.
     /// </summary>
@@ -294,7 +329,7 @@ public sealed class DailyPlannerService
         if (overdue.Count > 0)
         {
             sb.AppendLine();
-            sb.AppendLine($"### Overdue ({overdue.Count}) — Handle First");
+            sb.AppendLine($"### Overdue ({overdue.Count}) — Handle First (Rollover to Today Available)");
             foreach (var item in overdue.Take(5))
                 sb.AppendLine($"- [P0] {item.Title} (was due {item.DueDisplayLocal})");
         }

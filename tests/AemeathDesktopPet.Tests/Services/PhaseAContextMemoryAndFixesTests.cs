@@ -124,7 +124,7 @@ public sealed class PhaseAContextMemoryAndFixesTests : IDisposable
 
         var chain = host.CanonicalMemory.GetEvolutionHistory(v2!.Id);
         Assert.Equal(2, chain.Count);
-        Assert.Equal("archived", chain[0].Status);
+        Assert.Equal("superseded", chain[0].Status);
         Assert.Equal(v2.Id, chain[0].SupersededById);
         Assert.Equal("active", chain[1].Status);
 

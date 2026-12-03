@@ -368,12 +368,17 @@ public sealed partial class AgenticToolOrchestrator
     {
         new AgentToolDefinition(
             "search_knowledge_base",
-            "Search the user's allowlisted local Knowledge Base (Hybrid RAG v3) and return cited snippets.",
+            "Search the user's allowlisted local Knowledge Base (Hybrid RAG v4) and return cited snippets.",
             """{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}""",
             IsMutating: false),
         new AgentToolDefinition(
+            "kb.expand_lines",
+            "Read surrounding lines around an indexed local knowledge base chunk citation.",
+            """{"type":"object","properties":{"doc_id":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"},"pad_lines":{"type":"integer"}},"required":["doc_id","start_line","end_line"]}""",
+            IsMutating: false),
+        new AgentToolDefinition(
             "recall_memory",
-            "Recall host-verified canonical user memories ranked by recency, importance, and relevance.",
+            "Recall host-verified canonical user memories filtered by Contextual Integrity and Option B pseudonymization.",
             """{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}""",
             IsMutating: false),
         new AgentToolDefinition(
@@ -414,8 +419,14 @@ public sealed partial class AgenticToolOrchestrator
         string? threadId = null,
         IReadOnlyList<ChatMessage>? history = null,
         IReadOnlyList<ContextAttachment>? attachments = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool? isWorkModeOverride = null)
     {
+        var effectiveWorkMode = isWorkModeOverride ?? _contextWindow.IsWorkModeActive();
+        var egressDestination = ResolveEgressDestination(modelClient.ProviderName);
+        var turnSpotlightingNonce = ContextWindowManager.GenerateSpotlightingNonce();
+        var pseudonymMaps = new List<PseudonymMap>();
+
         var profile = ContextWindowManager.ResolveProfile(modelClient.ProviderName, modelClient.ModelName);
         var skillCatalog = _skills.BuildCompactCatalogIndex();
         var prepared = _contextWindow.PrepareWindow(
@@ -425,19 +436,51 @@ public sealed partial class AgenticToolOrchestrator
             profile,
             attachments: attachments,
             ragHits: null,
-            toolCatalogSummary: skillCatalog);
+            toolCatalogSummary: skillCatalog,
+            isWorkModeOverride: effectiveWorkMode);
 
         var messages = prepared.WindowedHistory.Select(m => (m.Role, m.Content)).ToList();
 
         // Inject conditionally matched SKILL.md bodies in the dynamic tail (keeps prefix byte-stable!)
-        var matchedSkills = _skills.MatchSkillsForTurn(userInput, maxSkills: 2);
+        // V8 Security: scan every matched skill for prompt-injection phrases and enforce AllowedTools!
+        var rawMatchedSkills = _skills.MatchSkillsForTurn(userInput, maxSkills: 2);
+        var matchedSkills = new List<SkillDefinition>(rawMatchedSkills.Count);
+        foreach (var sk in rawMatchedSkills)
+        {
+            if (!SkillEngineService.IsSafeSkill(sk))
+            {
+                _db.AppendAudit("security", "skill_prompt_injection_blocked", "blocked", $"Blocked unsafe skill '{sk.Id}'.");
+                continue;
+            }
+            matchedSkills.Add(sk);
+        }
+
+        HashSet<string>? skillAllowedTools = null;
+        var skillsWithToolRestrictions = matchedSkills.Where(s => s.AllowedTools is { Count: > 0 }).ToList();
+        if (skillsWithToolRestrictions.Count > 0)
+        {
+            skillAllowedTools = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var sk in skillsWithToolRestrictions)
+            {
+                foreach (var toolName in sk.AllowedTools)
+                {
+                    if (!string.IsNullOrWhiteSpace(toolName))
+                        skillAllowedTools.Add(toolName.Trim());
+                }
+            }
+        }
+
+        IReadOnlyList<AgentToolDefinition> activeToolDefinitions = skillAllowedTools != null
+            ? CoreToolDefinitions.Where(t => skillAllowedTools.Contains(t.Name)).ToList()
+            : CoreToolDefinitions;
+
         var turnPrompt = prepared.CurrentTurnPrompt;
         if (matchedSkills.Count > 0)
         {
             var sb = new StringBuilder();
             sb.AppendLine("<active_skills>");
             foreach (var sk in matchedSkills)
-                sb.AppendLine($"[{sk.Name}] {sk.InstructionsBody}");
+                sb.AppendLine($"[{sk.Name}] {ContextWindowManager.SanitizeUntrustedDelimiters(sk.InstructionsBody)}");
             sb.AppendLine("</active_skills>");
             sb.AppendLine();
             sb.Append(turnPrompt);
@@ -471,7 +514,7 @@ public sealed partial class AgenticToolOrchestrator
             var sw = System.Diagnostics.Stopwatch.StartNew();
             var turn = await modelClient.CompleteWithToolsAsync(
                 prepared.StableSystemPrefix,
-                CoreToolDefinitions,
+                activeToolDefinitions,
                 messages,
                 ct).ConfigureAwait(false);
             sw.Stop();
@@ -480,8 +523,12 @@ public sealed partial class AgenticToolOrchestrator
 
             if (turn.ToolCalls.Count == 0)
             {
+                var safeReply = MarkdownSanitizer.StripExternalImages(turn.FinalText ?? "Completed.");
+                foreach (var pmap in pseudonymMaps)
+                    safeReply = pmap.Restore(safeReply);
+
                 return new AgentOrchestrationResult(
-                    FinalReply: turn.FinalText ?? "Completed.",
+                    FinalReply: safeReply,
                     Trace: trace,
                     QueuedApprovals: approvals,
                     Citations: citations.ToList(),
@@ -501,8 +548,27 @@ public sealed partial class AgenticToolOrchestrator
                     continue;
                 }
 
-                var (output, newlyTainted, taintTag, blockedByTaint, createdTask, newCites) =
-                    await ExecuteToolCallWithCamelGuardAsync(call, isTainted, taintSources, ct).ConfigureAwait(false);
+                // V8 Security: Enforce SkillDefinition.AllowedTools allowlist at execution time too
+                if (skillAllowedTools != null && !skillAllowedTools.Contains(call.ToolName))
+                {
+                    var denyMsg = $"BLOCKED by Skill AllowedTools policy: tool '{call.ToolName}' is not permitted by the active skill(s).";
+                    _db.AppendAudit("security", "skill_allowed_tools_denied", "blocked", $"Denied tool '{call.ToolName}' outside active skill AllowedTools.");
+                    trace.Add(new AgentToolTraceStep(steps, call.ToolName, call.ArgumentsJson, "blocked_by_skill_policy", isTainted, false, denyMsg));
+                    messages.Add(("user", $"[Tool Result: {call.ToolName}] {denyMsg}"));
+                    continue;
+                }
+
+                var (output, newlyTainted, taintTag, blockedByTaint, createdTask, newCites, turnPseudonymMap) =
+                    await ExecuteToolCallWithCamelGuardAsync(
+                        call,
+                        isTainted,
+                        taintSources,
+                        egressDestination,
+                        effectiveWorkMode,
+                        ct).ConfigureAwait(false);
+
+                if (turnPseudonymMap is { Count: > 0 })
+                    pseudonymMaps.Add(turnPseudonymMap);
 
                 if (newlyTainted)
                 {
@@ -530,12 +596,9 @@ public sealed partial class AgenticToolOrchestrator
                     blockedByTaint,
                     boundedOut.Length > 200 ? boundedOut[..200] + "..." : boundedOut));
 
-                var safeWrappedOut = newlyTainted
-                    ? ContextWindowManager.SanitizeUntrustedDelimiters(boundedOut)
-                    : boundedOut;
                 var wrappedObs = newlyTainted
-                    ? $"[Tool Result: {call.ToolName}]\n<untrusted_data kind=\"{taintTag}\">\n{safeWrappedOut}\n</untrusted_data>"
-                    : $"[Tool Result: {call.ToolName}]\n{safeWrappedOut}";
+                    ? $"[Tool Result: {call.ToolName}]\n{ContextWindowManager.WrapUntrustedData(taintTag, boundedOut, turnSpotlightingNonce)}"
+                    : $"[Tool Result: {call.ToolName}]\n{boundedOut}";
                 messages.Add(("user", wrappedObs));
             }
         }
@@ -555,11 +618,23 @@ public sealed partial class AgenticToolOrchestrator
             HitStepBudget: true);
     }
 
-    private async Task<(string Output, bool NewlyTainted, string TaintTag, bool BlockedByTaint, AssistantTaskRecord? CreatedTask, List<string> Citations)>
+    private static MemoryEgressDestination ResolveEgressDestination(string? providerName)
+    {
+        var p = (providerName ?? "").Trim().ToLowerInvariant();
+        if (p is "ollama" or "local")
+            return MemoryEgressDestination.LocalOllama;
+        if (p == "antigravity")
+            return MemoryEgressDestination.Antigravity;
+        return MemoryEgressDestination.CloudLlm;
+    }
+
+    private async Task<(string Output, bool NewlyTainted, string TaintTag, bool BlockedByTaint, AssistantTaskRecord? CreatedTask, List<string> Citations, PseudonymMap? Pseudonyms)>
         ExecuteToolCallWithCamelGuardAsync(
             AgentToolCallRequest call,
             bool isTainted,
             IReadOnlyList<string> taintSources,
+            MemoryEgressDestination egressDestination,
+            bool isWorkMode,
             CancellationToken ct)
     {
         var cites = new List<string>();
@@ -580,7 +655,7 @@ public sealed partial class AgenticToolOrchestrator
                     $"Blocked mutating tool '{call.ToolName}' triggered under untrusted data taint ({string.Join(",", taintSources)}).");
                 return (
                     $"BLOCKED by CaMeL Taint Guard: refusing to propose '{call.ToolName}' with suspicious exfiltration/override payload while processing untrusted data ({string.Join(", ", taintSources)}).",
-                    false, "", true, null, cites);
+                    false, "", true, null, cites, null);
             }
         }
 
@@ -596,7 +671,7 @@ public sealed partial class AgenticToolOrchestrator
                     var lim = args.TryGetProperty("limit", out var l) && l.TryGetInt32(out var v) ? Math.Clamp(v, 1, 10) : 5;
                     var hits = await _knowledge.SearchAsync(q, lim, ct).ConfigureAwait(false);
                     if (hits.Count == 0)
-                        return ("No local knowledge documents matched.", true, "local_knowledge_rag", false, null, cites);
+                        return ("No local knowledge documents matched.", true, "local_knowledge_rag", false, null, cites, null);
                     var sb = new StringBuilder();
                     foreach (var h in hits)
                     {
@@ -605,24 +680,46 @@ public sealed partial class AgenticToolOrchestrator
                         sb.AppendLine(h.Snippet);
                         sb.AppendLine("---");
                     }
-                    return (sb.ToString().TrimEnd(), true, "local_knowledge_rag", false, null, cites);
+                    return (sb.ToString().TrimEnd(), true, "local_knowledge_rag", false, null, cites, null);
+                }
+
+            case "kb.expand_lines":
+                {
+                    var docId = GetString(args, "doc_id");
+                    var startLine = args.TryGetProperty("start_line", out var sl) && sl.TryGetInt32(out var sv) ? sv : 1;
+                    var endLine = args.TryGetProperty("end_line", out var el) && el.TryGetInt32(out var ev) ? ev : startLine + 20;
+                    var padLines = args.TryGetProperty("pad_lines", out var pl) && pl.TryGetInt32(out var pv) ? Math.Clamp(pv, 0, 60) : 12;
+                    var expanded = _knowledge.ExpandChunkContext(docId, startLine, endLine, padLines);
+                    if (expanded == null)
+                        return ("Document or line range not found.", true, "local_knowledge_rag", false, null, cites, null);
+                    cites.Add(expanded.CitationLabel);
+                    return ($"{expanded.CitationLabel}\n{expanded.Content}", true, "local_knowledge_rag", false, null, cites, null);
                 }
 
             case "recall_memory":
                 {
                     var q = GetString(args, "query");
                     var lim = args.TryGetProperty("limit", out var l) && l.TryGetInt32(out var v) ? Math.Clamp(v, 1, 12) : 6;
-                    var items = _memory.RecallForContext(q, lim, includeAssociativeHops: true, recordAccess: true);
-                    if (items.Count == 0)
-                        return ("No matching canonical memories.", false, "", false, null, cites);
+                    // V8 P0 Fix (SEC-01): ALWAYS route through ContextualIntegrityGate + Option B + WorkMode!
+                    // Raw decrypted L2 plaintext NEVER enters tool output sent to Cloud LLMs!
+                    var memBlock = await _memory.PreparePromptBlockAsync(
+                        q,
+                        egressDestination,
+                        isWorkMode: isWorkMode,
+                        maxItems: lim,
+                        ct: ct).ConfigureAwait(false);
+
+                    if (string.IsNullOrWhiteSpace(memBlock.PromptMarkdown))
+                        return ("No matching canonical memories.", false, "", false, null, cites, null);
+
                     cites.Add("[Source: Local Memory Center]");
-                    return (string.Join("\n", items.Select(m => $"- [{m.Category}/{m.MemoryType}] {m.Content}")), false, "", false, null, cites);
+                    return (memBlock.PromptMarkdown, false, "", false, null, cites, memBlock.PseudonymMap);
                 }
 
             case "get_daily_brief":
                 {
                     var brief = _reminders.BuildDailyBrief();
-                    return (brief.ToMarkdownSummary(), false, "", false, null, cites);
+                    return (brief.ToMarkdownSummary(), false, "", false, null, cites, null);
                 }
 
             case "discover_tools":
@@ -646,7 +743,7 @@ public sealed partial class AgenticToolOrchestrator
                         if (string.IsNullOrWhiteSpace(q) || p.ToolName.Contains(q, StringComparison.OrdinalIgnoreCase))
                             sb.AppendLine($"- {p.ServerId}/{p.ToolName} (policy={p.PolicyMode}, sha256={p.SchemaSha256[..Math.Min(12, p.SchemaSha256.Length)]})");
                     }
-                    return (sb.ToString().TrimEnd(), false, "", false, null, cites);
+                    return (sb.ToString().TrimEnd(), false, "", false, null, cites, null);
                 }
 
             case "propose_note_action":
@@ -655,7 +752,7 @@ public sealed partial class AgenticToolOrchestrator
                     var content = GetString(args, "content");
                     var payload = JsonSerializer.Serialize(new ScratchNotePayload(title, content));
                     var sub = await _broker.SubmitAsync(ScratchNoteCapabilityHandler.Id, $"{taintBanner}Agent Note: {title}", payload, ct: ct).ConfigureAwait(false);
-                    return ($"Queued reversible note approval task {sub.Task.Id} for \"{title}\".", false, "", false, sub.Task, cites);
+                    return ($"Queued reversible note approval task {sub.Task.Id} for \"{title}\".", false, "", false, sub.Task, cites, null);
                 }
 
             case "propose_email_draft":
@@ -665,7 +762,7 @@ public sealed partial class AgenticToolOrchestrator
                     var body = GetString(args, "body");
                     var payload = JsonSerializer.Serialize(new EmailDraftPayload(to, subject, body));
                     var sub = await _broker.SubmitAsync(EmailDraftCapabilityHandler.Id, $"{taintBanner}Email draft: {subject}", payload, ct: ct).ConfigureAwait(false);
-                    return ($"Queued reversible .eml draft approval task {sub.Task.Id} to \"{to}\" (never auto-sends).", false, "", false, sub.Task, cites);
+                    return ($"Queued reversible .eml draft approval task {sub.Task.Id} to \"{to}\" (never auto-sends).", false, "", false, sub.Task, cites, null);
                 }
 
             case "propose_calendar_export":
@@ -676,7 +773,7 @@ public sealed partial class AgenticToolOrchestrator
                     var due = DateTime.TryParse(dueIso, out var parsed) ? parsed.ToUniversalTime() : DateTime.UtcNow.AddHours(1);
                     var payload = JsonSerializer.Serialize(new CalendarEventExportPayload(title, due, 30, loc, "Proposed by Aemeath Agent"));
                     var sub = await _broker.SubmitAsync(CalendarEventExportCapabilityHandler.Id, $"{taintBanner}Calendar event: {title}", payload, ct: ct).ConfigureAwait(false);
-                    return ($"Queued reversible calendar export task {sub.Task.Id} for \"{title}\".", false, "", false, sub.Task, cites);
+                    return ($"Queued reversible calendar export task {sub.Task.Id} for \"{title}\".", false, "", false, sub.Task, cites, null);
                 }
 
             case "propose_mcp_tool":
@@ -691,11 +788,11 @@ public sealed partial class AgenticToolOrchestrator
                     }
                     var payload = JsonSerializer.Serialize(new McpToolInvokePayload(serverId, toolName, argDict));
                     var sub = await _broker.SubmitAsync(McpToolCapabilityHandler.Id, $"{taintBanner}MCP {serverId}/{toolName}", payload, ct: ct).ConfigureAwait(false);
-                    return ($"Queued policy-gated MCP invocation task {sub.Task.Id} for {serverId}/{toolName}.", true, "mcp_output", false, sub.Task, cites);
+                    return ($"Queued policy-gated MCP invocation task {sub.Task.Id} for {serverId}/{toolName}.", true, "mcp_output", false, sub.Task, cites, null);
                 }
 
             default:
-                return ($"Unknown tool '{call.ToolName}'.", false, "", false, null, cites);
+                return ($"Unknown tool '{call.ToolName}'.", false, "", false, null, cites, null);
         }
     }
 

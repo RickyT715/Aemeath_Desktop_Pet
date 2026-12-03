@@ -85,6 +85,7 @@ public sealed class KnowledgeVaultEntry
     public byte[] CiphertextBlob { get; set; } = Array.Empty<byte>();
     public string NonceB64 { get; set; } = "";
     public string TagB64 { get; set; } = "";
+    public int AadVersion { get; set; }
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
     public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
 
@@ -117,11 +118,34 @@ public sealed class PendingMemoryProposal
     public byte[]? CiphertextBlob { get; set; }
     public string NonceB64 { get; set; } = "";
     public string TagB64 { get; set; } = "";
+    public string ProposalKind { get; set; } = "sensitive_l2"; // "sensitive_l2" | "conflict_review"
+    public string ConflictingMemoryId { get; set; } = "";
+    public int AadVersion { get; set; }
     public string Status { get; set; } = "pending"; // "pending", "approved", "rejected"
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
     public DateTime? ResolvedAtUtc { get; set; }
 
     public string CreatedDisplayLocal => CreatedAtUtc.ToLocalTime().ToString("MM-dd HH:mm");
+}
+
+public sealed class VectorIndexQueueRecord
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N")[..12];
+    public string TargetKind { get; set; } = "memory";
+    public string TargetId { get; set; } = "";
+    public int Attempts { get; set; }
+    public DateTime NextRetryUtc { get; set; } = DateTime.UtcNow;
+    public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+}
+
+public sealed class MemoryForesightRecord
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N")[..12];
+    public string? MemoryId { get; set; }
+    public string TriggerCue { get; set; } = "";
+    public DateTime? ExpiresAtUtc { get; set; }
+    public string Status { get; set; } = "active";
+    public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
 }
 
 public sealed record MemoryVectorRecord(

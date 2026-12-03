@@ -1,8 +1,136 @@
+using System.Globalization;
 using System.IO;
 using System.Text.Json;
 using AemeathDesktopPet.Models;
 
 namespace AemeathDesktopPet.Services;
+
+/// <summary>
+/// Deterministic zero-dependency 5-field Cron expression matcher (`minute hour dom month dow`)
+/// supporting wildcards (`*`), steps (`*/15`, `1-10/2`), ranges (`1-5`), comma lists (`0,30`),
+/// and Sunday as either `0` or `7`.
+/// </summary>
+public static class CronScheduleMatcher
+{
+    public static bool IsValid(string? expression)
+    {
+        if (string.IsNullOrWhiteSpace(expression))
+            return false;
+        var fields = expression.Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (fields.Length != 5)
+            return false;
+
+        return ValidateField(fields[0], 0, 59, isDow: false)
+               && ValidateField(fields[1], 0, 23, isDow: false)
+               && ValidateField(fields[2], 1, 31, isDow: false)
+               && ValidateField(fields[3], 1, 12, isDow: false)
+               && ValidateField(fields[4], 0, 7, isDow: true);
+    }
+
+    public static bool Matches(string? expression, DateTime localDateTime)
+    {
+        if (string.IsNullOrWhiteSpace(expression))
+            return false;
+        var fields = expression.Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (fields.Length != 5)
+            return false;
+
+        var minute = localDateTime.Minute;
+        var hour = localDateTime.Hour;
+        var dom = localDateTime.Day;
+        var month = localDateTime.Month;
+        var dow = (int)localDateTime.DayOfWeek; // 0=Sunday .. 6=Saturday
+
+        return MatchesField(fields[0], minute, 0, 59, isDow: false)
+               && MatchesField(fields[1], hour, 0, 23, isDow: false)
+               && MatchesField(fields[2], dom, 1, 31, isDow: false)
+               && MatchesField(fields[3], month, 1, 12, isDow: false)
+               && MatchesField(fields[4], dow, 0, 7, isDow: true);
+    }
+
+    private static bool ValidateField(string field, int min, int max, bool isDow)
+        => TryParseFieldTokens(field, min, max, isDow, valueToMatch: -1, out _);
+
+    private static bool MatchesField(string field, int value, int min, int max, bool isDow)
+        => TryParseFieldTokens(field, min, max, isDow, valueToMatch: value, out var matched) && matched;
+
+    private static bool TryParseFieldTokens(
+        string field,
+        int min,
+        int max,
+        bool isDow,
+        int valueToMatch,
+        out bool anyMatched)
+    {
+        anyMatched = false;
+        if (string.IsNullOrWhiteSpace(field))
+            return false;
+
+        var parts = field.Split(',');
+        foreach (var rawPart in parts)
+        {
+            var part = rawPart.Trim();
+            if (string.IsNullOrEmpty(part))
+                return false;
+
+            var step = 1;
+            var rangeExpr = part;
+            var slashIdx = part.IndexOf('/');
+            if (slashIdx >= 0)
+            {
+                if (part.IndexOf('/', slashIdx + 1) >= 0)
+                    return false;
+                rangeExpr = part[..slashIdx];
+                var stepStr = part[(slashIdx + 1)..];
+                if (!int.TryParse(stepStr, NumberStyles.None, CultureInfo.InvariantCulture, out step) || step <= 0)
+                    return false;
+            }
+
+            int start;
+            int end;
+            if (rangeExpr == "*")
+            {
+                start = min;
+                end = isDow ? 6 : max;
+            }
+            else if (rangeExpr.Contains('-'))
+            {
+                var bounds = rangeExpr.Split('-');
+                if (bounds.Length != 2
+                    || !int.TryParse(bounds[0], NumberStyles.None, CultureInfo.InvariantCulture, out start)
+                    || !int.TryParse(bounds[1], NumberStyles.None, CultureInfo.InvariantCulture, out end))
+                {
+                    return false;
+                }
+                if (start < min || end > max || start > end)
+                    return false;
+            }
+            else
+            {
+                if (!int.TryParse(rangeExpr, NumberStyles.None, CultureInfo.InvariantCulture, out start))
+                    return false;
+                if (start < min || start > max)
+                    return false;
+                end = slashIdx >= 0 ? (isDow ? 6 : max) : start;
+            }
+
+            if (valueToMatch < 0)
+                continue;
+
+            for (var v = start; v <= end; v += step)
+            {
+                var normalized = isDow && v == 7 ? 0 : v;
+                if (normalized == valueToMatch)
+                {
+                    anyMatched = true;
+                    break;
+                }
+            }
+        }
+
+        return true;
+    }
+}
 
 public sealed record AutomationRunReport(
     string RuleId,
@@ -229,6 +357,20 @@ public sealed class ProactiveAutomationService : IDisposable
                     if (!rule.LastRunUtc.HasValue)
                         return true;
                     return rule.LastRunUtc.Value.ToLocalTime().Date < nowLocal.Date;
+                }
+            case "cron":
+                {
+                    var nowLocal = nowUtc.ToLocalTime();
+                    if (!CronScheduleMatcher.Matches(rule.ScheduleExpr, nowLocal))
+                        return false;
+                    if (!rule.LastRunUtc.HasValue)
+                        return true;
+                    var lastLocal = rule.LastRunUtc.Value.ToLocalTime();
+                    return lastLocal.Year != nowLocal.Year
+                           || lastLocal.Month != nowLocal.Month
+                           || lastLocal.Day != nowLocal.Day
+                           || lastLocal.Hour != nowLocal.Hour
+                           || lastLocal.Minute != nowLocal.Minute;
                 }
             default:
                 return false;

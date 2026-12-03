@@ -19,8 +19,19 @@ public sealed record PrivacyClassificationResult(
 public static class PrivacySensitivityClassifier
 {
     private static readonly Regex L3SecretRegex = new(
-        @"(?i)(?:密码|口令|银行卡号|信用卡号|身份证号|护照号|社保号|助记词|私钥|秘钥|验证码|支付密码|pin\s*code|password|passcode|api[\s_-]?key|access[\s_-]?token|secret[\s_-]?key|credit[\s_-]?card|debit[\s_-]?card|ssn|social\s+security|passport\s*(?:no|number)|seed\s+phrase|private\s+key|\b\d{17}[\dXx]\b|\b\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4}\b)",
+        @"(?i)(?:密码|口令|银行卡号|信用卡号|身份证号|护照号|社保号|助记词|私钥|秘钥|验证码|支付密码|pin\s*code|password|passcode|api[\s_-]?key|access[\s_-]?token|secret[\s_-]?key|credit[\s_-]?card|debit[\s_-]?card|ssn|social\s+security|passport\s*(?:no|number)|seed\s+phrase|private\s+key|sk-(?:ant-|proj-)?[a-zA-Z0-9_\-]{12,}|AIza[0-9A-Za-z\-_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|github_pat_[A-Za-z0-9_]{22,}|ghp_[A-Za-z0-9]{20,})",
         RegexOptions.Compiled);
+
+    private static readonly Regex CandidateCardNumberRegex = new(
+        @"(?<!\d)\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4}(?!\d)",
+        RegexOptions.Compiled);
+
+    private static readonly Regex CandidateCnIdRegex = new(
+        @"(?<!\d)\d{17}[\dXx](?!\d)",
+        RegexOptions.Compiled);
+
+    private static readonly int[] CnIdWeights = { 7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2 };
+    private const string CnIdCheckChars = "10X98765432";
 
     private static readonly Regex L2HealthRegex = new(
         @"(?i)(?:过敏|哮喘|糖尿病|高血压|心脏病|胃病|抑郁|焦虑|失眠|体检|病例|诊断|住院|手术|吃药|服药|处方|抑郁症|双相|心理咨询|看医生|医院|诊所|怀孕|生理期|痛经|allergic|allergy|asthma|diabetes|hypertension|medication|prescription|diagnosis|surgery|hospital|therapy|therapist|anxiety|depression|insomnia|medical\s+condition|chronic\s+pain)",
@@ -55,8 +66,124 @@ public static class PrivacySensitivityClassifier
         RegexOptions.Compiled);
 
     private static readonly Regex HobbyScopeRegex = new(
-        @"(?i)(?:游戏|音乐|歌曲|电影|动漫|番剧|小说|阅读|摄影|旅行|旅游|健身|跑步|宠物|猫|狗|二次元|鸣潮|爱弥斯|game|gaming|music|movie|anime|book|travel|gym|run|hobby|pet|cat|dog)",
+        @"(?i)(?:游戏|音乐|歌曲|电影|动漫|番剧|小说|阅读|摄影|宠物|猫|狗|二次元|鸣潮|爱弥斯|game|gaming|music|movie|anime|book|hobby|pet|cat|dog)",
         RegexOptions.Compiled);
+
+    private static readonly Regex TravelScopeRegex = new(
+        @"(?i)(?:旅行|旅游|出差|机票|酒店|航班|火车|高铁|景点|行程|签证|出行|出门|打车|地铁|通勤|机场|去哪|travel|trip|flight|hotel|vacation|tour|commute|airport|train|itinerary)",
+        RegexOptions.Compiled);
+
+    private static readonly Regex ShoppingScopeRegex = new(
+        @"(?i)(?:购物|买东西|网购|下单|快递|包裹|商品|礼物|折扣|优惠券|性价比|淘宝|京东|亚马逊|买什么|花钱|便宜|贵|shopping|shop|buy|purchase|gift|delivery|package|discount)",
+        RegexOptions.Compiled);
+
+    private static readonly Regex FitnessScopeRegex = new(
+        @"(?i)(?:健身|运动|跑步|游泳|瑜伽|锻炼|力量训练|有氧|减脂|增肌|马拉松|步数|体脂|workout|gym|fitness|exercise|running|jogging|yoga|cardio|marathon)",
+        RegexOptions.Compiled);
+
+    /// <summary>
+    /// Standard Luhn (mod 10) checksum validator for 16-digit payment card numbers.
+    /// Rejects trivial all-same-digit sequences and non-card order/tracking numbers.
+    /// </summary>
+    public static bool IsValidLuhn(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return false;
+
+        Span<int> digits = stackalloc int[19];
+        var len = 0;
+        foreach (var ch in raw)
+        {
+            if (ch is '-' or ' ')
+                continue;
+            if (ch < '0' || ch > '9')
+                return false;
+            if (len >= digits.Length)
+                return false;
+            digits[len++] = ch - '0';
+        }
+
+        if (len != 16)
+            return false;
+
+        var allSame = true;
+        for (var i = 1; i < len; i++)
+        {
+            if (digits[i] != digits[0])
+            {
+                allSame = false;
+                break;
+            }
+        }
+        if (allSame)
+            return false;
+
+        var sum = 0;
+        for (var i = len - 1; i >= 0; i--)
+        {
+            var d = digits[i];
+            if (((len - 1 - i) & 1) == 1)
+            {
+                d *= 2;
+                if (d > 9)
+                    d -= 9;
+            }
+            sum += d;
+        }
+        return sum % 10 == 0;
+    }
+
+    /// <summary>
+    /// ISO 7064:1983 MOD 11-2 checksum validator for 18-character Chinese Resident Identity numbers.
+    /// Rejects benign 18-digit order/tracking IDs that fail the weighted mod-11 check digit.
+    /// </summary>
+    public static bool IsValidChineseResidentId(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return false;
+        var s = raw.Trim();
+        if (s.Length != 18)
+            return false;
+
+        var sum = 0;
+        var allZero = true;
+        for (var i = 0; i < 17; i++)
+        {
+            var ch = s[i];
+            if (ch < '0' || ch > '9')
+                return false;
+            var d = ch - '0';
+            if (d != 0)
+                allZero = false;
+            sum += d * CnIdWeights[i];
+        }
+        if (allZero)
+            return false;
+
+        var expected = CnIdCheckChars[sum % 11];
+        var actual = char.ToUpperInvariant(s[17]);
+        return actual == expected;
+    }
+
+    public static bool ContainsValidatedL3Identifier(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return false;
+
+        foreach (Match m in CandidateCnIdRegex.Matches(text))
+        {
+            if (IsValidChineseResidentId(m.Value))
+                return true;
+        }
+
+        foreach (Match m in CandidateCardNumberRegex.Matches(text))
+        {
+            if (IsValidLuhn(m.Value))
+                return true;
+        }
+
+        return false;
+    }
 
     public static PrivacyClassificationResult Classify(
         string content,
@@ -73,7 +200,9 @@ public static class PrivacySensitivityClassifier
         {
             tier = MemorySensitivityHelper.Parse(explicitTier);
         }
-        else if (L3SecretRegex.IsMatch(text) || cat is "secret" or "credential" or "vault")
+        else if (L3SecretRegex.IsMatch(text)
+                 || ContainsValidatedL3Identifier(text)
+                 || cat is "secret" or "credential" or "vault")
         {
             tier = MemorySensitivityTier.L3_VaultSecret;
         }
@@ -92,6 +221,9 @@ public static class PrivacySensitivityClassifier
             var isPureWorkTech = WorkScopeRegex.IsMatch(text)
                                  && !DiningScopeRegex.IsMatch(text)
                                  && !HobbyScopeRegex.IsMatch(text)
+                                 && !TravelScopeRegex.IsMatch(text)
+                                 && !ShoppingScopeRegex.IsMatch(text)
+                                 && !FitnessScopeRegex.IsMatch(text)
                                  && !L2HealthRegex.IsMatch(text)
                                  && !L2RelationshipIdentityRegex.IsMatch(text);
             tier = isPureWorkTech
@@ -140,8 +272,14 @@ public static class PrivacySensitivityClassifier
             Add("schedule");
         if (HobbyScopeRegex.IsMatch(text) || cat is "hobby")
             Add("hobby");
-        if (L2AddressContactRegex.IsMatch(text))
+        if (L2AddressContactRegex.IsMatch(text) || cat is "location")
             Add("location");
+        if (TravelScopeRegex.IsMatch(text) || cat is "travel")
+            Add("travel");
+        if (ShoppingScopeRegex.IsMatch(text) || cat is "shopping")
+            Add("shopping");
+        if (FitnessScopeRegex.IsMatch(text) || cat is "fitness")
+            Add("fitness");
 
         if (scopes.Count == 0)
             Add("general");
@@ -150,8 +288,9 @@ public static class PrivacySensitivityClassifier
     }
 
     /// <summary>
-    /// SimpleMem Intent-Aware Query Scope Planner: infers which Contextual Integrity scopes
-    /// are relevant to the user's current query (e.g. dining queries also pull health/allergy constraints).
+    /// SimpleMem Intent-Aware 12-Domain Query Scope Planner with safety coupling
+    /// (e.g. dining/fitness queries couple health constraints; travel couples location/schedule/health;
+    /// shopping couples finance/hobby). Downstream ContextualIntegrityGate still enforces Work Mode &amp; Option B!
     /// </summary>
     public static List<string> InferQueryScopes(string? query)
     {
@@ -160,21 +299,23 @@ public static class PrivacySensitivityClassifier
 
         var scopes = InferScopes(query);
 
-        // Cross-scope safety coupling: dining/food queries MUST include health constraints (allergies/dietary limits)
-        if (scopes.Contains("dining") && !scopes.Contains("health"))
+        // Cross-scope safety coupling: dining & fitness queries MUST include health constraints (allergies/medical limits)
+        if ((scopes.Contains("dining") || scopes.Contains("fitness")) && !scopes.Contains("health"))
             scopes.Add("health");
 
-        // Travel/commute queries may need location or schedule context
-        if (Regex.IsMatch(query, @"(?i)(?:出门|通勤|打车|地铁|天气|旅游|旅行|去哪|地址|commute|weather|travel|trip)"))
+        // Travel/commute queries couple location, schedule, and health context
+        if (scopes.Contains("travel"))
         {
             if (!scopes.Contains("location"))
                 scopes.Add("location");
             if (!scopes.Contains("schedule"))
                 scopes.Add("schedule");
+            if (!scopes.Contains("health"))
+                scopes.Add("health");
         }
 
-        // Shopping / gift / restaurant planning may benefit from budget/finance & hobby
-        if (Regex.IsMatch(query, @"(?i)(?:买什么|推荐|礼物|花钱|便宜|贵|性价比|buy|gift|recommend|shop)"))
+        // Shopping / gift / recommendation queries couple budget/finance & hobby
+        if (scopes.Contains("shopping") || Regex.IsMatch(query, @"(?i)(?:推荐|recommend|suggest)"))
         {
             if (!scopes.Contains("finance"))
                 scopes.Add("finance");
@@ -237,6 +378,12 @@ public static class PrivacySensitivityClassifier
             return "family_and_relationships";
         if (scopes.Contains("location"))
             return "home_and_location";
+        if (scopes.Contains("travel"))
+            return "travel_and_commute";
+        if (scopes.Contains("shopping"))
+            return "shopping_and_wishlist";
+        if (scopes.Contains("fitness"))
+            return "fitness_and_wellness";
         if (scopes.Contains("hobby"))
             return "hobbies_and_interests";
         if (cat == "profile")

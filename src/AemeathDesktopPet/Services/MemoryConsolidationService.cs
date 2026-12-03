@@ -71,10 +71,12 @@ public sealed class MemoryConsolidationService
         var decayedArchived = 0;
         var ttlExpired = 0;
 
-        // 0. Expire TTL-bounded / ExpiresAtUtc memories first
+        // 0. Expire TTL-bounded / ExpiresAtUtc memories first (pinned items are immune!)
         var retiredIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var item in active)
         {
+            if (item.IsPinned)
+                continue;
             var isExpired = (item.ExpiresAtUtc.HasValue && item.ExpiresAtUtc.Value <= now) ||
                             (item.TtlDays.HasValue && item.TtlDays.Value > 0 && (now - item.CreatedAtUtc).TotalDays > item.TtlDays.Value);
             if (isExpired)
@@ -87,7 +89,7 @@ public sealed class MemoryConsolidationService
             }
         }
 
-        // 1. Deduplicate near-identical active memories (Jaccard >= 0.86 for plaintext; ContentHash match for encrypted L2)
+        // 1. Deduplicate near-identical active memories (Jaccard >= 0.86 for plaintext with matching polarity; ContentHash match for encrypted L2)
         for (var i = 0; i < active.Count; i++)
         {
             var keeper = active[i];
@@ -100,6 +102,8 @@ public sealed class MemoryConsolidationService
                 if (retiredIds.Contains(candidate.Id))
                     continue;
                 if (!string.Equals(keeper.Category, candidate.Category, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (keeper.Polarity != candidate.Polarity)
                     continue;
 
                 bool isDup;
@@ -116,15 +120,21 @@ public sealed class MemoryConsolidationService
                 if (!isDup)
                     continue;
 
-                if (!keeper.IsEncrypted && !candidate.IsEncrypted &&
-                    candidate.Content.Length > keeper.Content.Length &&
-                    candidate.Importance >= keeper.Importance)
+                if (candidate.IsPinned && !keeper.IsPinned)
+                {
+                    (keeper, candidate) = (candidate, keeper);
+                }
+                else if (!keeper.IsEncrypted && !candidate.IsEncrypted &&
+                         !keeper.IsPinned &&
+                         candidate.Content.Length > keeper.Content.Length &&
+                         candidate.Importance >= keeper.Importance)
                 {
                     (keeper, candidate) = (candidate, keeper);
                 }
 
                 keeper.Importance = Math.Min(1.0, Math.Max(keeper.Importance, candidate.Importance) + 0.04);
                 keeper.AccessCount += candidate.AccessCount;
+                keeper.CitedUsedCount += candidate.CitedUsedCount;
                 _db.UpsertMemoryItem(keeper);
 
                 candidate.Status = "archived";
@@ -143,16 +153,19 @@ public sealed class MemoryConsolidationService
             }
         }
 
-        // 2. Synaptic decay: archive stale, low-importance, never-accessed episodic items (> 30 days)
+        // 2. Synaptic decay: archive stale, low-importance, never-used episodic items (> max(30, stability_days)); pinned items are immune!
         var surviving = active.Where(m => !retiredIds.Contains(m.Id)).ToList();
         var decayedIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var item in surviving)
         {
+            if (item.IsPinned)
+                continue;
             if (!string.Equals(item.MemoryType, "episodic", StringComparison.OrdinalIgnoreCase))
                 continue;
             var lastTouch = item.LastAccessedUtc ?? item.UpdatedAtUtc;
             var ageDays = (now - lastTouch).TotalDays;
-            if (ageDays > 30 && item.Importance <= 0.45 && item.AccessCount == 0)
+            var decayThresholdDays = Math.Max(30.0, item.StabilityDays > 0 ? item.StabilityDays : 14.0);
+            if (ageDays > decayThresholdDays && item.Importance <= 0.45 && item.AccessCount == 0 && item.CitedUsedCount == 0)
             {
                 item.Status = "archived";
                 item.ValidUntilUtc = now;

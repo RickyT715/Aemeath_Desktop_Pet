@@ -1,14 +1,72 @@
-"""Retrieve memory tool — single-track V7 canonical assistant.db search (FTS5 + privacy-safe)."""
+"""Retrieve memory tool — V8 canonical assistant.db search (CJK FTS5 + privacy-safe)."""
 
 import json
 import logging
 import os
+import re
 import sqlite3
 from pathlib import Path
 
 from langchain_core.tools import tool
 
 logger = logging.getLogger(__name__)
+
+_QUERY_SPLIT_RE = re.compile(
+    r"[\s,.;:?!\"'()\[\]/\\\-_、，。：；？！（）【】“”《》—]+"
+)
+
+
+def _extract_cjk_bigrams(text: str, max_bigrams: int = 16) -> list[str]:
+    """Expand contiguous CJK runs into overlapping 2-char bigrams matching C# & Rust FTS5."""
+    seen: set[str] = set()
+    bigrams: list[str] = []
+    run: list[str] = []
+
+    def _flush() -> None:
+        if len(run) >= 2:
+            joined = "".join(run)
+            for i in range(len(joined) - 1):
+                if len(bigrams) >= max_bigrams:
+                    break
+                bg = joined[i : i + 2]
+                if bg not in seen:
+                    seen.add(bg)
+                    bigrams.append(bg)
+        run.clear()
+
+    for ch in text:
+        if "\u4e00" <= ch <= "\u9fff":
+            run.append(ch)
+        elif run:
+            _flush()
+            if len(bigrams) >= max_bigrams:
+                break
+    if run and len(bigrams) < max_bigrams:
+        _flush()
+    return bigrams
+
+
+def _build_fts_query_terms(query: str) -> list[str]:
+    """Build FTS5 search terms with CJK bigram expansion so unspaced Chinese queries match."""
+    raw_tokens = [
+        tok.strip().replace('"', "")
+        for tok in _QUERY_SPLIT_RE.split(query or "")
+        if len(tok.strip()) >= 2
+    ]
+    terms: list[str] = []
+    seen: set[str] = set()
+    for tok in raw_tokens[:10]:
+        key = tok.lower()
+        if key not in seen:
+            seen.add(key)
+            terms.append(tok)
+        for bg in _extract_cjk_bigrams(tok, max_bigrams=8):
+            if bg not in seen:
+                seen.add(bg)
+                terms.append(bg)
+        if len(terms) >= 18:
+            break
+    return terms[:18]
 
 
 def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
@@ -50,11 +108,11 @@ def _search_canonical_db(query: str, category: str = "all", limit: int = 5) -> l
         results: list[dict[str, str]] = []
         seen_ids: set[str] = set()
 
-        # 1. Try SQLite FTS5 first when available
+        # 1. Try SQLite FTS5 first when available (with V8 CJK bigram expansion)
         if _table_exists(conn, "memory_fts") and query.strip():
-            tokens = [t.strip().replace('"', "") for t in query.split() if len(t.strip()) >= 2]
+            tokens = _build_fts_query_terms(query)
             if tokens:
-                expr = " OR ".join(f'"{t}"*' for t in tokens[:8])
+                expr = " OR ".join(f'"{t}"*' for t in tokens)
                 try:
                     if has_v7:
                         sql = """

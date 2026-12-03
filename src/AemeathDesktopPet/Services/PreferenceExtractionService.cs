@@ -35,7 +35,7 @@ public sealed class PreferenceExtractionService
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex ImplicitFirstPersonCueRegex = new(
-        @"(?i)(?:我(?:非常|特别|比较|平时|一般|通常|每天|总是|一直|很|挺|不太|不)?(?:喜欢|爱吃|不吃|讨厌|偏好|习惯|戒|对.{1,10}过敏|住在|叫|姓|是|患有|有.{0,6}(?:过敏|哮喘|失眠|胃病|焦虑|糖尿病)|的(?:月预算|预算|工资|月薪|年薪|住址|地址|目标|职业|爱好|作息))|\b(?:i\s+(?:prefer|love|like|hate|dislike|don't\s+eat|do\s+not\s+eat|never\s+eat|am\s+allergic\s+to|live\s+in|live\s+at|usually|always|work\s+as|am\s+a\s+vegetarian|am\s+vegan)|my\s+(?:name|real\s+name|favorite|favourite|budget|monthly\s+budget|salary|address|allergy|hobby|routine|schedule)\s+is)\b)",
+        @"(?i)(?:我(?:非常|特别|比较|平时|一般|通常|每天|总是|一直|很|挺|不太|不){0,2}(?:喜欢|爱吃|不吃|讨厌|偏好|习惯|戒|对.{1,10}过敏|住在|叫|姓|是|患有|有.{0,6}(?:过敏|哮喘|失眠|胃病|焦虑|糖尿病)|的(?:月预算|预算|工资|月薪|年薪|住址|地址|目标|职业|爱好|作息))|\b(?:i\s+(?:prefer|love|like|hate|dislike|don't\s+eat|do\s+not\s+eat|never\s+eat|am\s+allergic\s+to|live\s+in|live\s+at|usually|always|work\s+as|am\s+a\s+vegetarian|am\s+vegan)|my\s+(?:name|real\s+name|favorite|favourite|budget|monthly\s+budget|salary|address|allergy|hobby|routine|schedule)\s+is)\b)",
         RegexOptions.Compiled);
 
     private static readonly Regex QuestionOrCommandNoiseRegex = new(
@@ -150,11 +150,18 @@ public sealed class PreferenceExtractionService
         string? assistantReply = null,
         bool turnHadUntrustedData = false,
         DateTime? nowLocal = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool isIncognito = false)
     {
         var autoSaved = new List<CanonicalMemoryItem>();
         var queued = new List<PendingMemoryProposal>();
         var vaultRedirected = 0;
+
+        if (isIncognito)
+        {
+            _db.AppendAudit("privacy", "incognito_extract_suppressed", "skipped", "Incognito thread active; automatic memory extraction suppressed.");
+            return new PreferenceIngestionResult(autoSaved, queued, 0, SkippedDueToTaint: false);
+        }
 
         if (turnHadUntrustedData || (userMessage?.Contains("<untrusted_data", StringComparison.OrdinalIgnoreCase) ?? false))
         {

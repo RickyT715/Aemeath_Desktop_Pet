@@ -15,7 +15,7 @@ namespace AemeathDesktopPet.Services;
 public static class ReversiblePseudonymizer
 {
     private static readonly Regex EmailRegex = new(
-        @"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
+        @"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9.-])",
         RegexOptions.Compiled);
 
     private static readonly Regex CnPhoneRegex = new(
@@ -236,7 +236,11 @@ public static class ContextualIntegrityGate
                 continue;
             }
 
-            var plaintext = crypto != null ? crypto.ResolvePlaintextContent(item) : item.Content;
+            var plaintext = item.IsEncrypted &&
+                            !string.IsNullOrWhiteSpace(item.Content) &&
+                            item.Content != MemoryCryptoService.EncryptedDiskPlaceholder
+                ? item.Content
+                : (crypto != null ? crypto.ResolvePlaintextContent(item) : item.Content);
             if (string.IsNullOrWhiteSpace(plaintext) || plaintext == MemoryCryptoService.EncryptedDiskPlaceholder)
             {
                 blockedCount++;

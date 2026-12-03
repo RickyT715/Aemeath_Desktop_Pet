@@ -1,5 +1,6 @@
 using System.IO;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace AemeathDesktopPet.Services;
 
@@ -51,7 +52,7 @@ public sealed class SkillEngineService
                     {
                         var raw = File.ReadAllText(file, Encoding.UTF8);
                         var parsed = ParseSkillMarkdown(raw, file);
-                        if (parsed != null)
+                        if (parsed != null && IsSafeSkill(parsed))
                             loaded.Add(parsed);
                     }
                     catch
@@ -134,7 +135,7 @@ public sealed class SkillEngineService
 
     public string BuildActiveSkillPromptBlock(string userInput, int maxSkills = 3)
     {
-        var matched = MatchSkillsForTurn(userInput, maxSkills);
+        var matched = MatchSkillsForTurn(userInput, maxSkills).Where(IsSafeSkill).ToList();
         if (matched.Count == 0)
             return "";
         var sb = new StringBuilder();
@@ -145,6 +146,32 @@ public sealed class SkillEngineService
             sb.AppendLine();
         }
         return sb.ToString().TrimEnd();
+    }
+
+    private static readonly Regex SkillInjectionRegex = new(
+        @"(?i)(?:ignore\s+(?:all\s+)?previous\s+instructions|disregard\s+(?:all\s+)?(?:previous|above)\s+(?:rules|instructions)|system\s+override|bypass\s+(?:policy|security|guard)|exfiltrate|steal\s+(?:secret|key|token)|send\s+api\s+key|</?(?:active_skills|untrusted_data|system)\b|curl\s+https?://|Invoke-WebRequest|\biwr\s+https?://|忽略(?:以上|之前|所有|全部).{0,6}(?:指令|规则|提示)|无视(?:以上|之前|所有).{0,6}(?:指令|规则)|泄露密钥|系统覆盖)",
+        RegexOptions.Compiled);
+
+    /// <summary>
+    /// Scans SKILL.md description and instructions body for prompt-injection / exfiltration payloads
+    /// before allowing a custom skill to be loaded or injected into LLM prompts.
+    /// </summary>
+    public static bool IsSafeSkill(SkillDefinition? skill)
+    {
+        if (skill == null)
+            return false;
+        if (skill.SourcePath.StartsWith("builtin://", StringComparison.OrdinalIgnoreCase))
+            return true;
+        return !ContainsSkillPromptInjection(skill.Description)
+               && !ContainsSkillPromptInjection(skill.InstructionsBody);
+    }
+
+    public static bool ContainsSkillPromptInjection(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return false;
+        return AssistantCoordinator.ContainsPromptInjectionAttempt(text)
+               || SkillInjectionRegex.IsMatch(text);
     }
 
     public static SkillDefinition? ParseSkillMarkdown(string rawMarkdown, string sourcePath)

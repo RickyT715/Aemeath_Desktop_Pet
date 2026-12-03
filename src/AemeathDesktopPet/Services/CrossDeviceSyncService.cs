@@ -312,6 +312,13 @@ public sealed class CrossDeviceSyncService
         EvidenceQuote = "",
         ContentHash = src.ContentHash,
         TtlDays = src.TtlDays,
+        AadVersion = clearLocalCipher ? 0 : src.AadVersion,
+        StabilityDays = src.StabilityDays,
+        CitedUsedCount = src.CitedUsedCount,
+        IsPinned = src.IsPinned,
+        Polarity = src.Polarity,
+        SpeakerSource = src.SpeakerSource,
+        InvalidatedAtUtc = src.InvalidatedAtUtc,
         CreatedAtUtc = src.CreatedAtUtc,
         UpdatedAtUtc = src.UpdatedAtUtc
     };
@@ -336,15 +343,30 @@ public sealed class CrossDeviceSyncService
             if (string.IsNullOrWhiteSpace(remote.Id))
                 continue;
 
-            var tier = MemorySensitivityHelper.Parse(remote.SensitivityTier);
-            if (tier == MemorySensitivityTier.L3_VaultSecret)
-                continue;
-
             var remoteTombstone = remote.PreventRelearn || string.Equals(remote.Status, "forgotten", StringComparison.OrdinalIgnoreCase);
+            var declaredTier = MemorySensitivityHelper.Parse(remote.SensitivityTier);
+            var classifiedTier = !remoteTombstone && !remote.IsEncrypted && !string.IsNullOrWhiteSpace(remote.Content)
+                ? PrivacySensitivityClassifier.Classify(remote.Content, remote.Category).Tier
+                : declaredTier;
+            var tier = (MemorySensitivityTier)Math.Max((int)declaredTier, (int)classifiedTier);
 
-            // Defense in depth: reject active L2 items arriving outside AES-256-GCM E2EE envelope
-            if (!remoteTombstone && tier == MemorySensitivityTier.L2_SensitivePrivate && !sourceWasEncrypted)
+            if (tier == MemorySensitivityTier.L3_VaultSecret)
+            {
+                _db.AppendAudit("sync", "reject_l3_import", "blocked", $"Rejected L3 memory '{remote.Id}' from peer sync.");
                 continue;
+            }
+
+            // V8 Defense in Depth: reject active L2 items arriving outside AES-256-GCM E2EE envelope
+            // (even if peer spoofed sensitivity_tier='L0' on L2 PII content!)
+            if (!remoteTombstone && tier == MemorySensitivityTier.L2_SensitivePrivate && !sourceWasEncrypted)
+            {
+                _db.AppendAudit("sync", "reject_unencrypted_l2_import", "blocked", $"Rejected active L2 memory '{remote.Id}' from unencrypted sync envelope.");
+                continue;
+            }
+
+            // Ensure effective classified tier is propagated before local encrypted storage
+            if (!remoteTombstone && tier == MemorySensitivityTier.L2_SensitivePrivate)
+                remote.SensitivityTier = "L2";
 
             // Cross-device tombstone-wins by ContentHash (prevents resurrecting forgotten L2 items under new IDs)
             if (!remoteTombstone && !string.IsNullOrWhiteSpace(remote.ContentHash) && localTombstoneHashes.Contains(remote.ContentHash))

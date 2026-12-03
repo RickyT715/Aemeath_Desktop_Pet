@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Text.Json;
 using AemeathDesktopPet.Models;
 using Microsoft.Data.Sqlite;
 
@@ -495,8 +496,70 @@ public sealed class AssistantDatabase : IDisposable
                 v7Cmd.ExecuteNonQuery();
             }
 
+            // Schema v8: AAD-bound AES-GCM, FSRS Stability & Pinning, Polarity & Speaker Source,
+            // Unified Proposal Kinds, Incognito Threads, RAG v4 Heading Breadcrumbs,
+            // Durable Vector Index Queue, and Prospective Memory Foresights.
+            EnsureColumnExists(conn, tx, "memory_items", "aad_version", "INTEGER NOT NULL DEFAULT 0");
+            EnsureColumnExists(conn, tx, "memory_items", "stability_days", "REAL NOT NULL DEFAULT 14.0");
+            EnsureColumnExists(conn, tx, "memory_items", "cited_used_count", "INTEGER NOT NULL DEFAULT 0");
+            EnsureColumnExists(conn, tx, "memory_items", "is_pinned", "INTEGER NOT NULL DEFAULT 0");
+            EnsureColumnExists(conn, tx, "memory_items", "polarity", "INTEGER NOT NULL DEFAULT 1");
+            EnsureColumnExists(conn, tx, "memory_items", "speaker_source", "TEXT NOT NULL DEFAULT 'user'");
+            EnsureColumnExists(conn, tx, "memory_items", "invalidated_at_utc", "TEXT NULL");
+
+            EnsureColumnExists(conn, tx, "pending_memory_proposals", "proposal_kind", "TEXT NOT NULL DEFAULT 'sensitive_l2'");
+            EnsureColumnExists(conn, tx, "pending_memory_proposals", "conflicting_memory_id", "TEXT NOT NULL DEFAULT ''");
+            EnsureColumnExists(conn, tx, "pending_memory_proposals", "aad_version", "INTEGER NOT NULL DEFAULT 0");
+
+            EnsureColumnExists(conn, tx, "knowledge_vault", "aad_version", "INTEGER NOT NULL DEFAULT 0");
+
+            EnsureColumnExists(conn, tx, "conversation_threads", "is_incognito", "INTEGER NOT NULL DEFAULT 0");
+
+            EnsureColumnExists(conn, tx, "knowledge_chunks", "section_breadcrumb", "TEXT NOT NULL DEFAULT ''");
+
+            using (var v8Cmd = conn.CreateCommand())
+            {
+                v8Cmd.Transaction = tx;
+                v8Cmd.CommandText = """
+                    CREATE TABLE IF NOT EXISTS vector_index_queue (
+                        id TEXT PRIMARY KEY,
+                        target_kind TEXT NOT NULL,
+                        target_id TEXT NOT NULL,
+                        attempts INTEGER NOT NULL DEFAULT 0,
+                        next_retry_utc TEXT NOT NULL,
+                        created_at_utc TEXT NOT NULL,
+                        UNIQUE(target_kind, target_id)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_vec_queue_retry ON vector_index_queue(next_retry_utc ASC);
+
+                    CREATE TABLE IF NOT EXISTS memory_foresights (
+                        id TEXT PRIMARY KEY,
+                        memory_id TEXT NULL,
+                        trigger_cue TEXT NOT NULL DEFAULT '',
+                        expires_at_utc TEXT NULL,
+                        status TEXT NOT NULL DEFAULT 'active',
+                        created_at_utc TEXT NOT NULL,
+                        FOREIGN KEY(memory_id) REFERENCES memory_items(id) ON DELETE CASCADE
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_foresights_status ON memory_foresights(status, expires_at_utc);
+
+                    INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc)
+                    VALUES (8, @now);
+                    """;
+                v8Cmd.Parameters.AddWithValue("@now", FormatIso(DateTime.UtcNow));
+                v8Cmd.ExecuteNonQuery();
+            }
+
             tx.Commit();
         }
+    }
+
+    public int GetSchemaVersion()
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT COALESCE(MAX(version), 0) FROM schema_migrations;";
+        return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
     }
 
     private static void EnsureKnowledgeChunkVectorsCompositePk(SqliteConnection conn, SqliteTransaction tx)
@@ -735,7 +798,7 @@ public sealed class AssistantDatabase : IDisposable
                     checkCmd.CommandText = """
                         SELECT COUNT(1) FROM memory_items
                         WHERE status = 'forgotten' AND prevent_relearn = 1
-                          AND (LOWER(TRIM(content)) = LOWER(TRIM(@content))
+                          AND ((content != '' AND LOWER(TRIM(content)) = LOWER(TRIM(@content)))
                                OR (@hash != '' AND content_hash = @hash));
                         """;
                     checkCmd.Parameters.AddWithValue("@content", item.Content);
@@ -766,6 +829,7 @@ public sealed class AssistantDatabase : IDisposable
                     prevent_relearn, expires_at_utc, valid_from_utc, valid_until_utc, superseded_by_id,
                     sensitivity_tier, scope_tags, scene_key, is_encrypted, ciphertext_blob,
                     nonce_b64, tag_b64, search_summary, evidence_quote, content_hash, ttl_days,
+                    aad_version, stability_days, cited_used_count, is_pinned, polarity, speaker_source, invalidated_at_utc,
                     created_at_utc, updated_at_utc)
                 VALUES(
                     @id, @cat, @mtype, @key, @content, @conf, @imp,
@@ -773,6 +837,7 @@ public sealed class AssistantDatabase : IDisposable
                     @prevent, @exp, @vfrom, @vuntil, @sup,
                     @tier, @scopes, @scene, @enc, @cipher,
                     @nonce, @tag, @summary, @quote, @hash, @ttl,
+                    @aadVer, @stabDays, @citedCnt, @pinned, @polarity, @speaker, @invAt,
                     @created, @updated)
                 ON CONFLICT(id) DO UPDATE SET
                     category = excluded.category,
@@ -803,6 +868,13 @@ public sealed class AssistantDatabase : IDisposable
                     evidence_quote = excluded.evidence_quote,
                     content_hash = excluded.content_hash,
                     ttl_days = excluded.ttl_days,
+                    aad_version = excluded.aad_version,
+                    stability_days = excluded.stability_days,
+                    cited_used_count = excluded.cited_used_count,
+                    is_pinned = excluded.is_pinned,
+                    polarity = excluded.polarity,
+                    speaker_source = excluded.speaker_source,
+                    invalidated_at_utc = excluded.invalidated_at_utc,
                     updated_at_utc = excluded.updated_at_utc;
                 """;
             cmd.Parameters.AddWithValue("@id", item.Id);
@@ -834,6 +906,13 @@ public sealed class AssistantDatabase : IDisposable
             cmd.Parameters.AddWithValue("@quote", item.EvidenceQuote ?? "");
             cmd.Parameters.AddWithValue("@hash", item.ContentHash ?? "");
             cmd.Parameters.AddWithValue("@ttl", item.TtlDays.HasValue ? item.TtlDays.Value : DBNull.Value);
+            cmd.Parameters.AddWithValue("@aadVer", item.AadVersion);
+            cmd.Parameters.AddWithValue("@stabDays", item.StabilityDays > 0 ? item.StabilityDays : 14.0);
+            cmd.Parameters.AddWithValue("@citedCnt", Math.Max(0, item.CitedUsedCount));
+            cmd.Parameters.AddWithValue("@pinned", item.IsPinned ? 1 : 0);
+            cmd.Parameters.AddWithValue("@polarity", item.Polarity < 0 ? -1 : 1);
+            cmd.Parameters.AddWithValue("@speaker", string.IsNullOrWhiteSpace(item.SpeakerSource) ? "user" : item.SpeakerSource);
+            cmd.Parameters.AddWithValue("@invAt", item.InvalidatedAtUtc.HasValue ? FormatIso(item.InvalidatedAtUtc.Value) : DBNull.Value);
             cmd.Parameters.AddWithValue("@created", FormatIso(item.CreatedAtUtc));
             cmd.Parameters.AddWithValue("@updated", FormatIso(item.UpdatedAtUtc));
             cmd.ExecuteNonQuery();
@@ -882,7 +961,8 @@ public sealed class AssistantDatabase : IDisposable
         valid_from_utc, valid_until_utc, superseded_by_id,
         memory_type, importance, access_count, last_accessed_utc, entities_json,
         sensitivity_tier, scope_tags, scene_key, is_encrypted, ciphertext_blob,
-        nonce_b64, tag_b64, search_summary, evidence_quote, content_hash, ttl_days
+        nonce_b64, tag_b64, search_summary, evidence_quote, content_hash, ttl_days,
+        aad_version, stability_days, cited_used_count, is_pinned, polarity, speaker_source, invalidated_at_utc
         """;
 
     public List<CanonicalMemoryItem> ListMemoryItems(string? statusFilter = "active", string? query = null)
@@ -916,6 +996,7 @@ public sealed class AssistantDatabase : IDisposable
     {
         var created = ParseIso(reader.GetString(10));
         var validFromRaw = reader.IsDBNull(12) ? "" : reader.GetString(12);
+        var stability = reader.IsDBNull(32) ? 14.0 : reader.GetDouble(32);
         return new CanonicalMemoryItem
         {
             Id = reader.GetString(0),
@@ -948,7 +1029,14 @@ public sealed class AssistantDatabase : IDisposable
             SearchSummary = reader.IsDBNull(27) ? "" : reader.GetString(27),
             EvidenceQuote = reader.IsDBNull(28) ? "" : reader.GetString(28),
             ContentHash = reader.IsDBNull(29) ? "" : reader.GetString(29),
-            TtlDays = reader.IsDBNull(30) ? null : reader.GetInt32(30)
+            TtlDays = reader.IsDBNull(30) ? null : reader.GetInt32(30),
+            AadVersion = reader.IsDBNull(31) ? 0 : reader.GetInt32(31),
+            StabilityDays = stability > 0 ? stability : 14.0,
+            CitedUsedCount = reader.IsDBNull(33) ? 0 : reader.GetInt32(33),
+            IsPinned = !reader.IsDBNull(34) && reader.GetInt32(34) == 1,
+            Polarity = reader.IsDBNull(35) ? 1 : (reader.GetInt32(35) < 0 ? -1 : 1),
+            SpeakerSource = reader.IsDBNull(36) || string.IsNullOrWhiteSpace(reader.GetString(36)) ? "user" : reader.GetString(36),
+            InvalidatedAtUtc = reader.IsDBNull(37) ? null : ParseIso(reader.GetString(37))
         };
     }
 
@@ -959,12 +1047,36 @@ public sealed class AssistantDatabase : IDisposable
             using var conn = OpenConnection();
             using var tx = conn.BeginTransaction();
 
+            // Read existing scene_key, content, content_hash before wiping so we preserve content_hash tombstone
+            // and synchronously rebuild any affected memory_scenes!
+            var affectedSceneKey = "";
+            var existingContent = "";
+            var existingHash = "";
+            var existingEncrypted = false;
+            using (var sel = conn.CreateCommand())
+            {
+                sel.Transaction = tx;
+                sel.CommandText = "SELECT scene_key, content, content_hash, is_encrypted FROM memory_items WHERE id = @id LIMIT 1;";
+                sel.Parameters.AddWithValue("@id", id);
+                using var reader = sel.ExecuteReader();
+                if (reader.Read())
+                {
+                    affectedSceneKey = reader.IsDBNull(0) ? "" : reader.GetString(0);
+                    existingContent = reader.IsDBNull(1) ? "" : reader.GetString(1);
+                    existingHash = reader.IsDBNull(2) ? "" : reader.GetString(2);
+                    existingEncrypted = !reader.IsDBNull(3) && reader.GetInt32(3) == 1;
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(existingHash) && !existingEncrypted && !string.IsNullOrWhiteSpace(existingContent))
+                existingHash = MemoryCryptoService.ComputeNormalizedContentHash(existingContent);
+
             using var revCmd = conn.CreateCommand();
             revCmd.Transaction = tx;
             revCmd.CommandText = "SELECT COALESCE(MAX(revision), 0) + 1 FROM memory_items;";
             var nextRev = Convert.ToInt64(revCmd.ExecuteScalar(), CultureInfo.InvariantCulture);
 
-            // Always remove from FTS5 & Vector DB immediately on forget
+            // Always remove from FTS5, Vector DB, Foresights, Vector Queue & Links immediately on forget
             using (var delFts = conn.CreateCommand())
             {
                 delFts.Transaction = tx;
@@ -979,25 +1091,52 @@ public sealed class AssistantDatabase : IDisposable
                 delVec.Parameters.AddWithValue("@id", id);
                 delVec.ExecuteNonQuery();
             }
+            using (var delForesights = conn.CreateCommand())
+            {
+                delForesights.Transaction = tx;
+                delForesights.CommandText = "DELETE FROM memory_foresights WHERE memory_id = @id;";
+                delForesights.Parameters.AddWithValue("@id", id);
+                delForesights.ExecuteNonQuery();
+            }
+            using (var delQueue = conn.CreateCommand())
+            {
+                delQueue.Transaction = tx;
+                delQueue.CommandText = "DELETE FROM vector_index_queue WHERE target_kind = 'memory' AND target_id = @id;";
+                delQueue.Parameters.AddWithValue("@id", id);
+                delQueue.ExecuteNonQuery();
+            }
+            using (var delLinks = conn.CreateCommand())
+            {
+                delLinks.Transaction = tx;
+                delLinks.CommandText = "DELETE FROM memory_links WHERE source_memory_id = @id OR target_memory_id = @id;";
+                delLinks.Parameters.AddWithValue("@id", id);
+                delLinks.ExecuteNonQuery();
+            }
 
             if (preventRelearn)
             {
                 using var cmd = conn.CreateCommand();
                 cmd.Transaction = tx;
-                // Cryptographic erasure for encrypted L2 rows: wipe ciphertext & summary while keeping content_hash tombstone
+                // V8 Zero-Residue Cryptographic Erasure: wipe ALL sensitive text & ciphertext fields,
+                // keeping ONLY SHA-256 content_hash for tombstone prevent_relearn matching!
                 cmd.CommandText = """
                     UPDATE memory_items
                     SET status = 'forgotten',
                         prevent_relearn = 1,
-                        ciphertext_blob = CASE WHEN is_encrypted = 1 THEN NULL ELSE ciphertext_blob END,
-                        nonce_b64 = CASE WHEN is_encrypted = 1 THEN '' ELSE nonce_b64 END,
-                        tag_b64 = CASE WHEN is_encrypted = 1 THEN '' ELSE tag_b64 END,
-                        search_summary = CASE WHEN is_encrypted = 1 THEN '' ELSE search_summary END,
+                        memory_key = '',
+                        content = '',
+                        search_summary = '',
                         evidence_quote = '',
+                        entities_json = '[]',
+                        ciphertext_blob = NULL,
+                        nonce_b64 = '',
+                        tag_b64 = '',
+                        content_hash = @hash,
                         revision = @rev,
                         updated_at_utc = @now
                     WHERE id = @id;
                     """;
+                cmd.Parameters.AddWithValue("@hash", existingHash);
                 cmd.Parameters.AddWithValue("@rev", nextRev);
                 cmd.Parameters.AddWithValue("@now", FormatIso(DateTime.UtcNow));
                 cmd.Parameters.AddWithValue("@id", id);
@@ -1012,8 +1151,110 @@ public sealed class AssistantDatabase : IDisposable
                 cmd.ExecuteNonQuery();
             }
 
+            // Synchronously rebuild any affected memory_scenes so zero trace persists after erasure
+            RebuildAffectedMemoryScenesInTx(conn, tx, id, affectedSceneKey);
+
             tx.Commit();
             return nextRev;
+        }
+    }
+
+    private static void RebuildAffectedMemoryScenesInTx(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        string forgottenId,
+        string affectedSceneKey)
+    {
+        var sceneKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(affectedSceneKey))
+            sceneKeys.Add(affectedSceneKey);
+
+        // Also catch any scene whose source_memory_ids_json references the forgotten ID
+        using (var findScenes = conn.CreateCommand())
+        {
+            findScenes.Transaction = tx;
+            findScenes.CommandText = "SELECT scene_key FROM memory_scenes WHERE source_memory_ids_json LIKE @idLike;";
+            findScenes.Parameters.AddWithValue("@idLike", $"%{forgottenId}%");
+            using var reader = findScenes.ExecuteReader();
+            while (reader.Read())
+            {
+                var k = reader.GetString(0);
+                if (!string.IsNullOrWhiteSpace(k))
+                    sceneKeys.Add(k);
+            }
+        }
+
+        if (sceneKeys.Count == 0)
+            return;
+
+        var nowIso = FormatIso(DateTime.UtcNow);
+        foreach (var sceneKey in sceneKeys)
+        {
+            var surviving = new List<(string Id, string Content, string SearchSummary, bool IsEncrypted, string Tier, string ScopeTags)>();
+            using (var sel = conn.CreateCommand())
+            {
+                sel.Transaction = tx;
+                sel.CommandText = """
+                    SELECT id, content, search_summary, is_encrypted, sensitivity_tier, scope_tags
+                    FROM memory_items
+                    WHERE status = 'active'
+                      AND sensitivity_tier != 'L3'
+                      AND COALESCE(NULLIF(scene_key, ''), 'general_knowledge') = @sk
+                    ORDER BY importance DESC, updated_at_utc DESC
+                    LIMIT 6;
+                    """;
+                sel.Parameters.AddWithValue("@sk", sceneKey);
+                using var reader = sel.ExecuteReader();
+                while (reader.Read())
+                {
+                    surviving.Add((
+                        reader.GetString(0),
+                        reader.GetString(1),
+                        reader.GetString(2),
+                        reader.GetInt32(3) == 1,
+                        reader.GetString(4),
+                        reader.GetString(5)));
+                }
+            }
+
+            if (surviving.Count == 0)
+            {
+                using var delScene = conn.CreateCommand();
+                delScene.Transaction = tx;
+                delScene.CommandText = "DELETE FROM memory_scenes WHERE scene_key = @sk;";
+                delScene.Parameters.AddWithValue("@sk", sceneKey);
+                delScene.ExecuteNonQuery();
+                continue;
+            }
+
+            var maxTier = surviving
+                .Select(m => MemorySensitivityHelper.Parse(m.Tier))
+                .Max();
+            var primaryScope = PrivacySensitivityClassifier.ParseScopeTags(surviving[0].ScopeTags).FirstOrDefault() ?? "general";
+            var bullets = surviving
+                .Select(m => m.IsEncrypted ? (string.IsNullOrWhiteSpace(m.SearchSummary) ? "[Private constraint]" : m.SearchSummary) : m.Content)
+                .Where(s => !string.IsNullOrWhiteSpace(s))
+                .Select(s => s.Length > 90 ? s[..90] + "..." : s)
+                .ToList();
+
+            using var upd = conn.CreateCommand();
+            upd.Transaction = tx;
+            upd.CommandText = """
+                UPDATE memory_scenes
+                SET scope_tag = @scope,
+                    max_sensitivity_tier = @tier,
+                    summary_markdown = @summary,
+                    source_memory_ids_json = @ids,
+                    updated_at_utc = @now
+                WHERE scene_key = @sk;
+                """;
+            upd.Parameters.AddWithValue("@scope", primaryScope);
+            upd.Parameters.AddWithValue("@tier", MemorySensitivityHelper.ToCode(maxTier));
+            upd.Parameters.AddWithValue("@summary", string.Join("; ", bullets));
+            upd.Parameters.AddWithValue("@ids", JsonSerializer.Serialize(surviving.Select(m => m.Id).ToList()));
+            upd.Parameters.AddWithValue("@now", nowIso);
+            upd.Parameters.AddWithValue("@sk", sceneKey);
+            upd.ExecuteNonQuery();
         }
     }
 
@@ -1065,6 +1306,7 @@ public sealed class AssistantDatabase : IDisposable
             {
                 using var cmd = conn.CreateCommand();
                 cmd.Transaction = tx;
+                // Passive recall records access telemetry only; NEVER inflates FSRS stability_days!
                 cmd.CommandText = """
                     UPDATE memory_items
                     SET access_count = COALESCE(access_count, 0) + 1,
@@ -1079,11 +1321,94 @@ public sealed class AssistantDatabase : IDisposable
         }
     }
 
+    /// <summary>
+    /// V8 FSRS explicit citation reinforcement: increments cited_used_count and increases
+    /// stability_days ONLY when elapsed spacing interval since prior touch is >= 1 day.
+    /// </summary>
+    public void RecordMemoryCitedUsage(IEnumerable<string> memoryIds, DateTime? nowUtcOverride = null)
+    {
+        var ids = memoryIds.Where(id => !string.IsNullOrWhiteSpace(id)).Distinct(StringComparer.Ordinal).ToList();
+        if (ids.Count == 0)
+            return;
+
+        var nowUtc = (nowUtcOverride ?? DateTime.UtcNow).ToUniversalTime();
+        var nowIso = FormatIso(nowUtc);
+
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+            foreach (var id in ids)
+            {
+                double curStability = 14.0;
+                DateTime? refTime = null;
+
+                using (var sel = conn.CreateCommand())
+                {
+                    sel.Transaction = tx;
+                    sel.CommandText = "SELECT stability_days, last_accessed_utc, created_at_utc FROM memory_items WHERE id = @id LIMIT 1;";
+                    sel.Parameters.AddWithValue("@id", id);
+                    using var reader = sel.ExecuteReader();
+                    if (!reader.Read())
+                        continue;
+                    curStability = reader.IsDBNull(0) ? 14.0 : Math.Max(1.0, reader.GetDouble(0));
+                    if (!reader.IsDBNull(1) && !string.IsNullOrWhiteSpace(reader.GetString(1)))
+                        refTime = ParseIso(reader.GetString(1));
+                    else if (!reader.IsDBNull(2) && !string.IsNullOrWhiteSpace(reader.GetString(2)))
+                        refTime = ParseIso(reader.GetString(2));
+                }
+
+                var elapsedDays = refTime.HasValue ? (nowUtc - refTime.Value).TotalDays : 1.0;
+                var newStability = elapsedDays >= 1.0
+                    ? Math.Min(365.0, curStability * (1.0 + (0.55 * Math.Pow(curStability, -0.15))))
+                    : curStability;
+
+                using var upd = conn.CreateCommand();
+                upd.Transaction = tx;
+                upd.CommandText = """
+                    UPDATE memory_items
+                    SET cited_used_count = COALESCE(cited_used_count, 0) + 1,
+                        stability_days = @stab,
+                        last_accessed_utc = @now,
+                        updated_at_utc = @now
+                    WHERE id = @id;
+                    """;
+                upd.Parameters.AddWithValue("@stab", newStability);
+                upd.Parameters.AddWithValue("@now", nowIso);
+                upd.Parameters.AddWithValue("@id", id);
+                upd.ExecuteNonQuery();
+            }
+            tx.Commit();
+        }
+    }
+
+    public bool SetMemoryPinned(string id, bool isPinned)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE memory_items SET is_pinned = @pinned, updated_at_utc = @now WHERE id = @id;";
+            cmd.Parameters.AddWithValue("@pinned", isPinned ? 1 : 0);
+            cmd.Parameters.AddWithValue("@now", FormatIso(DateTime.UtcNow));
+            cmd.Parameters.AddWithValue("@id", id);
+            return cmd.ExecuteNonQuery() > 0;
+        }
+    }
+
     public int CountActiveMemories()
     {
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "SELECT COUNT(1) FROM memory_items WHERE status = 'active';";
+        return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+    }
+
+    public int CountActiveNonL3Memories()
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(1) FROM memory_items WHERE status = 'active' AND UPPER(COALESCE(sensitivity_tier, 'L0')) != 'L3';";
         return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
     }
 
@@ -1580,6 +1905,21 @@ public sealed class AssistantDatabase : IDisposable
     public void ReplaceKnowledgeDocumentsBatch(
         IEnumerable<(string DocId, string RootId, string RelativePath, string FullPath, string ContentHash, int LineCount, IReadOnlyList<(string ChunkId, int StartLine, int EndLine, string Content, int RedactedCount)> Chunks)> docs)
     {
+        var adapted = docs.Select(d => (
+            d.DocId,
+            d.RootId,
+            d.RelativePath,
+            d.FullPath,
+            d.ContentHash,
+            d.LineCount,
+            (IReadOnlyList<(string ChunkId, int StartLine, int EndLine, string Content, int RedactedCount, string SectionBreadcrumb)>)
+            d.Chunks.Select(c => (c.ChunkId, c.StartLine, c.EndLine, c.Content, c.RedactedCount, "")).ToList()));
+        ReplaceKnowledgeDocumentsBatchWithBreadcrumbs(adapted);
+    }
+
+    public void ReplaceKnowledgeDocumentsBatchWithBreadcrumbs(
+        IEnumerable<(string DocId, string RootId, string RelativePath, string FullPath, string ContentHash, int LineCount, IReadOnlyList<(string ChunkId, int StartLine, int EndLine, string Content, int RedactedCount, string SectionBreadcrumb)> Chunks)> docs)
+    {
         lock (_writeLock)
         {
             using var conn = OpenConnection();
@@ -1637,14 +1977,14 @@ public sealed class AssistantDatabase : IDisposable
                     upsertDoc.ExecuteNonQuery();
                 }
 
-                foreach (var (chunkId, startLine, endLine, content, redactedCount) in chunks)
+                foreach (var (chunkId, startLine, endLine, content, redactedCount, breadcrumb) in chunks)
                 {
                     using (var insChunk = conn.CreateCommand())
                     {
                         insChunk.Transaction = tx;
                         insChunk.CommandText = """
-                            INSERT INTO knowledge_chunks(id, doc_id, start_line, end_line, content, redacted_count)
-                            VALUES(@cid, @did, @sl, @el, @content, @red);
+                            INSERT INTO knowledge_chunks(id, doc_id, start_line, end_line, content, redacted_count, section_breadcrumb)
+                            VALUES(@cid, @did, @sl, @el, @content, @red, @bc);
                             """;
                         insChunk.Parameters.AddWithValue("@cid", chunkId);
                         insChunk.Parameters.AddWithValue("@did", effectiveDocId);
@@ -1652,6 +1992,7 @@ public sealed class AssistantDatabase : IDisposable
                         insChunk.Parameters.AddWithValue("@el", endLine);
                         insChunk.Parameters.AddWithValue("@content", content);
                         insChunk.Parameters.AddWithValue("@red", redactedCount);
+                        insChunk.Parameters.AddWithValue("@bc", breadcrumb ?? "");
                         insChunk.ExecuteNonQuery();
                     }
 
@@ -1660,7 +2001,8 @@ public sealed class AssistantDatabase : IDisposable
                         insFts.Transaction = tx;
                         insFts.CommandText = "INSERT INTO knowledge_chunks_fts(chunk_id, content) VALUES(@cid, @content);";
                         insFts.Parameters.AddWithValue("@cid", chunkId);
-                        insFts.Parameters.AddWithValue("@content", BuildFtsIndexableText(relativePath, content));
+                        var ftsContent = string.IsNullOrWhiteSpace(breadcrumb) ? content : $"{breadcrumb}\n{content}";
+                        insFts.Parameters.AddWithValue("@content", BuildFtsIndexableText(relativePath, ftsContent));
                         insFts.ExecuteNonQuery();
                     }
                 }
@@ -1668,6 +2010,18 @@ public sealed class AssistantDatabase : IDisposable
 
             tx.Commit();
         }
+    }
+
+    public (string DocId, string RootId, string RelativePath, string FullPath, int LineCount)? GetKnowledgeDocument(string docId)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT id, root_id, relative_path, full_path, line_count FROM knowledge_documents WHERE id = @id LIMIT 1;";
+        cmd.Parameters.AddWithValue("@id", docId);
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read())
+            return null;
+        return (reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.GetInt32(4));
     }
 
     internal static string BuildFtsIndexableText(string relativePath, string content)
@@ -1778,7 +2132,7 @@ public sealed class AssistantDatabase : IDisposable
                 break;
             using var pathCmd = conn.CreateCommand();
             pathCmd.CommandText = """
-                SELECT d.id, d.relative_path, d.full_path, c.start_line, c.end_line, c.content
+                SELECT d.id, d.relative_path, d.full_path, c.start_line, c.end_line, c.content, COALESCE(c.section_breadcrumb, '')
                 FROM knowledge_chunks c
                 INNER JOIN knowledge_documents d ON d.id = c.doc_id
                 WHERE LOWER(d.relative_path) LIKE @stem
@@ -1802,7 +2156,8 @@ public sealed class AssistantDatabase : IDisposable
                     startLine,
                     endLine,
                     reader.GetString(5),
-                    25.0));
+                    25.0,
+                    reader.GetString(6)));
             }
         }
 
@@ -1814,7 +2169,7 @@ public sealed class AssistantDatabase : IDisposable
             {
                 using var cmd = conn.CreateCommand();
                 cmd.CommandText = """
-                    SELECT d.id, d.relative_path, d.full_path, c.start_line, c.end_line, c.content, -bm25(knowledge_chunks_fts) AS rank_score
+                    SELECT d.id, d.relative_path, d.full_path, c.start_line, c.end_line, c.content, -bm25(knowledge_chunks_fts) AS rank_score, COALESCE(c.section_breadcrumb, '')
                     FROM knowledge_chunks_fts
                     INNER JOIN knowledge_chunks c ON c.id = knowledge_chunks_fts.chunk_id
                     INNER JOIN knowledge_documents d ON d.id = c.doc_id
@@ -1839,7 +2194,8 @@ public sealed class AssistantDatabase : IDisposable
                         startLine,
                         endLine,
                         reader.GetString(5),
-                        Math.Max(0.1, reader.GetDouble(6))));
+                        Math.Max(0.1, reader.GetDouble(6)),
+                        reader.GetString(7)));
                 }
             }
             catch
@@ -1854,10 +2210,10 @@ public sealed class AssistantDatabase : IDisposable
             var likeTerm = tokens.Length > 0 ? tokens[0] : query.Trim();
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
-                SELECT d.id, d.relative_path, d.full_path, c.start_line, c.end_line, c.content
+                SELECT d.id, d.relative_path, d.full_path, c.start_line, c.end_line, c.content, COALESCE(c.section_breadcrumb, '')
                 FROM knowledge_chunks c
                 INNER JOIN knowledge_documents d ON d.id = c.doc_id
-                WHERE LOWER(c.content) LIKE @q OR LOWER(d.relative_path) LIKE @q
+                WHERE LOWER(c.content) LIKE @q OR LOWER(d.relative_path) LIKE @q OR LOWER(COALESCE(c.section_breadcrumb, '')) LIKE @q
                 LIMIT @lim;
                 """;
             cmd.Parameters.AddWithValue("@q", $"%{likeTerm.ToLowerInvariant()}%");
@@ -1872,7 +2228,8 @@ public sealed class AssistantDatabase : IDisposable
                     reader.GetInt32(3),
                     reader.GetInt32(4),
                     reader.GetString(5),
-                    1.0));
+                    1.0,
+                    reader.GetString(6)));
             }
         }
 
@@ -2205,30 +2562,58 @@ public sealed class AssistantDatabase : IDisposable
         };
     }
 
-    // --- Schema v3: Temporal Memory Evolution ---
+    // --- Schema v3/v8: Temporal Memory Evolution ---
 
     public bool SupersedeMemoryItem(string oldMemoryId, string newMemoryId)
     {
         lock (_writeLock)
         {
             using var conn = OpenConnection();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                UPDATE memory_items
-                SET status = 'archived',
-                    valid_until_utc = @now,
-                    superseded_by_id = @newId,
-                    updated_at_utc = @now
-                WHERE id = @oldId AND status = 'active';
-                """;
-            cmd.Parameters.AddWithValue("@oldId", oldMemoryId);
-            cmd.Parameters.AddWithValue("@newId", newMemoryId);
-            cmd.Parameters.AddWithValue("@now", FormatIso(DateTime.UtcNow));
-            return cmd.ExecuteNonQuery() > 0;
+            using var tx = conn.BeginTransaction();
+            var nowIso = FormatIso(DateTime.UtcNow);
+            int affected;
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    UPDATE memory_items
+                    SET status = 'superseded',
+                        valid_until_utc = @now,
+                        invalidated_at_utc = @now,
+                        superseded_by_id = @newId,
+                        updated_at_utc = @now
+                    WHERE id = @oldId AND status = 'active';
+                    """;
+                cmd.Parameters.AddWithValue("@oldId", oldMemoryId);
+                cmd.Parameters.AddWithValue("@newId", newMemoryId);
+                cmd.Parameters.AddWithValue("@now", nowIso);
+                affected = cmd.ExecuteNonQuery();
+            }
+
+            if (affected > 0)
+            {
+                using (var delFts = conn.CreateCommand())
+                {
+                    delFts.Transaction = tx;
+                    delFts.CommandText = "DELETE FROM memory_fts WHERE memory_id = @oldId;";
+                    delFts.Parameters.AddWithValue("@oldId", oldMemoryId);
+                    delFts.ExecuteNonQuery();
+                }
+                using (var delVec = conn.CreateCommand())
+                {
+                    delVec.Transaction = tx;
+                    delVec.CommandText = "DELETE FROM memory_vectors WHERE memory_id = @oldId;";
+                    delVec.Parameters.AddWithValue("@oldId", oldMemoryId);
+                    delVec.ExecuteNonQuery();
+                }
+            }
+
+            tx.Commit();
+            return affected > 0;
         }
     }
 
-    // --- Schema v3: Multi-Thread Conversations ---
+    // --- Schema v3/v8: Multi-Thread Conversations (incl. is_incognito) ---
 
     public void UpsertConversationThread(ConversationThreadRecord thread)
     {
@@ -2238,19 +2623,64 @@ public sealed class AssistantDatabase : IDisposable
             using var conn = OpenConnection();
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
-                INSERT INTO conversation_threads(id, title, is_pinned, created_at_utc, updated_at_utc)
-                VALUES(@id, @title, @pinned, @created, @updated)
+                INSERT INTO conversation_threads(id, title, is_pinned, is_incognito, created_at_utc, updated_at_utc)
+                VALUES(@id, @title, @pinned, @incog, @created, @updated)
                 ON CONFLICT(id) DO UPDATE SET
                     title = excluded.title,
                     is_pinned = excluded.is_pinned,
+                    is_incognito = excluded.is_incognito,
                     updated_at_utc = excluded.updated_at_utc;
                 """;
             cmd.Parameters.AddWithValue("@id", thread.Id);
             cmd.Parameters.AddWithValue("@title", thread.Title);
             cmd.Parameters.AddWithValue("@pinned", thread.IsPinned ? 1 : 0);
+            cmd.Parameters.AddWithValue("@incog", thread.IsIncognito ? 1 : 0);
             cmd.Parameters.AddWithValue("@created", FormatIso(thread.CreatedAtUtc));
             cmd.Parameters.AddWithValue("@updated", FormatIso(thread.UpdatedAtUtc));
             cmd.ExecuteNonQuery();
+        }
+    }
+
+    public ConversationThreadRecord? GetConversationThread(string threadId)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, title, is_pinned, COALESCE(is_incognito, 0), created_at_utc, updated_at_utc
+            FROM conversation_threads
+            WHERE id = @id
+            LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("@id", threadId);
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read())
+            return null;
+        return new ConversationThreadRecord
+        {
+            Id = reader.GetString(0),
+            Title = reader.GetString(1),
+            IsPinned = reader.GetInt32(2) != 0,
+            IsIncognito = reader.GetInt32(3) != 0,
+            CreatedAtUtc = ParseIso(reader.GetString(4)),
+            UpdatedAtUtc = ParseIso(reader.GetString(5))
+        };
+    }
+
+    public bool SetThreadIncognito(string threadId, bool isIncognito)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                UPDATE conversation_threads
+                SET is_incognito = @incog, updated_at_utc = @now
+                WHERE id = @id;
+                """;
+            cmd.Parameters.AddWithValue("@incog", isIncognito ? 1 : 0);
+            cmd.Parameters.AddWithValue("@now", FormatIso(DateTime.UtcNow));
+            cmd.Parameters.AddWithValue("@id", threadId);
+            return cmd.ExecuteNonQuery() > 0;
         }
     }
 
@@ -2261,7 +2691,7 @@ public sealed class AssistantDatabase : IDisposable
         if (string.IsNullOrWhiteSpace(searchQuery))
         {
             cmd.CommandText = """
-                SELECT id, title, is_pinned, created_at_utc, updated_at_utc
+                SELECT id, title, is_pinned, COALESCE(is_incognito, 0), created_at_utc, updated_at_utc
                 FROM conversation_threads
                 ORDER BY is_pinned DESC, updated_at_utc DESC
                 LIMIT @lim;
@@ -2270,7 +2700,7 @@ public sealed class AssistantDatabase : IDisposable
         else
         {
             cmd.CommandText = """
-                SELECT DISTINCT t.id, t.title, t.is_pinned, t.created_at_utc, t.updated_at_utc
+                SELECT DISTINCT t.id, t.title, t.is_pinned, COALESCE(t.is_incognito, 0), t.created_at_utc, t.updated_at_utc
                 FROM conversation_threads t
                 LEFT JOIN conversation_messages m ON m.thread_id = t.id
                 WHERE LOWER(t.title) LIKE LOWER(@q) OR LOWER(COALESCE(m.content, '')) LIKE LOWER(@q)
@@ -2289,8 +2719,9 @@ public sealed class AssistantDatabase : IDisposable
                 Id = reader.GetString(0),
                 Title = reader.GetString(1),
                 IsPinned = reader.GetInt32(2) != 0,
-                CreatedAtUtc = ParseIso(reader.GetString(3)),
-                UpdatedAtUtc = ParseIso(reader.GetString(4))
+                IsIncognito = reader.GetInt32(3) != 0,
+                CreatedAtUtc = ParseIso(reader.GetString(4)),
+                UpdatedAtUtc = ParseIso(reader.GetString(5))
             });
         }
         return list;
@@ -2573,14 +3004,14 @@ public sealed class AssistantDatabase : IDisposable
         using var cmd = conn.CreateCommand();
         cmd.CommandText = string.IsNullOrWhiteSpace(model)
             ? """
-              SELECT c.doc_id, d.relative_path, d.full_path, c.start_line, c.end_line, c.content, v.vector_blob
+              SELECT c.doc_id, d.relative_path, d.full_path, c.start_line, c.end_line, c.content, v.vector_blob, COALESCE(c.section_breadcrumb, '')
               FROM knowledge_chunk_vectors v
               JOIN knowledge_chunks c ON c.id = v.chunk_id
               JOIN knowledge_documents d ON d.id = c.doc_id
               LIMIT @lim;
               """
             : """
-              SELECT c.doc_id, d.relative_path, d.full_path, c.start_line, c.end_line, c.content, v.vector_blob
+              SELECT c.doc_id, d.relative_path, d.full_path, c.start_line, c.end_line, c.content, v.vector_blob, COALESCE(c.section_breadcrumb, '')
               FROM knowledge_chunk_vectors v
               JOIN knowledge_chunks c ON c.id = v.chunk_id
               JOIN knowledge_documents d ON d.id = c.doc_id
@@ -2607,7 +3038,8 @@ public sealed class AssistantDatabase : IDisposable
                 StartLine: reader.GetInt32(3),
                 EndLine: reader.GetInt32(4),
                 Snippet: reader.GetString(5),
-                Score: 0);
+                Score: 0,
+                SectionBreadcrumb: reader.GetString(7));
             results.Add((hit, vec));
         }
         return results;
@@ -2658,7 +3090,8 @@ public sealed class AssistantDatabase : IDisposable
         cmd.CommandText = string.IsNullOrWhiteSpace(model)
             ? """
               SELECT c.doc_id, d.relative_path, d.full_path, c.start_line, c.end_line, c.content,
-                     v.dimensions, COALESCE(v.quantization, 'f32'), COALESCE(v.scale, 1.0), v.vector_blob
+                     v.dimensions, COALESCE(v.quantization, 'f32'), COALESCE(v.scale, 1.0), v.vector_blob,
+                     COALESCE(c.section_breadcrumb, '')
               FROM knowledge_chunk_vectors v
               JOIN knowledge_chunks c ON c.id = v.chunk_id
               JOIN knowledge_documents d ON d.id = c.doc_id
@@ -2666,7 +3099,8 @@ public sealed class AssistantDatabase : IDisposable
               """
             : """
               SELECT c.doc_id, d.relative_path, d.full_path, c.start_line, c.end_line, c.content,
-                     v.dimensions, COALESCE(v.quantization, 'f32'), COALESCE(v.scale, 1.0), v.vector_blob
+                     v.dimensions, COALESCE(v.quantization, 'f32'), COALESCE(v.scale, 1.0), v.vector_blob,
+                     COALESCE(c.section_breadcrumb, '')
               FROM knowledge_chunk_vectors v
               JOIN knowledge_chunks c ON c.id = v.chunk_id
               JOIN knowledge_documents d ON d.id = c.doc_id
@@ -2691,7 +3125,8 @@ public sealed class AssistantDatabase : IDisposable
                 StartLine: reader.GetInt32(3),
                 EndLine: reader.GetInt32(4),
                 Snippet: reader.GetString(5),
-                Score: 0);
+                Score: 0,
+                SectionBreadcrumb: reader.GetString(10));
             results.Add((hit, reader.GetInt32(6), reader.GetString(7), (float)reader.GetDouble(8), blob));
         }
         return results;
@@ -3258,11 +3693,13 @@ public sealed class AssistantDatabase : IDisposable
                     id, proposed_content, category, memory_type, memory_key, sensitivity_tier,
                     scope_tags, scene_key, confidence, evidence_quote,
                     is_encrypted, ciphertext_blob, nonce_b64, tag_b64,
+                    proposal_kind, conflicting_memory_id, aad_version,
                     status, created_at_utc, resolved_at_utc)
                 VALUES(
                     @id, @content, @cat, @mtype, @key, @tier,
                     @scopes, @scene, @conf, @quote,
                     @enc, @cipher, @nonce, @tag,
+                    @pkind, @conflictId, @aadVer,
                     @status, @created, @resolved)
                 ON CONFLICT(id) DO UPDATE SET
                     proposed_content = excluded.proposed_content,
@@ -3274,6 +3711,9 @@ public sealed class AssistantDatabase : IDisposable
                     ciphertext_blob = excluded.ciphertext_blob,
                     nonce_b64 = excluded.nonce_b64,
                     tag_b64 = excluded.tag_b64,
+                    proposal_kind = excluded.proposal_kind,
+                    conflicting_memory_id = excluded.conflicting_memory_id,
+                    aad_version = excluded.aad_version,
                     status = excluded.status,
                     resolved_at_utc = excluded.resolved_at_utc;
                 """;
@@ -3291,6 +3731,9 @@ public sealed class AssistantDatabase : IDisposable
             cmd.Parameters.AddWithValue("@cipher", proposal.CiphertextBlob != null ? proposal.CiphertextBlob : DBNull.Value);
             cmd.Parameters.AddWithValue("@nonce", proposal.NonceB64);
             cmd.Parameters.AddWithValue("@tag", proposal.TagB64);
+            cmd.Parameters.AddWithValue("@pkind", string.IsNullOrWhiteSpace(proposal.ProposalKind) ? "sensitive_l2" : proposal.ProposalKind);
+            cmd.Parameters.AddWithValue("@conflictId", proposal.ConflictingMemoryId ?? "");
+            cmd.Parameters.AddWithValue("@aadVer", proposal.AadVersion);
             cmd.Parameters.AddWithValue("@status", proposal.Status);
             cmd.Parameters.AddWithValue("@created", FormatIso(proposal.CreatedAtUtc));
             cmd.Parameters.AddWithValue("@resolved", proposal.ResolvedAtUtc.HasValue ? FormatIso(proposal.ResolvedAtUtc.Value) : DBNull.Value);
@@ -3306,7 +3749,8 @@ public sealed class AssistantDatabase : IDisposable
             SELECT id, proposed_content, category, memory_type, memory_key, sensitivity_tier,
                    scope_tags, scene_key, confidence, evidence_quote,
                    is_encrypted, ciphertext_blob, nonce_b64, tag_b64,
-                   status, created_at_utc, resolved_at_utc
+                   status, created_at_utc, resolved_at_utc,
+                   COALESCE(proposal_kind, 'sensitive_l2'), COALESCE(conflicting_memory_id, ''), COALESCE(aad_version, 0)
             FROM pending_memory_proposals
             WHERE 1=1
             """;
@@ -3335,7 +3779,8 @@ public sealed class AssistantDatabase : IDisposable
             SELECT id, proposed_content, category, memory_type, memory_key, sensitivity_tier,
                    scope_tags, scene_key, confidence, evidence_quote,
                    is_encrypted, ciphertext_blob, nonce_b64, tag_b64,
-                   status, created_at_utc, resolved_at_utc
+                   status, created_at_utc, resolved_at_utc,
+                   COALESCE(proposal_kind, 'sensitive_l2'), COALESCE(conflicting_memory_id, ''), COALESCE(aad_version, 0)
             FROM pending_memory_proposals
             WHERE id = @id LIMIT 1;
             """;
@@ -3362,7 +3807,10 @@ public sealed class AssistantDatabase : IDisposable
         TagB64 = reader.GetString(13),
         Status = reader.GetString(14),
         CreatedAtUtc = ParseIso(reader.GetString(15)),
-        ResolvedAtUtc = reader.IsDBNull(16) ? null : ParseIso(reader.GetString(16))
+        ResolvedAtUtc = reader.IsDBNull(16) ? null : ParseIso(reader.GetString(16)),
+        ProposalKind = reader.GetString(17),
+        ConflictingMemoryId = reader.GetString(18),
+        AadVersion = reader.GetInt32(19)
     };
 
     public bool UpdatePendingProposalStatus(string id, string status)
@@ -3395,14 +3843,15 @@ public sealed class AssistantDatabase : IDisposable
             using var conn = OpenConnection();
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
-                INSERT INTO knowledge_vault(id, title, category, ciphertext_blob, nonce_b64, tag_b64, created_at_utc, updated_at_utc)
-                VALUES(@id, @title, @cat, @cipher, @nonce, @tag, @created, @updated)
+                INSERT INTO knowledge_vault(id, title, category, ciphertext_blob, nonce_b64, tag_b64, aad_version, created_at_utc, updated_at_utc)
+                VALUES(@id, @title, @cat, @cipher, @nonce, @tag, @aadVer, @created, @updated)
                 ON CONFLICT(id) DO UPDATE SET
                     title = excluded.title,
                     category = excluded.category,
                     ciphertext_blob = excluded.ciphertext_blob,
                     nonce_b64 = excluded.nonce_b64,
                     tag_b64 = excluded.tag_b64,
+                    aad_version = excluded.aad_version,
                     updated_at_utc = excluded.updated_at_utc;
                 """;
             cmd.Parameters.AddWithValue("@id", entry.Id);
@@ -3411,6 +3860,7 @@ public sealed class AssistantDatabase : IDisposable
             cmd.Parameters.AddWithValue("@cipher", entry.CiphertextBlob);
             cmd.Parameters.AddWithValue("@nonce", entry.NonceB64);
             cmd.Parameters.AddWithValue("@tag", entry.TagB64);
+            cmd.Parameters.AddWithValue("@aadVer", entry.AadVersion);
             cmd.Parameters.AddWithValue("@created", FormatIso(entry.CreatedAtUtc));
             cmd.Parameters.AddWithValue("@updated", FormatIso(entry.UpdatedAtUtc));
             cmd.ExecuteNonQuery();
@@ -3422,7 +3872,7 @@ public sealed class AssistantDatabase : IDisposable
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT id, title, category, ciphertext_blob, nonce_b64, tag_b64, created_at_utc, updated_at_utc
+            SELECT id, title, category, ciphertext_blob, nonce_b64, tag_b64, COALESCE(aad_version, 0), created_at_utc, updated_at_utc
             FROM knowledge_vault
             ORDER BY updated_at_utc DESC;
             """;
@@ -3438,8 +3888,9 @@ public sealed class AssistantDatabase : IDisposable
                 CiphertextBlob = (byte[])reader.GetValue(3),
                 NonceB64 = reader.GetString(4),
                 TagB64 = reader.GetString(5),
-                CreatedAtUtc = ParseIso(reader.GetString(6)),
-                UpdatedAtUtc = ParseIso(reader.GetString(7))
+                AadVersion = reader.GetInt32(6),
+                CreatedAtUtc = ParseIso(reader.GetString(7)),
+                UpdatedAtUtc = ParseIso(reader.GetString(8))
             });
         }
         return list;
@@ -3450,7 +3901,7 @@ public sealed class AssistantDatabase : IDisposable
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT id, title, category, ciphertext_blob, nonce_b64, tag_b64, created_at_utc, updated_at_utc
+            SELECT id, title, category, ciphertext_blob, nonce_b64, tag_b64, COALESCE(aad_version, 0), created_at_utc, updated_at_utc
             FROM knowledge_vault WHERE id = @id LIMIT 1;
             """;
         cmd.Parameters.AddWithValue("@id", id);
@@ -3465,8 +3916,9 @@ public sealed class AssistantDatabase : IDisposable
             CiphertextBlob = (byte[])reader.GetValue(3),
             NonceB64 = reader.GetString(4),
             TagB64 = reader.GetString(5),
-            CreatedAtUtc = ParseIso(reader.GetString(6)),
-            UpdatedAtUtc = ParseIso(reader.GetString(7))
+            AadVersion = reader.GetInt32(6),
+            CreatedAtUtc = ParseIso(reader.GetString(7)),
+            UpdatedAtUtc = ParseIso(reader.GetString(8))
         };
     }
 
@@ -3571,5 +4023,155 @@ public sealed class AssistantDatabase : IDisposable
             cmd.Parameters.AddWithValue("@details", details ?? "");
             cmd.ExecuteNonQuery();
         }
+    }
+
+    // --- Schema v8: Vector Index Queue & Prospective Memory Foresights ---
+
+    public void EnqueueVectorIndex(string targetKind, string targetId, DateTime? nextRetryUtc = null)
+    {
+        if (string.IsNullOrWhiteSpace(targetKind) || string.IsNullOrWhiteSpace(targetId))
+            return;
+
+        var now = DateTime.UtcNow;
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO vector_index_queue(id, target_kind, target_id, attempts, next_retry_utc, created_at_utc)
+                VALUES(@id, @kind, @tid, 0, @retry, @created)
+                ON CONFLICT(target_kind, target_id) DO UPDATE SET
+                    next_retry_utc = excluded.next_retry_utc;
+                """;
+            cmd.Parameters.AddWithValue("@id", Guid.NewGuid().ToString("N")[..12]);
+            cmd.Parameters.AddWithValue("@kind", targetKind);
+            cmd.Parameters.AddWithValue("@tid", targetId);
+            cmd.Parameters.AddWithValue("@retry", FormatIso(nextRetryUtc ?? now));
+            cmd.Parameters.AddWithValue("@created", FormatIso(now));
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public List<VectorIndexQueueRecord> ListDueVectorIndexQueue(DateTime? nowUtcOverride = null, int maxAttempts = 5, int limit = 50)
+    {
+        var nowUtc = (nowUtcOverride ?? DateTime.UtcNow).ToUniversalTime();
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, target_kind, target_id, attempts, next_retry_utc, created_at_utc
+            FROM vector_index_queue
+            WHERE attempts < @maxAtt AND next_retry_utc <= @now
+            ORDER BY next_retry_utc ASC
+            LIMIT @lim;
+            """;
+        cmd.Parameters.AddWithValue("@maxAtt", Math.Max(1, maxAttempts));
+        cmd.Parameters.AddWithValue("@now", FormatIso(nowUtc));
+        cmd.Parameters.AddWithValue("@lim", Math.Clamp(limit, 1, 200));
+        var list = new List<VectorIndexQueueRecord>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(new VectorIndexQueueRecord
+            {
+                Id = reader.GetString(0),
+                TargetKind = reader.GetString(1),
+                TargetId = reader.GetString(2),
+                Attempts = reader.GetInt32(3),
+                NextRetryUtc = ParseIso(reader.GetString(4)),
+                CreatedAtUtc = ParseIso(reader.GetString(5))
+            });
+        }
+        return list;
+    }
+
+    public void CompleteVectorIndexQueueItem(string targetKind, string targetId)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM vector_index_queue WHERE target_kind = @kind AND target_id = @tid;";
+            cmd.Parameters.AddWithValue("@kind", targetKind);
+            cmd.Parameters.AddWithValue("@tid", targetId);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public void FailVectorIndexQueueItem(string targetKind, string targetId, TimeSpan backoff)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                UPDATE vector_index_queue
+                SET attempts = attempts + 1,
+                    next_retry_utc = @next
+                WHERE target_kind = @kind AND target_id = @tid;
+                """;
+            cmd.Parameters.AddWithValue("@next", FormatIso(DateTime.UtcNow.Add(backoff)));
+            cmd.Parameters.AddWithValue("@kind", targetKind);
+            cmd.Parameters.AddWithValue("@tid", targetId);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public void UpsertMemoryForesight(MemoryForesightRecord foresight)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO memory_foresights(id, memory_id, trigger_cue, expires_at_utc, status, created_at_utc)
+                VALUES(@id, @mid, @cue, @exp, @status, @created)
+                ON CONFLICT(id) DO UPDATE SET
+                    trigger_cue = excluded.trigger_cue,
+                    expires_at_utc = excluded.expires_at_utc,
+                    status = excluded.status;
+                """;
+            cmd.Parameters.AddWithValue("@id", foresight.Id);
+            cmd.Parameters.AddWithValue("@mid", (object?)foresight.MemoryId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@cue", foresight.TriggerCue ?? "");
+            cmd.Parameters.AddWithValue("@exp", foresight.ExpiresAtUtc.HasValue ? FormatIso(foresight.ExpiresAtUtc.Value) : DBNull.Value);
+            cmd.Parameters.AddWithValue("@status", string.IsNullOrWhiteSpace(foresight.Status) ? "active" : foresight.Status);
+            cmd.Parameters.AddWithValue("@created", FormatIso(foresight.CreatedAtUtc));
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public List<MemoryForesightRecord> ListMemoryForesights(string? memoryId = null, string? statusFilter = "active")
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        var sql = "SELECT id, memory_id, trigger_cue, expires_at_utc, status, created_at_utc FROM memory_foresights WHERE 1=1";
+        if (!string.IsNullOrWhiteSpace(memoryId))
+        {
+            sql += " AND memory_id = @mid";
+            cmd.Parameters.AddWithValue("@mid", memoryId);
+        }
+        if (!string.IsNullOrWhiteSpace(statusFilter))
+        {
+            sql += " AND status = @status";
+            cmd.Parameters.AddWithValue("@status", statusFilter);
+        }
+        sql += " ORDER BY created_at_utc DESC;";
+        cmd.CommandText = sql;
+
+        var list = new List<MemoryForesightRecord>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(new MemoryForesightRecord
+            {
+                Id = reader.GetString(0),
+                MemoryId = reader.IsDBNull(1) ? null : reader.GetString(1),
+                TriggerCue = reader.GetString(2),
+                ExpiresAtUtc = reader.IsDBNull(3) ? null : ParseIso(reader.GetString(3)),
+                Status = reader.GetString(4),
+                CreatedAtUtc = ParseIso(reader.GetString(5))
+            });
+        }
+        return list;
     }
 }
