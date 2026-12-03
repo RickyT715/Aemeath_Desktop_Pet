@@ -615,6 +615,193 @@ mod tests {
     }
 
     #[test]
+    fn sec11_real_csharp_sync_envelope_payload_json_and_e2ee_ciphertext_base64() {
+        use aes_gcm::aead::{AeadInPlace, KeyInit};
+        use aes_gcm::{Aes256Gcm, Nonce};
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine;
+        use hmac::Hmac;
+        use pbkdf2::pbkdf2;
+        use sha2::Sha256;
+
+        // Part A: Unencrypted real C# CrossDeviceSyncService wire format
+        // ("schemaVersion", "payloadJson" raw JSON string, "content", "scopeTagsJson")
+        let plain_dir = tempdir().unwrap();
+        let plain_devices = plain_dir.path().join("devices");
+        std::fs::create_dir_all(&plain_devices).unwrap();
+
+        let csharp_plain_payload = serde_json::json!({
+            "memories": [
+                {
+                    "id": "cs-l2-plain",
+                    "category": "health",
+                    "memoryKey": "diet.allergy",
+                    "content": "我叫林晓明，对海鲜严重过敏，住在朝阳区建国路88号",
+                    "sensitivityTier": "L2",
+                    "scopeTagsJson": "[\"health\",\"dining\"]",
+                    "sceneKey": "health_and_diet",
+                    "memoryType": "belief",
+                    "confidence": 0.95,
+                    "importance": 0.9,
+                    "status": "active",
+                    "preventRelearn": false,
+                    "contentHash": "hash-cs-l2",
+                    "updatedAtUtc": "2026-12-03T10:00:00Z"
+                },
+                {
+                    "id": "cs-l0-plain",
+                    "category": "work",
+                    "memoryKey": "project.arch",
+                    "content": "Aemeath uses SQLite Schema v8 dual edition",
+                    "sensitivityTier": "L0",
+                    "scopeTagsJson": "[\"work\"]",
+                    "sceneKey": "work_and_engineering",
+                    "memoryType": "semantic",
+                    "confidence": 0.92,
+                    "importance": 0.85,
+                    "status": "active",
+                    "preventRelearn": false,
+                    "contentHash": "hash-cs-l0",
+                    "updatedAtUtc": "2026-12-03T10:00:00Z"
+                }
+            ],
+            "reminders": []
+        });
+        let csharp_plain_env = serde_json::json!({
+            "schemaVersion": 1,
+            "deviceId": "csharp-win11-plain",
+            "deviceName": "Workstation-CSharp",
+            "exportedAtUtc": "2026-12-03T10:00:00Z",
+            "encrypted": false,
+            "payloadJson": serde_json::to_string(&csharp_plain_payload).unwrap(),
+            "saltBase64": "",
+            "nonceBase64": "",
+            "ciphertextBase64": "",
+            "tagBase64": ""
+        });
+        std::fs::write(
+            plain_devices.join("csharp-win11-plain.jsonl"),
+            format!("{csharp_plain_env}\n"),
+        )
+        .unwrap();
+
+        let mgr_plain = make_manager();
+        let sync_plain = CrossDeviceSyncService::new(mgr_plain.clone());
+        let rep_plain = sync_plain
+            .sync_now(plain_dir.path(), "rust-peer-a", None)
+            .unwrap();
+        assert_eq!(rep_plain.rejected_unencrypted_l2, 1);
+        assert_eq!(rep_plain.imported_memories, 1);
+        assert!(mgr_plain
+            .db()
+            .get_memory_by_id("cs-l2-plain")
+            .unwrap()
+            .is_none());
+        let imported_l0 = mgr_plain
+            .db()
+            .get_memory_by_id("cs-l0-plain")
+            .unwrap()
+            .unwrap();
+        assert!(imported_l0.content.contains("SQLite Schema v8"));
+        assert!(imported_l0.scope_tags.contains("\"work\""));
+
+        // Part B: Encrypted real C# E2EE envelope ("saltBase64", "nonceBase64",
+        // "ciphertextBase64", "tagBase64", "schemaVersion", "content", "scopeTagsJson")
+        let e2ee_dir = tempdir().unwrap();
+        let e2ee_devices = e2ee_dir.path().join("devices");
+        std::fs::create_dir_all(&e2ee_devices).unwrap();
+
+        let passphrase = "csharp-rust-passphrase-2026";
+        let l2_secret = "我叫林晓明，对海鲜严重过敏，住在朝阳区建国路88号";
+        let csharp_e2ee_payload = serde_json::json!({
+            "memories": [
+                {
+                    "id": "cs-l2-e2ee",
+                    "category": "health",
+                    "memoryKey": "diet.allergy",
+                    "content": l2_secret,
+                    "sensitivityTier": "L2",
+                    "scopeTagsJson": "[\"health\",\"dining\"]",
+                    "sceneKey": "health_and_diet",
+                    "memoryType": "belief",
+                    "confidence": 0.96,
+                    "importance": 0.92,
+                    "status": "active",
+                    "preventRelearn": false,
+                    "contentHash": "hash-cs-l2-e2ee",
+                    "updatedAtUtc": "2026-12-03T11:00:00Z"
+                }
+            ],
+            "reminders": [
+                {
+                    "id": "cs-rem-1",
+                    "title": "Verify C# <-> Rust sync parity",
+                    "notes": "From C# peer",
+                    "dueAtUtc": "2026-12-04T09:00:00Z",
+                    "recurrence": "",
+                    "status": "pending",
+                    "snoozedUntilUtc": null,
+                    "source": "manual",
+                    "createdAtUtc": "2026-12-03T10:00:00Z",
+                    "updatedAtUtc": "2026-12-03T11:00:00Z"
+                }
+            ]
+        });
+
+        let salt = [0x11u8; 16];
+        let nonce = [0x22u8; 12];
+        let mut key = [0u8; 32];
+        let _ = pbkdf2::<Hmac<Sha256>>(passphrase.as_bytes(), &salt, 100_000, &mut key);
+        let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+        let mut buf = serde_json::to_vec(&csharp_e2ee_payload).unwrap();
+        let tag = cipher
+            .encrypt_in_place_detached(Nonce::from_slice(&nonce), b"", &mut buf)
+            .unwrap();
+
+        let csharp_e2ee_env = serde_json::json!({
+            "schemaVersion": 1,
+            "deviceId": "csharp-win11-e2ee",
+            "deviceName": "Laptop-CSharp",
+            "exportedAtUtc": "2026-12-03T11:00:00Z",
+            "encrypted": true,
+            "payloadJson": "",
+            "saltBase64": B64.encode(salt),
+            "nonceBase64": B64.encode(nonce),
+            "ciphertextBase64": B64.encode(&buf),
+            "tagBase64": B64.encode(tag)
+        });
+        std::fs::write(
+            e2ee_devices.join("csharp-win11-e2ee.jsonl"),
+            format!("{csharp_e2ee_env}\n"),
+        )
+        .unwrap();
+
+        let mgr_e2ee = make_manager();
+        let sync_e2ee = CrossDeviceSyncService::new(mgr_e2ee.clone());
+        let rep_e2ee = sync_e2ee
+            .sync_now(e2ee_dir.path(), "rust-peer-b", Some(passphrase))
+            .unwrap();
+        assert_eq!(rep_e2ee.rejected_unencrypted_l2, 0);
+        assert_eq!(rep_e2ee.imported_memories, 1);
+        assert_eq!(rep_e2ee.imported_reminders, 1);
+
+        let imported_l2 = mgr_e2ee
+            .db()
+            .get_memory_by_id("cs-l2-e2ee")
+            .unwrap()
+            .unwrap();
+        assert!(imported_l2.is_encrypted);
+        assert_eq!(imported_l2.aad_version, AAD_VERSION_V8);
+        assert!(imported_l2.scope_tags.contains("\"health\""));
+        assert!(imported_l2.scope_tags.contains("\"dining\""));
+        assert!(!imported_l2.content.contains("林晓明"));
+        assert_eq!(
+            mgr_e2ee.crypto().resolve_plaintext_content(&imported_l2),
+            l2_secret
+        );
+    }
+
+    #[test]
     fn mem02_encrypted_l2_value_update_supersedes_instead_of_deduping() {
         let mgr = make_manager();
         let m1 = mgr

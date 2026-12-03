@@ -24,20 +24,31 @@ const PBKDF2_ITERATIONS: u32 = 100_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SyncEnvelope {
+    #[serde(default = "default_sync_version", alias = "schemaVersion")]
     version: u32,
     #[serde(alias = "deviceId")]
     device_id: String,
-    #[serde(alias = "exportedAtUtc")]
+    #[serde(default, alias = "exportedAtUtc")]
     exported_at_utc: String,
     encrypted: bool,
-    #[serde(default, alias = "saltB64")]
+    #[serde(default, alias = "saltB64", alias = "saltBase64")]
     salt_b64: String,
-    #[serde(default, alias = "nonceB64")]
+    #[serde(default, alias = "nonceB64", alias = "nonceBase64")]
     nonce_b64: String,
-    #[serde(default, alias = "tagB64")]
+    #[serde(default, alias = "tagB64", alias = "tagBase64")]
     tag_b64: String,
-    #[serde(alias = "payloadB64")]
+    #[serde(default, alias = "payloadB64", alias = "ciphertextBase64")]
     payload_b64: String,
+    #[serde(
+        default,
+        alias = "payloadJson",
+        skip_serializing_if = "String::is_empty"
+    )]
+    payload_json: String,
+}
+
+fn default_sync_version() -> u32 {
+    8
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,7 +69,11 @@ struct SyncMemoryRecord {
     plaintext_content: String,
     #[serde(default = "default_tier", alias = "sensitivityTier")]
     sensitivity_tier: String,
-    #[serde(default = "default_scopes", alias = "scopeTags")]
+    #[serde(
+        default = "default_scopes",
+        alias = "scopeTags",
+        alias = "scopeTagsJson"
+    )]
     scope_tags: String,
     #[serde(default, alias = "sceneKey")]
     scene_key: String,
@@ -201,7 +216,7 @@ impl CrossDeviceSyncService {
                 .map_err(|e| anyhow!("E2EE encrypt failed: {e}"))?;
 
             SyncEnvelope {
-                version: 7,
+                version: 8,
                 device_id: device_id.to_string(),
                 exported_at_utc: Utc::now().to_rfc3339(),
                 encrypted: true,
@@ -209,10 +224,11 @@ impl CrossDeviceSyncService {
                 nonce_b64: B64.encode(nonce),
                 tag_b64: B64.encode(tag),
                 payload_b64: B64.encode(buf),
+                payload_json: String::new(),
             }
         } else {
             SyncEnvelope {
-                version: 7,
+                version: 8,
                 device_id: device_id.to_string(),
                 exported_at_utc: Utc::now().to_rfc3339(),
                 encrypted: false,
@@ -220,6 +236,7 @@ impl CrossDeviceSyncService {
                 nonce_b64: String::new(),
                 tag_b64: String::new(),
                 payload_b64: B64.encode(payload_bytes),
+                payload_json: String::new(),
             }
         };
 
@@ -266,6 +283,8 @@ impl CrossDeviceSyncService {
                         )
                         .map_err(|_| anyhow!("E2EE passphrase mismatch or tampered sync packet"))?;
                     buf
+                } else if !env.payload_json.trim().is_empty() {
+                    env.payload_json.into_bytes()
                 } else {
                     B64.decode(&env.payload_b64)?
                 };

@@ -1,12 +1,13 @@
 use crate::llm::{ChatTurn, ToolCallSpec, UnifiedLlmClient};
 use aemeath_core::{
     secret_keys, AemeathStats, AppConfig, AssistantDatabase, ConversationMessage,
-    MemoryEgressDestination, MemorySensitivityTier, Reminder, SecretStore,
+    EgressDecisionKind, MemoryEgressDestination, MemorySensitivityTier, Reminder, SecretStore,
 };
 use aemeath_knowledge::{wrap_untrusted_data, ContextWindowManager, LocalKnowledgeService};
 use aemeath_memory::{
-    strip_external_markdown_images, CanonicalMemoryManager, PreferenceExtractionService,
-    PrivacySensitivityClassifier,
+    strip_external_markdown_images, CanonicalMemoryManager, ContextualIntegrityGate,
+    PreferenceExtractionService, PrivacySensitivityClassifier, PseudonymMap,
+    ReversiblePseudonymizer,
 };
 use aemeath_runtime::LocalIntentRouter;
 use anyhow::Result;
@@ -204,7 +205,7 @@ impl NativeReactAgent {
         } else {
             MemoryEgressDestination::CloudLlm
         };
-        let (mem_block, _) =
+        let (mut mem_block, _) =
             self.memory
                 .recall_for_destination(&req.message, 6, destination, config.work_mode)?;
 
@@ -273,11 +274,14 @@ impl NativeReactAgent {
                     "search_web" | "rag_retrieve" | "read_screen"
                 );
                 let result_json = self
-                    .execute_tool_with_guard(
+                    .execute_tool_with_context_and_map(
                         &call.name,
                         &call.args,
                         turn_had_untrusted,
                         is_incognito,
+                        destination,
+                        config.work_mode,
+                        Some(&mut mem_block.pseudonym_map),
                     )
                     .await;
                 if call_is_untrusted_source {
@@ -296,9 +300,10 @@ impl NativeReactAgent {
             }
         }
 
-        // 5. Option B: restore pseudonymized placeholders ONLY inside local response + strip external Markdown images
-        let restored_reply =
-            strip_external_markdown_images(&mem_block.pseudonym_map.restore(&final_reply));
+        // 5. Strip external Markdown image exfiltration URLs BEFORE Option B pseudonym restoration
+        //    so restored PII can never appear inside or break an external image URL!
+        let stripped_reply = strip_external_markdown_images(&final_reply);
+        let restored_reply = mem_block.pseudonym_map.restore(&stripped_reply);
 
         // 6. Option A: automatic preference extraction (suppressed in /incognito threads and tainted turns!)
         if !is_incognito {
@@ -327,18 +332,70 @@ impl NativeReactAgent {
 
     /// Executes any of the 11 native Rust agent tools without taint/incognito flags (compatibility wrapper).
     pub async fn execute_tool(&self, name: &str, args: &Value) -> String {
-        self.execute_tool_with_guard(name, args, false, false).await
+        self.execute_tool_with_context(
+            name,
+            args,
+            false,
+            false,
+            MemoryEgressDestination::CloudLlm,
+            false,
+        )
+        .await
     }
 
     /// Executes a tool with mid-loop CaMeL taint guard and `/incognito` thread enforcement.
-    /// Once `turn_tainted == true`, mutating tools (`save_memory`, `update_user_block`, and mutating
-    /// `manage_todo` actions) are deterministically blocked!
+    /// Defaults to CloudLlm egress destination and non-WorkMode.
     pub async fn execute_tool_with_guard(
         &self,
         name: &str,
         args: &Value,
         turn_tainted: bool,
         is_incognito: bool,
+    ) -> String {
+        self.execute_tool_with_context(
+            name,
+            args,
+            turn_tainted,
+            is_incognito,
+            MemoryEgressDestination::CloudLlm,
+            false,
+        )
+        .await
+    }
+
+    /// Executes a tool with full security & privacy context: CaMeL taint guard, `/incognito` flag,
+    /// egress destination (Cloud vs Local), and Work Mode isolation.
+    pub async fn execute_tool_with_context(
+        &self,
+        name: &str,
+        args: &Value,
+        turn_tainted: bool,
+        is_incognito: bool,
+        destination: MemoryEgressDestination,
+        is_work_mode: bool,
+    ) -> String {
+        self.execute_tool_with_context_and_map(
+            name,
+            args,
+            turn_tainted,
+            is_incognito,
+            destination,
+            is_work_mode,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_tool_with_context_and_map(
+        &self,
+        name: &str,
+        args: &Value,
+        turn_tainted: bool,
+        is_incognito: bool,
+        destination: MemoryEgressDestination,
+        is_work_mode: bool,
+        pseudonym_map: Option<&mut PseudonymMap>,
     ) -> String {
         let is_mutating_todo = name == "manage_todo"
             && args
@@ -377,7 +434,9 @@ impl NativeReactAgent {
             }
             "manage_todo" => self.tool_manage_todo(args),
             "save_memory" => self.tool_save_memory(args),
-            "retrieve_memory" => self.tool_retrieve_memory(args),
+            "retrieve_memory" => {
+                self.tool_retrieve_memory(args, destination, is_work_mode, pseudonym_map)
+            }
             "update_user_block" => self.tool_update_user_block(args),
             "rag_retrieve" => self.tool_rag_retrieve(args),
             "kb.expand_lines" => self.tool_expand_kb_lines(args),
@@ -566,29 +625,67 @@ impl NativeReactAgent {
         }
     }
 
-    fn tool_retrieve_memory(&self, args: &Value) -> String {
+    fn tool_retrieve_memory(
+        &self,
+        args: &Value,
+        destination: MemoryEgressDestination,
+        is_work_mode: bool,
+        pseudonym_map: Option<&mut PseudonymMap>,
+    ) -> String {
         let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+        let query_scopes = PrivacySensitivityClassifier::infer_scopes(&query.to_lowercase(), "");
+        let mut local_map = PseudonymMap::default();
+        let active_map = pseudonym_map.unwrap_or(&mut local_map);
+
         match self.memory.recall_sync(query, 5) {
             Ok(res) => {
-                let items: Vec<Value> = res
-                    .items
-                    .iter()
-                    .map(|m| {
-                        let safe = if m.is_encrypted {
-                            m.search_summary.clone()
-                        } else {
-                            m.content.clone()
-                        };
-                        json!({
-                            "id": m.id,
-                            "content": safe,
-                            "category": m.category,
-                            "tier": m.sensitivity_tier,
-                            "importance": m.importance
-                        })
-                    })
-                    .collect();
-                json!({"status": "success", "memories": items, "latency_us": res.telemetry.latency_us}).to_string()
+                let mut items = Vec::new();
+                let mut blocked_count = 0usize;
+                for m in &res.items {
+                    let decision = ContextualIntegrityGate::evaluate(
+                        m,
+                        destination,
+                        Some(&query_scopes),
+                        is_work_mode,
+                    );
+                    match decision.kind {
+                        EgressDecisionKind::Block => {
+                            blocked_count += 1;
+                        }
+                        EgressDecisionKind::AllowDirect | EgressDecisionKind::AllowScoped => {
+                            let safe = self.memory.crypto().resolve_plaintext_content(m);
+                            if !safe.trim().is_empty() {
+                                items.push(json!({
+                                    "id": m.id,
+                                    "content": safe,
+                                    "category": m.category,
+                                    "tier": m.sensitivity_tier,
+                                    "importance": m.importance
+                                }));
+                            }
+                        }
+                        EgressDecisionKind::Pseudonymize => {
+                            let plain = self.memory.crypto().resolve_plaintext_content(m);
+                            let masked = ReversiblePseudonymizer::pseudonymize(&plain, active_map);
+                            if !masked.trim().is_empty() {
+                                items.push(json!({
+                                    "id": m.id,
+                                    "content": masked,
+                                    "category": m.category,
+                                    "tier": "L2-Pseudonymized",
+                                    "importance": m.importance
+                                }));
+                            }
+                        }
+                    }
+                }
+                json!({
+                    "status": "success",
+                    "memories": items,
+                    "blocked_count": blocked_count,
+                    "latency_us": res.telemetry.latency_us
+                })
+                .to_string()
             }
             Err(e) => json!({"status": "error", "message": e.to_string()}).to_string(),
         }
