@@ -81,8 +81,8 @@ public sealed class AntigravityChatServiceTests : IDisposable
         Assert.Contains("Prefers concise Chinese replies", pkg.CombinedPrompt);
         Assert.Contains("Tag v4.0 release", pkg.CombinedPrompt);
         Assert.Contains("release-checklist", pkg.CombinedPrompt);
-        Assert.Contains("<untrusted_data source=\"desktop_context\">", pkg.CombinedPrompt);
-        Assert.Contains("<untrusted_data source=\"local_knowledge_base\">", pkg.CombinedPrompt);
+        Assert.Contains("<untrusted_data kind=\"desktop_context\" nonce=\"", pkg.CombinedPrompt);
+        Assert.Contains("<untrusted_data kind=\"local_knowledge_base\" nonce=\"", pkg.CombinedPrompt);
         Assert.Contains("Qwen3-Embedding-0.6B SQ8", pkg.CombinedPrompt);
         Assert.Contains("[user]: We are shipping v4 today.", pkg.CombinedPrompt);
         Assert.Contains("<user_message>", pkg.CombinedPrompt);
@@ -303,8 +303,9 @@ public sealed class AntigravityChatServiceTests : IDisposable
         var consolidation = new MemoryConsolidationService(db, memory, reminders);
         var skills = new SkillEngineService(dataDir);
 
-        // Seed real assistant state: memory, due reminder, indexed KB doc, explicit clipboard context, and history
-        memory.AddMemory("User prefers bilingual Chinese + English technical explanations", "preference", "lang_style");
+        // Seed real assistant state: pinned core preference, due reminder, indexed KB doc, explicit clipboard context, and history
+        var pinnedPref = memory.AddMemory("User prefers bilingual Chinese + English technical explanations", "preference", "lang_style")!;
+        memory.SetPinned(pinnedPref.Id, true);
         reminders.CreateReminder("Review Antigravity bridge PR", DateTime.UtcNow.AddMinutes(-5));
         kb.AddAndIndexFolder(kbDir, "Project Docs");
         context.AttachClipboardText("Active editor snippet: AntigravityChatService integration check");

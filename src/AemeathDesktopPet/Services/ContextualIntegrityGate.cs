@@ -131,12 +131,12 @@ public static class ContextualIntegrityGate
             return new MemoryEgressDecision(EgressDecisionKind.AllowScoped, "L0 work/general allowed.");
         }
 
-        // Cross-device sync rules
+        // Cross-device sync rules (V8.1 A2: plain sync exports ONLY L0, NEVER L1/L2)
         if (destination == MemoryEgressDestination.CrossDeviceSyncPlain)
         {
-            return tier == MemorySensitivityTier.L2_SensitivePrivate
-                ? new MemoryEgressDecision(EgressDecisionKind.Block, "L2 requires AES-256-GCM encrypted sync.")
-                : new MemoryEgressDecision(EgressDecisionKind.AllowDirect, "L0/L1 allowed in sync.");
+            return tier == MemorySensitivityTier.L0_General
+                ? new MemoryEgressDecision(EgressDecisionKind.AllowDirect, "L0 general allowed in unencrypted sync.")
+                : new MemoryEgressDecision(EgressDecisionKind.Block, $"{tier} requires AES-256-GCM encrypted sync.");
         }
 
         if (destination == MemoryEgressDestination.CrossDeviceSyncEncrypted)
@@ -144,10 +144,12 @@ public static class ContextualIntegrityGate
             return new MemoryEgressDecision(EgressDecisionKind.AllowDirect, "L0/L1/L2 allowed in E2EE AES-256-GCM sync.");
         }
 
-        // Work PC Mode restricts personal L1/L2 unless explicitly work-scoped
-        if (isWorkMode && tier >= MemorySensitivityTier.L1_PersonalPreference && !itemScopes.Contains("work"))
+        // Work PC Mode unconditionally blocks ALL L2/L3 (even if co-tagged with "work")
+        // and blocks personal L1 unless explicitly work-scoped.
+        if (isWorkMode && (tier >= MemorySensitivityTier.L2_SensitivePrivate ||
+            (tier == MemorySensitivityTier.L1_PersonalPreference && !itemScopes.Contains("work"))))
         {
-            return new MemoryEgressDecision(EgressDecisionKind.Block, "Work PC Mode blocks personal L1/L2 memories.");
+            return new MemoryEgressDecision(EgressDecisionKind.Block, "Work PC Mode blocks L2/L3 and personal L1 memories.");
         }
 
         // Local Ollama: stays 100% on-device -> L0/L1 allowed directly; L2 decrypted on-device when scope matches
@@ -289,17 +291,44 @@ public static class ContextualIntegrityGate
             Telemetry: finalTelemetry);
     }
 
+    /// <summary>
+    /// Evaluates a single memory item for a specific destination + Work Mode and returns the safe
+    /// outbound text (applying Option B reversible pseudonymization whenever required), or null if blocked.
+    /// </summary>
+    public static string? ResolveSafeOutgoingText(
+        CanonicalMemoryItem item,
+        MemoryEgressDestination destination,
+        PseudonymMap pseudonymMap,
+        MemoryCryptoService? crypto = null,
+        IReadOnlyCollection<string>? queryScopes = null,
+        bool isWorkMode = false)
+    {
+        var decision = Evaluate(item, destination, queryScopes, isWorkMode);
+        if (decision.Action == EgressDecisionKind.Block)
+            return null;
+
+        var plaintext = item.IsEncrypted &&
+                        !string.IsNullOrWhiteSpace(item.Content) &&
+                        item.Content != MemoryCryptoService.EncryptedDiskPlaceholder
+            ? item.Content
+            : (crypto != null ? crypto.ResolvePlaintextContent(item) : item.Content);
+        if (string.IsNullOrWhiteSpace(plaintext) || plaintext == MemoryCryptoService.EncryptedDiskPlaceholder)
+            return null;
+
+        return decision.Action == EgressDecisionKind.Pseudonymize
+            ? ReversiblePseudonymizer.Pseudonymize(plaintext, pseudonymMap)
+            : plaintext;
+    }
+
     private static bool HasScopeOverlap(IReadOnlyCollection<string> itemScopes, IReadOnlyCollection<string> queryScopes)
     {
-        // Specific non-general overlap
+        // V8.1 Security: require explicit non-general scope overlap (NEVER allow "general" wildcard to match L2!)
         foreach (var scope in itemScopes)
         {
-            if (scope != "general" && queryScopes.Contains(scope, StringComparer.OrdinalIgnoreCase))
+            if (!string.Equals(scope, "general", StringComparison.OrdinalIgnoreCase) &&
+                queryScopes.Contains(scope, StringComparer.OrdinalIgnoreCase))
                 return true;
         }
-        // If item itself is tagged only "general", allow when query has general
-        return itemScopes.Count == 1
-               && itemScopes.Contains("general", StringComparer.OrdinalIgnoreCase)
-               && queryScopes.Contains("general", StringComparer.OrdinalIgnoreCase);
+        return false;
     }
 }

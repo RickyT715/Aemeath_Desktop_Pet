@@ -134,12 +134,12 @@ public sealed class ContextWindowManager
             sb.AppendLine(toolCatalogSummary.Trim());
         }
 
-        var pinnedMemory = _memory.FormatForPrompt(maxItems: maxPinnedMemories, isWorkMode: effectiveWorkMode);
-        if (!string.IsNullOrWhiteSpace(pinnedMemory))
-        {
-            sb.AppendLine();
-            sb.AppendLine(pinnedMemory);
-        }
+        // V8.1 Security (System Prompt De-Escalation): NEVER inject ordinary unpinned memories
+        // into the trusted `system` prefix. Explicitly pinned memories are placed in the turn
+        // data context (user turn tail) subject to ContextualIntegrityGate + WorkMode!
+        _ = assistantName;
+        _ = maxPinnedMemories;
+        _ = effectiveWorkMode;
 
         var prefix = sb.ToString().TrimEnd();
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(prefix)))[..16].ToLowerInvariant();
@@ -149,9 +149,10 @@ public sealed class ContextWindowManager
     /// <summary>
     /// Prepares a fully budgeted, KV-cache-friendly context window for the current turn:
     /// - Loads any existing non-destructive anchored compaction summary for the thread
+    /// - Enforces V8.1 P0-02 Option B Turn-2 history protection (`llm_safe_content` + outbound scrub)
     /// - Applies Tier-1 Observation Masking + Head/Tail disk offloading to older verbose payloads
-    /// - Auto-triggers Tier-2 Factory-style Anchored Compaction when utilization >= AutoCompactRatio
-    /// - Places dynamic wall-clock timestamp, desktop context, and RAG snippets strictly at the tail!
+    /// - Auto-triggers Tier-2 Factory-style Anchored Compaction when utilization &gt;= AutoCompactRatio
+    /// - Places dynamic wall-clock timestamp, pinned/recalled memory, desktop context, and RAG snippets strictly at the tail!
     /// </summary>
     public PreparedContextWindow PrepareWindow(
         string? threadId,
@@ -162,12 +163,16 @@ public sealed class ContextWindowManager
         IReadOnlyList<KnowledgeSearchHit>? ragHits = null,
         string? toolCatalogSummary = null,
         string? dynamicMemoryBlock = null,
-        bool? isWorkModeOverride = null)
+        bool? isWorkModeOverride = null,
+        MemoryEgressDestination destination = MemoryEgressDestination.CloudLlm)
     {
+        var effectiveWorkMode = isWorkModeOverride ?? IsWorkModeActive();
         var (stablePrefix, prefixHash) = BuildStableSystemPrefix(
             toolCatalogSummary: toolCatalogSummary,
-            isWorkModeOverride: isWorkModeOverride);
+            isWorkModeOverride: effectiveWorkMode);
         var prefixTokens = EstimateTokens(stablePrefix);
+        var requireSafeHistory = effectiveWorkMode || destination != MemoryEgressDestination.LocalOllama;
+        var historyPseudonymMap = new PseudonymMap();
 
         // 1. Resolve full raw thread messages (preserving non-destructive compaction anchor)
         var rawRecords = !string.IsNullOrWhiteSpace(threadId)
@@ -222,7 +227,13 @@ public sealed class ContextWindowManager
             activeRecords = activeRecords.Take(activeRecords.Count - 1).ToList();
         }
 
-        // 2. Build dynamic current-turn tail (keeps prefix byte-identical for KV-cache!)
+        // 2. Build dynamic current-turn tail (includes explicitly pinned-only memories as turn data, never system!)
+        var pinnedTurnBlock = _memory.FormatForPrompt(
+            maxItems: 6,
+            isWorkMode: effectiveWorkMode,
+            pinnedOnly: true);
+        var combinedMemoryBlock = MergeMemoryBlocks(pinnedTurnBlock, dynamicMemoryBlock);
+
         var offloadedCount = 0;
         var turnContainsUntrusted = (attachments is { Count: > 0 }) || (ragHits is { Count: > 0 });
         var currentTurnPrompt = BuildDynamicTurnTail(
@@ -230,18 +241,23 @@ public sealed class ContextWindowManager
             userInput ?? "",
             attachments,
             ragHits,
-            dynamicMemoryBlock,
+            combinedMemoryBlock,
             ref offloadedCount);
 
-        // 3. Tier-1 Condenser: Observation Masking + Head/Tail offloading on older messages
+        // 3. Tier-1 Condenser: Option B Turn-2 safe history + Observation Masking + Head/Tail offloading
         var (maskedHistory, microCompactedCount) = ApplyTier1ObservationMasking(
             threadId ?? "ephemeral",
             activeRecords,
+            requireSafeHistory,
+            effectiveWorkMode,
+            historyPseudonymMap,
             ref offloadedCount);
 
-        var summaryMessage = existingCompaction != null && !string.IsNullOrWhiteSpace(existingCompaction.SummaryMarkdown)
-            ? new ChatMessage("assistant", $"[Anchored Thread Context Snapshot · ×{existingCompaction.CompactionCount}]\n{existingCompaction.SummaryMarkdown}")
-            : null;
+        var summaryMessage = BuildSafeCompactionMessage(
+            existingCompaction,
+            requireSafeHistory,
+            effectiveWorkMode,
+            historyPseudonymMap);
 
         var totalTokens = prefixTokens
             + (summaryMessage != null ? EstimateTokens(summaryMessage.Content) : 0)
@@ -262,14 +278,22 @@ public sealed class ContextWindowManager
             {
                 autoCompacted = true;
                 compactionCount = compacted.CompactionCount;
-                summaryMessage = new ChatMessage(
-                    "assistant",
-                    $"[Anchored Thread Context Snapshot · ×{compacted.CompactionCount}]\n{compacted.SummaryMarkdown}");
+                summaryMessage = BuildSafeCompactionMessage(
+                    compacted,
+                    requireSafeHistory,
+                    effectiveWorkMode,
+                    historyPseudonymMap);
 
                 var tailRecords = activeRecords.TakeLast(4).ToList();
-                (maskedHistory, microCompactedCount) = ApplyTier1ObservationMasking(threadId, tailRecords, ref offloadedCount);
+                (maskedHistory, microCompactedCount) = ApplyTier1ObservationMasking(
+                    threadId,
+                    tailRecords,
+                    requireSafeHistory,
+                    effectiveWorkMode,
+                    historyPseudonymMap,
+                    ref offloadedCount);
                 totalTokens = prefixTokens
-                    + EstimateTokens(summaryMessage.Content)
+                    + (summaryMessage != null ? EstimateTokens(summaryMessage.Content) : 0)
                     + maskedHistory.Sum(m => EstimateTokens(m.Content))
                     + EstimateTokens(currentTurnPrompt);
             }
@@ -390,10 +414,12 @@ public sealed class ContextWindowManager
         var anchor = ParseAnchor(existing?.SummaryJson);
         var originalTokens = (existing?.CompactedTokenEstimate ?? 0) + slice.Sum(m => EstimateTokens(m.Content));
 
-        // Merge incrementally into Factory.ai 6-slot anchors (never rewrite prose from scratch!)
+        // Merge incrementally into Factory.ai 6-slot anchors (prefer llm_safe_content so summaries never leak PII!)
+        var compactMap = new PseudonymMap();
         foreach (var msg in slice)
         {
-            var text = (msg.Content ?? "").Trim();
+            var rawCandidate = !string.IsNullOrWhiteSpace(msg.LlmSafeContent) ? msg.LlmSafeContent : (msg.Content ?? "");
+            var text = ScrubTextForCloudHistory(rawCandidate, isWorkMode: false, compactMap).Trim();
             if (string.IsNullOrEmpty(text))
                 continue;
 
@@ -464,6 +490,9 @@ public sealed class ContextWindowManager
     private (List<ChatMessage> Messages, int MicroCompactedCount) ApplyTier1ObservationMasking(
         string threadId,
         List<ConversationMessageRecord> records,
+        bool requireSafeHistory,
+        bool isWorkMode,
+        PseudonymMap historyPseudonymMap,
         ref int offloadedCount)
     {
         var result = new List<ChatMessage>(records.Count);
@@ -473,7 +502,18 @@ public sealed class ContextWindowManager
         for (var i = 0; i < records.Count; i++)
         {
             var rec = records[i];
-            var content = rec.Content ?? "";
+            string content;
+            if (requireSafeHistory)
+            {
+                var baseText = !string.IsNullOrWhiteSpace(rec.LlmSafeContent)
+                    ? rec.LlmSafeContent
+                    : (rec.Content ?? "");
+                content = ScrubTextForCloudHistory(baseText, isWorkMode, historyPseudonymMap);
+            }
+            else
+            {
+                content = rec.Content ?? "";
+            }
 
             // Offload oversized payloads (>6000 chars) with Codex Head+Tail preservation
             if (content.Length > LargePayloadOffloadCharThreshold)
@@ -503,6 +543,69 @@ public sealed class ContextWindowManager
         }
 
         return (result, microCompacted);
+    }
+
+    private static ChatMessage? BuildSafeCompactionMessage(
+        ThreadCompactionRecord? compaction,
+        bool requireSafeHistory,
+        bool isWorkMode,
+        PseudonymMap historyPseudonymMap)
+    {
+        if (compaction == null || string.IsNullOrWhiteSpace(compaction.SummaryMarkdown))
+            return null;
+
+        var summaryText = requireSafeHistory
+            ? ScrubTextForCloudHistory(compaction.SummaryMarkdown, isWorkMode, historyPseudonymMap)
+            : compaction.SummaryMarkdown;
+        return new ChatMessage(
+            "assistant",
+            $"[Anchored Thread Context Snapshot · ×{compaction.CompactionCount}]\n{summaryText}");
+    }
+
+    /// <summary>
+    /// V8.1 P0-02 Outbound History Scrubber: guarantees historical messages and compaction summaries
+    /// NEVER re-leak restored Option B PII or personal L2 context on Turn 2+ or after switching to Work Mode!
+    /// </summary>
+    public static string ScrubTextForCloudHistory(string? text, bool isWorkMode, PseudonymMap? map = null)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return "";
+
+        var (redacted, _) = ContextCaptureService.RedactSensitiveText(text);
+        var effectiveMap = map ?? new PseudonymMap();
+        var pseudonymized = ReversiblePseudonymizer.Pseudonymize(redacted, effectiveMap);
+
+        if (isWorkMode)
+        {
+            var preCls = PrivacySensitivityClassifier.Classify(redacted, category: null, explicitTier: null);
+            var postCls = PrivacySensitivityClassifier.Classify(pseudonymized, category: null, explicitTier: null);
+            var hasOptionBPlaceholder =
+                pseudonymized.Contains("[PERSON_", StringComparison.Ordinal) ||
+                pseudonymized.Contains("[ADDRESS_", StringComparison.Ordinal) ||
+                pseudonymized.Contains("[AMOUNT_", StringComparison.Ordinal) ||
+                pseudonymized.Contains("[CONTACT_", StringComparison.Ordinal) ||
+                pseudonymized.Contains("[ORG_", StringComparison.Ordinal);
+
+            if (hasOptionBPlaceholder ||
+                preCls.Tier >= MemorySensitivityTier.L2_SensitivePrivate ||
+                postCls.Tier >= MemorySensitivityTier.L2_SensitivePrivate)
+            {
+                return "[Personal sensitive history omitted in Work Mode]";
+            }
+        }
+
+        return pseudonymized;
+    }
+
+    private static string MergeMemoryBlocks(string? pinnedBlock, string? dynamicBlock)
+    {
+        var hasPinned = !string.IsNullOrWhiteSpace(pinnedBlock);
+        var hasDynamic = !string.IsNullOrWhiteSpace(dynamicBlock);
+        if (!hasPinned)
+            return dynamicBlock ?? "";
+        if (!hasDynamic)
+            return pinnedBlock!;
+        return $"{pinnedBlock!.Trim()}\n\n{dynamicBlock!.Trim()}";
     }
 
     private string BuildDynamicTurnTail(

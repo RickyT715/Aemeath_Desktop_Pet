@@ -13,7 +13,7 @@ namespace AemeathDesktopPet.Services;
 /// </summary>
 public static partial class LocalSemanticHashEmbedder
 {
-    public const string FallbackModelId = "local-semantic-hash-v1";
+    public const string FallbackModelId = "local-semantic-hash-v2";
     public const int Dimensions = 256;
     private const int ConceptBucketCount = 24;
     private const int PolarityBucketOffset = ConceptBucketCount;
@@ -248,7 +248,7 @@ public static partial class LocalSemanticHashEmbedder
         }
     }
 
-    [GeneratedRegex(@"(?:[，,。！!；;、\r\n]+|但是|不过|可是|然而|\bbut\b|\bhowever\b|\balthough\b)", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    [GeneratedRegex(@"(?:[，,。！!；;、\r\n]+|但是|不过|可是|然而|却|虽然|\bbut\b|\bhowever\b|\balthough\b|\byet\b|\bexcept\b)", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
     private static partial Regex ClauseDelimiterRegex();
 }
 
@@ -312,6 +312,7 @@ public sealed class MemoryVectorIndexService
             VectorBlob: fbBlob));
 
         // 2. If Ollama / Qwen3-Embedding-0.6B is configured, also index MRL-512 SQ8 neural embedding
+        var neuralSucceeded = true;
         if (_embeddingProvider is { IsConfigured: true })
         {
             var neural = await TryEmbedDocumentsAsync(new[] { textToEmbed }, ct).ConfigureAwait(false);
@@ -326,16 +327,118 @@ public sealed class MemoryVectorIndexService
                     Quantization: "sq8",
                     Scale: scale,
                     VectorBlob: blob));
-                _db.CompleteVectorIndexQueueItem("memory", item.Id);
             }
             else
             {
-                _db.EnqueueVectorIndex("memory", item.Id, DateTime.UtcNow.AddMinutes(5));
+                neuralSucceeded = false;
+                _db.EnqueueVectorIndex("memory", item.Id, DateTime.UtcNow.AddMinutes(5), targetRevision: item.Revision);
             }
         }
 
-        _db.UpsertMemoryVectorsBatch(records);
-        return true;
+        // V8.1 Revision-Guarded Vector Commit: atomically verify status='active' AND revision=item.Revision
+        // so late async indexing NEVER resurrects vectors for a forgotten or superseded memory!
+        return _db.UpsertMemoryVectorsIfRevisionMatches(
+            item.Id,
+            item.Revision,
+            records,
+            completeQueueItem: neuralSucceeded);
+    }
+
+    /// <summary>
+    /// Drains due entries from `vector_index_queue` using transactional revision checks so
+    /// obsolete/forgotten targets are purged cleanly and active targets retry neural embedding.
+    /// </summary>
+    public async Task<int> DrainDueQueueAsync(int maxItems = 10, CancellationToken ct = default)
+    {
+        var due = _db.ListDueVectorIndexQueue(limit: Math.Clamp(maxItems, 1, 50));
+        if (due.Count == 0)
+            return 0;
+
+        var processed = 0;
+        foreach (var entry in due)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!string.Equals(entry.TargetKind, "memory", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var current = _db.GetMemoryItem(entry.TargetId);
+            if (current == null
+                || !string.Equals(current.Status, "active", StringComparison.OrdinalIgnoreCase)
+                || MemorySensitivityHelper.Parse(current.SensitivityTier) == MemorySensitivityTier.L3_VaultSecret)
+            {
+                _db.CompleteVectorIndexQueueItem(entry.TargetKind, entry.TargetId);
+                continue;
+            }
+
+            if (entry.TargetRevision > 0 && current.Revision != entry.TargetRevision)
+            {
+                // Target moved to a newer revision; drop stale queue record so only current revision indexes
+                _db.CompleteVectorIndexQueueItem(entry.TargetKind, entry.TargetId);
+                continue;
+            }
+
+            var textToEmbed = BuildEmbeddableText(current);
+            if (string.IsNullOrWhiteSpace(textToEmbed))
+            {
+                _db.CompleteVectorIndexQueueItem(entry.TargetKind, entry.TargetId);
+                continue;
+            }
+
+            var records = new List<MemoryVectorRecord>(2);
+            var fallbackVec = LocalSemanticHashEmbedder.Embed(textToEmbed);
+            var (fbBlob, fbScale) = VectorMathSq8.QuantizeSq8(fallbackVec);
+            records.Add(new MemoryVectorRecord(
+                current.Id,
+                LocalSemanticHashEmbedder.FallbackModelId,
+                fallbackVec.Length,
+                "sq8",
+                fbScale,
+                fbBlob));
+
+            var neuralOk = true;
+            if (_embeddingProvider is { IsConfigured: true })
+            {
+                var neural = await TryEmbedDocumentsAsync(new[] { textToEmbed }, ct).ConfigureAwait(false);
+                if (neural is { Count: 1 } && neural[0].Length > 0)
+                {
+                    var truncated = VectorMathSq8.TruncateMrlAndNormalize(neural[0], _embeddingProvider.TargetDimensions);
+                    var (blob, scale) = VectorMathSq8.QuantizeSq8(truncated);
+                    records.Add(new MemoryVectorRecord(
+                        current.Id,
+                        _embeddingProvider.ModelId,
+                        truncated.Length,
+                        "sq8",
+                        scale,
+                        blob));
+                }
+                else
+                {
+                    neuralOk = false;
+                }
+            }
+
+            var expectedRev = entry.TargetRevision > 0 ? entry.TargetRevision : current.Revision;
+            var committed = _db.UpsertMemoryVectorsIfRevisionMatches(
+                current.Id,
+                expectedRev,
+                records,
+                completeQueueItem: neuralOk);
+
+            if (!committed)
+                continue;
+
+            if (!neuralOk)
+            {
+                var backoffMinutes = Math.Min(60, 5 * (entry.Attempts + 1));
+                _db.FailVectorIndexQueueItem(entry.TargetKind, entry.TargetId, TimeSpan.FromMinutes(backoffMinutes));
+            }
+            else
+            {
+                processed++;
+            }
+        }
+
+        return processed;
     }
 
     /// <summary>
@@ -439,7 +542,7 @@ public sealed class MemoryVectorIndexService
                     neuralModelId = _embeddingProvider.ModelId;
                     var coverage = totalActive > 0 ? (double)neuralVectors.Count / totalActive : 1.0;
                     neuralCoverageSufficient = coverage >= 0.90;
-                    if (neuralCoverageSufficient)
+                    if (neuralCoverageSufficient && neuralHits.Count > 0)
                         return (neuralHits.Take(Math.Clamp(topK, 1, 50)).ToList(), neuralModelId);
                 }
             }

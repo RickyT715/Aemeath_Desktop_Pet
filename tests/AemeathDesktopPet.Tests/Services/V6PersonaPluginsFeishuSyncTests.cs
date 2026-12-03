@@ -465,11 +465,21 @@ public sealed class V6PersonaPluginsFeishuSyncTests : IDisposable
         var repB1 = hostB.CrossDeviceSync.SyncNow();
         Assert.True(repB1.Succeeded);
         Assert.Equal(1, repB1.PeerDevicesRead);
-        Assert.True(repB1.ImportedMemories >= 2);
         Assert.True(repB1.ImportedReminders >= 1);
-        Assert.True(repB1.ImportedThreads >= 1);
-        Assert.True(repB1.ImportedMessages >= 1);
         Assert.True(repB1.PersonaUpdated);
+        if (encrypt)
+        {
+            Assert.True(repB1.ImportedMemories >= 2);
+            Assert.True(repB1.ImportedThreads >= 1);
+            Assert.True(repB1.ImportedMessages >= 1);
+        }
+        else
+        {
+            // V8.1 P0-06: Plain sync exports ONLY L0 memories + tombstones; never L1/L2 or threads/messages!
+            Assert.True(repB1.ImportedMemories >= 1);
+            Assert.Equal(0, repB1.ImportedThreads);
+            Assert.Equal(0, repB1.ImportedMessages);
+        }
 
         Assert.Equal("Aemeath Synced", hostB.Config.Config.Persona.DisplayName);
         Assert.Contains(hostB.Reminders.ListActiveReminders(), r => r.Id == remA.Id);

@@ -22,6 +22,7 @@ public class InternalApiServer : IDisposable
     private PomodoroIntegrationService? _pomodoro;
     private readonly LocalKnowledgeService? _knowledge;
     private readonly CanonicalMemoryManager? _memory;
+    private readonly Func<bool>? _isWorkModeProvider;
 
     private HttpListener? _listener;
     private CancellationTokenSource? _cts;
@@ -45,7 +46,8 @@ public class InternalApiServer : IDisposable
         PomodoroIntegrationService? pomodoro,
         string? authToken = null,
         LocalKnowledgeService? knowledge = null,
-        CanonicalMemoryManager? memory = null)
+        CanonicalMemoryManager? memory = null,
+        Func<bool>? isWorkModeProvider = null)
     {
         _port = port;
         _authToken = authToken ?? "";
@@ -55,6 +57,7 @@ public class InternalApiServer : IDisposable
         _pomodoro = pomodoro;
         _knowledge = knowledge;
         _memory = memory;
+        _isWorkModeProvider = isWorkModeProvider;
     }
 
     public void AttachPetRuntime(
@@ -157,6 +160,7 @@ public class InternalApiServer : IDisposable
                 "/internal/pet/state" when method == "GET" => HandleGetPetState(),
                 "/internal/rag/search" when method == "POST" => await HandleRagSearchAsync(request).ConfigureAwait(false),
                 "/internal/memory/search" when method == "POST" => await HandleMemorySearchAsync(request).ConfigureAwait(false),
+                "/api/v1/memory/search" when method == "POST" => await HandleMemorySearchAsync(request).ConfigureAwait(false),
                 "/internal/mcp" when method == "POST" => await HandleMcpRpcAsync(request).ConfigureAwait(false),
                 _ => throw new InvalidOperationException("Not found")
             };
@@ -333,19 +337,60 @@ public class InternalApiServer : IDisposable
             ? Math.Clamp(lim, 1, 20)
             : 8;
 
-        var items = _memory.RecallForContext(query, limit, includeAssociativeHops: true, recordAccess: true);
-        return JsonSerializer.Serialize(new
+        // V8.1 P0-01: enforce ContextualIntegrityGate + WorkMode filtering on internal HTTP memory search.
+        // Default destination is CloudLlm (Option B pseudonymization — NEVER raw decrypted L2 plaintext!).
+        var destRaw = doc.RootElement.TryGetProperty("destination", out var d) ? (d.GetString() ?? "") : "";
+        var destination = ParseEgressDestination(destRaw);
+        var reqWorkMode = doc.RootElement.TryGetProperty("is_work_mode", out var wm) && wm.ValueKind == JsonValueKind.True;
+        var effectiveWorkMode = reqWorkMode || (_isWorkModeProvider?.Invoke() == true);
+
+        var prepared = await _memory.PreparePromptBlockAsync(
+            query,
+            destination,
+            isWorkMode: effectiveWorkMode,
+            maxItems: limit).ConfigureAwait(false);
+
+        var queryScopes = PrivacySensitivityClassifier.InferQueryScopes(query);
+        var results = new List<object>();
+        foreach (var m in prepared.IncludedMemories)
         {
-            memories = items.Select(m => new
+            var safeText = ContextualIntegrityGate.ResolveSafeOutgoingText(
+                m,
+                destination,
+                prepared.PseudonymMap,
+                _memory.Crypto,
+                queryScopes,
+                effectiveWorkMode);
+            if (string.IsNullOrWhiteSpace(safeText))
+                continue;
+
+            results.Add(new
             {
                 id = m.Id,
                 category = m.Category,
                 memory_type = m.MemoryType,
-                content = m.Content,
+                sensitivity_tier = m.SensitivityTier,
+                content = safeText,
                 importance = m.Importance
-            }).ToArray()
+            });
+        }
+
+        return JsonSerializer.Serialize(new
+        {
+            memories = results.ToArray()
         }, JsonOpts);
     }
+
+    private static Models.MemoryEgressDestination ParseEgressDestination(string raw)
+        => (raw ?? "").Trim().ToLowerInvariant() switch
+        {
+            "external_mcp" or "mcp" => Models.MemoryEgressDestination.ExternalMcp,
+            "work_feishu" or "feishu" => Models.MemoryEgressDestination.WorkFeishu,
+            "antigravity" => Models.MemoryEgressDestination.Antigravity,
+            // Never permit callers to escalate HTTP search to raw LocalOllama L2 decryption;
+            // default and unrecognized destinations stay safely gated at CloudLlm (Option B).
+            _ => Models.MemoryEgressDestination.CloudLlm
+        };
 
     private static async Task<string> HandleMcpRpcAsync(HttpListenerRequest request)
     {

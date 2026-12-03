@@ -355,7 +355,13 @@ public sealed class VoiceAssistantSessionService : IDisposable
 
         SetState(VoiceSessionState.Idle);
         _db.AppendAudit("voice", "turn", "completed", $"spoken={spoken} chars={response.ReplyText.Length}");
-        var result = new VoiceTurnResult(true, transcript, response.ReplyText, response.Citations, spoken);
+        var result = new VoiceTurnResult(
+            true,
+            transcript,
+            response.ReplyText,
+            response.Citations,
+            spoken,
+            LlmSafeReplyText: response.LlmSafeReplyText);
         TurnCompleted?.Invoke(result);
         return result;
     }
