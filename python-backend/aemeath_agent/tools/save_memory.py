@@ -34,8 +34,10 @@ _CN_ID_CHECK_CHARS = "10X98765432"
 _L2_PATTERN = re.compile(
     r"(?i)(过敏|哮喘|糖尿病|高血压|医院|焦虑|抑郁|失眠|工资|月薪|年薪|存款|负债|房贷|"
     r"月预算|家庭住址|住址|住在|手机号|我叫[\u4e00-\u9fffA-Za-z]{2,8}|allergic|allergy|"
-    r"medical|diagnosis|salary|income|mortgage|debt|home\s+address|phone\s+number|"
-    r"my\s+(?:real\s+)?name\s+is|\b1[3-9]\d{9}\b|\b[\w.+-]+@[\w-]+\.[\w.-]+\b)"
+    r"medical|diagnosis|salary|income|mortgage|debt|home\s{1,3}address|phone\s{1,3}number|"
+    r"my\s{1,3}(?:real\s{1,3})?name\s{1,3}is|\b1[3-9]\d{9}\b|"
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}"
+    r"(?:\.[A-Za-z0-9-]{1,63}){0,5}\.[A-Za-z]{2,16}\b)"
 )
 _L1_PATTERN = re.compile(
     r"(?i)(喜欢|不喜欢|讨厌|偏好|习惯|爱吃|不吃|忌口|咖啡|奶茶|作息|早起|熬夜|游戏|音乐|"
@@ -43,7 +45,8 @@ _L1_PATTERN = re.compile(
 )
 
 _EMAIL_RE = re.compile(
-    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9.-])"
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}"
+    r"(?:\.[A-Za-z0-9-]{1,63}){0,5}\.[A-Za-z]{2,16}\b"
 )
 _CN_PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
 _INTL_PHONE_RE = re.compile(
@@ -54,8 +57,8 @@ _CN_NAME_RE = re.compile(
     r"(?P<name>[\u4e00-\u9fff]{2,4})"
 )
 _EN_NAME_RE = re.compile(
-    r"(?P<prefix>(?:my\s+(?:real\s+)?name\s+is|called|wife\s+is|husband\s+is|doctor\s+is|dr\.?)\s+)"
-    r"(?P<name>[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)",
+    r"(?P<prefix>(?:my\s{1,3}(?:real\s{1,3})?name\s{1,3}is|called|wife\s{1,3}is|husband\s{1,3}is|doctor\s{1,3}is|dr\.?)\s{1,3})"
+    r"(?P<name>[A-Z][a-z]{1,32}(?:\s[A-Z][a-z]{1,32})?)",
     re.IGNORECASE,
 )
 _CN_ADDR_RE = re.compile(
@@ -64,12 +67,14 @@ _CN_ADDR_RE = re.compile(
     r"(?<=住在)[\u4e00-\u9fff0-9\-]{3,20}(?:小区|花园|路|街|号|栋|区|市)?"
 )
 _EN_ADDR_RE = re.compile(
-    r"\b\d{1,5}\s+[A-Za-z0-9.\s]{2,28}\b(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Way|Court|Ct)\.?\b",
+    r"\b\d{1,5}\s{1,3}[A-Za-z0-9.]{1,20}(?:\s{1,3}[A-Za-z0-9.]{1,20}){0,4}\s{1,3}"
+    r"(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Way|Court|Ct)\.?\b",
     re.IGNORECASE,
 )
 _AMOUNT_RE = re.compile(
-    r"(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*\d[\d,]*(?:\.\d+)?|"
-    r"\d[\d,]*(?:\.\d+)?\s*(?:万元|万块|千元|元|块钱|人民币|美元|RMB|USD|CNY))",
+    r"(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s{0,4}\d[\d,]{0,18}(?:\.\d{1,4})?|"
+    r"(?<![\d,])\d[\d,]{0,18}(?:\.\d{1,4})?\s{0,4}"
+    r"(?:万元|万块|千元|元|块钱|人民币|美元|RMB|USD|CNY))",
     re.IGNORECASE,
 )
 _CN_ORG_RE = re.compile(r"[\u4e00-\u9fff]{2,10}(?:医院|诊所|银行|有限公司|股份有限公司|集团)")
@@ -112,7 +117,7 @@ def _mask_l2_pii_summary(content: str) -> str:
     text = _EN_ADDR_RE.sub("[ADDRESS_REDACTED]", text)
     text = _AMOUNT_RE.sub("[AMOUNT_REDACTED]", text)
     text = _CN_ORG_RE.sub("[ORG_REDACTED]", text)
-    text = re.sub(r"\s{2,}", " ", text).strip()
+    text = " ".join(text.split())
     return f"[L2 Redacted Pending Approval] {text}"[:260]
 
 
