@@ -176,6 +176,21 @@ public sealed partial class ReminderAndBriefService
         return true;
     }
 
+    public bool RescheduleReminder(string id, DateTime newDueAtUtc)
+    {
+        var item = _db.GetReminder(id);
+        if (item == null || item.Status is "completed" or "dismissed")
+            return false;
+
+        item.DueAtUtc = newDueAtUtc.ToUniversalTime();
+        item.Status = "pending";
+        item.SnoozedUntilUtc = null;
+        _db.UpsertReminder(item);
+        _db.AppendAudit("reminder", "reschedule", "completed", $"{item.Title} -> {item.DueDisplayLocal}");
+        RemindersChanged?.Invoke();
+        return true;
+    }
+
     public bool DeleteReminder(string id)
     {
         var deleted = _db.DeleteReminder(id);

@@ -117,6 +117,13 @@ public sealed class CanonicalMemoryItem
     public string EvidenceQuote { get; set; } = "";
     public string ContentHash { get; set; } = "";
     public int? TtlDays { get; set; }
+    public int AadVersion { get; set; }
+    public double StabilityDays { get; set; } = 14.0;
+    public int CitedUsedCount { get; set; }
+    public bool IsPinned { get; set; }
+    public int Polarity { get; set; } = 1;
+    public string SpeakerSource { get; set; } = "user";
+    public DateTime? InvalidatedAtUtc { get; set; }
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
     public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
 
@@ -241,9 +248,12 @@ public sealed record KnowledgeSearchHit(
     int StartLine,
     int EndLine,
     string Snippet,
-    double Score)
+    double Score,
+    string SectionBreadcrumb = "")
 {
-    public string CitationLabel => $"[Doc: {RelativePath}#L{StartLine}-L{EndLine}]";
+    public string CitationLabel => string.IsNullOrWhiteSpace(SectionBreadcrumb)
+        ? $"[Doc: {RelativePath}#L{StartLine}-L{EndLine}]"
+        : $"[Doc: {RelativePath}#L{StartLine}-L{EndLine} | {SectionBreadcrumb}]";
 }
 
 // --- Read-Only Calendar & Mail Connector Models ---
@@ -323,6 +333,7 @@ public sealed class ConversationThreadRecord
     public string Id { get; set; } = Guid.NewGuid().ToString("N")[..12];
     public string Title { get; set; } = "New Conversation";
     public bool IsPinned { get; set; }
+    public bool IsIncognito { get; set; }
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
     public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
 

@@ -1,21 +1,41 @@
 using System.Text;
+using System.Text.RegularExpressions;
 using AemeathDesktopPet.Models;
 
 namespace AemeathDesktopPet.Services;
 
 /// <summary>
-/// Zero-dependency deterministic bilingual (ZH/EN) semantic hash embedder (256-dim L2-normalized).
-/// Combines CJK unigram/bigram hashing, English word hashing, and 28 bilingual personal-assistant
-/// concept anchors so semantic vector recall works 100% offline even when Ollama is unavailable,
-/// and upgrades seamlessly to Qwen3-Embedding-0.6B (MRL-512 SQ8) whenever Ollama is online.
+/// Zero-dependency deterministic bilingual (ZH/EN) clause-scoped polarity-aware semantic hash embedder
+/// (256-dim L2-normalized). Combines 24 bilingual personal-assistant concept anchors (buckets 0..23),
+/// a 16-dim signed polarity subspace (buckets 24..39) separating positive (+1) vs avoidance/negation (-1)
+/// clauses, and CJK bigram / English word hashing (buckets 40..255), upgrading seamlessly to
+/// Qwen3-Embedding-0.6B (MRL-512 SQ8) whenever Ollama is online.
 /// </summary>
-public static class LocalSemanticHashEmbedder
+public static partial class LocalSemanticHashEmbedder
 {
     public const string FallbackModelId = "local-semantic-hash-v1";
     public const int Dimensions = 256;
-    private const int ConceptBucketCount = 32;
-    private const int HashBucketOffset = ConceptBucketCount;
-    private const int HashBucketCount = Dimensions - ConceptBucketCount;
+    private const int ConceptBucketCount = 24;
+    private const int PolarityBucketOffset = ConceptBucketCount;
+    private const int PolarityGlobalBuckets = 4;
+    private const int PolarityFeatureOffset = PolarityBucketOffset + PolarityGlobalBuckets;
+    private const int PolarityFeatureBuckets = 12;
+    private const int HashBucketOffset = PolarityFeatureOffset + PolarityFeatureBuckets; // 40
+    private const int HashBucketCount = Dimensions - HashBucketOffset; // 216
+
+    private static readonly string[] NegativePolarityCues =
+    {
+        "不吃", "不喜欢", "不爱", "讨厌", "厌恶", "反感", "过敏", "忌口", "避免", "不要", "绝不", "从不",
+        "不能吃", "别放", "受不了", "戒糖", "戒酒", "无糖", "不喝", "讨厌吃", "不碰",
+        "hate", "dislike", "avoid", "never", "don't eat", "do not eat", "don't like", "do not like",
+        "allergic", "allergy", "can't stand", "cannot stand", "stay away from"
+    };
+
+    private static readonly string[] PositivePolarityCues =
+    {
+        "爱吃", "喜欢", "最爱", "偏好", "热爱", "钟爱", "常吃", "爱喝", "超爱", "特别爱", "很爱",
+        "love", "like", "prefer", "favorite", "favourite", "enjoy", "adore"
+    };
 
     private static readonly (int Bucket, string[] Keywords)[] ConceptAnchors =
     {
@@ -44,6 +64,68 @@ public static class LocalSemanticHashEmbedder
         (22, new[] { "天气", "下雨", "冷", "热", "穿衣", "防晒", "weather", "rain", "cold", "hot", "umbrella" }),
         (23, new[] { "ai", "大模型", "模型", "向量", "记忆", "语音", "tts", "ollama", "gemini", "claude", "llm", "agent", "memory", "vector", "embedding" })
     };
+
+    /// <summary>
+    /// Detects clause-level sentiment/preference polarity:
+    /// -1 for negation/avoidance/allergy, +1 for explicit positive affinity, 0 for neutral/interrogative.
+    /// </summary>
+    public static int DetectClausePolarity(string? clause)
+    {
+        if (string.IsNullOrWhiteSpace(clause))
+            return 0;
+
+        var lower = clause.Trim().ToLowerInvariant();
+        foreach (var neg in NegativePolarityCues)
+        {
+            if (lower.Contains(neg, StringComparison.Ordinal))
+                return -1;
+        }
+        foreach (var pos in PositivePolarityCues)
+        {
+            if (lower.Contains(pos, StringComparison.Ordinal))
+                return 1;
+        }
+        return 0;
+    }
+
+    /// <summary>
+    /// Detects dominant storage polarity for a memory item (+1 default, -1 when negation/avoidance dominates).
+    /// </summary>
+    public static int DetectTextPolarity(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return 1;
+
+        var clauses = SplitClauses(text);
+        var negCount = 0;
+        var posCount = 0;
+        foreach (var c in clauses)
+        {
+            var p = DetectClausePolarity(c);
+            if (p < 0)
+                negCount++;
+            else if (p > 0)
+                posCount++;
+        }
+
+        return negCount > posCount ? -1 : 1;
+    }
+
+    public static bool HasConceptAnchorSignal(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return false;
+        var lower = text.Trim().ToLowerInvariant();
+        foreach (var (_, keywords) in ConceptAnchors)
+        {
+            foreach (var kw in keywords)
+            {
+                if (lower.Contains(kw, StringComparison.Ordinal))
+                    return true;
+            }
+        }
+        return false;
+    }
 
     public static float[] Embed(string text)
     {
@@ -78,50 +160,76 @@ public static class LocalSemanticHashEmbedder
             vec[4] += 0.45f;
         }
 
-        // 2. Character bigram & word feature hashing (signed FNV-1a random projection)
-        var tokenBuf = new StringBuilder();
-        for (var i = 0; i < lower.Length; i++)
+        // 2. Clause-scoped polarity-aware feature projection (+1 affinity vs -1 avoidance/negation)
+        var clauses = SplitClauses(lower);
+        foreach (var clause in clauses)
         {
-            var ch = lower[i];
-            if (ch >= 0x4E00 && ch <= 0x9FFF)
+            var clausePolarity = DetectClausePolarity(clause);
+            if (clausePolarity != 0)
             {
-                FlushAsciiToken(tokenBuf, vec);
-                AddFeature(vec, ch.ToString(), 0.35f);
-                if (i + 1 < lower.Length && lower[i + 1] >= 0x4E00 && lower[i + 1] <= 0x9FFF)
-                    AddFeature(vec, lower.Substring(i, 2), 0.90f);
+                for (var pb = 0; pb < PolarityGlobalBuckets; pb++)
+                    vec[PolarityBucketOffset + pb] += clausePolarity * 1.45f;
             }
-            else if (char.IsLetterOrDigit(ch))
+
+            var tokenBuf = new StringBuilder();
+            for (var i = 0; i < clause.Length; i++)
             {
-                tokenBuf.Append(ch);
+                var ch = clause[i];
+                if (ch >= 0x4E00 && ch <= 0x9FFF)
+                {
+                    FlushAsciiToken(tokenBuf, vec, clausePolarity);
+                    AddFeature(vec, ch.ToString(), 0.35f, clausePolarity);
+                    if (i + 1 < clause.Length && clause[i + 1] >= 0x4E00 && clause[i + 1] <= 0x9FFF)
+                        AddFeature(vec, clause.Substring(i, 2), 0.90f, clausePolarity);
+                }
+                else if (char.IsLetterOrDigit(ch))
+                {
+                    tokenBuf.Append(ch);
+                }
+                else
+                {
+                    FlushAsciiToken(tokenBuf, vec, clausePolarity);
+                }
             }
-            else
-            {
-                FlushAsciiToken(tokenBuf, vec);
-            }
+            FlushAsciiToken(tokenBuf, vec, clausePolarity);
         }
-        FlushAsciiToken(tokenBuf, vec);
 
         return VectorMathSq8.TruncateMrlAndNormalize(vec, Dimensions);
     }
 
-    private static void FlushAsciiToken(StringBuilder sb, float[] vec)
+    private static List<string> SplitClauses(string text)
+    {
+        var raw = ClauseDelimiterRegex().Split(text);
+        var list = new List<string>(raw.Length);
+        foreach (var part in raw)
+        {
+            var trimmed = part.Trim();
+            if (!string.IsNullOrEmpty(trimmed))
+                list.Add(trimmed);
+        }
+        if (list.Count == 0 && !string.IsNullOrWhiteSpace(text))
+            list.Add(text.Trim());
+        return list;
+    }
+
+    private static void FlushAsciiToken(StringBuilder sb, float[] vec, int clausePolarity)
     {
         if (sb.Length == 0)
             return;
         if (sb.Length >= 2)
         {
             var tok = sb.ToString();
-            AddFeature(vec, tok, 0.85f);
+            AddFeature(vec, tok, 0.85f, clausePolarity);
             if (tok.Length >= 4)
             {
                 for (var i = 0; i <= tok.Length - 3; i++)
-                    AddFeature(vec, tok.Substring(i, 3), 0.25f);
+                    AddFeature(vec, tok.Substring(i, 3), 0.25f, 0);
             }
         }
         sb.Clear();
     }
 
-    private static void AddFeature(float[] vec, string feature, float weight)
+    private static void AddFeature(float[] vec, string feature, float weight, int clausePolarity)
     {
         uint hash = 2166136261u;
         foreach (var ch in feature)
@@ -132,7 +240,16 @@ public static class LocalSemanticHashEmbedder
         var bucket = HashBucketOffset + (int)(hash % (uint)HashBucketCount);
         var sign = (hash & 1u) == 0 ? 1f : -1f;
         vec[bucket] += sign * weight;
+
+        if (clausePolarity != 0 && feature.Length >= 2)
+        {
+            var polBucket = PolarityFeatureOffset + (int)(hash % (uint)PolarityFeatureBuckets);
+            vec[polBucket] += clausePolarity * sign * (weight * 1.15f);
+        }
     }
+
+    [GeneratedRegex(@"(?:[，,。！!；;、\r\n]+|但是|不过|可是|然而|\bbut\b|\bhowever\b|\balthough\b)", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    private static partial Regex ClauseDelimiterRegex();
 }
 
 /// <summary>
@@ -209,6 +326,11 @@ public sealed class MemoryVectorIndexService
                     Quantization: "sq8",
                     Scale: scale,
                     VectorBlob: blob));
+                _db.CompleteVectorIndexQueueItem("memory", item.Id);
+            }
+            else
+            {
+                _db.EnqueueVectorIndex("memory", item.Id, DateTime.UtcNow.AddMinutes(5));
             }
         }
 
@@ -286,8 +408,9 @@ public sealed class MemoryVectorIndexService
 
     /// <summary>
     /// Searches embedded vectors in SQLite using SIMD SQ8 cosine similarity.
-    /// Prefers neural Qwen3-Embedding-0.6B vectors when online &amp; indexed, falling back smoothly
-    /// to local-semantic-hash-v1 vectors when offline.
+    /// V8 Coverage-Gated Neural Union: uses neural vectors alone ONLY when neural coverage >= 90%
+    /// of active non-L3 memories; otherwise computes score-space union (`max(neural, fallback_hash)`
+    /// per memory ID) so partially indexed memories are NEVER blind!
     /// </summary>
     public async Task<(List<(string MemoryId, double Score)> Hits, string ModelUsed)> SearchVectorsAsync(
         string query,
@@ -296,6 +419,11 @@ public sealed class MemoryVectorIndexService
     {
         if (string.IsNullOrWhiteSpace(query))
             return (new List<(string, double)>(), "none");
+
+        var totalActive = _db.CountActiveNonL3Memories();
+        List<(string MemoryId, double Score)>? neuralHits = null;
+        var neuralModelId = "";
+        var neuralCoverageSufficient = false;
 
         // 1. Try neural embedding provider first (Qwen3-Embedding-0.6B)
         if (_embeddingProvider is { IsConfigured: true })
@@ -307,27 +435,48 @@ public sealed class MemoryVectorIndexService
                 if (qRaw is { Length: > 0 })
                 {
                     var qNorm = VectorMathSq8.TruncateMrlAndNormalize(qRaw, _embeddingProvider.TargetDimensions);
-                    var hits = RankVectors(qNorm, neuralVectors, topK, minScore: 0.12);
-                    return (hits, _embeddingProvider.ModelId);
+                    neuralHits = RankVectors(qNorm, neuralVectors, Math.Max(topK, 20), minScore: 0.12);
+                    neuralModelId = _embeddingProvider.ModelId;
+                    var coverage = totalActive > 0 ? (double)neuralVectors.Count / totalActive : 1.0;
+                    neuralCoverageSufficient = coverage >= 0.90;
+                    if (neuralCoverageSufficient)
+                        return (neuralHits.Take(Math.Clamp(topK, 1, 50)).ToList(), neuralModelId);
                 }
             }
         }
 
-        // 2. Offline / fallback deterministic semantic hash vector search
+        // 2. Offline / fallback deterministic semantic hash vector search (also used for <90% neural coverage union!)
         var fallbackVectors = _db.ListMemoryVectors(LocalSemanticHashEmbedder.FallbackModelId);
-        if (fallbackVectors.Count == 0)
+        if (fallbackVectors.Count < totalActive)
         {
-            // Lazy-index existing active memories into local hash vectors once so vector search is immediately live
+            // Lazy-backfill missing fallback hash vectors so every active non-L3 memory is searchable
             await ReindexFallbackOnlyAsync().ConfigureAwait(false);
             fallbackVectors = _db.ListMemoryVectors(LocalSemanticHashEmbedder.FallbackModelId);
         }
 
-        if (fallbackVectors.Count == 0)
-            return (new List<(string, double)>(), LocalSemanticHashEmbedder.FallbackModelId);
+        var fallbackMinScore = LocalSemanticHashEmbedder.HasConceptAnchorSignal(query) ? 0.14 : 0.22;
+        var fallbackHits = fallbackVectors.Count > 0
+            ? RankVectors(LocalSemanticHashEmbedder.Embed(query), fallbackVectors, Math.Max(topK, 20), minScore: fallbackMinScore)
+            : new List<(string MemoryId, double Score)>();
 
-        var qFallback = LocalSemanticHashEmbedder.Embed(query);
-        var fallbackHits = RankVectors(qFallback, fallbackVectors, topK, minScore: 0.08);
-        return (fallbackHits, LocalSemanticHashEmbedder.FallbackModelId);
+        if (neuralHits != null)
+        {
+            // Score-space union: max(neural, fallback_hash) per memory ID
+            var merged = new Dictionary<string, double>(StringComparer.Ordinal);
+            foreach (var (id, score) in neuralHits)
+                merged[id] = score;
+            foreach (var (id, score) in fallbackHits)
+                merged[id] = Math.Max(merged.GetValueOrDefault(id), score);
+
+            var unionHits = merged
+                .OrderByDescending(kv => kv.Value)
+                .Take(Math.Clamp(topK, 1, 50))
+                .Select(kv => (kv.Key, kv.Value))
+                .ToList();
+            return (unionHits, $"{neuralModelId}+{LocalSemanticHashEmbedder.FallbackModelId}");
+        }
+
+        return (fallbackHits.Take(Math.Clamp(topK, 1, 50)).ToList(), LocalSemanticHashEmbedder.FallbackModelId);
     }
 
     private Task ReindexFallbackOnlyAsync()

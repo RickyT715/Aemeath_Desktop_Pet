@@ -95,19 +95,28 @@ public sealed class ContextWindowManager
         return Math.Max(1, (int)Math.Ceiling(tokens));
     }
 
+    public bool IsWorkModeActive()
+    {
+        var cfg = _getConfig?.Invoke();
+        return cfg != null && !cfg.EnableDesktopPet && !cfg.EnableProactiveChatter;
+    }
+
     /// <summary>
     /// Builds a byte-stable KV-cache prefix (ZERO live wall-clock timestamps!) so Gemini Implicit Caching,
     /// Claude ephemeral cache_control, OpenAI prompt caching, and Ollama KV-cache hit reliably across turns.
+    /// Strictly enforces Work Mode isolation so personal L1/L2 memories never leak into Work Mode prefixes.
     /// </summary>
     public (string Prefix, string PrefixSha256) BuildStableSystemPrefix(
         string assistantName = "Aemeath",
         string? toolCatalogSummary = null,
         int maxPinnedMemories = 10,
-        PersonaConfig? personaOverride = null)
+        PersonaConfig? personaOverride = null,
+        bool? isWorkModeOverride = null)
     {
         var cfg = _getConfig?.Invoke();
         var persona = personaOverride ?? cfg?.Persona;
         var catName = cfg?.CatName ?? "Kuro";
+        var effectiveWorkMode = isWorkModeOverride ?? IsWorkModeActive();
 
         var sb = new StringBuilder();
         sb.AppendLine(PersonaService.BuildStablePersonaPrompt(persona, catName));
@@ -125,7 +134,7 @@ public sealed class ContextWindowManager
             sb.AppendLine(toolCatalogSummary.Trim());
         }
 
-        var pinnedMemory = _memory.FormatForPrompt(maxItems: maxPinnedMemories);
+        var pinnedMemory = _memory.FormatForPrompt(maxItems: maxPinnedMemories, isWorkMode: effectiveWorkMode);
         if (!string.IsNullOrWhiteSpace(pinnedMemory))
         {
             sb.AppendLine();
@@ -152,9 +161,12 @@ public sealed class ContextWindowManager
         IReadOnlyList<ContextAttachment>? attachments = null,
         IReadOnlyList<KnowledgeSearchHit>? ragHits = null,
         string? toolCatalogSummary = null,
-        string? dynamicMemoryBlock = null)
+        string? dynamicMemoryBlock = null,
+        bool? isWorkModeOverride = null)
     {
-        var (stablePrefix, prefixHash) = BuildStableSystemPrefix(toolCatalogSummary: toolCatalogSummary);
+        var (stablePrefix, prefixHash) = BuildStableSystemPrefix(
+            toolCatalogSummary: toolCatalogSummary,
+            isWorkModeOverride: isWorkModeOverride);
         var prefixTokens = EstimateTokens(stablePrefix);
 
         // 1. Resolve full raw thread messages (preserving non-destructive compaction anchor)
@@ -506,6 +518,7 @@ public sealed class ContextWindowManager
         if (!hasExtras)
             return userInput;
 
+        var turnNonce = GenerateSpotlightingNonce();
         var sb = new StringBuilder();
         sb.AppendLine($"[Local Time: {DateTime.Now:yyyy-MM-dd HH:mm}]");
 
@@ -516,38 +529,58 @@ public sealed class ContextWindowManager
 
         if (attachments is { Count: > 0 })
         {
-            sb.AppendLine("<untrusted_data kind=\"desktop_context\">");
+            var attSb = new StringBuilder();
             foreach (var att in attachments)
             {
-                var body = SanitizeUntrustedDelimiters(att.TextContent ?? "");
+                var body = att.TextContent ?? "";
                 if (body.Length > LargePayloadOffloadCharThreshold)
                 {
                     body = TruncateAndOffload(threadId, $"att_{att.Id}", body);
                     offloadedCount++;
                 }
-                sb.AppendLine($"--- {att.CitationLabel} ---");
-                sb.AppendLine(body);
+                attSb.AppendLine($"--- {att.CitationLabel} ---");
+                attSb.AppendLine(body);
             }
-            sb.AppendLine("</untrusted_data>");
+            sb.AppendLine(WrapUntrustedData("desktop_context", attSb.ToString().TrimEnd(), turnNonce));
         }
 
         if (ragHits is { Count: > 0 })
         {
-            sb.AppendLine("<untrusted_data kind=\"local_knowledge_rag\">");
+            var ragSb = new StringBuilder();
             foreach (var hit in ragHits)
             {
-                var snippet = SanitizeUntrustedDelimiters(hit.Snippet ?? "");
+                var snippet = hit.Snippet ?? "";
                 if (snippet.Length > 2400)
                     snippet = HeadTailTruncate(snippet, 2400);
-                sb.AppendLine($"{hit.CitationLabel}");
-                sb.AppendLine(snippet);
+                ragSb.AppendLine($"{hit.CitationLabel}");
+                ragSb.AppendLine(snippet);
             }
-            sb.AppendLine("</untrusted_data>");
+            sb.AppendLine(WrapUntrustedData("local_knowledge_rag", ragSb.ToString().TrimEnd(), turnNonce));
         }
 
         sb.AppendLine();
         sb.AppendLine($"User request: {userInput}");
         return sb.ToString().TrimEnd();
+    }
+
+    /// <summary>
+    /// Generates a cryptographically random 64-bit hex Spotlighting nonce (16 hex chars)
+    /// bound to untrusted data boundaries for a single turn.
+    /// </summary>
+    public static string GenerateSpotlightingNonce()
+        => Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant();
+
+    /// <summary>
+    /// Wraps untrusted external content in a Spotlighting delimiter carrying a randomized 64-bit hex nonce
+    /// while neutralizing breakout XML tags and any accidental occurrence of the nonce.
+    /// </summary>
+    public static string WrapUntrustedData(string kind, string? content, string? nonce = null)
+    {
+        var effectiveNonce = string.IsNullOrWhiteSpace(nonce) ? GenerateSpotlightingNonce() : nonce.Trim();
+        var safeBody = SanitizeUntrustedDelimiters(content);
+        if (!string.IsNullOrEmpty(effectiveNonce))
+            safeBody = safeBody.Replace(effectiveNonce, "[nonce_scrubbed]", StringComparison.OrdinalIgnoreCase);
+        return $"<untrusted_data kind=\"{kind}\" nonce=\"{effectiveNonce}\">\n{safeBody}\n</untrusted_data>";
     }
 
     /// <summary>
@@ -564,7 +597,9 @@ public sealed class ContextWindowManager
             .Replace("</aemeath_context", "[/aemeath_context", StringComparison.OrdinalIgnoreCase)
             .Replace("<aemeath_context", "[aemeath_context", StringComparison.OrdinalIgnoreCase)
             .Replace("</user_message", "[/user_message", StringComparison.OrdinalIgnoreCase)
-            .Replace("<user_message", "[user_message", StringComparison.OrdinalIgnoreCase);
+            .Replace("<user_message", "[user_message", StringComparison.OrdinalIgnoreCase)
+            .Replace("</active_skills", "[/active_skills", StringComparison.OrdinalIgnoreCase)
+            .Replace("<active_skills", "[active_skills", StringComparison.OrdinalIgnoreCase);
     }
 
     public string TruncateAndOffload(string threadId, string artifactKey, string fullContent, int keepChars = 2400)
