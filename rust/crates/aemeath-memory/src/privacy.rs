@@ -680,15 +680,17 @@ impl ContextualIntegrityGate {
         }
 
         if destination == MemoryEgressDestination::CrossDeviceSyncPlain {
-            return if tier == MemorySensitivityTier::L2SensitivePrivate {
+            return if tier != MemorySensitivityTier::L0General {
                 MemoryEgressDecision {
                     kind: EgressDecisionKind::Block,
-                    reason: "L2 requires AES-256-GCM encrypted sync.".into(),
+                    reason:
+                        "Plain sync allows only L0 general facts; L1/L2 require AES-256-GCM E2EE."
+                            .into(),
                 }
             } else {
                 MemoryEgressDecision {
                     kind: EgressDecisionKind::AllowDirect,
-                    reason: "L0/L1 allowed in sync.".into(),
+                    reason: "L0 allowed in plain sync.".into(),
                 }
             };
         }

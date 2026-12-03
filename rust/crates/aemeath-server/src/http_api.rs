@@ -316,7 +316,7 @@ async fn memory_status(
         "vector_count": vectors,
         "pending_l2_proposals": pending.len(),
         "l3_vault_entries": vault.len(),
-        "schema_version": st.db.schema_version().unwrap_or(8)
+        "schema_version": st.db.schema_version().unwrap_or(9)
     })))
 }
 
@@ -324,6 +324,7 @@ async fn memory_status(
 struct ForgetBody {
     query: Option<String>,
     memory_id: Option<String>,
+    memory_ids: Option<Vec<String>>,
 }
 
 async fn memory_forget(
@@ -332,21 +333,98 @@ async fn memory_forget(
     Json(body): Json<ForgetBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&headers, &st)?;
-    let mut deleted = 0usize;
-    if let Some(id) = body.memory_id {
-        if st.db.forget_memory_item(&id, true).unwrap_or(false) {
-            deleted += 1;
-        }
-    } else if let Some(q) = body.query {
-        if let Ok(rec) = st.memory.recall_sync(&q, 10) {
-            for m in rec.items {
-                if st.db.forget_memory_item(&m.id, true).unwrap_or(false) {
-                    deleted += 1;
-                }
+
+    let mut explicit_ids: Vec<String> = Vec::new();
+    if let Some(id) = body
+        .memory_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        explicit_ids.push(id.to_string());
+    }
+    if let Some(ids) = body.memory_ids {
+        for id in ids {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && !explicit_ids.iter().any(|x| x == trimmed) {
+                explicit_ids.push(trimmed.to_string());
             }
         }
     }
-    Ok(Json(json!({"deleted_count": deleted})))
+
+    if !explicit_ids.is_empty() {
+        let mut deleted = 0usize;
+        for id in &explicit_ids {
+            if st.db.forget_memory_item(id, true).unwrap_or(false) {
+                deleted += 1;
+            }
+        }
+        return Ok(Json(json!({
+            "status": "forgotten",
+            "deleted_count": deleted
+        })));
+    }
+
+    let query = body.query.as_deref().map(str::trim).unwrap_or("");
+    if query.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "status": "error",
+                "error": "Forget target cannot be empty; specify memory_id, memory_ids, or non-empty query"
+            })),
+        ));
+    }
+
+    // P0-10 Safe Forget: disable graph expansion & fuzzy top-10 mass tombstoning!
+    let candidates = st.memory.find_forget_candidates(query).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"status": "error", "error": e.to_string()})),
+        )
+    })?;
+
+    if candidates.is_empty() {
+        return Ok(Json(json!({
+            "status": "not_found",
+            "deleted_count": 0,
+            "candidates": []
+        })));
+    }
+
+    if candidates.len() == 1 {
+        let id = candidates[0].id.clone();
+        let deleted = usize::from(st.db.forget_memory_item(&id, true).unwrap_or(false));
+        return Ok(Json(json!({
+            "status": "forgotten",
+            "deleted_count": deleted,
+            "forgotten_id": id
+        })));
+    }
+
+    let candidate_list: Vec<Value> = candidates
+        .iter()
+        .map(|m| {
+            let preview: String = if m.is_encrypted {
+                m.search_summary.chars().take(120).collect()
+            } else {
+                m.content.chars().take(120).collect()
+            };
+            json!({
+                "id": m.id,
+                "category": m.category,
+                "tier": m.sensitivity_tier,
+                "preview": preview
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "status": "confirmation_required",
+        "deleted_count": 0,
+        "message": "Multiple memories matched; re-submit with explicit memory_id or memory_ids to confirm erasure.",
+        "candidates": candidate_list
+    })))
 }
 
 #[derive(Deserialize)]

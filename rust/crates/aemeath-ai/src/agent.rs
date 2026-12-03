@@ -1,13 +1,14 @@
-use crate::llm::{ChatTurn, ToolCallSpec, UnifiedLlmClient};
+use crate::llm::{resolve_egress_destination, ChatTurn, ToolCallSpec, UnifiedLlmClient};
 use aemeath_core::{
     secret_keys, AemeathStats, AppConfig, AssistantDatabase, ConversationMessage,
-    EgressDecisionKind, MemoryEgressDestination, MemorySensitivityTier, Reminder, SecretStore,
+    EgressDecisionKind, ExecutionProfile, MemoryEgressDestination, MemorySensitivityTier, Reminder,
+    SecretStore,
 };
 use aemeath_knowledge::{wrap_untrusted_data, ContextWindowManager, LocalKnowledgeService};
 use aemeath_memory::{
-    strip_external_markdown_images, CanonicalMemoryManager, ContextualIntegrityGate,
-    PreferenceExtractionService, PrivacySensitivityClassifier, PseudonymMap,
-    ReversiblePseudonymizer,
+    strip_external_markdown_images, tokenize_bilingual, CanonicalMemoryManager,
+    ContextualIntegrityGate, PreferenceExtractionService, PrivacySensitivityClassifier,
+    PseudonymMap, ReversiblePseudonymizer,
 };
 use aemeath_runtime::LocalIntentRouter;
 use anyhow::Result;
@@ -82,6 +83,7 @@ impl NativeReactAgent {
     ) -> Self {
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(12))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_default();
         Self {
@@ -107,6 +109,7 @@ impl NativeReactAgent {
             "control_music",
             "get_pet_stats",
             "rag_retrieve",
+            "kb.expand_lines",
             "get_system_info",
             "save_memory",
             "update_user_block",
@@ -157,13 +160,16 @@ impl NativeReactAgent {
             req.thread_id.trim()
         };
 
-        // Persist user turn
+        // Persist user turn with both local `content` and scrubbed `llm_safe_content` (P0-02)
         let now_iso = Utc::now().to_rfc3339();
+        let mut user_safe_map = PseudonymMap::default();
+        let user_llm_safe = ReversiblePseudonymizer::pseudonymize(&req.message, &mut user_safe_map);
         let _ = self.db.append_message(&ConversationMessage {
             id: uuid::Uuid::new_v4().to_string(),
             thread_id: thread_id.to_string(),
             role: "user".into(),
             content: req.message.clone(),
+            llm_safe_content: user_llm_safe,
             provider_label: "User".into(),
             latency_ms: 0,
             citations_json: "[]".into(),
@@ -174,11 +180,16 @@ impl NativeReactAgent {
         let local = self.router.try_handle(thread_id, &req.message, config)?;
         if local.handled {
             let safe_local_reply = strip_external_markdown_images(&local.reply);
+            let mut local_map = PseudonymMap::default();
+            let llm_safe_local =
+                ReversiblePseudonymizer::pseudonymize(&safe_local_reply, &mut local_map);
             self.record_assistant_turn(
                 thread_id,
                 &safe_local_reply,
+                &llm_safe_local,
                 "Local",
                 start.elapsed().as_millis() as i64,
+                &[],
             );
             return Ok(AgentInvokeResponse {
                 reply: safe_local_reply,
@@ -196,22 +207,22 @@ impl NativeReactAgent {
             .map(|t| t.is_incognito)
             .unwrap_or(false);
 
-        // 2. V8 Memory Recall + Nissenbaum Contextual Integrity Gate (Option B if cloud)
-        let destination = if matches!(
-            config.ai_provider.to_lowercase().as_str(),
-            "ollama" | "local" | "offline"
-        ) {
-            MemoryEgressDestination::LocalOllama
-        } else {
-            MemoryEgressDestination::CloudLlm
-        };
-        let (mut mem_block, _) =
-            self.memory
-                .recall_for_destination(&req.message, 6, destination, config.work_mode)?;
+        // 2. P0-08 Real Network Boundary + Coverage-Gated V8.1 Recall + Nissenbaum Contextual Integrity Gate
+        let destination = resolve_egress_destination(config);
+        let (mut mem_block, _) = self
+            .memory
+            .recall_for_destination_async(&req.message, 6, destination, config.work_mode)
+            .await?;
 
-        // 3. Byte-stable KV-cache prefix (dynamic memories & runtime stats injected in turn context, NOT system prompt!)
+        // 3. Byte-stable KV-cache prefix + destination/WorkMode-safe history window (P0-02)
         let system_prompt = Self::build_stable_system_prompt(config);
-        let window = self.context.build_window(thread_id, &system_prompt, None)?;
+        let window = self.context.build_window_for_destination(
+            thread_id,
+            &system_prompt,
+            None,
+            destination,
+            config.work_mode,
+        )?;
         let mut turns: Vec<ChatTurn> = window
             .messages
             .into_iter()
@@ -271,7 +282,7 @@ impl NativeReactAgent {
             for call in resp.tool_calls {
                 let call_is_untrusted_source = matches!(
                     call.name.as_str(),
-                    "search_web" | "rag_retrieve" | "read_screen"
+                    "search_web" | "rag_retrieve" | "kb.expand_lines" | "read_screen"
                 );
                 let result_json = self
                     .execute_tool_with_context_and_map(
@@ -281,6 +292,7 @@ impl NativeReactAgent {
                         is_incognito,
                         destination,
                         config.work_mode,
+                        config.execution_profile,
                         Some(&mut mem_block.pseudonym_map),
                     )
                     .await;
@@ -303,7 +315,14 @@ impl NativeReactAgent {
         // 5. Strip external Markdown image exfiltration URLs BEFORE Option B pseudonym restoration
         //    so restored PII can never appear inside or break an external image URL!
         let stripped_reply = strip_external_markdown_images(&final_reply);
+        // P0-02: Compute LLM-safe reply BEFORE pseudonym restoration (plus defense-in-depth scrub for LocalOllama turns)
+        let mut reply_scrub_map = PseudonymMap::default();
+        let llm_safe_reply =
+            ReversiblePseudonymizer::pseudonymize(&stripped_reply, &mut reply_scrub_map);
         let restored_reply = mem_block.pseudonym_map.restore(&stripped_reply);
+
+        // Record actual FSRS citations for recalled memories grounded in the generated reply
+        let cited_ids = self.record_grounded_citations(&mem_block.included_ids, &restored_reply);
 
         // 6. Option A: automatic preference extraction (suppressed in /incognito threads and tainted turns!)
         if !is_incognito {
@@ -312,13 +331,20 @@ impl NativeReactAgent {
                 .process_user_turn(&req.message, turn_had_untrusted);
         }
 
-        // Update stats & persist assistant turn
+        // Update stats & persist assistant turn (BOTH local restored `content` AND `llm_safe_content`)
         {
             let mut st = self.stats.lock().unwrap();
             st.record_chat();
         }
         let latency_ms = start.elapsed().as_millis() as i64;
-        self.record_assistant_turn(thread_id, &restored_reply, &final_provider, latency_ms);
+        self.record_assistant_turn(
+            thread_id,
+            &restored_reply,
+            &llm_safe_reply,
+            &final_provider,
+            latency_ms,
+            &cited_ids,
+        );
 
         Ok(AgentInvokeResponse {
             reply: restored_reply,
@@ -374,6 +400,30 @@ impl NativeReactAgent {
         destination: MemoryEgressDestination,
         is_work_mode: bool,
     ) -> String {
+        self.execute_tool_with_profile(
+            name,
+            args,
+            turn_tainted,
+            is_incognito,
+            destination,
+            is_work_mode,
+            ExecutionProfile::Hybrid,
+        )
+        .await
+    }
+
+    /// Executes a tool with explicit `ExecutionProfile` (enforcing `LocalOnly` blocks on external network tools).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_tool_with_profile(
+        &self,
+        name: &str,
+        args: &Value,
+        turn_tainted: bool,
+        is_incognito: bool,
+        destination: MemoryEgressDestination,
+        is_work_mode: bool,
+        execution_profile: ExecutionProfile,
+    ) -> String {
         self.execute_tool_with_context_and_map(
             name,
             args,
@@ -381,6 +431,7 @@ impl NativeReactAgent {
             is_incognito,
             destination,
             is_work_mode,
+            execution_profile,
             None,
         )
         .await
@@ -395,8 +446,28 @@ impl NativeReactAgent {
         is_incognito: bool,
         destination: MemoryEgressDestination,
         is_work_mode: bool,
+        execution_profile: ExecutionProfile,
         pseudonym_map: Option<&mut PseudonymMap>,
     ) -> String {
+        // P0-08: Block external network tools strictly under ExecutionProfile::LocalOnly
+        if execution_profile == ExecutionProfile::LocalOnly
+            && matches!(name, "search_web" | "get_weather")
+        {
+            let _ = self.db.append_audit_log(
+                "agent_security",
+                "local_only_tool_block",
+                "blocked",
+                &format!(
+                    "Blocked external network tool '{name}' under LocalOnly execution profile"
+                ),
+            );
+            return json!({
+                "status": "blocked",
+                "reason": format!("LocalOnly execution profile blocks external network tool '{name}'")
+            })
+            .to_string();
+        }
+
         let is_mutating_todo = name == "manage_todo"
             && args
                 .get("action")
@@ -870,15 +941,53 @@ impl NativeReactAgent {
         }
     }
 
-    fn record_assistant_turn(&self, thread_id: &str, reply: &str, provider: &str, latency_ms: i64) {
+    fn record_grounded_citations(&self, included_ids: &[String], reply: &str) -> Vec<String> {
+        if included_ids.is_empty() || reply.trim().is_empty() {
+            return Vec::new();
+        }
+        let reply_tokens = tokenize_bilingual(reply);
+        if reply_tokens.is_empty() {
+            return Vec::new();
+        }
+        let now = Utc::now();
+        let mut cited = Vec::new();
+        for id in included_ids {
+            let Ok(Some(item)) = self.db.get_memory_by_id(id) else {
+                continue;
+            };
+            let plain = self.memory.crypto().resolve_plaintext_content(&item);
+            let mem_tokens = tokenize_bilingual(&plain);
+            let overlap = mem_tokens
+                .iter()
+                .filter(|t| t.chars().count() >= 2 && reply_tokens.contains(*t))
+                .count();
+            if overlap >= 1 {
+                let _ = self.db.record_memory_cited(id, now);
+                cited.push(id.clone());
+            }
+        }
+        cited
+    }
+
+    fn record_assistant_turn(
+        &self,
+        thread_id: &str,
+        reply: &str,
+        llm_safe_reply: &str,
+        provider: &str,
+        latency_ms: i64,
+        cited_ids: &[String],
+    ) {
+        let citations_json = serde_json::to_string(cited_ids).unwrap_or_else(|_| "[]".into());
         let _ = self.db.append_message(&ConversationMessage {
             id: uuid::Uuid::new_v4().to_string(),
             thread_id: thread_id.to_string(),
             role: "assistant".into(),
             content: reply.to_string(),
+            llm_safe_content: llm_safe_reply.to_string(),
             provider_label: provider.to_string(),
             latency_ms,
-            citations_json: "[]".into(),
+            citations_json,
             created_at_utc: Utc::now().to_rfc3339(),
         });
     }

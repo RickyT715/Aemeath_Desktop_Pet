@@ -136,6 +136,31 @@ impl LocalIntentRouter {
             });
         }
 
+        // 3.5. Overdue reminder rollover ("rollover overdue" / "/rollover" / "顺延逾期提醒")
+        if lower == "/rollover"
+            || lower == "rollover overdue"
+            || lower.starts_with("rollover overdue ")
+            || trimmed.contains("顺延逾期提醒")
+            || trimmed.contains("逾期提醒顺延")
+        {
+            let rep = self.planner.rollover_overdue_reminders()?;
+            let reply = if rep.rolled_over_ids.is_empty() {
+                "No overdue pending reminders to roll over.".to_string()
+            } else {
+                format!(
+                    "Rolled over {} overdue reminder(s) to today (ids: {}).",
+                    rep.rolled_over_ids.len(),
+                    rep.rolled_over_ids.join(", ")
+                )
+            };
+            return Ok(LocalIntentResult {
+                handled: true,
+                reply,
+                action_tag: "reminders_rolled_over".into(),
+                proposed_task_id: None,
+            });
+        }
+
         // 4. Natural-language reminders
         if let Some(rem) = self.planner.parse_and_create_reminder(trimmed, "chat")? {
             return Ok(LocalIntentResult {
@@ -155,28 +180,92 @@ impl LocalIntentRouter {
             });
         }
 
-        // 5. Explicit forget command ("forget ..." / "忘掉...")
-        if lower.starts_with("forget ")
+        // 5. P0-10 Safe Forget command ("forget ..." / "忘掉..." / "忘记...")
+        //    Disables graph expansion & fuzzy top-K mass tombstoning:
+        //    - Rejects empty target
+        //    - Directly forgets ONLY when exact ID or unambiguous high-precision match yields 1 unique item
+        //    - If >= 2 candidates match, returns candidate list with IDs asking for confirmation (0 forgotten!)
+        if lower == "forget"
+            || lower.starts_with("forget ")
             || trimmed.starts_with("忘掉")
             || trimmed.starts_with("忘记")
         {
-            let query = trimmed
-                .trim_start_matches("forget ")
-                .trim_start_matches("FORGET ")
-                .trim_start_matches("忘掉")
-                .trim_start_matches("忘记")
-                .trim();
-            let recall = self.memory.recall_sync(query, 5)?;
-            let mut count = 0;
-            for item in recall.items {
-                if self.memory.db().forget_memory_item(&item.id, true)? {
-                    count += 1;
-                }
+            let target = if lower == "forget" {
+                ""
+            } else if lower.starts_with("forget ") {
+                trimmed[7..].trim()
+            } else if let Some(rest) = trimmed.strip_prefix("忘掉") {
+                rest.trim()
+            } else if let Some(rest) = trimmed.strip_prefix("忘记") {
+                rest.trim()
+            } else {
+                ""
+            };
+
+            if target.is_empty() {
+                return Ok(LocalIntentResult {
+                    handled: true,
+                    reply:
+                        "Please specify a memory ID or exact phrase to forget (e.g. `forget <id>`)."
+                            .to_string(),
+                    action_tag: "forget_invalid".into(),
+                    proposed_task_id: None,
+                });
+            }
+
+            let candidates = self.memory.find_forget_candidates(target)?;
+            if candidates.is_empty() {
+                return Ok(LocalIntentResult {
+                    handled: true,
+                    reply: format!(
+                        "No matching active memory found for `{target}`. Nothing was erased."
+                    ),
+                    action_tag: "forget_not_found".into(),
+                    proposed_task_id: None,
+                });
+            }
+
+            if candidates.len() == 1 {
+                let item = &candidates[0];
+                let erased = self.memory.db().forget_memory_item(&item.id, true)?;
+                return Ok(LocalIntentResult {
+                    handled: true,
+                    reply: if erased {
+                        format!(
+                            "Forgotten and cryptographically erased 1 matching memory item (id=`{}`) with anti-relearn tombstone.",
+                            item.id
+                        )
+                    } else {
+                        format!("Memory `{}` was already forgotten or not found.", item.id)
+                    },
+                    action_tag: "memory_forgotten".into(),
+                    proposed_task_id: None,
+                });
+            }
+
+            let mut out = format!(
+                "Found {} matching memories for `{target}`. To prevent accidental deletion, please confirm by running `forget <id>`:\n",
+                candidates.len()
+            );
+            for (idx, item) in candidates.iter().enumerate() {
+                let preview: String = if item.is_encrypted {
+                    item.search_summary.chars().take(80).collect()
+                } else {
+                    item.content.chars().take(80).collect()
+                };
+                out.push_str(&format!(
+                    "{}. `{}` [{} | {}]: {}\n",
+                    idx + 1,
+                    item.id,
+                    item.sensitivity_tier,
+                    item.category,
+                    preview
+                ));
             }
             return Ok(LocalIntentResult {
                 handled: true,
-                reply: format!("Forgotten and cryptographically erased {count} matching memory item(s) with anti-relearn tombstone."),
-                action_tag: "memory_forgotten".into(),
+                reply: out,
+                action_tag: "forget_needs_confirmation".into(),
                 proposed_task_id: None,
             });
         }

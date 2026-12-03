@@ -363,6 +363,8 @@ pub struct CanonicalMemoryItem {
     pub polarity: i32,
     pub speaker_source: String,
     pub invalidated_at_utc: Option<String>,
+    // Schema v9 additive fields
+    pub last_cited_utc: String,
 }
 
 impl Default for CanonicalMemoryItem {
@@ -407,6 +409,7 @@ impl Default for CanonicalMemoryItem {
             polarity: 1,
             speaker_source: "user".to_string(),
             invalidated_at_utc: None,
+            last_cited_utc: String::new(),
         }
     }
 }
@@ -496,6 +499,24 @@ pub struct VectorIndexQueueItem {
     pub attempts: i32,
     pub next_retry_utc: String,
     pub created_at_utc: String,
+    #[serde(default)]
+    pub target_revision: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncPeerCursor {
+    pub device_id: String,
+    pub last_seq: i64,
+    pub updated_at_utc: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingSidecarDelete {
+    pub memory_id: String,
+    pub content_hash: String,
+    pub queued_at_utc: String,
+    pub attempts: i32,
+    pub last_error: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -611,15 +632,33 @@ pub struct ConversationThread {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ConversationMessage {
     pub id: String,
     pub thread_id: String,
     pub role: String,
     pub content: String,
+    pub llm_safe_content: String,
     pub provider_label: String,
     pub latency_ms: i64,
     pub citations_json: String,
     pub created_at_utc: String,
+}
+
+impl Default for ConversationMessage {
+    fn default() -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            thread_id: "default".to_string(),
+            role: "user".to_string(),
+            content: String::new(),
+            llm_safe_content: String::new(),
+            provider_label: "Local".to_string(),
+            latency_ms: 0,
+            citations_json: "[]".to_string(),
+            created_at_utc: chrono::Utc::now().to_rfc3339(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

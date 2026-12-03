@@ -238,7 +238,11 @@ impl PreferenceExtractionService {
         let Some(p) = proposals.into_iter().find(|x| x.id == proposal_id) else {
             return Ok(None);
         };
-        let plaintext = self.memory.crypto().decrypt_proposal(&p);
+        let Some(plaintext) = self.memory.crypto().try_decrypt_proposal(&p) else {
+            anyhow::bail!(
+                "Refused to approve proposal '{proposal_id}': ciphertext authentication failed"
+            );
+        };
         let tier = MemorySensitivityTier::parse(&p.sensitivity_tier);
         let saved = self.memory.add_or_evolve_memory(
             &plaintext,
@@ -261,10 +265,11 @@ impl PreferenceExtractionService {
         let Some(p) = proposals.into_iter().find(|x| x.id == proposal_id) else {
             return Ok(false);
         };
-        let plaintext = self.memory.crypto().decrypt_proposal(&p);
-        self.memory
-            .db()
-            .record_relearn_block_tombstone(&plaintext, &p.category)?;
+        if let Some(plaintext) = self.memory.crypto().try_decrypt_proposal(&p) {
+            self.memory
+                .db()
+                .record_relearn_block_tombstone(&plaintext, &p.category)?;
+        }
         self.memory
             .db()
             .resolve_pending_proposal(proposal_id, "rejected")

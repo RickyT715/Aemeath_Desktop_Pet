@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
 
 const READ_POOL_SIZE: usize = 4;
 
-/// Canonical host-authoritative SQLite store (`assistant.db`) in WAL mode (Schema v8).
-/// Uses a serialized Writer connection + 4-connection WAL ReadPool (on disk) with `PRAGMA mmap_size=0`
-/// for Windows lock/cleanup safety and `PRAGMA data_version` cache freshness.
+/// Canonical host-authoritative SQLite store (`assistant.db`) in WAL mode (Schema v9).
+/// Uses a serialized Writer connection + 4-connection WAL ReadPool (on disk) with `PRAGMA mmap_size=0`,
+/// `PRAGMA secure_delete=ON` on every connection, and `PRAGMA data_version` cache freshness.
 /// Byte-for-byte schema-compatible with C# `AssistantDatabase.cs` and Python `aemeath_agent`.
 pub struct AssistantDatabase {
     db_path: PathBuf,
@@ -52,7 +52,8 @@ impl AssistantDatabase {
     pub fn open_in_memory() -> Result<Self> {
         let mut conn = Connection::open_in_memory()?;
         conn.execute_batch(
-            "PRAGMA synchronous=NORMAL;
+            "PRAGMA secure_delete=ON;
+             PRAGMA synchronous=NORMAL;
              PRAGMA foreign_keys=ON;
              PRAGMA busy_timeout=5000;
              PRAGMA mmap_size=0;",
@@ -80,7 +81,8 @@ impl AssistantDatabase {
     fn open_write_connection(path: &Path) -> Result<Connection> {
         let conn = Connection::open(path)?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
+            "PRAGMA secure_delete=ON;
+             PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
              PRAGMA foreign_keys=ON;
              PRAGMA busy_timeout=5000;
@@ -95,12 +97,25 @@ impl AssistantDatabase {
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(path, flags)?;
         conn.execute_batch(
-            "PRAGMA query_only=ON;
+            "PRAGMA secure_delete=ON;
+             PRAGMA query_only=ON;
              PRAGMA foreign_keys=ON;
              PRAGMA busy_timeout=5000;
              PRAGMA mmap_size=0;",
         )?;
         Ok(conn)
+    }
+
+    /// Executes `PRAGMA wal_checkpoint(TRUNCATE)` on disk-backed WAL databases to shrink and purge
+    /// stale WAL frames immediately after sensitive erasures (A3 online erasure contract).
+    pub fn wal_checkpoint_truncate(&self) -> Result<()> {
+        if self.is_memory {
+            return Ok(());
+        }
+        self.with_write_conn(|guard| {
+            guard.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+            Ok(())
+        })
     }
 
     /// Executes a read-only closure on one of the WAL read-pool connections (or shared `:memory:` connection).
@@ -224,7 +239,8 @@ impl AssistantDatabase {
                 is_pinned INTEGER NOT NULL DEFAULT 0,
                 polarity INTEGER NOT NULL DEFAULT 1,
                 speaker_source TEXT NOT NULL DEFAULT 'user',
-                invalidated_at_utc TEXT NULL
+                invalidated_at_utc TEXT NULL,
+                last_cited_utc TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_memory_status ON memory_items(status, category);
 
@@ -373,6 +389,7 @@ impl AssistantDatabase {
                 thread_id TEXT NOT NULL,
                 role TEXT NOT NULL,
                 content TEXT NOT NULL,
+                llm_safe_content TEXT NOT NULL DEFAULT '',
                 provider_label TEXT NOT NULL DEFAULT 'Local',
                 latency_ms INTEGER NOT NULL DEFAULT 0,
                 citations_json TEXT NOT NULL DEFAULT '[]',
@@ -542,6 +559,7 @@ impl AssistantDatabase {
                 attempts INTEGER NOT NULL DEFAULT 0,
                 next_retry_utc TEXT NOT NULL,
                 created_at_utc TEXT NOT NULL,
+                target_revision INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(target_kind, target_id)
             );
 
@@ -554,10 +572,24 @@ impl AssistantDatabase {
                 created_at_utc TEXT NOT NULL,
                 FOREIGN KEY(memory_id) REFERENCES memory_items(id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS sync_peer_cursors (
+                device_id TEXT PRIMARY KEY,
+                last_seq INTEGER NOT NULL DEFAULT 0,
+                updated_at_utc TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pending_sidecar_deletes (
+                memory_id TEXT PRIMARY KEY,
+                content_hash TEXT NOT NULL DEFAULT '',
+                queued_at_utc TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT NOT NULL DEFAULT ''
+            );
             "#,
         )?;
 
-        // Run additive column migrations batched per-table (only when upgrading pre-v8 DBs)
+        // Run additive column migrations batched per-table (upgrades pre-v9 V7/V8 DBs seamlessly)
         let current_ver: i32 = tx
             .query_row(
                 "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
@@ -565,7 +597,7 @@ impl AssistantDatabase {
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        if current_ver < 8 {
+        if current_ver < 9 {
             let table_migrations: &[(&str, &[(&str, &str)])] = &[
                 (
                     "memory_items",
@@ -596,6 +628,7 @@ impl AssistantDatabase {
                         ("polarity", "INTEGER NOT NULL DEFAULT 1"),
                         ("speaker_source", "TEXT NOT NULL DEFAULT 'user'"),
                         ("invalidated_at_utc", "TEXT NULL"),
+                        ("last_cited_utc", "TEXT NOT NULL DEFAULT ''"),
                     ],
                 ),
                 (
@@ -615,6 +648,10 @@ impl AssistantDatabase {
                     &[("is_incognito", "INTEGER NOT NULL DEFAULT 0")],
                 ),
                 (
+                    "conversation_messages",
+                    &[("llm_safe_content", "TEXT NOT NULL DEFAULT ''")],
+                ),
+                (
                     "knowledge_chunks",
                     &[("section_breadcrumb", "TEXT NOT NULL DEFAULT ''")],
                 ),
@@ -624,6 +661,10 @@ impl AssistantDatabase {
                         ("quantization", "TEXT NOT NULL DEFAULT 'f32'"),
                         ("scale", "REAL NOT NULL DEFAULT 1.0"),
                     ],
+                ),
+                (
+                    "vector_index_queue",
+                    &[("target_revision", "INTEGER NOT NULL DEFAULT 0")],
                 ),
             ];
             for &(table, cols) in table_migrations {
@@ -647,7 +688,7 @@ impl AssistantDatabase {
             "#,
         )?;
 
-        for v in 1..=8 {
+        for v in 1..=9 {
             tx.execute(
                 "INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc) VALUES (?1, ?2)",
                 params![v, now],
@@ -744,95 +785,85 @@ impl AssistantDatabase {
     }
 
     // =========================================================================
-    // V8 Canonical Memory Items + FTS5 + Vectors + Proposals + Vault + Scenes + Foresights + Outbox
+    // V9 Canonical Memory Items + FTS5 + Vectors + Proposals + Vault + Scenes + Foresights + Outbox
     // =========================================================================
 
     pub fn upsert_memory_item(&self, item: &CanonicalMemoryItem) -> Result<()> {
         self.with_write_conn(|guard| {
             let tx = guard.transaction()?;
+            upsert_memory_item_in_tx(&tx, item)?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
 
-            tx.execute(
-                "INSERT INTO memory_items (
-                    id, category, memory_key, content, confidence, provenance, revision, status,
-                    prevent_relearn, expires_at_utc, created_at_utc, updated_at_utc,
-                    valid_from_utc, valid_until_utc, superseded_by_id, memory_type, importance,
-                    access_count, last_accessed_utc, entities_json,
-                    sensitivity_tier, scope_tags, scene_key, is_encrypted, ciphertext_blob,
-                    nonce_b64, tag_b64, search_summary, evidence_quote, content_hash, ttl_days,
-                    aad_version, stability_days, cited_used_count, is_pinned, polarity,
-                    speaker_source, invalidated_at_utc
-                 ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                    ?9, ?10, ?11, ?12,
-                    ?13, ?14, ?15, ?16, ?17,
-                    ?18, ?19, ?20,
-                    ?21, ?22, ?23, ?24, ?25,
-                    ?26, ?27, ?28, ?29, ?30, ?31,
-                    ?32, ?33, ?34, ?35, ?36,
-                    ?37, ?38
-                 )
-                 ON CONFLICT(id) DO UPDATE SET
-                    category=excluded.category, memory_key=excluded.memory_key, content=excluded.content,
-                    confidence=excluded.confidence, provenance=excluded.provenance, revision=excluded.revision,
-                    status=excluded.status, prevent_relearn=excluded.prevent_relearn,
-                    expires_at_utc=excluded.expires_at_utc, updated_at_utc=excluded.updated_at_utc,
-                    valid_from_utc=excluded.valid_from_utc, valid_until_utc=excluded.valid_until_utc,
-                    superseded_by_id=excluded.superseded_by_id, memory_type=excluded.memory_type,
-                    importance=excluded.importance, access_count=excluded.access_count,
-                    last_accessed_utc=excluded.last_accessed_utc, entities_json=excluded.entities_json,
-                    sensitivity_tier=excluded.sensitivity_tier, scope_tags=excluded.scope_tags,
-                    scene_key=excluded.scene_key, is_encrypted=excluded.is_encrypted,
-                    ciphertext_blob=excluded.ciphertext_blob, nonce_b64=excluded.nonce_b64,
-                    tag_b64=excluded.tag_b64, search_summary=excluded.search_summary,
-                    evidence_quote=excluded.evidence_quote, content_hash=excluded.content_hash,
-                    ttl_days=excluded.ttl_days, aad_version=excluded.aad_version,
-                    stability_days=excluded.stability_days, cited_used_count=excluded.cited_used_count,
-                    is_pinned=excluded.is_pinned, polarity=excluded.polarity,
-                    speaker_source=excluded.speaker_source, invalidated_at_utc=excluded.invalidated_at_utc",
-                params![
-                    item.id, item.category, item.memory_key, item.content, item.confidence,
-                    item.provenance, item.revision, item.status,
-                    i32::from(item.prevent_relearn), item.expires_at_utc, item.created_at_utc, item.updated_at_utc,
-                    item.valid_from_utc, item.valid_until_utc, item.superseded_by_id, item.memory_type, item.importance,
-                    item.access_count, item.last_accessed_utc, item.entities_json,
-                    item.sensitivity_tier, item.scope_tags, item.scene_key,
-                    i32::from(item.is_encrypted), item.ciphertext_blob,
-                    item.nonce_b64, item.tag_b64, item.search_summary, item.evidence_quote,
-                    item.content_hash, item.ttl_days,
-                    item.aad_version, item.stability_days.max(1.0), item.cited_used_count,
-                    i32::from(item.is_pinned), item.polarity, item.speaker_source,
-                    item.invalidated_at_utc
-                ],
-            )?;
-
-            // Sync FTS5: active non-L3 only; L2 indexes ONLY scrubbed search_summary
-            tx.execute(
-                "DELETE FROM memory_fts WHERE memory_id = ?1",
-                params![item.id],
-            )?;
-            if item.status == "active"
-                && MemorySensitivityTier::parse(&item.sensitivity_tier)
-                    != MemorySensitivityTier::L3VaultSecret
-            {
-                let fts_source = if item.is_encrypted {
-                    format!(
-                        "{} {} {}",
-                        item.memory_key, item.category, item.search_summary
-                    )
-                } else {
-                    format!("{} {} {}", item.memory_key, item.category, item.content)
-                };
-                let expanded = expand_cjk_for_fts(&fts_source);
-                if !expanded.trim().is_empty() {
+    /// Atomically checks active predecessor rows, retires them as `superseded` (setting `invalidated_at_utc`,
+    /// wiping their FTS5, vectors, and queued vector jobs), inserts the new memory item + FTS5,
+    /// writes `supersedes` graph edges, and optionally enqueues `vector_index_queue` with `target_revision`
+    /// ALL inside a single SQLite transaction (zero dual-active or dual-empty window!).
+    pub fn supersede_and_insert_memory_atomic(
+        &self,
+        supersede_ids: &[String],
+        new_item: &CanonicalMemoryItem,
+        enqueue_vector_job: bool,
+    ) -> Result<Vec<String>> {
+        let now = Utc::now().to_rfc3339();
+        self.with_write_conn(|guard| {
+            let tx = guard.transaction()?;
+            let mut retired_ids = Vec::new();
+            for old_id in supersede_ids {
+                let changed = tx.execute(
+                    "UPDATE memory_items
+                     SET status='superseded',
+                         valid_until_utc=?1,
+                         invalidated_at_utc=?1,
+                         superseded_by_id=?2,
+                         updated_at_utc=?1
+                     WHERE id=?3 AND status='active'",
+                    params![now, new_item.id, old_id],
+                )?;
+                if changed > 0 {
+                    tx.execute("DELETE FROM memory_fts WHERE memory_id=?1", params![old_id])?;
                     tx.execute(
-                        "INSERT INTO memory_fts(memory_id, content_text) VALUES (?1, ?2)",
-                        params![item.id, expanded],
+                        "DELETE FROM memory_vectors WHERE memory_id=?1",
+                        params![old_id],
                     )?;
+                    tx.execute(
+                        "DELETE FROM vector_index_queue WHERE target_kind='memory' AND target_id=?1",
+                        params![old_id],
+                    )?;
+                    retired_ids.push(old_id.clone());
                 }
             }
 
+            upsert_memory_item_in_tx(&tx, new_item)?;
+
+            for old_id in &retired_ids {
+                tx.execute(
+                    "INSERT INTO memory_links(id, source_memory_id, target_memory_id, relation_type, weight, created_at_utc)
+                     VALUES (?1, ?2, ?3, 'supersedes', 0.9, ?4)
+                     ON CONFLICT(source_memory_id, target_memory_id, relation_type) DO UPDATE SET weight=excluded.weight",
+                    params![uuid::Uuid::new_v4().to_string(), new_item.id, old_id, now],
+                )?;
+            }
+
+            if enqueue_vector_job
+                && new_item.status == "active"
+                && MemorySensitivityTier::parse(&new_item.sensitivity_tier)
+                    != MemorySensitivityTier::L3VaultSecret
+            {
+                tx.execute(
+                    "INSERT INTO vector_index_queue(id, target_kind, target_id, attempts, next_retry_utc, created_at_utc, target_revision)
+                     VALUES (?1, 'memory', ?2, 0, ?3, ?3, ?4)
+                     ON CONFLICT(target_kind, target_id) DO UPDATE SET
+                       target_revision = MAX(vector_index_queue.target_revision, excluded.target_revision),
+                       next_retry_utc = excluded.next_retry_utc",
+                    params![uuid::Uuid::new_v4().to_string(), new_item.id, now, new_item.revision],
+                )?;
+            }
+
             tx.commit()?;
-            Ok(())
+            Ok(retired_ids)
         })
     }
 
@@ -849,7 +880,10 @@ impl AssistantDatabase {
         })
     }
 
+    /// Lists memories. When `active_only == true`, returns ONLY active, non-expired memories
+    /// (filtering out items whose `expires_at_utc` or non-pinned `ttl_days` has elapsed).
     pub fn list_memories(&self, active_only: bool) -> Result<Vec<CanonicalMemoryItem>> {
+        let now = Utc::now();
         self.with_read_conn(|guard| {
             let sql = if active_only {
                 format!("SELECT {MEMORY_COLS} FROM memory_items WHERE status = 'active' ORDER BY updated_at_utc DESC")
@@ -858,104 +892,51 @@ impl AssistantDatabase {
             };
             let mut stmt = guard.prepare(&sql)?;
             let rows = stmt.query_map([], map_memory_row)?;
+            let items: Vec<CanonicalMemoryItem> = rows.filter_map(Result::ok).collect();
+            if active_only {
+                Ok(items
+                    .into_iter()
+                    .filter(|m| !is_memory_expired(m, now))
+                    .collect())
+            } else {
+                Ok(items)
+            }
+        })
+    }
+
+    /// Lists all rows with `status = 'active'` including expired ones (for AutoDream TTL archival).
+    pub fn list_active_memories_including_expired(&self) -> Result<Vec<CanonicalMemoryItem>> {
+        self.with_read_conn(|guard| {
+            let sql = format!(
+                "SELECT {MEMORY_COLS} FROM memory_items WHERE status = 'active' ORDER BY updated_at_utc DESC"
+            );
+            let mut stmt = guard.prepare(&sql)?;
+            let rows = stmt.query_map([], map_memory_row)?;
             Ok(rows.filter_map(Result::ok).collect())
         })
     }
 
-    /// Zero-residue cryptographic erasure forget:
+    /// Zero-residue cryptographic erasure forget (A3 contract):
     /// - Wipes `memory_key`, `content`, `search_summary`, `evidence_quote`, `entities_json`,
-    ///   `ciphertext_blob`, `nonce_b64`, `tag_b64`, `scene_key`
+    ///   `ciphertext_blob`, `nonce_b64`, `tag_b64`, `scene_key`, `scope_tags`
     /// - Retains ONLY SHA-256 `content_hash` tombstone when `prevent_relearn == true`
+    /// - Scrubs associated `pending_memory_proposals` ciphertext & preview metadata
     /// - Deletes associated `memory_foresights`, `memory_fts`, `memory_vectors`, `memory_links`, `vector_index_queue`
     /// - Synchronously rebuilds (or removes) every affected `memory_scenes` row in the same transaction
+    /// - Executes `PRAGMA wal_checkpoint(TRUNCATE)` after commit on disk-backed WAL DBs
     pub fn forget_memory_item(&self, id: &str, prevent_relearn: bool) -> Result<bool> {
         let now = Utc::now().to_rfc3339();
-        self.with_write_conn(|guard| {
+        let erased = self.with_write_conn(|guard| {
             let tx = guard.transaction()?;
-
-            let existing: Option<(String, bool, String, String)> = tx
-                .query_row(
-                    "SELECT content, is_encrypted, content_hash, scene_key FROM memory_items WHERE id=?1",
-                    params![id],
-                    |r| Ok((r.get(0)?, r.get::<_, i32>(1)? != 0, r.get(2)?, r.get(3)?)),
-                )
-                .optional()?;
-
-            let Some((old_content, old_encrypted, old_hash, old_scene_key)) = existing else {
-                return Ok(false);
-            };
-
-            let final_hash = if prevent_relearn {
-                if !old_hash.trim().is_empty() {
-                    old_hash
-                } else if !old_encrypted && !old_content.trim().is_empty() {
-                    compute_normalized_content_hash(&old_content)
-                } else {
-                    String::new()
-                }
-            } else {
-                String::new()
-            };
-
-            let mut affected_scenes: HashSet<String> = HashSet::new();
-            if !old_scene_key.trim().is_empty() {
-                affected_scenes.insert(old_scene_key);
-            }
-            {
-                let mut scene_stmt =
-                    tx.prepare("SELECT scene_key, source_memory_ids_json FROM memory_scenes")?;
-                let rows = scene_stmt.query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?;
-                for row in rows.flatten() {
-                    if row.1.contains(id) {
-                        affected_scenes.insert(row.0);
-                    }
-                }
-            }
-
-            let changed = tx.execute(
-                "UPDATE memory_items
-                 SET status='forgotten',
-                     prevent_relearn=?1,
-                     memory_key='',
-                     content='',
-                     ciphertext_blob=NULL,
-                     nonce_b64='',
-                     tag_b64='',
-                     search_summary='',
-                     evidence_quote='',
-                     entities_json='[]',
-                     scene_key='',
-                     content_hash=?2,
-                     invalidated_at_utc=?3,
-                     updated_at_utc=?3
-                 WHERE id=?4",
-                params![i32::from(prevent_relearn), final_hash, now, id],
-            )?;
-            tx.execute(
-                "DELETE FROM memory_foresights WHERE memory_id=?1",
-                params![id],
-            )?;
-            tx.execute("DELETE FROM memory_fts WHERE memory_id=?1", params![id])?;
-            tx.execute("DELETE FROM memory_vectors WHERE memory_id=?1", params![id])?;
-            tx.execute(
-                "DELETE FROM memory_links WHERE source_memory_id=?1 OR target_memory_id=?1",
-                params![id],
-            )?;
-            tx.execute(
-                "DELETE FROM vector_index_queue WHERE target_kind='memory' AND target_id=?1",
-                params![id],
-            )?;
-
-            // Synchronously rebuild affected memory_scenes so zero trace of forgotten item survives
-            for scene_key in affected_scenes {
-                rebuild_scene_in_tx(&tx, &scene_key, &now)?;
-            }
-
+            let ok = forget_memory_item_in_tx(&tx, id, prevent_relearn, &now)?;
             tx.commit()?;
-            Ok(changed > 0)
-        })
+            Ok(ok)
+        })?;
+
+        if erased {
+            let _ = self.wal_checkpoint_truncate();
+        }
+        Ok(erased)
     }
 
     /// Inserts a standalone prevent-relearn cryptographic hash tombstone (e.g., when rejecting an L2 proposal).
@@ -1005,19 +986,36 @@ impl AssistantDatabase {
         if fts_query.is_empty() {
             return Ok(Vec::new());
         }
+        let now = Utc::now();
         self.with_read_conn(|guard| {
             let mut stmt = guard.prepare(
-                "SELECT f.memory_id, bm25(memory_fts) AS rank
+                "SELECT f.memory_id, bm25(memory_fts) AS rank, m.expires_at_utc, m.ttl_days, m.created_at_utc, m.is_pinned
                  FROM memory_fts f
                  JOIN memory_items m ON m.id = f.memory_id
                  WHERE memory_fts MATCH ?1 AND m.status = 'active' AND m.sensitivity_tier != 'L3'
                  ORDER BY rank ASC
                  LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![fts_query, limit as i64], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+            let rows = stmt.query_map(params![fts_query, (limit.saturating_mul(2).max(limit)) as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, f64>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<i32>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i32>(5)? != 0,
+                ))
             })?;
-            Ok(rows.filter_map(Result::ok).collect())
+            let mut out = Vec::new();
+            for row in rows.flatten() {
+                if !is_raw_memory_expired(row.2.as_deref(), row.3, &row.4, row.5, now) {
+                    out.push((row.0, row.1));
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -1043,23 +1041,23 @@ impl AssistantDatabase {
     }
 
     /// Explicit citation feedback: increments `cited_used_count` and increases FSRS `stability_days`
-    /// ONLY when spaced (`>= 1.0` days since `last_accessed_utc` / `created_at_utc`).
+    /// ONLY when spaced (`>= 1.0` days since `last_cited_utc` or `created_at_utc`, immune to passive recall touches!).
     pub fn record_memory_cited(&self, id: &str, now: DateTime<Utc>) -> Result<Option<f64>> {
         let now_iso = now.to_rfc3339();
         self.with_write_conn(|guard| {
-            let row: Option<(f64, i32, Option<String>, String)> = guard
+            let row: Option<(f64, i32, String, String)> = guard
                 .query_row(
-                    "SELECT stability_days, cited_used_count, last_accessed_utc, created_at_utc
+                    "SELECT stability_days, cited_used_count, last_cited_utc, created_at_utc
                      FROM memory_items WHERE id = ?1",
                     params![id],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?;
-            let Some((stability, cited, last_acc, created)) = row else {
+            let Some((stability, cited, last_cited, created)) = row else {
                 return Ok(None);
             };
-            let prev_ts = last_acc
-                .as_deref()
+            let prev_ts = (!last_cited.trim().is_empty())
+                .then_some(last_cited.as_str())
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 .or_else(|| DateTime::parse_from_rfc3339(&created).ok())
                 .map(|dt| dt.with_timezone(&Utc))
@@ -1067,9 +1065,8 @@ impl AssistantDatabase {
             let elapsed_days = ((now - prev_ts).num_seconds().max(0) as f64) / 86_400.0;
             let base_stability = stability.max(1.0);
             let new_stability = if elapsed_days >= 1.0 {
-                let retrievability = (-elapsed_days / base_stability).exp();
-                let growth = 1.0 + 0.55 * (1.0 - retrievability).max(0.15);
-                (base_stability * growth).clamp(1.0, 3650.0)
+                // C# / Rust unified FSRS growth capped at 365 days
+                (base_stability * (1.0 + 0.55 * base_stability.powf(-0.15))).clamp(1.0, 365.0)
             } else {
                 base_stability
             };
@@ -1078,6 +1075,7 @@ impl AssistantDatabase {
                 "UPDATE memory_items
                  SET cited_used_count = ?1,
                      stability_days = ?2,
+                     last_cited_utc = ?3,
                      last_accessed_utc = ?3,
                      updated_at_utc = ?3
                  WHERE id = ?4",
@@ -1130,25 +1128,100 @@ impl AssistantDatabase {
         })
     }
 
+    /// Transactionally writes a memory vector ONLY if the target memory is still `status = 'active'`,
+    /// non-L3, and matches `target_revision` (when `target_revision > 0`). Prevents async embeddings
+    /// that finish after a forget/supersede from resurrecting stale or tombstoned vectors!
+    pub fn upsert_memory_vector_if_revision_matches(
+        &self,
+        rec: &MemoryVectorRecord,
+        target_revision: i32,
+        complete_queue_job: bool,
+    ) -> Result<bool> {
+        self.with_write_conn(|guard| {
+            let tx = guard.transaction()?;
+            let state: Option<(String, i32, String)> = tx
+                .query_row(
+                    "SELECT status, revision, sensitivity_tier FROM memory_items WHERE id = ?1",
+                    params![rec.memory_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+
+            let valid = match state {
+                Some((status, rev, tier)) => {
+                    status == "active"
+                        && MemorySensitivityTier::parse(&tier)
+                            != MemorySensitivityTier::L3VaultSecret
+                        && (target_revision <= 0 || rev == target_revision)
+                }
+                None => false,
+            };
+
+            if valid {
+                tx.execute(
+                    "INSERT INTO memory_vectors(memory_id, model, dimensions, vector_blob, quantization, scale)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(memory_id, model) DO UPDATE SET
+                       dimensions=excluded.dimensions,
+                       vector_blob=excluded.vector_blob,
+                       quantization=excluded.quantization,
+                       scale=excluded.scale",
+                    params![
+                        rec.memory_id,
+                        rec.model,
+                        rec.dimensions,
+                        rec.vector_blob,
+                        rec.quantization,
+                        rec.scale as f64
+                    ],
+                )?;
+            }
+
+            if complete_queue_job {
+                tx.execute(
+                    "DELETE FROM vector_index_queue WHERE target_kind='memory' AND target_id=?1",
+                    params![rec.memory_id],
+                )?;
+            }
+
+            tx.commit()?;
+            Ok(valid)
+        })
+    }
+
     pub fn list_memory_vectors_by_model(&self, model: &str) -> Result<Vec<MemoryVectorRecord>> {
+        let now = Utc::now();
         self.with_read_conn(|guard| {
             let mut stmt = guard.prepare(
-                "SELECT v.memory_id, v.model, v.dimensions, v.vector_blob, v.quantization, v.scale
+                "SELECT v.memory_id, v.model, v.dimensions, v.vector_blob, v.quantization, v.scale,
+                        m.expires_at_utc, m.ttl_days, m.created_at_utc, m.is_pinned
                  FROM memory_vectors v
                  JOIN memory_items m ON m.id = v.memory_id
                  WHERE v.model = ?1 AND m.status = 'active' AND m.sensitivity_tier != 'L3'",
             )?;
             let rows = stmt.query_map(params![model], |r| {
-                Ok(MemoryVectorRecord {
-                    memory_id: r.get(0)?,
-                    model: r.get(1)?,
-                    dimensions: r.get(2)?,
-                    vector_blob: r.get(3)?,
-                    quantization: r.get(4)?,
-                    scale: r.get::<_, f64>(5)? as f32,
-                })
+                Ok((
+                    MemoryVectorRecord {
+                        memory_id: r.get(0)?,
+                        model: r.get(1)?,
+                        dimensions: r.get(2)?,
+                        vector_blob: r.get(3)?,
+                        quantization: r.get(4)?,
+                        scale: r.get::<_, f64>(5)? as f32,
+                    },
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<i32>>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, i32>(9)? != 0,
+                ))
             })?;
-            Ok(rows.filter_map(Result::ok).collect())
+            Ok(rows
+                .flatten()
+                .filter(|(_, exp, ttl, created, pinned)| {
+                    !is_raw_memory_expired(exp.as_deref(), *ttl, created, *pinned, now)
+                })
+                .map(|(rec, _, _, _, _)| rec)
+                .collect())
         })
     }
 
@@ -1251,18 +1324,31 @@ impl AssistantDatabase {
         })
     }
 
+    /// Resolves a pending proposal (`approved` or `rejected`) and immediately scrubs ciphertext,
+    /// nonces, tags, and previews (A3 zero-residue contract: no redundant L2 copies survive after approval!).
     pub fn resolve_pending_proposal(&self, id: &str, status: &str) -> Result<bool> {
         let now = Utc::now().to_rfc3339();
+        let scrub = status != "pending";
         self.with_write_conn(|guard| {
-            let changed = guard.execute(
-                "UPDATE pending_memory_proposals
-                 SET status=?1, resolved_at_utc=?2,
-                     ciphertext_blob=CASE WHEN ?1='rejected' THEN NULL ELSE ciphertext_blob END,
-                     nonce_b64=CASE WHEN ?1='rejected' THEN '' ELSE nonce_b64 END,
-                     tag_b64=CASE WHEN ?1='rejected' THEN '' ELSE tag_b64 END
-                 WHERE id=?3",
-                params![status, now, id],
-            )?;
+            let changed = if scrub {
+                guard.execute(
+                    "UPDATE pending_memory_proposals
+                     SET status=?1,
+                         resolved_at_utc=?2,
+                         proposed_content='',
+                         evidence_quote='',
+                         ciphertext_blob=NULL,
+                         nonce_b64='',
+                         tag_b64=''
+                     WHERE id=?3",
+                    params![status, now, id],
+                )?
+            } else {
+                guard.execute(
+                    "UPDATE pending_memory_proposals SET status=?1, resolved_at_utc=?2 WHERE id=?3",
+                    params![status, now, id],
+                )?
+            };
             Ok(changed > 0)
         })
     }
@@ -1470,14 +1556,25 @@ impl AssistantDatabase {
     }
 
     pub fn enqueue_vector_index(&self, target_kind: &str, target_id: &str) -> Result<()> {
+        self.enqueue_vector_index_with_revision(target_kind, target_id, 0)
+    }
+
+    pub fn enqueue_vector_index_with_revision(
+        &self,
+        target_kind: &str,
+        target_id: &str,
+        target_revision: i32,
+    ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let id = uuid::Uuid::new_v4().to_string();
         self.with_write_conn(|guard| {
             guard.execute(
-                "INSERT INTO vector_index_queue(id, target_kind, target_id, attempts, next_retry_utc, created_at_utc)
-                 VALUES (?1, ?2, ?3, 0, ?4, ?4)
-                 ON CONFLICT(target_kind, target_id) DO UPDATE SET next_retry_utc=excluded.next_retry_utc",
-                params![id, target_kind, target_id, now],
+                "INSERT INTO vector_index_queue(id, target_kind, target_id, attempts, next_retry_utc, created_at_utc, target_revision)
+                 VALUES (?1, ?2, ?3, 0, ?4, ?4, ?5)
+                 ON CONFLICT(target_kind, target_id) DO UPDATE SET
+                   target_revision = MAX(vector_index_queue.target_revision, excluded.target_revision),
+                   next_retry_utc = excluded.next_retry_utc",
+                params![id, target_kind, target_id, now, target_revision],
             )?;
             Ok(())
         })
@@ -1487,7 +1584,7 @@ impl AssistantDatabase {
         let now = Utc::now().to_rfc3339();
         self.with_read_conn(|guard| {
             let mut stmt = guard.prepare(
-                "SELECT id, target_kind, target_id, attempts, next_retry_utc, created_at_utc
+                "SELECT id, target_kind, target_id, attempts, next_retry_utc, created_at_utc, target_revision
                  FROM vector_index_queue
                  WHERE next_retry_utc <= ?1
                  ORDER BY next_retry_utc ASC LIMIT ?2",
@@ -1500,9 +1597,120 @@ impl AssistantDatabase {
                     attempts: r.get(3)?,
                     next_retry_utc: r.get(4)?,
                     created_at_utc: r.get(5)?,
+                    target_revision: r.get(6)?,
                 })
             })?;
             Ok(rows.filter_map(Result::ok).collect())
+        })
+    }
+
+    // =========================================================================
+    // V9 Sync Peer Cursors & Pending Sidecar Deletes
+    // =========================================================================
+
+    pub fn get_sync_peer_cursor(&self, device_id: &str) -> Result<i64> {
+        self.with_read_conn(|guard| {
+            let seq: Option<i64> = guard
+                .query_row(
+                    "SELECT last_seq FROM sync_peer_cursors WHERE device_id = ?1",
+                    params![device_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(seq.unwrap_or(0))
+        })
+    }
+
+    pub fn set_sync_peer_cursor(&self, device_id: &str, last_seq: i64) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.with_write_conn(|guard| {
+            guard.execute(
+                "INSERT INTO sync_peer_cursors(device_id, last_seq, updated_at_utc)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(device_id) DO UPDATE SET
+                   last_seq = MAX(sync_peer_cursors.last_seq, excluded.last_seq),
+                   updated_at_utc = excluded.updated_at_utc",
+                params![device_id, last_seq, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Monotonically increments and persists the local export sequence number under `self:<device_id>`.
+    pub fn next_local_sync_seq(&self, device_id: &str) -> Result<i64> {
+        let key = format!("self:{device_id}");
+        let now = Utc::now().to_rfc3339();
+        self.with_write_conn(|guard| {
+            let tx = guard.transaction()?;
+            let current: i64 = tx
+                .query_row(
+                    "SELECT last_seq FROM sync_peer_cursors WHERE device_id = ?1",
+                    params![key],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            let next = current + 1;
+            tx.execute(
+                "INSERT INTO sync_peer_cursors(device_id, last_seq, updated_at_utc)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(device_id) DO UPDATE SET
+                   last_seq = excluded.last_seq,
+                   updated_at_utc = excluded.updated_at_utc",
+                params![key, next, now],
+            )?;
+            tx.commit()?;
+            Ok(next)
+        })
+    }
+
+    pub fn enqueue_pending_sidecar_delete(
+        &self,
+        memory_id: &str,
+        content_hash: &str,
+        last_error: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.with_write_conn(|guard| {
+            guard.execute(
+                "INSERT INTO pending_sidecar_deletes(memory_id, content_hash, queued_at_utc, attempts, last_error)
+                 VALUES (?1, ?2, ?3, 1, ?4)
+                 ON CONFLICT(memory_id) DO UPDATE SET
+                   content_hash = excluded.content_hash,
+                   attempts = pending_sidecar_deletes.attempts + 1,
+                   last_error = excluded.last_error",
+                params![memory_id, content_hash, now, last_error],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn list_pending_sidecar_deletes(&self, limit: usize) -> Result<Vec<PendingSidecarDelete>> {
+        self.with_read_conn(|guard| {
+            let mut stmt = guard.prepare(
+                "SELECT memory_id, content_hash, queued_at_utc, attempts, last_error
+                 FROM pending_sidecar_deletes
+                 ORDER BY queued_at_utc ASC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit as i64], |r| {
+                Ok(PendingSidecarDelete {
+                    memory_id: r.get(0)?,
+                    content_hash: r.get(1)?,
+                    queued_at_utc: r.get(2)?,
+                    attempts: r.get(3)?,
+                    last_error: r.get(4)?,
+                })
+            })?;
+            Ok(rows.filter_map(Result::ok).collect())
+        })
+    }
+
+    pub fn complete_pending_sidecar_delete(&self, memory_id: &str) -> Result<bool> {
+        self.with_write_conn(|guard| {
+            Ok(guard.execute(
+                "DELETE FROM pending_sidecar_deletes WHERE memory_id = ?1",
+                params![memory_id],
+            )? > 0)
         })
     }
 
@@ -1618,6 +1826,123 @@ impl AssistantDatabase {
                 .optional()
                 .map_err(Into::into)
         })
+    }
+
+    /// Atomically claims a pending task (`state IN ('pending_approval', 'pending', 'approved')`)
+    /// by transitioning it to `state = 'executing'` inside a single SQLite write transaction.
+    /// Returns `Ok(Some(task))` ONLY for the single winning caller; any concurrent or repeated
+    /// approval sees `changed == 0` and receives `Ok(None)`, preventing duplicate side effects!
+    pub fn claim_task_for_execution(
+        &self,
+        task_id: &str,
+        edited_payload: Option<&str>,
+    ) -> Result<Option<AssistantTask>> {
+        let now = Utc::now().to_rfc3339();
+        self.with_write_conn(|guard| {
+            let tx = guard.transaction()?;
+            let changed = tx.execute(
+                "UPDATE assistant_tasks
+                 SET state = 'executing',
+                     payload_json = COALESCE(?2, payload_json),
+                     updated_at_utc = ?3
+                 WHERE id = ?1 AND state IN ('pending_approval', 'pending', 'approved')",
+                params![task_id, edited_payload, now],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            tx.execute(
+                "INSERT INTO approval_decisions(id, task_id, decision, edited_payload_json, decided_at_utc)
+                 VALUES (?1, ?2, 'approved', ?3, ?4)",
+                params![uuid::Uuid::new_v4().to_string(), task_id, edited_payload, now],
+            )?;
+            let claimed = tx.query_row(
+                "SELECT id, title, capability_id, risk_class, state, idempotency_key, preview_text, payload_json, result_summary, error_message, created_at_utc, updated_at_utc
+                 FROM assistant_tasks WHERE id=?1",
+                params![task_id],
+                map_task_row,
+            )?;
+            tx.commit()?;
+            Ok(Some(claimed))
+        })
+    }
+
+    /// Atomically commits a peer cross-device sync envelope (memories, tombstones, reminders)
+    /// together with the peer's monotonic `sync_peer_cursors` entry in ONE SQLite transaction.
+    pub fn apply_sync_import_atomic(
+        &self,
+        peer_device_id: &str,
+        peer_seq: i64,
+        memories_to_upsert: &[CanonicalMemoryItem],
+        forget_ids: &[(String, bool)],
+        reminders_to_upsert: &[Reminder],
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let mut had_forget = false;
+        self.with_write_conn(|guard| {
+            let tx = guard.transaction()?;
+
+            if peer_seq > 0 {
+                let last_seq: i64 = tx
+                    .query_row(
+                        "SELECT last_seq FROM sync_peer_cursors WHERE device_id = ?1",
+                        params![peer_device_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(0);
+                if peer_seq <= last_seq {
+                    anyhow::bail!(
+                        "Replayed sync envelope rejected for '{peer_device_id}': seq {peer_seq} <= last_seq {last_seq}"
+                    );
+                }
+            }
+
+            for (id, prevent_relearn) in forget_ids {
+                if forget_memory_item_in_tx(&tx, id, *prevent_relearn, &now)? {
+                    had_forget = true;
+                }
+            }
+
+            for item in memories_to_upsert {
+                upsert_memory_item_in_tx(&tx, item)?;
+            }
+
+            for r in reminders_to_upsert {
+                tx.execute(
+                    "INSERT INTO reminders (id, title, notes, due_at_utc, recurrence, status, snoozed_until_utc, source, created_at_utc, updated_at_utc)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                     ON CONFLICT(id) DO UPDATE SET
+                       title=excluded.title, notes=excluded.notes, due_at_utc=excluded.due_at_utc,
+                       recurrence=excluded.recurrence, status=excluded.status,
+                       snoozed_until_utc=excluded.snoozed_until_utc, source=excluded.source,
+                       updated_at_utc=excluded.updated_at_utc",
+                    params![
+                        r.id, r.title, r.notes, r.due_at_utc, r.recurrence, r.status,
+                        r.snoozed_until_utc, r.source, r.created_at_utc, r.updated_at_utc
+                    ],
+                )?;
+            }
+
+            if peer_seq > 0 {
+                tx.execute(
+                    "INSERT INTO sync_peer_cursors(device_id, last_seq, updated_at_utc)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(device_id) DO UPDATE SET
+                       last_seq = MAX(sync_peer_cursors.last_seq, excluded.last_seq),
+                       updated_at_utc = excluded.updated_at_utc",
+                    params![peer_device_id, peer_seq, now],
+                )?;
+            }
+
+            tx.commit()?;
+            Ok(())
+        })?;
+
+        if had_forget {
+            let _ = self.wal_checkpoint_truncate();
+        }
+        Ok(())
     }
 
     pub fn list_tasks(&self, state_filter: Option<&str>) -> Result<Vec<AssistantTask>> {
@@ -1855,10 +2180,10 @@ impl AssistantDatabase {
                 params![m.thread_id, m.created_at_utc],
             )?;
             tx.execute(
-                "INSERT INTO conversation_messages(id, thread_id, role, content, provider_label, latency_ms, citations_json, created_at_utc)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                "INSERT INTO conversation_messages(id, thread_id, role, content, llm_safe_content, provider_label, latency_ms, citations_json, created_at_utc)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 params![
-                    m.id, m.thread_id, m.role, m.content, m.provider_label,
+                    m.id, m.thread_id, m.role, m.content, m.llm_safe_content, m.provider_label,
                     m.latency_ms, m.citations_json, m.created_at_utc
                 ],
             )?;
@@ -1874,7 +2199,7 @@ impl AssistantDatabase {
     pub fn list_messages(&self, thread_id: &str) -> Result<Vec<ConversationMessage>> {
         self.with_read_conn(|guard| {
             let mut stmt = guard.prepare(
-                "SELECT id, thread_id, role, content, provider_label, latency_ms, citations_json, created_at_utc
+                "SELECT id, thread_id, role, content, llm_safe_content, provider_label, latency_ms, citations_json, created_at_utc
                  FROM conversation_messages WHERE thread_id=?1 ORDER BY created_at_utc ASC",
             )?;
             let rows = stmt.query_map(params![thread_id], |r| {
@@ -1883,10 +2208,11 @@ impl AssistantDatabase {
                     thread_id: r.get(1)?,
                     role: r.get(2)?,
                     content: r.get(3)?,
-                    provider_label: r.get(4)?,
-                    latency_ms: r.get(5)?,
-                    citations_json: r.get(6)?,
-                    created_at_utc: r.get(7)?,
+                    llm_safe_content: r.get(4)?,
+                    provider_label: r.get(5)?,
+                    latency_ms: r.get(6)?,
+                    citations_json: r.get(7)?,
+                    created_at_utc: r.get(8)?,
                 })
             })?;
             Ok(rows.filter_map(Result::ok).collect())
@@ -2183,26 +2509,329 @@ impl AssistantDatabase {
     }
 }
 
+/// Returns `true` if a memory item has expired via explicit `expires_at_utc` or non-pinned `ttl_days`.
+pub fn is_memory_expired(item: &CanonicalMemoryItem, now: DateTime<Utc>) -> bool {
+    is_raw_memory_expired(
+        item.expires_at_utc.as_deref(),
+        item.ttl_days,
+        &item.created_at_utc,
+        item.is_pinned,
+        now,
+    )
+}
+
+fn is_raw_memory_expired(
+    expires_at_utc: Option<&str>,
+    ttl_days: Option<i32>,
+    created_at_utc: &str,
+    is_pinned: bool,
+    now: DateTime<Utc>,
+) -> bool {
+    let expired_explicit = expires_at_utc
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc) <= now)
+        .unwrap_or(false);
+    if expired_explicit {
+        return true;
+    }
+    if !is_pinned {
+        let expired_ttl = ttl_days
+            .and_then(|days| {
+                DateTime::parse_from_rfc3339(created_at_utc)
+                    .ok()
+                    .map(|c| c.with_timezone(&Utc) + Duration::days(days as i64) <= now)
+            })
+            .unwrap_or(false);
+        if expired_ttl {
+            return true;
+        }
+    }
+    false
+}
+
+fn upsert_memory_item_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    item: &CanonicalMemoryItem,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO memory_items (
+            id, category, memory_key, content, confidence, provenance, revision, status,
+            prevent_relearn, expires_at_utc, created_at_utc, updated_at_utc,
+            valid_from_utc, valid_until_utc, superseded_by_id, memory_type, importance,
+            access_count, last_accessed_utc, entities_json,
+            sensitivity_tier, scope_tags, scene_key, is_encrypted, ciphertext_blob,
+            nonce_b64, tag_b64, search_summary, evidence_quote, content_hash, ttl_days,
+            aad_version, stability_days, cited_used_count, is_pinned, polarity,
+            speaker_source, invalidated_at_utc, last_cited_utc
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+            ?9, ?10, ?11, ?12,
+            ?13, ?14, ?15, ?16, ?17,
+            ?18, ?19, ?20,
+            ?21, ?22, ?23, ?24, ?25,
+            ?26, ?27, ?28, ?29, ?30, ?31,
+            ?32, ?33, ?34, ?35, ?36,
+            ?37, ?38, ?39
+         )
+         ON CONFLICT(id) DO UPDATE SET
+            category=excluded.category, memory_key=excluded.memory_key, content=excluded.content,
+            confidence=excluded.confidence, provenance=excluded.provenance, revision=excluded.revision,
+            status=excluded.status, prevent_relearn=excluded.prevent_relearn,
+            expires_at_utc=excluded.expires_at_utc, updated_at_utc=excluded.updated_at_utc,
+            valid_from_utc=excluded.valid_from_utc, valid_until_utc=excluded.valid_until_utc,
+            superseded_by_id=excluded.superseded_by_id, memory_type=excluded.memory_type,
+            importance=excluded.importance, access_count=excluded.access_count,
+            last_accessed_utc=excluded.last_accessed_utc, entities_json=excluded.entities_json,
+            sensitivity_tier=excluded.sensitivity_tier, scope_tags=excluded.scope_tags,
+            scene_key=excluded.scene_key, is_encrypted=excluded.is_encrypted,
+            ciphertext_blob=excluded.ciphertext_blob, nonce_b64=excluded.nonce_b64,
+            tag_b64=excluded.tag_b64, search_summary=excluded.search_summary,
+            evidence_quote=excluded.evidence_quote, content_hash=excluded.content_hash,
+            ttl_days=excluded.ttl_days, aad_version=excluded.aad_version,
+            stability_days=excluded.stability_days, cited_used_count=excluded.cited_used_count,
+            is_pinned=excluded.is_pinned, polarity=excluded.polarity,
+            speaker_source=excluded.speaker_source, invalidated_at_utc=excluded.invalidated_at_utc,
+            last_cited_utc=excluded.last_cited_utc",
+        params![
+            item.id,
+            item.category,
+            item.memory_key,
+            item.content,
+            item.confidence,
+            item.provenance,
+            item.revision,
+            item.status,
+            i32::from(item.prevent_relearn),
+            item.expires_at_utc,
+            item.created_at_utc,
+            item.updated_at_utc,
+            item.valid_from_utc,
+            item.valid_until_utc,
+            item.superseded_by_id,
+            item.memory_type,
+            item.importance,
+            item.access_count,
+            item.last_accessed_utc,
+            item.entities_json,
+            item.sensitivity_tier,
+            item.scope_tags,
+            item.scene_key,
+            i32::from(item.is_encrypted),
+            item.ciphertext_blob,
+            item.nonce_b64,
+            item.tag_b64,
+            item.search_summary,
+            item.evidence_quote,
+            item.content_hash,
+            item.ttl_days,
+            item.aad_version,
+            item.stability_days.max(1.0),
+            item.cited_used_count,
+            i32::from(item.is_pinned),
+            item.polarity,
+            item.speaker_source,
+            item.invalidated_at_utc,
+            item.last_cited_utc
+        ],
+    )?;
+
+    // Sync FTS5: active non-L3 only; L2 indexes ONLY scrubbed search_summary
+    tx.execute(
+        "DELETE FROM memory_fts WHERE memory_id = ?1",
+        params![item.id],
+    )?;
+    if item.status == "active"
+        && MemorySensitivityTier::parse(&item.sensitivity_tier)
+            != MemorySensitivityTier::L3VaultSecret
+    {
+        let fts_source = if item.is_encrypted {
+            format!(
+                "{} {} {}",
+                item.memory_key, item.category, item.search_summary
+            )
+        } else {
+            format!("{} {} {}", item.memory_key, item.category, item.content)
+        };
+        let expanded = expand_cjk_for_fts(&fts_source);
+        if !expanded.trim().is_empty() {
+            tx.execute(
+                "INSERT INTO memory_fts(memory_id, content_text) VALUES (?1, ?2)",
+                params![item.id, expanded],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn forget_memory_item_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    prevent_relearn: bool,
+    now: &str,
+) -> Result<bool> {
+    let existing: Option<(String, bool, String, String, String, String)> = tx
+        .query_row(
+            "SELECT content, is_encrypted, content_hash, scene_key, memory_key, search_summary
+             FROM memory_items WHERE id=?1",
+            params![id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get::<_, i32>(1)? != 0,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some((
+        old_content,
+        old_encrypted,
+        old_hash,
+        old_scene_key,
+        old_memory_key,
+        old_search_summary,
+    )) = existing
+    else {
+        return Ok(false);
+    };
+
+    let final_hash = if prevent_relearn {
+        if !old_hash.trim().is_empty() {
+            old_hash
+        } else if !old_encrypted && !old_content.trim().is_empty() {
+            compute_normalized_content_hash(&old_content)
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
+    let mut affected_scenes: HashSet<String> = HashSet::new();
+    if !old_scene_key.trim().is_empty() {
+        affected_scenes.insert(old_scene_key);
+    }
+    {
+        let mut scene_stmt =
+            tx.prepare("SELECT scene_key, source_memory_ids_json FROM memory_scenes")?;
+        let rows =
+            scene_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows.flatten() {
+            if row.1.contains(id) {
+                affected_scenes.insert(row.0);
+            }
+        }
+    }
+
+    let changed = tx.execute(
+        "UPDATE memory_items
+         SET status='forgotten',
+             prevent_relearn=?1,
+             memory_key='',
+             content='',
+             ciphertext_blob=NULL,
+             nonce_b64='',
+             tag_b64='',
+             search_summary='',
+             evidence_quote='',
+             entities_json='[]',
+             scene_key='',
+             scope_tags='[]',
+             content_hash=?2,
+             invalidated_at_utc=?3,
+             updated_at_utc=?3
+         WHERE id=?4",
+        params![i32::from(prevent_relearn), final_hash, now, id],
+    )?;
+
+    tx.execute(
+        "UPDATE pending_memory_proposals
+         SET status = CASE WHEN status = 'pending' THEN 'rejected' ELSE status END,
+             resolved_at_utc = COALESCE(resolved_at_utc, ?1),
+             proposed_content = '',
+             evidence_quote = '',
+             ciphertext_blob = NULL,
+             nonce_b64 = '',
+             tag_b64 = '',
+             memory_key = '',
+             scene_key = '',
+             scope_tags = '[]'
+         WHERE conflicting_memory_id = ?2
+            OR (?3 != '' AND memory_key = ?3)
+            OR (?4 != '' AND proposed_content = ?4)
+            OR (?5 != '' AND proposed_content = ?5)",
+        params![
+            now,
+            id,
+            old_memory_key,
+            old_search_summary,
+            if old_encrypted {
+                ""
+            } else {
+                old_content.as_str()
+            }
+        ],
+    )?;
+
+    tx.execute(
+        "DELETE FROM memory_foresights WHERE memory_id=?1",
+        params![id],
+    )?;
+    tx.execute("DELETE FROM memory_fts WHERE memory_id=?1", params![id])?;
+    tx.execute("DELETE FROM memory_vectors WHERE memory_id=?1", params![id])?;
+    tx.execute(
+        "DELETE FROM memory_links WHERE source_memory_id=?1 OR target_memory_id=?1",
+        params![id],
+    )?;
+    tx.execute(
+        "DELETE FROM vector_index_queue WHERE target_kind='memory' AND target_id=?1",
+        params![id],
+    )?;
+
+    for scene_key in affected_scenes {
+        rebuild_scene_in_tx(tx, &scene_key, now)?;
+    }
+    Ok(changed > 0)
+}
+
 fn rebuild_scene_in_tx(tx: &rusqlite::Transaction<'_>, scene_key: &str, now: &str) -> Result<()> {
+    let now_dt = DateTime::parse_from_rfc3339(now)
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now());
     let mut stmt = tx.prepare(
-        "SELECT id, content, search_summary, is_encrypted, sensitivity_tier, scope_tags
+        "SELECT id, content, search_summary, is_encrypted, sensitivity_tier, scope_tags,
+                expires_at_utc, ttl_days, created_at_utc, is_pinned
          FROM memory_items
          WHERE status = 'active' AND sensitivity_tier != 'L3' AND scene_key = ?1
          ORDER BY importance DESC, updated_at_utc DESC
-         LIMIT 6",
+         LIMIT 12",
     )?;
     let rows: Vec<(String, String, String, bool, String, String)> = stmt
         .query_map(params![scene_key], |r| {
             Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
                 r.get::<_, i32>(3)? != 0,
-                r.get(4)?,
-                r.get(5)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<i32>>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, i32>(9)? != 0,
             ))
         })?
-        .filter_map(Result::ok)
+        .flatten()
+        .filter(|(_, _, _, _, _, _, exp, ttl, created, pinned)| {
+            !is_raw_memory_expired(exp.as_deref(), *ttl, created, *pinned, now_dt)
+        })
+        .take(6)
+        .map(|(id, c, s, enc, tier, scopes, _, _, _, _)| (id, c, s, enc, tier, scopes))
         .collect();
     drop(stmt);
 
@@ -2271,7 +2900,7 @@ const MEMORY_COLS: &str =
     sensitivity_tier, scope_tags, scene_key, is_encrypted, ciphertext_blob,
     nonce_b64, tag_b64, search_summary, evidence_quote, content_hash, ttl_days,
     aad_version, stability_days, cited_used_count, is_pinned, polarity,
-    speaker_source, invalidated_at_utc";
+    speaker_source, invalidated_at_utc, last_cited_utc";
 
 fn map_memory_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CanonicalMemoryItem> {
     Ok(CanonicalMemoryItem {
@@ -2313,6 +2942,7 @@ fn map_memory_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CanonicalMemoryItem
         polarity: r.get(35)?,
         speaker_source: r.get(36)?,
         invalidated_at_utc: r.get(37)?,
+        last_cited_utc: r.get(38)?,
     })
 }
 

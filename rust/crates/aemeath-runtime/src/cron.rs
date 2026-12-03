@@ -1,5 +1,6 @@
+use aemeath_core::AutomationRule;
 use anyhow::{anyhow, bail, Result};
-use chrono::{DateTime, Datelike, NaiveDateTime, Timelike, Utc};
+use chrono::{DateTime, Datelike, Local, NaiveDateTime, Timelike, Utc};
 
 /// Deterministic 5-field standard Cron expression matcher (`min hour dom month dow`)
 /// for `automation_rules` (`trigger_kind = 'cron'`).
@@ -48,6 +49,11 @@ impl CronScheduleMatcher {
         self.matches_naive(dt.naive_utc())
     }
 
+    /// Evaluates the 5-field cron schedule against local wall-clock time (matching C# ProactiveAutomationService).
+    pub fn matches_local(&self, dt: DateTime<Local>) -> bool {
+        self.matches_naive(dt.naive_local())
+    }
+
     pub fn matches_naive(&self, dt: NaiveDateTime) -> bool {
         let min = dt.minute() as usize;
         let hour = dt.hour() as usize;
@@ -64,6 +70,34 @@ impl CronScheduleMatcher {
 
     pub fn is_match(expr: &str, dt: DateTime<Utc>) -> Result<bool> {
         Ok(Self::parse(expr)?.matches(dt))
+    }
+
+    /// Evaluates whether an enabled `cron` `AutomationRule` should fire at `now_local`,
+    /// enforcing per-minute deduplication against `rule.last_run_utc`.
+    pub fn should_fire_rule(rule: &AutomationRule, now_local: DateTime<Local>) -> bool {
+        if !rule.enabled || !rule.trigger_kind.eq_ignore_ascii_case("cron") {
+            return false;
+        }
+        let Ok(matcher) = Self::parse(&rule.schedule_expr) else {
+            return false;
+        };
+        if !matcher.matches_local(now_local) {
+            return false;
+        }
+        if let Some(last_str) = rule.last_run_utc.as_deref() {
+            if let Ok(last_dt) = DateTime::parse_from_rfc3339(last_str) {
+                let last_local = last_dt.with_timezone(&Local);
+                if last_local.year() == now_local.year()
+                    && last_local.month() == now_local.month()
+                    && last_local.day() == now_local.day()
+                    && last_local.hour() == now_local.hour()
+                    && last_local.minute() == now_local.minute()
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
 }
 

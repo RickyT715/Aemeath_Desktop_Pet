@@ -2,18 +2,26 @@ use aemeath_core::{
     AssistantDatabase, CanonicalMemoryItem, MemorySensitivityTier, MemoryVectorRecord,
 };
 use anyhow::Result;
+use regex::Regex;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
-pub const FALLBACK_MODEL_ID: &str = "local-semantic-hash-v1";
+pub const FALLBACK_MODEL_ID: &str = "local-semantic-hash-v2";
 pub const FALLBACK_DIMENSIONS: usize = 256;
 pub const NEURAL_COVERAGE_THRESHOLD: f64 = 0.90;
 const CONCEPT_BUCKET_COUNT: usize = 32;
 const POLARITY_BUCKET_OFFSET: usize = 24;
 const HASH_BUCKET_OFFSET: usize = CONCEPT_BUCKET_COUNT;
 const HASH_BUCKET_COUNT: usize = FALLBACK_DIMENSIONS - CONCEPT_BUCKET_COUNT;
+
+static ADVERSATIVE_SPLIT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:[，,。;；!！?？\n]+|(?:但是|不过|可是|然而|却)|\b(?:but|however|although|though|yet)\b)",
+    )
+    .unwrap()
+});
 
 const NEGATIVE_POLARITY_CUES: &[&str] = &[
     "不吃",
@@ -109,9 +117,9 @@ pub fn detect_text_polarity(text: &str) -> i32 {
     }
 }
 
-fn split_polarity_clauses(lower: &str) -> Vec<&str> {
-    lower
-        .split(['，', ',', '。', ';', '；', '!', '！', '?', '？', '\n'])
+pub fn split_polarity_clauses(lower: &str) -> Vec<&str> {
+    ADVERSATIVE_SPLIT_RE
+        .split(lower)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect()
@@ -788,12 +796,14 @@ impl OllamaEmbeddingProvider {
     }
 }
 
-/// Embedded V8 Memory Vector Database (`assistant.db -> memory_vectors`) with
-/// `PRAGMA data_version`-keyed in-memory SQ8 cache for zero-deserialization hot recall.
+type VectorCacheMap = HashMap<String, (i64, Arc<Vec<MemoryVectorRecord>>)>;
+
+/// Embedded V9 Memory Vector Database (`assistant.db -> memory_vectors`) with
+/// `PRAGMA data_version`-keyed lock-free-scoring SQ8 snapshot cache & revision-guarded retry queue.
 pub struct MemoryVectorIndexService {
     db: Arc<AssistantDatabase>,
     ollama: Option<Arc<OllamaEmbeddingProvider>>,
-    vector_cache: Mutex<HashMap<String, (i64, Vec<MemoryVectorRecord>)>>,
+    vector_cache: Mutex<VectorCacheMap>,
 }
 
 impl MemoryVectorIndexService {
@@ -805,20 +815,37 @@ impl MemoryVectorIndexService {
         }
     }
 
-    fn load_vectors_cached(&self, model: &str) -> Result<Vec<MemoryVectorRecord>> {
+    pub fn has_ollama(&self) -> bool {
+        self.ollama.is_some()
+    }
+
+    fn load_vectors_cached(&self, model: &str) -> Result<Arc<Vec<MemoryVectorRecord>>> {
         let dv = self.db.data_version().unwrap_or(0);
         {
             let guard = self.vector_cache.lock().unwrap();
             if let Some((cached_dv, rows)) = guard.get(model) {
                 if *cached_dv == dv {
-                    return Ok(rows.clone());
+                    return Ok(Arc::clone(rows));
                 }
             }
         }
-        let rows = self.db.list_memory_vectors_by_model(model)?;
+        let mut rows = self.db.list_memory_vectors_by_model(model)?;
+        // Automatic seamless upgrade from v1 -> local-semantic-hash-v2 when active memories lack v2 vectors
+        if model == FALLBACK_MODEL_ID && rows.is_empty() {
+            let active_eligible = self.db.list_memories(true)?.into_iter().any(|m| {
+                MemorySensitivityTier::parse(&m.sensitivity_tier)
+                    != MemorySensitivityTier::L3VaultSecret
+            });
+            if active_eligible {
+                let _ = self.reindex_all_sync();
+                rows = self.db.list_memory_vectors_by_model(model)?;
+            }
+        }
+        let latest_dv = self.db.data_version().unwrap_or(dv);
+        let arc_rows = Arc::new(rows);
         let mut guard = self.vector_cache.lock().unwrap();
-        guard.insert(model.to_string(), (dv, rows.clone()));
-        Ok(rows)
+        guard.insert(model.to_string(), (latest_dv, Arc::clone(&arc_rows)));
+        Ok(arc_rows)
     }
 
     pub fn active_model_id(&self) -> &str {
@@ -839,7 +866,7 @@ impl MemoryVectorIndexService {
         }
     }
 
-    /// Synchronously indexes the deterministic local SQ8 vector (sub-millisecond).
+    /// Synchronously indexes the deterministic local SQ8 vector (sub-millisecond) with revision guard.
     pub fn index_memory_sync(&self, item: &CanonicalMemoryItem) -> Result<bool> {
         if item.status != "active" {
             return Ok(false);
@@ -864,31 +891,128 @@ impl MemoryVectorIndexService {
             quantization: "sq8".to_string(),
             scale,
         };
-        self.db.upsert_memory_vectors(&[rec])?;
-        Ok(true)
+        self.db
+            .upsert_memory_vector_if_revision_matches(&rec, item.revision, false)
     }
 
     /// Indexes deterministic SQ8 vector + optional Ollama neural MRL-512 SQ8 vector.
+    /// When neural embedding fails, durably enqueues `(target_kind='memory', target_id, target_revision)`
+    /// into `vector_index_queue` for retry without ever resurrecting forgotten/superseded rows!
     pub async fn index_memory_async(&self, item: &CanonicalMemoryItem) -> Result<bool> {
         if !self.index_memory_sync(item)? {
             return Ok(false);
         }
         if let Some(ollama) = &self.ollama {
             let text = Self::build_embeddable_text(item);
-            if let Ok(neural) = ollama.embed_single(&text).await {
-                let (blob, scale) = VectorMathSq8::quantize_sq8(&neural);
-                let rec = MemoryVectorRecord {
-                    memory_id: item.id.clone(),
-                    model: ollama.model_id().to_string(),
-                    dimensions: neural.len() as i32,
-                    vector_blob: blob,
-                    quantization: "sq8".to_string(),
-                    scale,
-                };
-                self.db.upsert_memory_vectors(&[rec])?;
+            match ollama.embed_single(&text).await {
+                Ok(neural) => {
+                    let (blob, scale) = VectorMathSq8::quantize_sq8(&neural);
+                    let rec = MemoryVectorRecord {
+                        memory_id: item.id.clone(),
+                        model: ollama.model_id().to_string(),
+                        dimensions: neural.len() as i32,
+                        vector_blob: blob,
+                        quantization: "sq8".to_string(),
+                        scale,
+                    };
+                    self.db
+                        .upsert_memory_vector_if_revision_matches(&rec, item.revision, true)?;
+                }
+                Err(_) => {
+                    let _ = self.db.enqueue_vector_index_with_revision(
+                        "memory",
+                        &item.id,
+                        item.revision,
+                    );
+                }
             }
         }
         Ok(true)
+    }
+
+    /// Drains due `vector_index_queue` items with transactional `status='active' AND revision=target_revision`
+    /// verification so forgotten or superseded memories NEVER get their vectors resurrected.
+    pub async fn drain_vector_index_queue(&self, batch_size: usize) -> Result<usize> {
+        let jobs = self.db.list_due_vector_index_jobs(batch_size.max(1))?;
+        let mut processed = 0usize;
+        for job in jobs {
+            if job.target_kind != "memory" {
+                continue;
+            }
+            let Some(item) = self.db.get_memory_by_id(&job.target_id)? else {
+                let _ = self
+                    .db
+                    .complete_vector_index_job(&job.target_kind, &job.target_id);
+                continue;
+            };
+            let is_valid = item.status == "active"
+                && MemorySensitivityTier::parse(&item.sensitivity_tier)
+                    != MemorySensitivityTier::L3VaultSecret
+                && (job.target_revision <= 0 || item.revision == job.target_revision);
+            if !is_valid {
+                let _ = self
+                    .db
+                    .complete_vector_index_job(&job.target_kind, &job.target_id);
+                continue;
+            }
+
+            let text = Self::build_embeddable_text(&item);
+            if text.trim().is_empty() {
+                let _ = self
+                    .db
+                    .complete_vector_index_job(&job.target_kind, &job.target_id);
+                continue;
+            }
+
+            let hash_vec = LocalSemanticHashEmbedder::embed(&text);
+            let (hash_blob, hash_scale) = VectorMathSq8::quantize_sq8(&hash_vec);
+            let hash_rec = MemoryVectorRecord {
+                memory_id: item.id.clone(),
+                model: FALLBACK_MODEL_ID.to_string(),
+                dimensions: hash_vec.len() as i32,
+                vector_blob: hash_blob,
+                quantization: "sq8".to_string(),
+                scale: hash_scale,
+            };
+
+            if let Some(ollama) = &self.ollama {
+                let _ = self.db.upsert_memory_vector_if_revision_matches(
+                    &hash_rec,
+                    job.target_revision,
+                    false,
+                )?;
+                match ollama.embed_single(&text).await {
+                    Ok(neural) => {
+                        let (blob, scale) = VectorMathSq8::quantize_sq8(&neural);
+                        let neural_rec = MemoryVectorRecord {
+                            memory_id: item.id.clone(),
+                            model: ollama.model_id().to_string(),
+                            dimensions: neural.len() as i32,
+                            vector_blob: blob,
+                            quantization: "sq8".to_string(),
+                            scale,
+                        };
+                        if self.db.upsert_memory_vector_if_revision_matches(
+                            &neural_rec,
+                            job.target_revision,
+                            true,
+                        )? {
+                            processed += 1;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = self.db.fail_vector_index_job(&job.id, 5, 30);
+                    }
+                }
+            } else if self.db.upsert_memory_vector_if_revision_matches(
+                &hash_rec,
+                job.target_revision,
+                true,
+            )? {
+                processed += 1;
+            }
+        }
+        Ok(processed)
     }
 
     pub fn reindex_all_sync(&self) -> Result<usize> {
@@ -966,7 +1090,7 @@ impl MemoryVectorIndexService {
         };
 
         let mut neural_scores: HashMap<String, f32> = HashMap::new();
-        for row in &neural_rows {
+        for row in neural_rows.iter() {
             let score = if row.quantization == "sq8" {
                 VectorMathSq8::dot_f32_sq8(neural_qvec, &row.vector_blob, row.scale)
             } else {
@@ -1015,7 +1139,7 @@ impl MemoryVectorIndexService {
                 }
             }
         }
-        let hits = self.search_sync(query, top_k, 0.08)?;
+        let hits = self.search_sync(query, top_k, 0.15)?;
         Ok((hits, FALLBACK_MODEL_ID.to_string()))
     }
 
@@ -1026,21 +1150,10 @@ impl MemoryVectorIndexService {
         top_k: usize,
         min_score: f32,
     ) -> Result<Vec<(String, f32)>> {
-        let dv = self.db.data_version().unwrap_or(0);
-        let mut guard = self.vector_cache.lock().unwrap();
-        let need_refresh = guard
-            .get(model)
-            .map(|(cached_dv, _)| *cached_dv != dv)
-            .unwrap_or(true);
-        if need_refresh {
-            drop(guard);
-            let rows = self.db.list_memory_vectors_by_model(model)?;
-            guard = self.vector_cache.lock().unwrap();
-            guard.insert(model.to_string(), (dv, rows));
-        }
-        let rows = &guard.get(model).unwrap().1;
+        // Clone Arc snapshot inside lock and perform all SIMD dot products lock-free!
+        let rows = self.load_vectors_cached(model)?;
         let mut scored: Vec<(String, f32)> = Vec::with_capacity(rows.len().min(64));
-        for row in rows {
+        for row in rows.iter() {
             let score = if row.quantization == "sq8" {
                 VectorMathSq8::dot_f32_sq8(qvec, &row.vector_blob, row.scale)
             } else {
@@ -1050,7 +1163,6 @@ impl MemoryVectorIndexService {
                 scored.push((row.memory_id.clone(), score));
             }
         }
-        drop(guard);
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
         scored.truncate(top_k);
         Ok(scored)

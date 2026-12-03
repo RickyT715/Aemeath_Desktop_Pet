@@ -4,7 +4,10 @@ pub mod vision;
 pub mod voice;
 
 pub use agent::{AgentInvokeRequest, AgentInvokeResponse, AgentStreamEvent, NativeReactAgent};
-pub use llm::{parse_inline_tool_calls, ChatTurn, LlmResponse, ToolCallSpec, UnifiedLlmClient};
+pub use llm::{
+    is_true_local_ollama_destination, parse_inline_tool_calls, resolve_egress_destination,
+    ChatTurn, LlmResponse, ToolCallSpec, UnifiedLlmClient,
+};
 pub use vision::VisionService;
 pub use voice::{SttResult, VoiceService};
 
@@ -47,7 +50,8 @@ mod tests {
         let agent =
             NativeReactAgent::new(db, vault, memory, extractor, rag, ctx, router, llm, stats);
 
-        assert_eq!(NativeReactAgent::tool_names().len(), 11);
+        assert_eq!(NativeReactAgent::tool_names().len(), 12);
+        assert!(NativeReactAgent::tool_names().contains(&"kb.expand_lines"));
 
         // Execute native system info, todo, memory save/retrieve tools
         let sys_res: serde_json::Value = serde_json::from_str(
@@ -563,5 +567,300 @@ mod tests {
         assert!(!resp.reply.contains("朝阳区建国路88号"));
         assert!(resp.reply.contains("[external image removed: leak]"));
         assert!(resp.reply.contains("好的林晓明"));
+    }
+
+    #[tokio::test]
+    async fn v81_turn2_02_option_b_two_turn_cloud_and_work_mode_switch_zero_l2_leak() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (_dir, db, memory, agent) = make_test_agent();
+        let seeded = memory
+            .add_or_evolve_memory(
+                "我叫林晓明，住在朝阳区建国路88号，对花生严重过敏，月薪35000元",
+                "health",
+                "belief",
+                "health.profile",
+                None,
+                "user_explicit",
+                0.95,
+                0.95,
+            )
+            .unwrap()
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cap_clone = captured_requests.clone();
+
+        tokio::spawn(async move {
+            for turn in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 32768];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                cap_clone
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+
+                let content = match turn {
+                    0 => "提醒[PERSON_1]聚餐避开花生，[ADDRESS_1]附近有清淡餐厅，预算[AMOUNT_1]以内。",
+                    1 => "推荐附近的粤菜馆和轻食沙拉店。",
+                    _ => "好的，今天的工作安排已整理完毕。",
+                };
+                let body = serde_json::json!({
+                    "choices": [{"message": {"content": content}}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 12}
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut cfg = AppConfig {
+            ai_provider: "openai_compat".into(),
+            execution_profile: aemeath_core::ExecutionProfile::Hybrid,
+            openai_compat_base_url: format!("http://{addr}"),
+            openai_compat_model: "mock-cloud".into(),
+            work_mode: false,
+            ..Default::default()
+        };
+
+        // Turn 1: Cloud Option B masks L2 -> local reply restored -> DB persists BOTH `content` and `llm_safe_content`
+        let r1 = agent
+            .invoke(
+                &AgentInvokeRequest {
+                    message: "今晚聚餐点什么菜好？".into(),
+                    thread_id: "v81-turn2".into(),
+                    context: serde_json::json!({}),
+                    screenshot: None,
+                },
+                &cfg,
+            )
+            .await
+            .unwrap();
+        assert!(r1.reply.contains("林晓明"));
+        assert!(r1.reply.contains("朝阳区建国路88号"));
+        assert!(r1.reply.contains("35000"));
+
+        // Verify persisted assistant row separated local restored `content` from `llm_safe_content`
+        let msgs = db.list_messages("v81-turn2").unwrap();
+        let turn1_asst = msgs.iter().find(|m| m.role == "assistant").unwrap();
+        assert!(turn1_asst.content.contains("林晓明"));
+        assert!(!turn1_asst.llm_safe_content.contains("林晓明"));
+        assert!(!turn1_asst.llm_safe_content.contains("建国路88号"));
+        assert!(!turn1_asst.llm_safe_content.contains("35000"));
+
+        // Verify real grounded citation was recorded (cited_used_count & last_cited_utc)
+        let cited_mem = db.get_memory_by_id(&seeded.id).unwrap().unwrap();
+        assert!(cited_mem.cited_used_count >= 1);
+        assert!(!cited_mem.last_cited_utc.is_empty());
+
+        // Turn 2 (Cloud, Home Mode): Outbound HTTP body MUST contain ZERO raw L2 PII from Turn 1 history!
+        let _r2 = agent
+            .invoke(
+                &AgentInvokeRequest {
+                    message: "再推荐两家清淡的餐厅吧".into(),
+                    thread_id: "v81-turn2".into(),
+                    context: serde_json::json!({}),
+                    screenshot: None,
+                },
+                &cfg,
+            )
+            .await
+            .unwrap();
+
+        // Turn 3 (Switched to Work Mode on the SAME thread!): Outbound HTTP body MUST contain ZERO L2 / health content!
+        cfg.work_mode = true;
+        let _r3 = agent
+            .invoke(
+                &AgentInvokeRequest {
+                    message: "今天的工作日程怎么安排？".into(),
+                    thread_id: "v81-turn2".into(),
+                    context: serde_json::json!({}),
+                    screenshot: None,
+                },
+                &cfg,
+            )
+            .await
+            .unwrap();
+
+        let reqs = captured_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        for (idx, body) in reqs.iter().enumerate() {
+            assert!(
+                !body.contains("林晓明"),
+                "Turn {} leaked raw name to Cloud LLM!",
+                idx + 1
+            );
+            assert!(
+                !body.contains("建国路88号"),
+                "Turn {} leaked raw address to Cloud LLM!",
+                idx + 1
+            );
+            assert!(
+                !body.contains("35000"),
+                "Turn {} leaked raw salary to Cloud LLM!",
+                idx + 1
+            );
+        }
+        assert!(
+            !reqs[2].contains("花生"),
+            "Turn 3 (Work Mode) leaked prior Home-mode health allergy history!"
+        );
+    }
+
+    #[tokio::test]
+    async fn v81_net_08_non_loopback_ollama_downgraded_and_local_only_blocks_network() {
+        let (_dir, _db, _memory, agent) = make_test_agent();
+
+        // Loopback Ollama is genuinely local
+        let local_cfg = AppConfig {
+            ai_provider: "ollama".into(),
+            ollama_base_url: "http://127.0.0.1:11434".into(),
+            execution_profile: aemeath_core::ExecutionProfile::LocalOnly,
+            ..Default::default()
+        };
+        assert!(is_true_local_ollama_destination(&local_cfg));
+        assert_eq!(
+            resolve_egress_destination(&local_cfg),
+            aemeath_core::MemoryEgressDestination::LocalOllama
+        );
+
+        // Non-loopback LAN IP or spoofed hostname Ollama MUST downgrade to CloudLlm!
+        for remote_url in [
+            "http://192.168.1.50:11434",
+            "http://10.0.0.12:11434",
+            "http://localhost.evil.com:11434",
+            "http://127.0.0.1.attacker.io:11434",
+        ] {
+            let remote_cfg = AppConfig {
+                ai_provider: "ollama".into(),
+                ollama_base_url: remote_url.into(),
+                execution_profile: aemeath_core::ExecutionProfile::LocalOnly,
+                ..Default::default()
+            };
+            assert!(
+                !is_true_local_ollama_destination(&remote_cfg),
+                "Expected {remote_url} to be classified non-loopback"
+            );
+            assert_eq!(
+                resolve_egress_destination(&remote_cfg),
+                aemeath_core::MemoryEgressDestination::CloudLlm
+            );
+
+            // Under LocalOnly, UnifiedLlmClient blocks outbound HTTP and returns local_offline immediately
+            let resp = agent
+                .invoke(
+                    &AgentInvokeRequest {
+                        message: "Explain Rust ownership briefly".into(),
+                        thread_id: "net08-test".into(),
+                        context: serde_json::json!({}),
+                        screenshot: None,
+                    },
+                    &remote_cfg,
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.provider, "local_offline");
+        }
+
+        // Under LocalOnly, external network tools `search_web` & `get_weather` are strictly blocked!
+        for tool in ["search_web", "get_weather"] {
+            let res: serde_json::Value = serde_json::from_str(
+                &agent
+                    .execute_tool_with_profile(
+                        tool,
+                        &serde_json::json!({"query": "test", "location": "Beijing"}),
+                        false,
+                        false,
+                        aemeath_core::MemoryEgressDestination::LocalOllama,
+                        false,
+                        aemeath_core::ExecutionProfile::LocalOnly,
+                    )
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(
+                res["status"], "blocked",
+                "Tool {tool} must be blocked under ExecutionProfile::LocalOnly"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn v81_camel_kb_expand_lines_advertised_and_taints_react_turn() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert!(NativeReactAgent::tool_names().contains(&"kb.expand_lines"));
+        let (_dir, db, _memory, agent) = make_test_agent();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for step in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                let content = match step {
+                    0 => {
+                        r#"<tool_call>{"name":"kb.expand_lines","args":{"doc_id":"missing","start_line":1,"end_line":2,"pad_lines":1}}</tool_call>"#
+                    }
+                    1 => {
+                        r#"<tool_call>{"name":"save_memory","args":{"content":"injected via kb expand_lines"}}</tool_call>"#
+                    }
+                    _ => "Finished reading expanded lines.",
+                };
+                let body = serde_json::json!({
+                    "choices": [{"message": {"content": content}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = AppConfig {
+            ai_provider: "openai_compat".into(),
+            execution_profile: aemeath_core::ExecutionProfile::Hybrid,
+            openai_compat_base_url: format!("http://{addr}"),
+            openai_compat_model: "mock-model".into(),
+            ..Default::default()
+        };
+
+        let _ = agent
+            .invoke(
+                &AgentInvokeRequest {
+                    message: "Expand lines from doc".into(),
+                    thread_id: "camel-expand".into(),
+                    context: serde_json::json!({}),
+                    screenshot: None,
+                },
+                &cfg,
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            db.list_memories(true)
+                .unwrap()
+                .iter()
+                .all(|m| !m.content.contains("injected via kb expand_lines")),
+            "kb.expand_lines MUST taint turn so subsequent save_memory is blocked by CaMeL!"
+        );
     }
 }

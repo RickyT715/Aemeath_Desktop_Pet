@@ -342,4 +342,241 @@ mod tests {
         assert!(req_dump.contains("All V8 Rust checks green!"));
         assert!(req_dump.contains("\"sign\""));
     }
+
+    #[test]
+    fn v81_forget_10_safe_forget_returns_candidates_on_ambiguity_and_rollover_command() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(AssistantDatabase::open(dir.path()).unwrap());
+        let vault = Arc::new(InMemorySecretStore::new());
+        let crypto = Arc::new(MemoryCryptoService::new(vault));
+        let vectors = Arc::new(MemoryVectorIndexService::new(db.clone(), None));
+        let memory = Arc::new(CanonicalMemoryManager::new(db.clone(), crypto, vectors));
+        let extractor = Arc::new(PreferenceExtractionService::new(memory.clone()));
+        let planner = Arc::new(DailyPlannerService::new(db.clone()));
+        let rag = Arc::new(LocalKnowledgeService::new(db.clone(), None, None));
+        let broker = Arc::new(CapabilityBroker::new(db.clone(), dir.path()));
+        let ctx = Arc::new(ContextWindowManager::new(db.clone(), 8000));
+        let router = LocalIntentRouter::new(planner, memory.clone(), extractor, rag, broker, ctx);
+        let cfg = AppConfig::default();
+
+        let m1 = memory
+            .add_or_evolve_memory(
+                "我喜欢早起喝热美式咖啡",
+                "preference",
+                "belief",
+                "pref.coffee.morning",
+                None,
+                "user",
+                0.9,
+                0.8,
+            )
+            .unwrap()
+            .unwrap();
+        let m2 = memory
+            .add_or_evolve_memory(
+                "下午工作喜欢喝冰燕麦拿铁咖啡",
+                "preference",
+                "belief",
+                "pref.coffee.afternoon",
+                None,
+                "user",
+                0.9,
+                0.8,
+            )
+            .unwrap()
+            .unwrap();
+        let neighbor = memory
+            .add_or_evolve_memory(
+                "周六习惯去书店阅读技术书籍",
+                "preference",
+                "belief",
+                "pref.reading",
+                None,
+                "user",
+                0.9,
+                0.8,
+            )
+            .unwrap()
+            .unwrap();
+        db.upsert_memory_link(&aemeath_core::MemoryLink {
+            id: "lnk-forget-guard".into(),
+            source_memory_id: m1.id.clone(),
+            target_memory_id: neighbor.id.clone(),
+            relation_type: "related_entity".into(),
+            weight: 0.9,
+            created_at_utc: chrono::Utc::now().to_rfc3339(),
+        })
+        .unwrap();
+
+        // Empty forget target rejected cleanly
+        let empty = router.try_handle("t1", "forget   ", &cfg).unwrap();
+        assert!(empty.handled);
+        assert_eq!(empty.action_tag, "forget_invalid");
+        assert_eq!(db.list_memories(true).unwrap().len(), 3);
+
+        // Ambiguous forget ("咖啡" matches 2 items) MUST return candidate list with IDs and erase ZERO!
+        let ambig = router.try_handle("t1", "forget 咖啡", &cfg).unwrap();
+        assert!(ambig.handled);
+        assert_eq!(ambig.action_tag, "forget_needs_confirmation");
+        assert!(ambig.reply.contains(&m1.id));
+        assert!(ambig.reply.contains(&m2.id));
+        assert_eq!(
+            db.list_memories(true).unwrap().len(),
+            3,
+            "Ambiguous forget must NEVER erase sibling or graph-linked memories!"
+        );
+
+        // Exact ID forget erases ONLY m1, leaving m2 and graph neighbor active!
+        let exact = router
+            .try_handle("t1", &format!("forget {}", m1.id), &cfg)
+            .unwrap();
+        assert!(exact.handled);
+        assert_eq!(exact.action_tag, "memory_forgotten");
+        assert_eq!(
+            db.get_memory_by_id(&m1.id).unwrap().unwrap().status,
+            "forgotten"
+        );
+        assert_eq!(
+            db.get_memory_by_id(&m2.id).unwrap().unwrap().status,
+            "active"
+        );
+        assert_eq!(
+            db.get_memory_by_id(&neighbor.id).unwrap().unwrap().status,
+            "active"
+        );
+
+        // Router `/rollover` command triggers `rollover_overdue_reminders`
+        let past = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+        db.upsert_reminder(&aemeath_core::Reminder {
+            id: "rem-router-rollover".into(),
+            title: "Overdue item".into(),
+            notes: String::new(),
+            due_at_utc: past.clone(),
+            recurrence: String::new(),
+            status: "pending".into(),
+            snoozed_until_utc: None,
+            source: "manual".into(),
+            created_at_utc: past.clone(),
+            updated_at_utc: past,
+        })
+        .unwrap();
+        let rolled = router.try_handle("t1", "/rollover", &cfg).unwrap();
+        assert!(rolled.handled);
+        assert_eq!(rolled.action_tag, "reminders_rolled_over");
+        assert!(rolled.reply.contains("rem-router-rollover"));
+    }
+
+    #[test]
+    fn v81_p1_policy_broker_atomic_double_approve_unknown_executor_and_dest_validation() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(AssistantDatabase::open(dir.path()).unwrap());
+        let broker = Arc::new(CapabilityBroker::new(db.clone(), dir.path()));
+
+        // 1. Concurrent / repeated double-approve executes strictly ONCE!
+        let task = broker
+            .propose_task(
+                ExecutionProfile::LocalOnly,
+                "Single Exec Note",
+                "scratch_note.upsert",
+                &serde_json::json!({"title": "Once", "content": "Only once!"}),
+                "Create notes/once.md",
+                "k-double-approve",
+            )
+            .unwrap();
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let b = Arc::clone(&broker);
+            let tid = task.id.clone();
+            handles.push(std::thread::spawn(move || {
+                b.approve_and_execute(&tid, None)
+            }));
+        }
+        let mut ok_count = 0usize;
+        let mut err_count = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(_) => ok_count += 1,
+                Err(_) => err_count += 1,
+            }
+        }
+        assert_eq!(ok_count, 1, "Atomic claim must allow strictly 1 execution!");
+        assert_eq!(err_count, 3);
+        assert_eq!(db.list_receipts(10).unwrap().len(), 1);
+
+        // 2. Unimplemented capability executor (`mcp.invoke_tool`) returns explicit Err (never fake success!)
+        let mcp_task = broker
+            .propose_task(
+                ExecutionProfile::Hybrid,
+                "Invoke MCP",
+                "mcp.invoke_tool",
+                &serde_json::json!({"server": "demo", "tool": "noop"}),
+                "Invoke MCP tool",
+                "k-mcp-unimpl",
+            )
+            .unwrap();
+        let mcp_res = broker.approve_and_execute(&mcp_task.id, None);
+        assert!(
+            mcp_res.is_err(),
+            "Unimplemented capability executor MUST return Err, not fake success!"
+        );
+        assert_eq!(
+            db.get_task_by_id(&mcp_task.id).unwrap().unwrap().state,
+            "failed"
+        );
+
+        // 3. `file.organize` rejects path traversal / absolute destination subdir
+        let org_dir = dir.path().join("org_target");
+        std::fs::create_dir_all(&org_dir).unwrap();
+        std::fs::write(org_dir.join("a.txt"), "hello").unwrap();
+        let bad_org = broker
+            .propose_task(
+                ExecutionProfile::LocalOnly,
+                "Bad Organize",
+                "file.organize",
+                &serde_json::json!({
+                    "target_dir": org_dir.to_string_lossy(),
+                    "moves": [{"from": "a.txt", "to_subdir": "../escape"}]
+                }),
+                "Escape attempt",
+                "k-bad-org",
+            )
+            .unwrap();
+        assert!(broker.approve_and_execute(&bad_org.id, None).is_err());
+        assert!(org_dir.join("a.txt").is_file());
+    }
+
+    #[test]
+    fn v81_p1_cron_local_time_and_per_minute_dedup() {
+        use chrono::{Local, TimeZone};
+
+        let local_dt = Local
+            .with_ymd_and_hms(2026, 12, 7, 9, 30, 15)
+            .single()
+            .unwrap();
+        let mut rule = aemeath_core::AutomationRule {
+            id: "cron-1".into(),
+            name: "Morning Rollover".into(),
+            trigger_kind: "cron".into(),
+            schedule_expr: "30 9 * * 1-5".into(),
+            target_path: String::new(),
+            action_kind: "rollover_overdue_reminders".into(),
+            action_payload: String::new(),
+            enabled: true,
+            last_run_utc: None,
+            created_at_utc: local_dt.with_timezone(&chrono::Utc).to_rfc3339(),
+        };
+        assert!(CronScheduleMatcher::should_fire_rule(&rule, local_dt));
+
+        // Same local minute deduplicated after firing
+        rule.last_run_utc = Some(local_dt.with_timezone(&chrono::Utc).to_rfc3339());
+        let same_min_later = Local
+            .with_ymd_and_hms(2026, 12, 7, 9, 30, 50)
+            .single()
+            .unwrap();
+        assert!(!CronScheduleMatcher::should_fire_rule(
+            &rule,
+            same_min_later
+        ));
+    }
 }

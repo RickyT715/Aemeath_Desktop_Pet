@@ -11,7 +11,7 @@ use regex::Regex;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use walkdir::WalkDir;
@@ -19,6 +19,7 @@ use walkdir::WalkDir;
 const MAX_TEXT_FILE_BYTES: u64 = 1_048_576;
 const CHUNK_LINES: usize = 24;
 const CHUNK_OVERLAP: usize = 4;
+const INDEXER_VERSION: &str = "v4.1";
 
 const ALLOWED_EXTS: &[&str] = &[
     "md", "txt", "rs", "cs", "py", "json", "yaml", "yml", "xml", "csv", "log", "toml", "ini",
@@ -36,7 +37,8 @@ static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     ]
 });
 
-/// Redacts live secrets/API keys/PEM blocks before text enters SQLite or prompts.
+/// Redacts live secrets/API keys/PEM blocks before text enters SQLite, breadcrumbs, or prompts.
+/// Preserves newline counts inside multi-line matches so line citations stay exact.
 pub fn redact_secrets(text: &str) -> (String, i32) {
     let mut out = text.to_string();
     let mut count = 0i32;
@@ -44,7 +46,16 @@ pub fn redact_secrets(text: &str) -> (String, i32) {
         let matches = re.find_iter(&out).count() as i32;
         if matches > 0 {
             count += matches;
-            out = re.replace_all(&out, "[REDACTED_SECRET]").into_owned();
+            out = re
+                .replace_all(&out, |caps: &regex::Captures<'_>| {
+                    let nl = caps[0].bytes().filter(|&b| b == b'\n').count();
+                    if nl == 0 {
+                        "[REDACTED_SECRET]".to_string()
+                    } else {
+                        format!("[REDACTED_SECRET]{}", "\n".repeat(nl))
+                    }
+                })
+                .into_owned();
         }
     }
     (out, count)
@@ -262,6 +273,10 @@ impl LocalKnowledgeService {
         }
 
         let commit_now = Utc::now().to_rfc3339();
+        let seen_paths: HashSet<&str> = prepared_docs
+            .iter()
+            .map(|(_, _, full_path, _, _, _)| full_path.as_str())
+            .collect();
         self.db.with_conn(|c| {
             c.execute_batch("BEGIN IMMEDIATE;")?;
             let res: Result<()> = (|| {
@@ -287,6 +302,25 @@ impl LocalKnowledgeService {
                     "INSERT INTO knowledge_chunk_vectors(chunk_id, model, dimensions, vector_blob, quantization, scale)
                      VALUES (?1,?2,?3,?4,'sq8',?5)",
                 )?;
+
+                // Purge deleted OR newly `.aemeathignore`-excluded documents for this root
+                {
+                    let mut existing_root_docs = c.prepare(
+                        "SELECT id, full_path FROM knowledge_documents WHERE root_id=?1",
+                    )?;
+                    let stale: Vec<(String, String)> = existing_root_docs
+                        .query_map(params![root_id], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })?
+                        .filter_map(Result::ok)
+                        .filter(|(_, fp)| !seen_paths.contains(fp.as_str()))
+                        .collect();
+                    drop(existing_root_docs);
+                    for (stale_id, _) in stale {
+                        del_fts.execute(params![stale_id])?;
+                        del_doc.execute(params![stale_id])?;
+                    }
+                }
 
                 for (doc_id, rel_path, full_path, content_hash, line_count, chunks) in &prepared_docs {
                     let existing: Option<(String, String)> = check_existing
@@ -348,8 +382,16 @@ impl LocalKnowledgeService {
         Vec<(KnowledgeChunk, String, Vec<u8>, f32)>,
         i32,
     ) {
-        let content_hash = hex::encode(Sha256::digest(raw_text.as_bytes()));
-        let lines: Vec<&str> = raw_text.lines().collect();
+        // Versioned hash forces clean re-indexing of unchanged V7/V8 docs (redacted breadcrumbs + v2 vectors)
+        let content_hash = format!(
+            "{INDEXER_VERSION}:{}",
+            hex::encode(Sha256::digest(raw_text.as_bytes()))
+        );
+        // P0-09 Fix: Redact document text BEFORE computing Markdown `# / ## / ###` breadcrumbs
+        // so secrets inside headings NEVER enter section_breadcrumb, FTS5, vectors, or citations!
+        let (redacted_full, total_redacted) = redact_secrets(raw_text);
+        let lines: Vec<&str> = redacted_full.lines().collect();
+        let raw_lines: Vec<&str> = raw_text.lines().collect();
         let line_count = lines.len() as i32;
         let doc_id = uuid::Uuid::new_v4().to_string();
         let line_breadcrumbs = if is_markdown {
@@ -358,15 +400,18 @@ impl LocalKnowledgeService {
             vec![String::new(); lines.len()]
         };
         let mut chunks = Vec::new();
-        let mut total_redacted = 0i32;
 
         let step = (CHUNK_LINES - CHUNK_OVERLAP).max(1);
         let mut start = 0usize;
         while start < lines.len() {
             let end = (start + CHUNK_LINES).min(lines.len());
-            let slice = lines[start..end].join("\n");
-            let (clean, redacted) = redact_secrets(&slice);
-            total_redacted += redacted;
+            let clean = lines[start..end].join("\n");
+            let chunk_redacted = if start < raw_lines.len() {
+                let raw_end = end.min(raw_lines.len());
+                redact_secrets(&raw_lines[start..raw_end].join("\n")).1
+            } else {
+                0
+            };
             if !clean.trim().is_empty() {
                 let breadcrumb = line_breadcrumbs[start..end]
                     .iter()
@@ -389,7 +434,7 @@ impl LocalKnowledgeService {
                         start_line: (start + 1) as i32,
                         end_line: end as i32,
                         content: clean,
-                        redacted_count: redacted,
+                        redacted_count: chunk_redacted,
                         section_breadcrumb: breadcrumb,
                     },
                     expanded,
@@ -502,22 +547,51 @@ impl LocalKnowledgeService {
             return Ok(None);
         };
 
+        let file_path_ref = Path::new(&full_path);
+        if file_path_ref
+            .symlink_metadata()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            bail!("Refused to expand symlink document");
+        }
         let canon_root = std::fs::canonicalize(&root_path)?;
-        let canon_file = std::fs::canonicalize(&full_path)?;
+        let canon_file = std::fs::canonicalize(file_path_ref)?;
         if !canon_file.starts_with(&canon_root) {
             bail!("Refused to expand chunk outside allowlisted knowledge root");
         }
+        // Re-check live `.aemeathignore` rules so newly excluded files cannot be expanded
+        let live_rel = canon_file
+            .strip_prefix(&canon_root)
+            .unwrap_or(&canon_file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let file_name = canon_file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let ignore_patterns = load_aemeathignore(&canon_root);
+        if is_ignored_path(&live_rel, file_name, &ignore_patterns) {
+            bail!("Refused to expand chunk excluded by .aemeathignore");
+        }
+
         let raw = std::fs::read_to_string(&canon_file)?;
         let lines: Vec<&str> = raw.lines().collect();
         if lines.is_empty() {
             return Ok(None);
         }
 
+        // Safely clamp BOTH start and end line indices against current file line count (no panic if file shrunk!)
+        let total_lines = lines.len() as i32;
         let pad = pad_lines.max(0);
-        let lo = (start_line.min(end_line) - pad).max(1) as usize;
-        let hi = (start_line.max(end_line) + pad)
-            .min(lines.len() as i32)
-            .max(lo as i32) as usize;
+        let lo = start_line
+            .min(end_line)
+            .saturating_sub(pad)
+            .clamp(1, total_lines) as usize;
+        let hi = start_line
+            .max(end_line)
+            .saturating_add(pad)
+            .clamp(lo as i32, total_lines) as usize;
         let slice = lines[(lo - 1)..hi].join("\n");
         let (clean, _) = redact_secrets(&slice);
 

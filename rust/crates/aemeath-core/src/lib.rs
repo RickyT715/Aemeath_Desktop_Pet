@@ -7,7 +7,7 @@ pub mod vault;
 
 pub use backup::{BackupManifest, DataBackupService};
 pub use config::{AppConfig, DeviceProfile, ExecutionProfile};
-pub use db::{build_fts5_or_query, expand_cjk_for_fts, AssistantDatabase};
+pub use db::{build_fts5_or_query, expand_cjk_for_fts, is_memory_expired, AssistantDatabase};
 pub use models::*;
 pub use paths::{
     atomic_write_bytes, compute_normalized_content_hash, resolve_data_directory,
@@ -26,7 +26,7 @@ mod tests {
     fn schema_v8_initializes_all_tables_and_fts5() {
         let dir = tempdir().unwrap();
         let db = AssistantDatabase::open(dir.path()).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 8);
+        assert_eq!(db.schema_version().unwrap(), 9);
         assert_eq!(db.read_pool_size(), 4);
 
         let table_count: i64 = db
@@ -40,8 +40,8 @@ mod tests {
             })
             .unwrap();
         assert!(
-            table_count >= 30,
-            "Expected >=30 Schema v8 tables, got {table_count}"
+            table_count >= 32,
+            "Expected >=32 Schema v9 tables, got {table_count}"
         );
     }
 
@@ -139,7 +139,7 @@ mod tests {
             DataBackupService::verify_and_restore(backup_dir.path(), restore_dir.path()).unwrap();
         assert!(restored >= 2);
         let restored_db = AssistantDatabase::open(restore_dir.path()).unwrap();
-        assert_eq!(restored_db.schema_version().unwrap(), 8);
+        assert_eq!(restored_db.schema_version().unwrap(), 9);
     }
 
     #[test]
@@ -147,7 +147,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("assistant.db");
 
-        // Construct a genuine pre-V8 (Schema v7) database lacking all V8 columns/tables
+        // Construct a genuine pre-V8 (Schema v7) database lacking all V8/V9 columns/tables
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute_batch(
@@ -175,9 +175,9 @@ mod tests {
             .unwrap();
         }
 
-        // Open with V8 AssistantDatabase -> triggers idempotent additive Schema v8 migration
+        // Open with V9 AssistantDatabase -> triggers idempotent additive Schema v7 -> v9 migration
         let db = AssistantDatabase::open(dir.path()).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 8);
+        assert_eq!(db.schema_version().unwrap(), 9);
 
         let migrated = db.get_memory_by_id("v7-row-1").unwrap().unwrap();
         assert_eq!(migrated.content, "Legacy V7 Rust row");
@@ -269,5 +269,143 @@ mod tests {
         );
         assert_eq!(db.data_version().unwrap(), dv_after);
         assert_eq!(db.list_memories(true).unwrap().len(), 100);
+    }
+
+    #[test]
+    fn v81_schema_v9_pragma_secure_delete_and_v8_to_v9_migration() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("assistant.db");
+
+        // Build a Schema v8 DB missing v9 additive columns & tables
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_utc TEXT NOT NULL);
+                INSERT INTO schema_migrations VALUES (8, '2026-06-01T00:00:00Z');
+                CREATE TABLE memory_items (
+                    id TEXT PRIMARY KEY,
+                    category TEXT NOT NULL,
+                    memory_key TEXT NOT NULL DEFAULT '',
+                    content TEXT NOT NULL,
+                    confidence REAL NOT NULL DEFAULT 0.85,
+                    provenance TEXT NOT NULL DEFAULT 'user',
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    prevent_relearn INTEGER NOT NULL DEFAULT 0,
+                    expires_at_utc TEXT NULL,
+                    created_at_utc TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL,
+                    valid_from_utc TEXT NOT NULL DEFAULT '',
+                    valid_until_utc TEXT NULL,
+                    superseded_by_id TEXT NOT NULL DEFAULT '',
+                    memory_type TEXT NOT NULL DEFAULT 'semantic',
+                    importance REAL NOT NULL DEFAULT 0.65,
+                    access_count INTEGER NOT NULL DEFAULT 0,
+                    last_accessed_utc TEXT NULL,
+                    entities_json TEXT NOT NULL DEFAULT '[]',
+                    sensitivity_tier TEXT NOT NULL DEFAULT 'L0',
+                    scope_tags TEXT NOT NULL DEFAULT '["general"]',
+                    scene_key TEXT NOT NULL DEFAULT '',
+                    is_encrypted INTEGER NOT NULL DEFAULT 0,
+                    ciphertext_blob BLOB NULL,
+                    nonce_b64 TEXT NOT NULL DEFAULT '',
+                    tag_b64 TEXT NOT NULL DEFAULT '',
+                    search_summary TEXT NOT NULL DEFAULT '',
+                    evidence_quote TEXT NOT NULL DEFAULT '',
+                    content_hash TEXT NOT NULL DEFAULT '',
+                    ttl_days INTEGER NULL,
+                    aad_version INTEGER NOT NULL DEFAULT 0,
+                    stability_days REAL NOT NULL DEFAULT 14.0,
+                    cited_used_count INTEGER NOT NULL DEFAULT 0,
+                    is_pinned INTEGER NOT NULL DEFAULT 0,
+                    polarity INTEGER NOT NULL DEFAULT 1,
+                    speaker_source TEXT NOT NULL DEFAULT 'user',
+                    invalidated_at_utc TEXT NULL
+                );
+                CREATE TABLE conversation_threads (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    is_pinned INTEGER NOT NULL DEFAULT 0,
+                    is_incognito INTEGER NOT NULL DEFAULT 0,
+                    created_at_utc TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL
+                );
+                CREATE TABLE conversation_messages (
+                    id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    provider_label TEXT NOT NULL DEFAULT 'Local',
+                    latency_ms INTEGER NOT NULL DEFAULT 0,
+                    citations_json TEXT NOT NULL DEFAULT '[]',
+                    created_at_utc TEXT NOT NULL
+                );
+                CREATE TABLE vector_index_queue (
+                    id TEXT PRIMARY KEY,
+                    target_kind TEXT NOT NULL,
+                    target_id TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_retry_utc TEXT NOT NULL,
+                    created_at_utc TEXT NOT NULL,
+                    UNIQUE(target_kind, target_id)
+                );
+                INSERT INTO memory_items(id, category, content, created_at_utc, updated_at_utc)
+                VALUES ('v8-row', 'work', 'Legacy V8 row', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z');
+                "#,
+            )
+            .unwrap();
+        }
+
+        let db = AssistantDatabase::open(dir.path()).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 9);
+
+        // PRAGMA secure_delete = ON on writer + all 4 WAL readers + :memory:
+        let writer_sd: i32 = db
+            .with_conn(|c| {
+                c.query_row("PRAGMA secure_delete", [], |r| r.get(0))
+                    .map_err(Into::into)
+            })
+            .unwrap();
+        assert_eq!(writer_sd, 1);
+        for _ in 0..4 {
+            let reader_sd: i32 = db
+                .with_read_conn(|c| {
+                    c.query_row("PRAGMA secure_delete", [], |r| r.get(0))
+                        .map_err(Into::into)
+                })
+                .unwrap();
+            assert_eq!(reader_sd, 1);
+        }
+        let mem_db = AssistantDatabase::open_in_memory().unwrap();
+        let mem_sd: i32 = mem_db
+            .with_conn(|c| {
+                c.query_row("PRAGMA secure_delete", [], |r| r.get(0))
+                    .map_err(Into::into)
+            })
+            .unwrap();
+        assert_eq!(mem_sd, 1);
+
+        // Verify v9 additive columns & tables work seamlessly
+        let row = db.get_memory_by_id("v8-row").unwrap().unwrap();
+        assert_eq!(row.last_cited_utc, "");
+
+        assert_eq!(db.next_local_sync_seq("dev-1").unwrap(), 1);
+        assert_eq!(db.next_local_sync_seq("dev-1").unwrap(), 2);
+        db.set_sync_peer_cursor("peer-a", 7).unwrap();
+        assert_eq!(db.get_sync_peer_cursor("peer-a").unwrap(), 7);
+
+        db.enqueue_pending_sidecar_delete("m-1", "hash-1", "offline")
+            .unwrap();
+        assert_eq!(db.list_pending_sidecar_deletes(10).unwrap().len(), 1);
+        assert!(db.complete_pending_sidecar_delete("m-1").unwrap());
+
+        db.enqueue_vector_index_with_revision("memory", "v8-row", 3)
+            .unwrap();
+        let jobs = db.list_due_vector_index_jobs(10).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].target_revision, 3);
+
+        db.wal_checkpoint_truncate().unwrap();
     }
 }

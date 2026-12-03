@@ -58,7 +58,7 @@ impl DataBackupService {
         }
 
         let manifest = BackupManifest {
-            schema_version: 7,
+            schema_version: db.schema_version().unwrap_or(9) as u32,
             created_at_utc: Utc::now().to_rfc3339(),
             files,
         };

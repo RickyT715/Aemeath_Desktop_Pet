@@ -175,6 +175,7 @@ impl MemoryCryptoService {
             source.content_hash.clone()
         };
 
+        let safe_entities = crate::manager::extract_entities(safe_search_summary);
         let mut cloned = source.clone();
         cloned.content = ENCRYPTED_DISK_PLACEHOLDER.to_string();
         cloned.is_encrypted = true;
@@ -183,6 +184,8 @@ impl MemoryCryptoService {
         cloned.tag_b64 = tag_b64;
         cloned.aad_version = AAD_VERSION_V8;
         cloned.search_summary = safe_search_summary.to_string();
+        cloned.entities_json =
+            serde_json::to_string(&safe_entities).unwrap_or_else(|_| "[]".to_string());
         cloned.evidence_quote.clear();
         cloned.content_hash = content_hash;
         Ok(cloned)
@@ -236,9 +239,10 @@ impl MemoryCryptoService {
         Ok(())
     }
 
-    pub fn decrypt_proposal(&self, proposal: &PendingMemoryProposal) -> String {
+    /// Strictly decrypts a pending proposal, returning `None` if encrypted AAD/tag verification fails.
+    pub fn try_decrypt_proposal(&self, proposal: &PendingMemoryProposal) -> Option<String> {
         if !proposal.is_encrypted {
-            return proposal.proposed_content.clone();
+            return Some(proposal.proposed_content.clone());
         }
         self.decrypt_with_aad(
             proposal.ciphertext_blob.as_deref(),
@@ -248,7 +252,11 @@ impl MemoryCryptoService {
             &proposal.id,
             proposal.aad_version,
         )
-        .unwrap_or_else(|| proposal.proposed_content.clone())
+    }
+
+    pub fn decrypt_proposal(&self, proposal: &PendingMemoryProposal) -> String {
+        self.try_decrypt_proposal(proposal)
+            .unwrap_or_else(|| proposal.proposed_content.clone())
     }
 
     pub fn create_vault_entry(

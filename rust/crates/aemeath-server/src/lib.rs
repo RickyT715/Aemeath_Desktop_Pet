@@ -231,4 +231,96 @@ mod tests {
             .to_string();
         assert!(!scene_txt.contains("Confidential allergy diagnosis"));
     }
+
+    #[tokio::test]
+    async fn v81_forget_10_http_safe_forget_rejects_empty_and_confirms_ambiguity() {
+        let (_dir, state, _mcp) = build_test_stack();
+        let m1 = state
+            .memory
+            .add_or_evolve_memory(
+                "早起喜欢喝热美式咖啡",
+                "preference",
+                "belief",
+                "coffee.am",
+                None,
+                "user",
+                0.9,
+                0.8,
+            )
+            .unwrap()
+            .unwrap();
+        let m2 = state
+            .memory
+            .add_or_evolve_memory(
+                "下午喜欢喝冰拿铁咖啡",
+                "preference",
+                "belief",
+                "coffee.pm",
+                None,
+                "user",
+                0.9,
+                0.8,
+            )
+            .unwrap()
+            .unwrap();
+
+        let db_check = state.db.clone();
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let token = "test-secret-token-48hex";
+
+        // 1. Empty target returns 400 BAD_REQUEST
+        let empty_resp = client
+            .delete(format!("http://{addr}/memory/forget"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(empty_resp.status(), 400);
+
+        // 2. Ambiguous query returns confirmation_required with candidate IDs and erases 0!
+        let ambig: serde_json::Value = client
+            .delete(format!("http://{addr}/memory/forget"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({"query": "咖啡"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ambig["status"], "confirmation_required");
+        assert_eq!(ambig["deleted_count"], 0);
+        assert_eq!(ambig["candidates"].as_array().unwrap().len(), 2);
+        assert_eq!(db_check.list_memories(true).unwrap().len(), 2);
+
+        // 3. Explicit memory_id forgets ONLY m1, preserving m2!
+        let exact: serde_json::Value = client
+            .delete(format!("http://{addr}/memory/forget"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({"memory_id": m1.id}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(exact["status"], "forgotten");
+        assert_eq!(exact["deleted_count"], 1);
+        assert_eq!(
+            db_check.get_memory_by_id(&m1.id).unwrap().unwrap().status,
+            "forgotten"
+        );
+        assert_eq!(
+            db_check.get_memory_by_id(&m2.id).unwrap().unwrap().status,
+            "active"
+        );
+    }
 }

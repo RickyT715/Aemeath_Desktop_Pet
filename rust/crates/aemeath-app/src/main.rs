@@ -45,6 +45,7 @@ fn main() -> Result<()> {
         let rt = tokio::runtime::Runtime::new()?;
         rt.block_on(async move {
             let host = AppHost::initialize(None, false)?;
+            let _sched = host.spawn_background_scheduler();
             let addr = host.spawn_http_server(port).await?;
             println!("READY:{}", addr.port());
             let _ = std::io::stdout().flush();
@@ -64,9 +65,10 @@ fn main() -> Result<()> {
         host.config.lock().unwrap().apply_work_mode();
     }
 
-    // Start background loopback Axum HTTP+SSE bridge on an ephemeral port
+    // Start background loopback Axum HTTP+SSE bridge & Cron/VectorQueue scheduler
     let bg_host = host.clone();
     rt.spawn(async move {
+        let _sched = bg_host.spawn_background_scheduler();
         let _ = bg_host.spawn_http_server(0).await;
     });
 

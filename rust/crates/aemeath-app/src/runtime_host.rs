@@ -10,8 +10,8 @@ use aemeath_memory::{
     OllamaEmbeddingProvider, PreferenceExtractionService,
 };
 use aemeath_runtime::{
-    BuiltInActivityTrackerService, CapabilityBroker, DailyPlannerService, FeishuAssistantService,
-    LocalIntentRouter,
+    BuiltInActivityTrackerService, CapabilityBroker, CronScheduleMatcher, DailyPlannerService,
+    FeishuAssistantService, LocalIntentRouter,
 };
 use aemeath_server::{build_router, McpPetServer, ServerState};
 use anyhow::Result;
@@ -216,6 +216,85 @@ impl AppHost {
         Ok(addr)
     }
 
+    /// Evaluates enabled `cron` `automation_rules` against local wall-clock time (per-minute deduplicated)
+    /// and dispatches safe built-in actions or proposes policy-gated tasks via `CapabilityBroker`.
+    pub fn tick_automation_rules_at(
+        &self,
+        now_local: chrono::DateTime<chrono::Local>,
+    ) -> Result<usize> {
+        let rules = self.db.list_automation_rules()?;
+        let now_utc_iso = now_local.with_timezone(&chrono::Utc).to_rfc3339();
+        let mut fired = 0usize;
+
+        for mut rule in rules {
+            if !CronScheduleMatcher::should_fire_rule(&rule, now_local) {
+                continue;
+            }
+            rule.last_run_utc = Some(now_utc_iso.clone());
+            self.db.upsert_automation_rule(&rule)?;
+
+            match rule.action_kind.as_str() {
+                "rollover_overdue_reminders" => {
+                    let _ = self
+                        .planner
+                        .rollover_overdue_reminders_at(now_local.with_timezone(&chrono::Utc));
+                }
+                "memory_consolidation" => {
+                    let _ = self.consolidation.run_consolidation();
+                }
+                "daily_brief" => {
+                    let _ = self.planner.build_daily_brief();
+                }
+                capability_id if !capability_id.trim().is_empty() => {
+                    let profile = self.config.lock().unwrap().execution_profile;
+                    let payload: serde_json::Value = serde_json::from_str(&rule.action_payload)
+                        .unwrap_or_else(|_| {
+                            serde_json::json!({
+                                "target_dir": rule.target_path,
+                                "rule_id": rule.id
+                            })
+                        });
+                    let key = format!("cron:{}:{}", rule.id, now_local.format("%Y%m%d%H%M"));
+                    let _ = self.broker.propose_task(
+                        profile,
+                        &format!("Cron: {}", rule.name),
+                        capability_id,
+                        &payload,
+                        &format!(
+                            "Scheduled automation rule '{}' ({})",
+                            rule.name, rule.schedule_expr
+                        ),
+                        &key,
+                    );
+                }
+                _ => {}
+            }
+
+            let _ = self.db.append_audit_log(
+                "automation",
+                "cron_fired",
+                "ok",
+                &format!("rule_id={} action={}", rule.id, rule.action_kind),
+            );
+            fired += 1;
+        }
+        Ok(fired)
+    }
+
+    /// Spawns the periodic background scheduler draining `vector_index_queue` and evaluating
+    /// 5-field `CronScheduleMatcher` automation rules in local time.
+    pub fn spawn_background_scheduler(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let host = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                ticker.tick().await;
+                let _ = host.tick_automation_rules_at(chrono::Local::now());
+                let _ = host.vectors.drain_vector_index_queue(16).await;
+            }
+        })
+    }
+
     pub fn save_config(&self) {
         let cfg = self.config.lock().unwrap().clone();
         let _ = cfg.save(&self.data_dir);
@@ -281,5 +360,62 @@ pub fn current_process_memory() -> ProcessMemoryStats {
     ProcessMemoryStats {
         working_set_mb: 0.0,
         private_bytes_mb: 0.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Local, TimeZone};
+    use tempfile::tempdir;
+
+    #[test]
+    fn v81_runtime_host_cron_scheduler_ticks_and_deduplicates_per_local_minute() {
+        let dir = tempdir().unwrap();
+        let host = AppHost::initialize(Some(dir.path()), true).unwrap();
+        let local_dt = Local
+            .with_ymd_and_hms(2026, 12, 7, 9, 30, 5)
+            .single()
+            .unwrap();
+        let past = (local_dt.with_timezone(&chrono::Utc) - chrono::Duration::days(1)).to_rfc3339();
+        host.db
+            .upsert_reminder(&aemeath_core::Reminder {
+                id: "cron-overdue-1".into(),
+                title: "Morning check".into(),
+                notes: String::new(),
+                due_at_utc: past.clone(),
+                recurrence: String::new(),
+                status: "pending".into(),
+                snoozed_until_utc: None,
+                source: "manual".into(),
+                created_at_utc: past.clone(),
+                updated_at_utc: past,
+            })
+            .unwrap();
+        host.db
+            .upsert_automation_rule(&aemeath_core::AutomationRule {
+                id: "rule-cron-rollover".into(),
+                name: "Auto Rollover".into(),
+                trigger_kind: "cron".into(),
+                schedule_expr: "30 9 * * 1-5".into(),
+                target_path: String::new(),
+                action_kind: "rollover_overdue_reminders".into(),
+                action_payload: String::new(),
+                enabled: true,
+                last_run_utc: None,
+                created_at_utc: chrono::Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+
+        let fired1 = host.tick_automation_rules_at(local_dt).unwrap();
+        assert_eq!(fired1, 1);
+
+        // Second tick within same local minute MUST be deduplicated (0 fires!)
+        let same_min = Local
+            .with_ymd_and_hms(2026, 12, 7, 9, 30, 45)
+            .single()
+            .unwrap();
+        let fired2 = host.tick_automation_rules_at(same_min).unwrap();
+        assert_eq!(fired2, 0);
     }
 }

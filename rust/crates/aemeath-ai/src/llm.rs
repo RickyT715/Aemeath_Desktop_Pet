@@ -1,8 +1,31 @@
-use aemeath_core::{secret_keys, AppConfig, ExecutionProfile, SecretStore};
+use aemeath_core::{
+    secret_keys, AppConfig, ExecutionProfile, MemoryEgressDestination, SecretStore,
+};
+use aemeath_memory::is_strict_loopback_http_url;
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
+
+/// Returns `true` ONLY when the configured AI provider genuinely stays on this machine:
+/// `"local"` / `"offline"`, OR `"ollama"` pointing to a strict loopback URL (`127.0.0.1`, `::1`, exact `localhost`).
+/// A LAN/remote `ollama_base_url` returns `false` (downgraded to `CloudLlm` and blocked under `LocalOnly`).
+pub fn is_true_local_ollama_destination(config: &AppConfig) -> bool {
+    match config.ai_provider.trim().to_lowercase().as_str() {
+        "local" | "offline" => true,
+        "ollama" => is_strict_loopback_http_url(&config.ollama_base_url),
+        _ => false,
+    }
+}
+
+/// Resolves the true memory egress destination from actual network boundaries rather than provider name alone.
+pub fn resolve_egress_destination(config: &AppConfig) -> MemoryEgressDestination {
+    if is_true_local_ollama_destination(config) {
+        MemoryEgressDestination::LocalOllama
+    } else {
+        MemoryEgressDestination::CloudLlm
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatTurn {
@@ -37,6 +60,7 @@ impl UnifiedLlmClient {
     pub fn new(secrets: Arc<dyn SecretStore>) -> Self {
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_default();
         Self { secrets, http }
@@ -51,14 +75,14 @@ impl UnifiedLlmClient {
         let start = std::time::Instant::now();
         let provider = config.ai_provider.trim().to_lowercase();
 
-        // Enforce LocalOnly egress guard
+        // Enforce LocalOnly egress guard against REAL network boundary (not provider label alone!)
         if config.execution_profile == ExecutionProfile::LocalOnly
-            && !matches!(provider.as_str(), "ollama" | "local" | "offline")
+            && !is_true_local_ollama_destination(config)
         {
             return Ok(Self::offline_reply(
                 messages,
                 start,
-                "LocalOnly policy active",
+                "LocalOnly policy active: non-loopback endpoint blocked",
             ));
         }
 
@@ -106,6 +130,11 @@ impl UnifiedLlmClient {
         system_prompt: &str,
         messages: &[ChatTurn],
     ) -> Result<LlmResponse> {
+        if config.execution_profile == ExecutionProfile::LocalOnly
+            && !is_strict_loopback_http_url(&config.ollama_base_url)
+        {
+            bail!("LocalOnly blocks non-loopback ollama_base_url");
+        }
         let mut api_msgs = vec![serde_json::json!({"role": "system", "content": system_prompt})];
         for m in messages {
             api_msgs.push(serde_json::json!({"role": m.role, "content": m.content}));

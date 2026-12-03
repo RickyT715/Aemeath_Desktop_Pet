@@ -1,4 +1,8 @@
-use aemeath_core::{AssistantDatabase, ConversationMessage, ThreadCompaction};
+use aemeath_core::{
+    AssistantDatabase, ConversationMessage, MemoryEgressDestination, MemorySensitivityTier,
+    ThreadCompaction,
+};
+use aemeath_memory::{PrivacySensitivityClassifier, PseudonymMap, ReversiblePseudonymizer};
 use anyhow::Result;
 use chrono::Utc;
 use regex::Regex;
@@ -93,6 +97,28 @@ impl ContextWindowManager {
         stable_system_prefix: &str,
         scratch_root: Option<&Path>,
     ) -> Result<BuiltContextWindow> {
+        self.build_window_for_destination(
+            thread_id,
+            stable_system_prefix,
+            scratch_root,
+            MemoryEgressDestination::CloudLlm,
+            false,
+        )
+    }
+
+    /// Builds a destination-aware, Work-Mode-isolated context window:
+    /// - Replays thread compaction summaries with `role: "user"` wrapped in a randomized 64-bit
+    ///   Spotlighting nonce (NEVER `role: "system"`!).
+    /// - For Cloud LLM / Antigravity / Work Mode, reads `llm_safe_content` (pre-restore Option B text),
+    ///   pseudonymizes legacy rows lacking `llm_safe_content`, and redacts non-work L2 prior turns under Work Mode!
+    pub fn build_window_for_destination(
+        &self,
+        thread_id: &str,
+        stable_system_prefix: &str,
+        scratch_root: Option<&Path>,
+        destination: MemoryEgressDestination,
+        is_work_mode: bool,
+    ) -> Result<BuiltContextWindow> {
         let prefix_hash =
             hex::encode(Sha256::digest(stable_system_prefix.as_bytes()))[..16].to_string();
         let prefix_tokens = estimate_tokens(stable_system_prefix);
@@ -100,18 +126,32 @@ impl ContextWindowManager {
         let all_msgs = self.db.list_messages(thread_id)?;
         let compaction = self.db.get_thread_compaction(thread_id)?;
 
+        let use_safe_history = is_work_mode
+            || !matches!(
+                destination,
+                MemoryEgressDestination::LocalUi | MemoryEgressDestination::LocalOllama
+            );
+        let mut history_map = PseudonymMap::default();
         let mut messages = Vec::new();
         let mut start_idx = 0usize;
 
         if let Some(comp) = &compaction {
             if !comp.summary_markdown.trim().is_empty() {
-                messages.push((
-                    "system".to_string(),
-                    format!(
-                        "## Compacted Conversation Summary\n{}",
-                        comp.summary_markdown
-                    ),
-                ));
+                let safe_summary = if use_safe_history {
+                    sanitize_history_for_egress(
+                        &comp.summary_markdown,
+                        is_work_mode,
+                        &mut history_map,
+                    )
+                } else {
+                    comp.summary_markdown.clone()
+                };
+                // System prompt de-escalation: NEVER inject thread compaction as `role: "system"`!
+                let wrapped = wrap_untrusted_data(
+                    "thread_compaction",
+                    &format!("## Compacted Conversation Summary\n{safe_summary}"),
+                );
+                messages.push(("user".to_string(), wrapped));
                 if let Some(pos) = all_msgs
                     .iter()
                     .position(|m| m.id == comp.compacted_up_to_message_id)
@@ -125,10 +165,34 @@ impl ContextWindowManager {
         let total_recent = recent_slice.len();
         for (idx, msg) in recent_slice.iter().enumerate() {
             let age_from_end = total_recent.saturating_sub(1 + idx);
-            let mut body = msg.content.clone();
+            let is_latest_user_turn = idx + 1 == total_recent && msg.role == "user";
 
+            let mut body = if use_safe_history && !is_latest_user_turn {
+                let candidate = if !msg.llm_safe_content.trim().is_empty() {
+                    msg.llm_safe_content.as_str()
+                } else {
+                    msg.content.as_str()
+                };
+                let safe = sanitize_history_for_egress(candidate, is_work_mode, &mut history_map);
+                // Also verify Work Mode against original content in case prior Home-mode turn carried L2
+                if is_work_mode && is_non_work_sensitive(&msg.content) {
+                    "[Redacted non-work sensitive history in Work Mode]".to_string()
+                } else {
+                    safe
+                }
+            } else if use_safe_history {
+                if !msg.llm_safe_content.trim().is_empty() {
+                    msg.llm_safe_content.clone()
+                } else {
+                    ReversiblePseudonymizer::pseudonymize(&msg.content, &mut history_map)
+                }
+            } else {
+                msg.content.clone()
+            };
+
+            let orig_char_count = body.chars().count();
             // Tier-1 Head+Tail offload for oversized messages (>6000 chars)
-            if body.chars().count() > 6000 {
+            if orig_char_count > 6000 {
                 if let Some(root) = scratch_root {
                     let dir = root.join("thread_scratch").join(thread_id);
                     let _ = std::fs::create_dir_all(&dir);
@@ -144,11 +208,8 @@ impl ContextWindowManager {
                     .into_iter()
                     .rev()
                     .collect();
-                body = format!(
-                    "{head}\n...[offloaded {} chars]...\n{tail}",
-                    msg.content.chars().count()
-                );
-            } else if age_from_end > 3 && body.chars().count() > 480 && msg.role == "tool" {
+                body = format!("{head}\n...[offloaded {orig_char_count} chars]...\n{tail}");
+            } else if age_from_end > 3 && orig_char_count > 480 && msg.role == "tool" {
                 // Tier-1 observation masking for older verbose tool outputs
                 let preview: String = body.chars().take(240).collect();
                 body = format!("{preview}... [masked older observation]");
@@ -176,7 +237,8 @@ impl ContextWindowManager {
         })
     }
 
-    /// Tier-2 non-destructive `/compact` generating a 6-slot Factory.ai anchored summary.
+    /// Tier-2 non-destructive `/compact` generating a 6-slot Factory.ai anchored summary
+    /// strictly from `llm_safe_content` (or pseudonymized fallback) so restored L2 never enters compactions.
     pub fn compact_thread(&self, thread_id: &str) -> Result<ThreadCompaction> {
         let msgs = self.db.list_messages(thread_id)?;
         let prev = self.db.get_thread_compaction(thread_id)?;
@@ -190,17 +252,26 @@ impl ContextWindowManager {
             &msgs[..]
         };
 
-        let original_tokens: i64 = to_compact
+        let mut compact_map = PseudonymMap::default();
+        let safe_texts: Vec<String> = to_compact
             .iter()
-            .map(|m| estimate_tokens(&m.content) as i64)
-            .sum();
+            .map(|m| {
+                let base = if !m.llm_safe_content.trim().is_empty() {
+                    m.llm_safe_content.as_str()
+                } else {
+                    m.content.as_str()
+                };
+                ReversiblePseudonymizer::pseudonymize(base, &mut compact_map)
+            })
+            .collect();
+
+        let original_tokens: i64 = safe_texts.iter().map(|t| estimate_tokens(t) as i64).sum();
 
         let mut user_goals = Vec::new();
         let mut decisions = Vec::new();
         let mut open_items = Vec::new();
-        for m in to_compact {
-            let line: String = m
-                .content
+        for (m, safe_text) in to_compact.iter().zip(safe_texts.iter()) {
+            let line: String = safe_text
                 .lines()
                 .next()
                 .unwrap_or("")
@@ -254,4 +325,33 @@ impl ContextWindowManager {
         self.db.upsert_thread_compaction(&record)?;
         Ok(record)
     }
+}
+
+fn sanitize_history_for_egress(text: &str, is_work_mode: bool, map: &mut PseudonymMap) -> String {
+    let scrubbed = ReversiblePseudonymizer::pseudonymize(text, map);
+    if is_work_mode
+        && (contains_option_b_placeholder(&scrubbed) || is_non_work_sensitive(&scrubbed))
+    {
+        return "[Redacted non-work sensitive history in Work Mode]".to_string();
+    }
+    scrubbed
+}
+
+fn contains_option_b_placeholder(text: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "[PERSON_",
+        "[ADDRESS_",
+        "[AMOUNT_",
+        "[PHONE_",
+        "[EMAIL_",
+        "[ID_",
+        "[CARD_",
+    ];
+    MARKERS.iter().any(|m| text.contains(m))
+}
+
+fn is_non_work_sensitive(text: &str) -> bool {
+    let classified = PrivacySensitivityClassifier::classify(text, "");
+    classified.tier >= MemorySensitivityTier::L2SensitivePrivate
+        && !classified.scopes.iter().any(|s| s == "work")
 }

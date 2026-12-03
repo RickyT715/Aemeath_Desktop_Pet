@@ -511,6 +511,18 @@ impl AemeathGuiApp {
                     self.planner_output = p.summary_markdown;
                 }
             }
+            if ui.button("Rollover Overdue").clicked() {
+                match self.host.planner.rollover_overdue_reminders() {
+                    Ok(rep) => {
+                        self.status_banner = if rep.rolled_over_ids.is_empty() {
+                            "No overdue reminders to roll over".into()
+                        } else {
+                            format!("Rolled over {} overdue reminder(s) to today", rep.rolled_over_ids.len())
+                        };
+                    }
+                    Err(e) => self.status_banner = format!("Rollover failed: {e}"),
+                }
+            }
             if ui.button("Save Plan Note (R1 Approval)").clicked() {
                 if let Ok(p) = self.host.planner.build_daily_plan() {
                     let profile = self.host.config.lock().unwrap().execution_profile;
@@ -884,7 +896,7 @@ impl AemeathGuiApp {
 
         ui.horizontal(|ui| {
             ui.label(format!(
-                "Schema v8 | Active: {active_count} | SQ8 Vectors: {vec_count} | Pending L2: {} | L3 Vault: {}",
+                "Schema v9 | Active: {active_count} | SQ8 Vectors: {vec_count} | Pending L2: {} | L3 Vault: {}",
                 pending_l2.len(),
                 vault_items.len()
             ));
@@ -1120,6 +1132,24 @@ impl AemeathGuiApp {
         drop(prof);
 
         ui.separator();
+        let vault_sync_pass = self
+            .host
+            .secrets
+            .get_secret(secret_keys::SYNC_PASSPHRASE)
+            .filter(|s| !s.trim().is_empty());
+        let effective_e2ee_active =
+            !self.sync_passphrase_input.trim().is_empty() || vault_sync_pass.is_some();
+        let e2ee_status_text = if effective_e2ee_active {
+            "Sync Security: AES-256-GCM E2EE ACTIVE (L0/L1/L2 encrypted; unencrypted peer envelopes strictly rejected)"
+        } else {
+            "Sync Security: PLAINTEXT MODE (L0 ONLY — L1/L2 excluded across all statuses; enter or seal a passphrase to enable E2EE)"
+        };
+        let e2ee_color = if effective_e2ee_active {
+            Color32::from_rgb(130, 225, 165)
+        } else {
+            Color32::from_rgb(245, 195, 110)
+        };
+        ui.label(RichText::new(e2ee_status_text).color(e2ee_color).small());
         ui.horizontal(|ui| {
             ui.label("Cross-Device Sync Folder:");
             ui.text_edit_singleline(&mut self.sync_folder_input);
@@ -1128,20 +1158,27 @@ impl AemeathGuiApp {
             if ui.button("Sync Devices Now").clicked() && !self.sync_folder_input.trim().is_empty()
             {
                 let dev_id = self.host.device_profile.lock().unwrap().device_id.clone();
-                let pass = if self.sync_passphrase_input.trim().is_empty() {
-                    None
+                let dev_name = self.host.device_profile.lock().unwrap().device_name.clone();
+                let pass_owned = if !self.sync_passphrase_input.trim().is_empty() {
+                    Some(self.sync_passphrase_input.trim().to_string())
                 } else {
-                    Some(self.sync_passphrase_input.as_str())
+                    vault_sync_pass
                 };
-                match self.host.sync_service.sync_now(
+                match self.host.sync_service.sync_now_with_name(
                     &PathBuf::from(self.sync_folder_input.trim()),
                     &dev_id,
-                    pass,
+                    &dev_name,
+                    pass_owned.as_deref(),
                 ) {
                     Ok(r) => {
                         self.status_banner = format!(
-                            "Synced! exported={} imported={} tombstones={}",
-                            r.exported_memories, r.imported_memories, r.imported_tombstones
+                            "Synced ({})! exported={} imported={} tombstones={} rejected_plain={} rejected_replay={}",
+                            if pass_owned.is_some() { "E2EE" } else { "L0-Plain" },
+                            r.exported_memories,
+                            r.imported_memories,
+                            r.imported_tombstones,
+                            r.rejected_unencrypted_envelopes,
+                            r.rejected_replayed_envelopes
                         );
                     }
                     Err(e) => self.status_banner = format!("Sync failed: {e}"),

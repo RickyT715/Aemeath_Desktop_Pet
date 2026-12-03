@@ -32,7 +32,7 @@ impl MemoryConsolidationService {
         let now = Utc::now();
         let now_iso = now.to_rfc3339();
         let db = self.memory.db();
-        let mut active = db.list_memories(true)?;
+        let mut active = db.list_active_memories_including_expired()?;
 
         // 0. Expire TTL / expires_at_utc (pinned memories are immune to automatic expiry)
         let mut archived_ids = HashSet::new();
@@ -129,7 +129,7 @@ impl MemoryConsolidationService {
                     let age_days = ((now - created.with_timezone(&Utc)).num_seconds().max(0)
                         as f64)
                         / 86_400.0;
-                    let retrievability = (-age_days / item.stability_days.max(1.0)).exp();
+                    let retrievability = 1.0 / (1.0 + age_days / item.stability_days.max(1.0));
                     if created.with_timezone(&Utc) < cutoff && retrievability < 0.25 {
                         let mut decayed = item.clone();
                         decayed.status = "archived".to_string();

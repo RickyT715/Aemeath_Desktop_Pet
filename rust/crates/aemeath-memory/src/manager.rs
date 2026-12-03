@@ -6,17 +6,28 @@ use crate::privacy::{
 use crate::vector::{detect_text_polarity, MemoryVectorIndexService};
 use aemeath_core::{
     compute_normalized_content_hash, AssistantDatabase, CanonicalMemoryItem,
-    MemoryEgressDestination, MemoryLink, MemorySensitivityTier,
+    MemoryEgressDestination, MemorySensitivityTier, PendingMemoryProposal,
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
-/// Canonicalizes high-value single-fact memory slots (`diet.allergy`, `finance.monthly_budget`,
+static ZH_ALLERGY_TARGET_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"对([^，,。；;！!？?\s]{1,16}?)(?:严重|非常|轻微|有点|高度)?过敏").unwrap()
+});
+static ZH_ALLERGY_PREFIX_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"([^，,。；;！!？?\s]{1,12}?)过敏").unwrap());
+static EN_ALLERGIC_TO_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\ballergic\s+to\s+([a-z0-9][a-z0-9\-]{1,24})\b").unwrap());
+static EN_ALLERGY_MOD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b([a-z0-9][a-z0-9\-]{1,24})\s+allergy\b").unwrap());
+
+/// Canonicalizes high-value memory slots (`diet.allergy.<item_slug>`, `finance.monthly_budget`,
 /// `finance.salary`, `location.home`, `identity.name`, `preference.coffee`, `schedule.sleep`)
-/// so value updates supersede prior facts cleanly — including encrypted L2 memories.
+/// so single-value updates supersede cleanly while distinct allergens coexist!
 pub struct SlotKeyResolver;
 
 impl SlotKeyResolver {
@@ -40,7 +51,10 @@ impl SlotKeyResolver {
             return "finance.salary".to_string();
         }
         if lower.contains("过敏") || lower.contains("allergic") || lower.contains("allergy") {
-            return "diet.allergy".to_string();
+            if let Some(slug) = extract_allergy_slug(content.trim()) {
+                return format!("diet.allergy.{slug}");
+            }
+            return String::new();
         }
         if lower.contains("家庭住址") || lower.contains("住址") || lower.contains("home address")
         {
@@ -69,6 +83,117 @@ impl SlotKeyResolver {
             return "schedule.sleep".to_string();
         }
         String::new()
+    }
+
+    /// Returns `true` when content mentions an allergy/过敏 but no specific allergen item could be extracted.
+    pub fn is_generic_allergy_mention(content: &str) -> bool {
+        let lower = content.trim().to_lowercase();
+        (lower.contains("过敏") || lower.contains("allergic") || lower.contains("allergy"))
+            && extract_allergy_slug(content.trim()).is_none()
+    }
+}
+
+fn extract_allergy_slug(text: &str) -> Option<String> {
+    if let Some(caps) = ZH_ALLERGY_TARGET_RE.captures(text) {
+        if let Some(m) = caps.get(1) {
+            if let Some(slug) = clean_allergen_slug(m.as_str()) {
+                return Some(slug);
+            }
+        }
+    }
+    if let Some(caps) = EN_ALLERGIC_TO_RE.captures(text) {
+        if let Some(m) = caps.get(1) {
+            if let Some(slug) = clean_allergen_slug(m.as_str()) {
+                return Some(slug);
+            }
+        }
+    }
+    if let Some(caps) = EN_ALLERGY_MOD_RE.captures(text) {
+        if let Some(m) = caps.get(1) {
+            if let Some(slug) = clean_allergen_slug(m.as_str()) {
+                return Some(slug);
+            }
+        }
+    }
+    if let Some(caps) = ZH_ALLERGY_PREFIX_RE.captures(text) {
+        if let Some(m) = caps.get(1) {
+            if let Some(slug) = clean_allergen_slug(m.as_str()) {
+                return Some(slug);
+            }
+        }
+    }
+    None
+}
+
+fn clean_allergen_slug(raw: &str) -> Option<String> {
+    let mut s = raw.trim().to_lowercase();
+    for prefix in [
+        "我平时对",
+        "我一直对",
+        "我有点对",
+        "我对",
+        "我有",
+        "我是",
+        "我很",
+        "我会",
+        "平时对",
+        "一直对",
+        "容易",
+        "严重",
+        "非常",
+        "特别",
+        "高度",
+        "轻微",
+        "有点",
+        "我",
+        "对",
+        "有",
+        "的",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim().to_string();
+        }
+    }
+    for suffix in ["严重", "非常", "轻微", "高度", "有点", "的", "症状", "反应"] {
+        if let Some(rest) = s.strip_suffix(suffix) {
+            s = rest.trim().to_string();
+        }
+    }
+    if matches!(
+        s.as_str(),
+        "" | "食物"
+            | "药物"
+            | "季节性"
+            | "皮肤"
+            | "慢性"
+            | "急性"
+            | "严重"
+            | "轻微"
+            | "food"
+            | "drug"
+            | "severe"
+            | "mild"
+            | "seasonal"
+            | "skin"
+            | "chronic"
+            | "my"
+            | "an"
+            | "a"
+            | "the"
+            | "some"
+            | "any"
+    ) {
+        return None;
+    }
+    let slug: String = s
+        .chars()
+        .filter(|c| c.is_alphanumeric() || ('\u{4E00}'..='\u{9FFF}').contains(c) || *c == '-')
+        .take(24)
+        .collect();
+    if slug.is_empty() {
+        None
+    } else {
+        Some(slug)
     }
 }
 
@@ -157,7 +282,11 @@ impl CanonicalMemoryManager {
         confidence: f64,
         importance: f64,
     ) -> Result<Option<CanonicalMemoryItem>> {
-        let speaker_source = if provenance.to_lowercase().starts_with("assistant") {
+        let prov_lower = provenance.to_lowercase();
+        let speaker_source = if prov_lower.starts_with("assistant")
+            || prov_lower == "rust_agent_tool"
+            || prov_lower == "agent_tool"
+        {
             "assistant"
         } else {
             "user"
@@ -285,36 +414,88 @@ impl CanonicalMemoryManager {
         let new_id = uuid::Uuid::new_v4().to_string();
         let scopes_json = serde_json::to_string(&classified.scopes)?;
 
-        // 2. Bi-temporal supersession:
-        //    - Matching canonical slot/memory_key with different content_hash, OR
-        //    - Encrypted L2 rows sharing identical scrubbed search_summary where content_hash != old_hash!
-        let mut superseded_old_ids: Vec<String> = Vec::new();
-        for existing in &active_items {
-            let same_key =
-                !resolved_key.is_empty() && existing.memory_key.eq_ignore_ascii_case(&resolved_key);
-            let same_l2_summary = tier == MemorySensitivityTier::L2SensitivePrivate
-                && existing.is_encrypted
-                && !safe_summary.is_empty()
-                && existing.search_summary == safe_summary
-                && (existing.memory_key.is_empty()
-                    || resolved_key.is_empty()
-                    || existing.memory_key.eq_ignore_ascii_case(&resolved_key));
-            if (same_key || same_l2_summary) && existing.content_hash != content_hash {
-                let mut old = existing.clone();
-                old.status = "superseded".to_string();
-                old.valid_until_utc = Some(now.clone());
-                old.invalidated_at_utc = Some(now.clone());
-                old.superseded_by_id = new_id.clone();
-                old.updated_at_utc = now.clone();
-                self.db.upsert_memory_item(&old)?;
-                let _ = self.db.delete_memory_vectors(&old.id);
-                superseded_old_ids.push(old.id);
+        // 2. Conflict-review guard:
+        //    - Generic allergy without specific allergen when an active `diet.allergy*` memory exists -> queue conflict_review!
+        //    - Unkeyed L2 summary collision across distinct values -> queue conflict_review instead of blind overwrite!
+        let conflict_target = if resolved_key.is_empty() {
+            if SlotKeyResolver::is_generic_allergy_mention(trimmed) {
+                active_items
+                    .iter()
+                    .find(|m| m.memory_key.starts_with("diet.allergy"))
+            } else if tier == MemorySensitivityTier::L2SensitivePrivate && !safe_summary.is_empty()
+            {
+                active_items.iter().find(|m| {
+                    m.is_encrypted
+                        && m.memory_key.is_empty()
+                        && m.search_summary == safe_summary
+                        && m.content_hash != content_hash
+                })
+            } else {
+                None
             }
+        } else {
+            None
+        };
+
+        if let Some(conflicting) = conflict_target {
+            let mut proposal = PendingMemoryProposal {
+                id: uuid::Uuid::new_v4().to_string(),
+                proposed_content: trimmed.to_string(),
+                category: category.to_string(),
+                memory_type: memory_type.to_string(),
+                memory_key: resolved_key.clone(),
+                sensitivity_tier: tier.code().to_string(),
+                scope_tags: scopes_json,
+                scene_key: classified.scene_key,
+                confidence: confidence.clamp(0.1, 1.0),
+                evidence_quote: String::new(),
+                is_encrypted: false,
+                ciphertext_blob: None,
+                nonce_b64: String::new(),
+                tag_b64: String::new(),
+                status: "pending".to_string(),
+                created_at_utc: now,
+                resolved_at_utc: None,
+                proposal_kind: "conflict_review".to_string(),
+                conflicting_memory_id: conflicting.id.clone(),
+                aad_version: 0,
+            };
+            if tier == MemorySensitivityTier::L2SensitivePrivate {
+                let preview = if safe_summary.is_empty() {
+                    ReversiblePseudonymizer::build_safe_search_summary(trimmed, &classified.scopes)
+                } else {
+                    safe_summary
+                };
+                self.crypto
+                    .encrypt_proposal_in_place(&mut proposal, &preview)?;
+            }
+            self.db.insert_pending_proposal(&proposal)?;
+            return Ok(None);
         }
 
-        let entities = extract_entities(trimmed);
+        // 3. Bi-temporal single-transaction atomic supersession:
+        //    Only supersede active rows with the EXACT same canonical slot/memory_key and different content_hash!
+        let superseded_old_ids: Vec<String> = if !resolved_key.is_empty() {
+            active_items
+                .iter()
+                .filter(|existing| {
+                    existing.memory_key.eq_ignore_ascii_case(&resolved_key)
+                        && existing.content_hash != content_hash
+                })
+                .map(|existing| existing.id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // P0-09 Fix: For encrypted L2 memories, extract `entities_json` strictly from redacted `safe_summary`!
+        let entities = if tier == MemorySensitivityTier::L2SensitivePrivate {
+            extract_entities(&safe_summary)
+        } else {
+            extract_entities(trimmed)
+        };
         let mut item = CanonicalMemoryItem {
-            id: new_id.clone(),
+            id: new_id,
             category: category.to_string(),
             memory_key: resolved_key,
             content: trimmed.to_string(),
@@ -326,7 +507,7 @@ impl CanonicalMemoryManager {
             expires_at_utc: None,
             created_at_utc: now.clone(),
             updated_at_utc: now.clone(),
-            valid_from_utc: now.clone(),
+            valid_from_utc: now,
             valid_until_utc: None,
             superseded_by_id: String::new(),
             memory_type: memory_type.to_string(),
@@ -352,6 +533,7 @@ impl CanonicalMemoryManager {
             polarity,
             speaker_source: speaker_source.to_string(),
             invalidated_at_utc: None,
+            last_cited_utc: String::new(),
         };
 
         if tier == MemorySensitivityTier::L2SensitivePrivate {
@@ -360,19 +542,13 @@ impl CanonicalMemoryManager {
                 .prepare_for_encrypted_storage(&item, &safe_summary)?;
         }
 
-        self.db.upsert_memory_item(&item)?;
+        // Single SQLite transaction: check -> retire old (invalidated_at_utc) -> insert new -> link -> enqueue vector!
+        self.db.supersede_and_insert_memory_atomic(
+            &superseded_old_ids,
+            &item,
+            self.vectors.has_ollama(),
+        )?;
         self.vectors.index_memory_sync(&item)?;
-
-        for old_id in superseded_old_ids {
-            let _ = self.db.upsert_memory_link(&MemoryLink {
-                id: uuid::Uuid::new_v4().to_string(),
-                source_memory_id: new_id.clone(),
-                target_memory_id: old_id,
-                relation_type: "supersedes".to_string(),
-                weight: 0.9,
-                created_at_utc: now.clone(),
-            });
-        }
 
         Ok(Some(item))
     }
@@ -381,6 +557,37 @@ impl CanonicalMemoryManager {
     /// 1-hop entity graph expansion (excluding `supersedes`/`contradicts`).
     pub fn recall_sync(&self, query: &str, top_k: usize) -> Result<RecallResult> {
         let start = std::time::Instant::now();
+        let trimmed_query = query.trim();
+        let vec_hits = self.vectors.search_sync(trimmed_query, 20, 0.15)?;
+        self.finish_recall_with_vec_hits(
+            trimmed_query,
+            top_k,
+            vec_hits,
+            self.vectors.active_model_id().to_string(),
+            start,
+        )
+    }
+
+    /// Coverage-gated async recall using neural vectors (>=90% coverage) or score-space union fallback.
+    pub async fn recall_with_coverage_gate(
+        &self,
+        query: &str,
+        top_k: usize,
+    ) -> Result<RecallResult> {
+        let start = std::time::Instant::now();
+        let trimmed_query = query.trim();
+        let (vec_hits, model_label) = self.vectors.search_async(trimmed_query, 20).await?;
+        self.finish_recall_with_vec_hits(trimmed_query, top_k, vec_hits, model_label, start)
+    }
+
+    fn finish_recall_with_vec_hits(
+        &self,
+        trimmed_query: &str,
+        top_k: usize,
+        vec_hits: Vec<(String, f32)>,
+        embedding_model: String,
+        start: std::time::Instant,
+    ) -> Result<RecallResult> {
         let active = self.load_active_memories_cached()?;
         if active.is_empty() {
             return Ok(RecallResult {
@@ -390,22 +597,23 @@ impl CanonicalMemoryManager {
                     fts_hits: 0,
                     tripartite_hits: 0,
                     graph_expansions: 0,
-                    embedding_model: self.vectors.active_model_id().to_string(),
+                    embedding_model,
                     latency_us: start.elapsed().as_micros() as u64,
                 },
             });
         }
 
+        let now = Utc::now();
         let by_id: HashMap<&str, &CanonicalMemoryItem> = active
             .iter()
             .filter(|m| {
                 MemorySensitivityTier::parse(&m.sensitivity_tier)
                     != MemorySensitivityTier::L3VaultSecret
+                    && !aemeath_core::is_memory_expired(m, now)
             })
             .map(|m| (m.id.as_str(), m))
             .collect();
 
-        let trimmed_query = query.trim();
         let query_lower = trimmed_query.to_lowercase();
         let query_scopes = PrivacySensitivityClassifier::infer_scopes(&query_lower, "");
         let quoted_non_general_scopes: Vec<String> = query_scopes
@@ -419,15 +627,12 @@ impl CanonicalMemoryManager {
             tokenize_bilingual(&query_lower)
         };
 
-        // Channel 1: Dense Vector DB (SQ8 SIMD) - weight 0.42
-        let vec_hits = self.vectors.search_sync(trimmed_query, 20, 0.15)?;
         // Channel 2: SQLite FTS5 BM25 - weight 0.28
         let fts_hits = self.db.search_memory_fts(trimmed_query, 20)?;
 
-        // Memory Recall CRAG Abstention Gate:
-        // When a non-empty query is provided, require at least ONE query-grounded signal
-        // (vector hit >= 0.15, FTS5 BM25 hit, lexical relevance >= 0.10, or explicit non-general scope overlap)
-        // before cognitive/stability scores can promote a memory!
+        // Memory Recall CRAG Abstention Gate (V8.1 hardened):
+        // Require a CONTENT-GROUNDED signal (vector hit, FTS5 BM25 hit, or lexical relevance >= 0.10).
+        // Scope overlap alone NEVER bypasses CRAG — it only boosts already-grounded candidates!
         let mut grounded_ids: HashSet<&str> = HashSet::new();
         let mut scope_matched_ids: HashSet<&str> = HashSet::new();
         let mut relevance_cache: HashMap<&str, f64> = HashMap::new();
@@ -450,7 +655,6 @@ impl CanonicalMemoryManager {
                         .any(|qs| item.scope_tags.contains(qs.as_str()));
                 if scope_hit {
                     scope_matched_ids.insert(id);
-                    grounded_ids.insert(id);
                 }
                 if grounded_ids.contains(id) {
                     continue;
@@ -467,7 +671,7 @@ impl CanonicalMemoryManager {
                 }
             }
 
-            // Abstain cleanly when ZERO memories have any grounded relevance signal
+            // Abstain cleanly when ZERO memories have any content-grounded relevance signal
             if grounded_ids.is_empty() {
                 return Ok(RecallResult {
                     items: Vec::new(),
@@ -476,7 +680,7 @@ impl CanonicalMemoryManager {
                         fts_hits: 0,
                         tripartite_hits: 0,
                         graph_expansions: 0,
-                        embedding_model: self.vectors.active_model_id().to_string(),
+                        embedding_model,
                         latency_us: start.elapsed().as_micros() as u64,
                     },
                 });
@@ -484,7 +688,6 @@ impl CanonicalMemoryManager {
         }
 
         // Channel 3: FSRS-Aware Stanford Tripartite Cognitive Score - weight 0.22 (grounded candidates only!)
-        let now = Utc::now();
         let mut tri_scored: Vec<(&str, f64)> = by_id
             .values()
             .filter(|m| trimmed_query.is_empty() || grounded_ids.contains(m.id.as_str()))
@@ -527,9 +730,11 @@ impl CanonicalMemoryManager {
             *rrf_scores.entry(id).or_insert(0.0) += 0.22 / (K + (rank + 1) as f64);
         }
 
-        // Channel 4: Strict Non-General Scope Alignment bonus (+0.08 / (60 + 5))
+        // Channel 4: Strict Non-General Scope Alignment bonus (+0.08 / (60 + 5)) for GROUNDED items ONLY
         for &id in &scope_matched_ids {
-            *rrf_scores.entry(id).or_insert(0.0) += 0.08 / (K + 5.0);
+            if trimmed_query.is_empty() || grounded_ids.contains(id) {
+                *rrf_scores.entry(id).or_insert(0.0) += 0.08 / (K + 5.0);
+            }
         }
 
         let mut ranked: Vec<(&str, f64)> = rrf_scores.into_iter().collect();
@@ -617,10 +822,83 @@ impl CanonicalMemoryManager {
                 fts_hits: fts_hits.len(),
                 tripartite_hits: tri_scored.len(),
                 graph_expansions,
-                embedding_model: self.vectors.active_model_id().to_string(),
+                embedding_model,
                 latency_us: start.elapsed().as_micros() as u64,
             },
         })
+    }
+
+    /// High-precision forget target resolver (P0-10):
+    /// Disables graph expansion, scope-only fallback, and low-threshold vector fuzzing.
+    /// Returns exact ID match, exact key match, exact content match, or high-precision lexical matches.
+    pub fn find_forget_candidates(&self, target: &str) -> Result<Vec<CanonicalMemoryItem>> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // 1. Exact ID match
+        if let Some(exact) = self.db.get_memory_by_id(trimmed)? {
+            if exact.status == "active" {
+                return Ok(vec![exact]);
+            }
+        }
+
+        let active = self.db.list_memories(true)?;
+        let q_lower = trimmed.to_lowercase();
+
+        // 2. Exact memory_key match
+        let key_matches: Vec<CanonicalMemoryItem> = active
+            .iter()
+            .filter(|m| !m.memory_key.is_empty() && m.memory_key.eq_ignore_ascii_case(trimmed))
+            .cloned()
+            .collect();
+        if !key_matches.is_empty() {
+            return Ok(key_matches);
+        }
+
+        // 3. Exact normalized content match (takes precedence over broader substring matches)
+        let mut exact_text_matches = Vec::new();
+        let mut high_prec_matches: Vec<(f64, CanonicalMemoryItem)> = Vec::new();
+        let q_tokens = tokenize_bilingual(&q_lower);
+
+        for item in &active {
+            if MemorySensitivityTier::parse(&item.sensitivity_tier)
+                == MemorySensitivityTier::L3VaultSecret
+            {
+                continue;
+            }
+            let plaintext = self.crypto.resolve_plaintext_content(item);
+            let plain_lower = plaintext.trim().to_lowercase();
+            let summary_lower = item.search_summary.trim().to_lowercase();
+
+            if plain_lower == q_lower || (!summary_lower.is_empty() && summary_lower == q_lower) {
+                exact_text_matches.push(item.clone());
+                continue;
+            }
+
+            let substr_hit = q_lower.chars().count() >= 2
+                && (plain_lower.contains(&q_lower)
+                    || (!summary_lower.is_empty() && summary_lower.contains(&q_lower)));
+            let jaccard = fast_jaccard_with_query_tokens(&q_tokens, &plain_lower)
+                .max(fast_jaccard_with_query_tokens(&q_tokens, &summary_lower));
+
+            if substr_hit || jaccard >= 0.55 {
+                let score = if substr_hit { 1.0 + jaccard } else { jaccard };
+                high_prec_matches.push((score, item.clone()));
+            }
+        }
+
+        if !exact_text_matches.is_empty() {
+            return Ok(exact_text_matches);
+        }
+
+        high_prec_matches.sort_by(|a, b| b.0.total_cmp(&a.0));
+        Ok(high_prec_matches
+            .into_iter()
+            .take(10)
+            .map(|(_, m)| m)
+            .collect())
     }
 
     /// Recalls and runs Nissenbaum Contextual Integrity Gate + Option B Pseudonymizer for a target destination.
@@ -633,7 +911,37 @@ impl CanonicalMemoryManager {
     ) -> Result<(PreparedMemoryPromptBlock, MemoryRecallTelemetry)> {
         let recall = self.recall_sync(query, top_k)?;
         let query_scopes = PrivacySensitivityClassifier::infer_scopes(&query.to_lowercase(), "");
-        let scenes = self.db.list_memory_scenes().unwrap_or_default();
+        let scenes = if !query.trim().is_empty() && recall.items.is_empty() {
+            Vec::new()
+        } else {
+            self.db.list_memory_scenes().unwrap_or_default()
+        };
+        let block = ContextualIntegrityGate::format_for_destination(
+            &recall.items,
+            destination,
+            Some(&self.crypto),
+            Some(&query_scopes),
+            is_work_mode,
+            &scenes,
+        );
+        Ok((block, recall.telemetry))
+    }
+
+    /// Async coverage-gated recall + Contextual Integrity Gate + Option B Pseudonymizer.
+    pub async fn recall_for_destination_async(
+        &self,
+        query: &str,
+        top_k: usize,
+        destination: MemoryEgressDestination,
+        is_work_mode: bool,
+    ) -> Result<(PreparedMemoryPromptBlock, MemoryRecallTelemetry)> {
+        let recall = self.recall_with_coverage_gate(query, top_k).await?;
+        let query_scopes = PrivacySensitivityClassifier::infer_scopes(&query.to_lowercase(), "");
+        let scenes = if !query.trim().is_empty() && recall.items.is_empty() {
+            Vec::new()
+        } else {
+            self.db.list_memory_scenes().unwrap_or_default()
+        };
         let block = ContextualIntegrityGate::format_for_destination(
             &recall.items,
             destination,
@@ -702,7 +1010,7 @@ fn stanford_tripartite_score_with_rel(
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or(now);
     let age_days = ((now - updated).num_seconds().max(0) as f64) / 86_400.0;
-    let raw_recency = (-std::f64::consts::LN_2 * age_days / stability_days).exp();
+    let raw_recency = 1.0 / (1.0 + age_days / stability_days);
     let recency = if item.is_pinned {
         raw_recency.max(0.85)
     } else {

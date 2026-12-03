@@ -161,37 +161,30 @@ impl CapabilityBroker {
         task_id: &str,
         edited_payload: Option<&str>,
     ) -> Result<ExecutionReceipt> {
-        let Some(mut task) = self.db.get_task_by_id(task_id)? else {
-            bail!("Task not found: {task_id}");
-        };
-        if let Some(ed) = edited_payload {
-            task.payload_json = ed.to_string();
-        }
-        self.db
-            .record_approval_decision(task_id, "approved", edited_payload)?;
+        let mut task = self.claim_task_atomic(task_id, edited_payload)?;
 
         let payload: Value = serde_json::from_str(&task.payload_json).unwrap_or(Value::Null);
-        let receipt = match task.capability_id.as_str() {
-            "scratch_note.upsert" | "file.patch_note" => self.exec_scratch_note(&task, &payload)?,
-            "calendar.export_ics" => self.exec_export_ics(&task, &payload)?,
-            "mail.create_draft" => self.exec_mail_draft(&task, &payload)?,
-            "file.organize" => self.exec_file_organize(&task, &payload)?,
-            "feishu.send_message" => self.exec_feishu_sync(&task, &payload)?,
-            _ => ExecutionReceipt {
-                id: uuid::Uuid::new_v4().to_string(),
-                task_id: task.id.clone(),
-                capability_id: task.capability_id.clone(),
-                summary: format!("Approved & dispatched {}", task.capability_id),
-                affected_resource: task.title.clone(),
-                undo_payload_json: String::new(),
-                can_undo: false,
-                undone_at_utc: None,
-                executed_at_utc: Utc::now().to_rfc3339(),
-            },
+        let exec_result = match task.capability_id.as_str() {
+            "scratch_note.upsert" | "file.patch_note" => self.exec_scratch_note(&task, &payload),
+            "calendar.export_ics" => self.exec_export_ics(&task, &payload),
+            "mail.create_draft" => self.exec_mail_draft(&task, &payload),
+            "file.organize" => self.exec_file_organize(&task, &payload),
+            "feishu.send_message" => self.exec_feishu_sync(&task, &payload),
+            other => Err(anyhow::anyhow!(
+                "Capability executor '{other}' is not implemented"
+            )),
         };
 
-        self.finalize_task_receipt(&mut task, &receipt)?;
-        Ok(receipt)
+        match exec_result {
+            Ok(receipt) => {
+                self.finalize_task_receipt(&mut task, &receipt)?;
+                Ok(receipt)
+            }
+            Err(err) => {
+                self.mark_task_failed(&mut task, &err.to_string());
+                Err(err)
+            }
+        }
     }
 
     /// Async capability execution supporting real network dispatch (e.g., `feishu.send_message` webhook cards).
@@ -200,37 +193,57 @@ impl CapabilityBroker {
         task_id: &str,
         edited_payload: Option<&str>,
     ) -> Result<ExecutionReceipt> {
-        let Some(mut task) = self.db.get_task_by_id(task_id)? else {
-            bail!("Task not found: {task_id}");
-        };
-        if let Some(ed) = edited_payload {
-            task.payload_json = ed.to_string();
-        }
-        self.db
-            .record_approval_decision(task_id, "approved", edited_payload)?;
+        let mut task = self.claim_task_atomic(task_id, edited_payload)?;
 
         let payload: Value = serde_json::from_str(&task.payload_json).unwrap_or(Value::Null);
-        let receipt = match task.capability_id.as_str() {
-            "scratch_note.upsert" | "file.patch_note" => self.exec_scratch_note(&task, &payload)?,
-            "calendar.export_ics" => self.exec_export_ics(&task, &payload)?,
-            "mail.create_draft" => self.exec_mail_draft(&task, &payload)?,
-            "file.organize" => self.exec_file_organize(&task, &payload)?,
-            "feishu.send_message" => self.exec_feishu_async(&task, &payload).await?,
-            _ => ExecutionReceipt {
-                id: uuid::Uuid::new_v4().to_string(),
-                task_id: task.id.clone(),
-                capability_id: task.capability_id.clone(),
-                summary: format!("Approved & dispatched {}", task.capability_id),
-                affected_resource: task.title.clone(),
-                undo_payload_json: String::new(),
-                can_undo: false,
-                undone_at_utc: None,
-                executed_at_utc: Utc::now().to_rfc3339(),
-            },
+        let exec_result = match task.capability_id.as_str() {
+            "scratch_note.upsert" | "file.patch_note" => self.exec_scratch_note(&task, &payload),
+            "calendar.export_ics" => self.exec_export_ics(&task, &payload),
+            "mail.create_draft" => self.exec_mail_draft(&task, &payload),
+            "file.organize" => self.exec_file_organize(&task, &payload),
+            "feishu.send_message" => self.exec_feishu_async(&task, &payload).await,
+            other => Err(anyhow::anyhow!(
+                "Capability executor '{other}' is not implemented"
+            )),
         };
 
-        self.finalize_task_receipt(&mut task, &receipt)?;
-        Ok(receipt)
+        match exec_result {
+            Ok(receipt) => {
+                self.finalize_task_receipt(&mut task, &receipt)?;
+                Ok(receipt)
+            }
+            Err(err) => {
+                self.mark_task_failed(&mut task, &err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    fn claim_task_atomic(
+        &self,
+        task_id: &str,
+        edited_payload: Option<&str>,
+    ) -> Result<AssistantTask> {
+        if let Some(claimed) = self.db.claim_task_for_execution(task_id, edited_payload)? {
+            return Ok(claimed);
+        }
+        if let Some(existing) = self.db.get_task_by_id(task_id)? {
+            bail!(
+                "Task '{task_id}' cannot be approved/executed because it is already in state '{}'",
+                existing.state
+            );
+        }
+        bail!("Task not found: {task_id}")
+    }
+
+    fn mark_task_failed(&self, task: &mut AssistantTask, error: &str) {
+        task.state = "failed".to_string();
+        task.error_message = error.to_string();
+        task.updated_at_utc = Utc::now().to_rfc3339();
+        let _ = self.db.upsert_task(task);
+        let _ = self
+            .db
+            .append_audit_log("capability", &task.capability_id, "failed", error);
     }
 
     fn finalize_task_receipt(
@@ -444,8 +457,13 @@ impl CapabilityBroker {
                 let Some(to_subdir) = mv.get("to_subdir").and_then(|v| v.as_str()) else {
                     continue;
                 };
-                if from_rel.contains("..") || to_subdir.contains("..") {
-                    bail!("Path traversal rejected in file.organize move");
+                if from_rel.contains("..")
+                    || to_subdir.contains("..")
+                    || to_subdir.contains(':')
+                    || Path::new(from_rel).is_absolute()
+                    || Path::new(to_subdir).is_absolute()
+                {
+                    bail!("Path traversal or absolute path rejected in file.organize move");
                 }
                 let src = canon_dir.join(from_rel);
                 if !src.is_file()
@@ -463,7 +481,13 @@ impl CapabilityBroker {
                 let Some(fname) = canon_src.file_name() else {
                     continue;
                 };
-                let dst_dir = canon_dir.join(to_subdir.trim_matches(['/', '\\']));
+                let rel_sub = to_subdir.trim_matches(['/', '\\']);
+                let dst_dir = if rel_sub.is_empty() {
+                    canon_dir.clone()
+                } else {
+                    canon_dir.join(rel_sub)
+                };
+                verify_dest_parent_within_root(&canon_dir, &dst_dir)?;
                 let dst = dst_dir.join(fname);
                 if !dst.exists() {
                     planned_moves.push((canon_src, dst));
@@ -486,7 +510,9 @@ impl CapabilityBroker {
                     .map(|e| e.to_lowercase())
                     .unwrap_or_default();
                 let subdir = categorize_file_extension(&ext);
-                let dst = canon_dir.join(subdir).join(&fname);
+                let dst_dir = canon_dir.join(subdir);
+                verify_dest_parent_within_root(&canon_dir, &dst_dir)?;
+                let dst = dst_dir.join(&fname);
                 if !dst.exists() {
                     planned_moves.push((path, dst));
                 }
@@ -497,13 +523,29 @@ impl CapabilityBroker {
         if !dry_run {
             for (src, dst) in planned_moves {
                 if let Some(parent) = dst.parent() {
+                    verify_dest_parent_within_root(&canon_dir, parent)?;
                     std::fs::create_dir_all(parent)?;
+                    let canon_parent = std::fs::canonicalize(parent)?;
+                    if !canon_parent.starts_with(&canon_dir) {
+                        bail!("Target parent directory escapes target_dir in file.organize");
+                    }
+                    let final_dst = canon_parent.join(
+                        dst.file_name()
+                            .ok_or_else(|| anyhow::anyhow!("Invalid destination file name"))?,
+                    );
+                    if final_dst
+                        .symlink_metadata()
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false)
+                    {
+                        bail!("Refused to overwrite symlink destination in file.organize");
+                    }
+                    std::fs::rename(&src, &final_dst)?;
+                    executed_moves.push(serde_json::json!({
+                        "from": src.to_string_lossy(),
+                        "to": final_dst.to_string_lossy()
+                    }));
                 }
-                std::fs::rename(&src, &dst)?;
-                executed_moves.push(serde_json::json!({
-                    "from": src.to_string_lossy(),
-                    "to": dst.to_string_lossy()
-                }));
             }
         }
 
@@ -625,6 +667,34 @@ impl CapabilityBroker {
             executed_at_utc: Utc::now().to_rfc3339(),
         })
     }
+}
+
+/// Walks every existing path component from `canon_root` down to `dst_dir`, ensuring none are
+/// symlinks/reparse points and that the deepest existing ancestor canonicalizes inside `canon_root`.
+fn verify_dest_parent_within_root(canon_root: &Path, dst_dir: &Path) -> Result<()> {
+    let rel = dst_dir.strip_prefix(canon_root).map_err(|_| {
+        anyhow::anyhow!("Destination directory escapes target_dir in file.organize")
+    })?;
+    let mut cur = canon_root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(meta) = cur.symlink_metadata() {
+                    if meta.file_type().is_symlink() {
+                        bail!("Destination directory traverses a symlink in file.organize");
+                    }
+                    let canon_cur = std::fs::canonicalize(&cur)?;
+                    if !canon_cur.starts_with(canon_root) {
+                        bail!("Canonical destination escapes target_dir in file.organize");
+                    }
+                }
+            }
+            std::path::Component::CurDir => {}
+            _ => bail!("Invalid destination path component in file.organize"),
+        }
+    }
+    Ok(())
 }
 
 fn categorize_file_extension(ext: &str) -> &'static str {

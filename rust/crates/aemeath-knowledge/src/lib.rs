@@ -84,6 +84,7 @@ mod tests {
                 thread_id: "t-1".into(),
                 role: if i % 2 == 0 { "user" } else { "assistant" }.into(),
                 content: format!("Turn {i}: working on Rust performance benchmarks"),
+                llm_safe_content: format!("Turn {i}: working on Rust performance benchmarks"),
                 provider_label: "Local".into(),
                 latency_ms: 12,
                 citations_json: "[]".into(),
@@ -100,6 +101,11 @@ mod tests {
             .build_window("t-1", "Stable system prefix", None)
             .unwrap();
         assert_eq!(window.budget.stable_prefix_hash.len(), 16);
+        // System prompt de-escalation: compaction summary MUST be role="user" with Spotlighting nonce!
+        assert_eq!(window.messages[0].0, "user");
+        assert!(window.messages[0]
+            .1
+            .contains("<untrusted_data source=\"thread_compaction\""));
         assert!(window.messages[0]
             .1
             .contains("Compacted Conversation Summary"));
@@ -243,5 +249,177 @@ mod tests {
         assert!(expanded.content.contains("Surrounding context right below"));
         assert!(!expanded.content.contains("sk-proj-redactme"));
         assert!(expanded.content.contains("[REDACTED_SECRET]"));
+    }
+
+    #[test]
+    fn v81_redact_09_rag_heading_breadcrumb_stale_ignore_purge_and_shrunk_expand() {
+        let dir = tempdir().unwrap();
+        let doc_path = dir.path().join("ops.md");
+        let mut lines = vec![
+            "# Prod Token sk-proj-xylophone998877665544332211".to_string(),
+            "## DB password=ZirconiumHeadingPass99".to_string(),
+            "Normal operations runbook body line 3.".to_string(),
+        ];
+        for i in 4..=36 {
+            lines.push(format!("Runbook line {i}: steady telemetry entry."));
+        }
+        std::fs::write(&doc_path, lines.join("\n")).unwrap();
+        let extra_path = dir.path().join("to_ignore.md");
+        std::fs::write(&extra_path, "# Extra\nUniquePurgeMarker7744\n").unwrap();
+
+        let db = Arc::new(AssistantDatabase::open_in_memory().unwrap());
+        let rag = LocalKnowledgeService::new(db.clone(), None, None);
+        rag.index_folder(dir.path(), Some("OpsDocs")).unwrap();
+
+        // P0-09: Secrets in `#` and `##` headings MUST be redacted BEFORE breadcrumb/FTS/chunk!
+        let hits = rag.search_sync("operations runbook", 5).unwrap();
+        assert!(!hits.is_empty());
+        assert!(!hits[0].section_breadcrumb.contains("xylophone"));
+        assert!(!hits[0]
+            .section_breadcrumb
+            .contains("ZirconiumHeadingPass99"));
+        assert!(hits[0].section_breadcrumb.contains("[REDACTED_SECRET]"));
+        assert!(!hits[0].citation.contains("xylophone"));
+        let leaked_rows: i64 = db
+            .with_read_conn(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM knowledge_chunks
+                     WHERE content LIKE '%xylophone%'
+                        OR section_breadcrumb LIKE '%xylophone%'
+                        OR content LIKE '%ZirconiumHeadingPass99%'
+                        OR section_breadcrumb LIKE '%ZirconiumHeadingPass99%'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .unwrap();
+        assert_eq!(
+            leaked_rows, 0,
+            "Zero heading secrets allowed in SQLite chunks or breadcrumbs"
+        );
+        let leaked_fts: i64 = db
+            .with_read_conn(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM knowledge_chunks_fts WHERE knowledge_chunks_fts MATCH 'xylophone OR ZirconiumHeadingPass99'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .unwrap();
+        assert_eq!(leaked_fts, 0, "Zero heading secrets allowed in FTS5 index");
+        assert!(rag
+            .search_sync("sk-proj-xylophone998877665544332211", 5)
+            .unwrap()
+            .is_empty());
+
+        // Simulate V7/V8 legacy unversioned hash on ops.md -> re-scan must cleanly re-index!
+        db.with_write_conn(|c| {
+            c.execute(
+                "UPDATE knowledge_documents SET content_hash = 'legacy-v7-hash' WHERE relative_path = 'ops.md'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        rag.index_folder(dir.path(), Some("OpsDocs")).unwrap();
+        let new_hash: String = db
+            .with_read_conn(|c| {
+                c.query_row(
+                    "SELECT content_hash FROM knowledge_documents WHERE relative_path = 'ops.md'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .unwrap();
+        assert!(new_hash.starts_with("v4.1:"));
+
+        // Newly `.aemeathignore`-excluded doc is immediately blocked in expand_chunk_context AND purged on re-scan!
+        let extra_hits = rag.search_sync("UniquePurgeMarker7744", 5).unwrap();
+        assert_eq!(extra_hits.len(), 1);
+        let extra_doc_id = extra_hits[0].doc_id.clone();
+
+        std::fs::write(dir.path().join(".aemeathignore"), "to_ignore.md\n").unwrap();
+        assert!(
+            rag.expand_chunk_context(&extra_doc_id, 1, 2, 1).is_err(),
+            "expand_chunk_context MUST re-check live .aemeathignore!"
+        );
+        rag.index_folder(dir.path(), Some("OpsDocs")).unwrap();
+        assert!(
+            rag.search_sync("UniquePurgeMarker7744", 5)
+                .unwrap()
+                .is_empty(),
+            "Stale newly-ignored doc MUST be purged during re-scan!"
+        );
+
+        // File shrinks dramatically on disk after indexing -> expand_chunk_context clamps cleanly without panic!
+        let ops_doc_id = rag.search_sync("operations runbook", 5).unwrap()[0]
+            .doc_id
+            .clone();
+        std::fs::write(&doc_path, "# Short\nOnly two lines now.\n").unwrap();
+        let expanded = rag
+            .expand_chunk_context(&ops_doc_id, 30, 35, 3)
+            .unwrap()
+            .expect("Expected clamped context instead of panic");
+        assert!(expanded.start_line >= 1 && expanded.end_line <= 2);
+        assert!(expanded.content.contains("Only two lines now."));
+    }
+
+    #[test]
+    fn v81_context_window_scrubs_legacy_rows_and_isolates_work_mode_history() {
+        let db = Arc::new(AssistantDatabase::open_in_memory().unwrap());
+        // Legacy row with empty llm_safe_content containing raw L2 PII
+        db.append_message(&ConversationMessage {
+            id: "legacy-1".into(),
+            thread_id: "t-mix".into(),
+            role: "assistant".into(),
+            content: "提醒林晓明避开花生，朝阳区建国路88号附近餐厅，预算35000元".into(),
+            llm_safe_content: String::new(),
+            provider_label: "Cloud".into(),
+            latency_ms: 10,
+            citations_json: "[]".into(),
+            created_at_utc: Utc::now().to_rfc3339(),
+        })
+        .unwrap();
+        db.append_message(&ConversationMessage {
+            id: "turn-2".into(),
+            thread_id: "t-mix".into(),
+            role: "user".into(),
+            content: "今天工作任务是什么？".into(),
+            llm_safe_content: "今天工作任务是什么？".into(),
+            provider_label: "User".into(),
+            latency_ms: 0,
+            citations_json: "[]".into(),
+            created_at_utc: (Utc::now() + chrono::Duration::seconds(1)).to_rfc3339(),
+        })
+        .unwrap();
+
+        let ctx = ContextWindowManager::new(db, 8000);
+        let cloud_win = ctx
+            .build_window_for_destination(
+                "t-mix",
+                "prefix",
+                None,
+                aemeath_core::MemoryEgressDestination::CloudLlm,
+                false,
+            )
+            .unwrap();
+        assert!(!cloud_win.messages[0].1.contains("建国路88号"));
+        assert!(!cloud_win.messages[0].1.contains("35000"));
+
+        let work_win = ctx
+            .build_window_for_destination(
+                "t-mix",
+                "prefix",
+                None,
+                aemeath_core::MemoryEgressDestination::CloudLlm,
+                true,
+            )
+            .unwrap();
+        assert!(!work_win.messages[0].1.contains("林晓明"));
+        assert!(!work_win.messages[0].1.contains("花生"));
+        assert!(work_win.messages[0].1.contains("Work Mode"));
     }
 }
