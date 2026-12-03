@@ -3,10 +3,11 @@ use aemeath_core::{
     secret_keys, AemeathStats, AppConfig, AssistantDatabase, ConversationMessage,
     MemoryEgressDestination, MemorySensitivityTier, Reminder, SecretStore,
 };
-use aemeath_knowledge::{
-    wrap_untrusted_data, ContextWindowManager, LocalKnowledgeService, PersonaService,
+use aemeath_knowledge::{wrap_untrusted_data, ContextWindowManager, LocalKnowledgeService};
+use aemeath_memory::{
+    strip_external_markdown_images, CanonicalMemoryManager, PreferenceExtractionService,
+    PrivacySensitivityClassifier,
 };
-use aemeath_memory::{CanonicalMemoryManager, PreferenceExtractionService};
 use aemeath_runtime::LocalIntentRouter;
 use anyhow::Result;
 use chrono::{Duration, Utc};
@@ -112,7 +113,37 @@ impl NativeReactAgent {
         ]
     }
 
-    /// Invokes the full Aemeath ReAct pipeline (LocalIntentRouter -> V7 Recall + Option B -> ReAct Tool Loop -> Option A Extraction -> Restore UI Pseudonyms).
+    /// Builds a byte-stable KV-cache system prefix (never mutates with per-turn memories or stats).
+    pub fn build_stable_system_prompt(config: &AppConfig) -> String {
+        let base = match config.persona.preset.as_str() {
+            "aemeath_work" | "work_assistant" => {
+                "You are Aemeath in Work Assistant Mode. Be calm, clear, concise, structured, and privacy-conscious. Focus on schedules, tasks, engineering notes, and actionable plans without playful distractions."
+            }
+            "concise_coder" => {
+                "You are Aemeath in Concise Coder Mode. Give direct, technically rigorous engineering answers with exact commands, file paths, and zero fluff."
+            }
+            "custom" if !config.persona.custom_system_prompt.trim().is_empty() => {
+                config.persona.custom_system_prompt.as_str()
+            }
+            _ => {
+                "You are Aemeath (爱弥斯), a warm, witty, lively digital-ghost desktop companion and personal AI assistant. Speak naturally in the user's language, care about their rhythm and preferences, stay truthful about tool results, and never fabricate facts."
+            }
+        };
+        let mode_label = if config.work_mode {
+            "Work PC Mode (Pet-Off, strict L0 work isolation)"
+        } else {
+            "Home Companion Mode"
+        };
+        let tool_list = Self::tool_names().join(", ");
+        format!(
+            "{base}\n\n## Static Assistant Profile\n- User: {}\n- Mode: {mode_label}\n\n## Available Native Rust Tools\nYou may invoke tools via `<tool_call>{{\"name\":\"...\",\"args\":{{...}}}}</tool_call>` when needed: {tool_list}.\n",
+            config.persona.user_display_name
+        )
+    }
+
+    /// Invokes the full Aemeath ReAct pipeline (LocalIntentRouter -> V8 Recall + Option B ->
+    /// Stable KV-Cache Prefix + Turn Context -> CaMeL-Guarded ReAct Tool Loop ->
+    /// Markdown Image Stripper -> Incognito-Aware Option A Extraction -> Restore UI Pseudonyms).
     pub async fn invoke(
         &self,
         req: &AgentInvokeRequest,
@@ -138,17 +169,18 @@ impl NativeReactAgent {
             created_at_utc: now_iso,
         });
 
-        // 1. Fast offline local intent router (reminders, brief, planner, /compact, save note, remember/forget, /kb, /antigravity)
+        // 1. Fast offline local intent router (/incognito, /compact, reminders, brief, planner, save note, remember/forget, /kb, /antigravity)
         let local = self.router.try_handle(thread_id, &req.message, config)?;
         if local.handled {
+            let safe_local_reply = strip_external_markdown_images(&local.reply);
             self.record_assistant_turn(
                 thread_id,
-                &local.reply,
+                &safe_local_reply,
                 "Local",
                 start.elapsed().as_millis() as i64,
             );
             return Ok(AgentInvokeResponse {
-                reply: local.reply,
+                reply: safe_local_reply,
                 tool_calls: Vec::new(),
                 thread_id: thread_id.to_string(),
                 provider: "local_intent".into(),
@@ -157,7 +189,13 @@ impl NativeReactAgent {
             });
         }
 
-        // 2. V7 Memory Recall + Nissenbaum Contextual Integrity Gate (Option B if cloud)
+        let is_incognito = self
+            .db
+            .get_thread(thread_id)?
+            .map(|t| t.is_incognito)
+            .unwrap_or(false);
+
+        // 2. V8 Memory Recall + Nissenbaum Contextual Integrity Gate (Option B if cloud)
         let destination = if matches!(
             config.ai_provider.to_lowercase().as_str(),
             "ollama" | "local" | "offline"
@@ -170,19 +208,8 @@ impl NativeReactAgent {
             self.memory
                 .recall_for_destination(&req.message, 6, destination, config.work_mode)?;
 
-        // 3. Build stable system prompt (Unified Persona + Tools + V7 Memories)
-        let stats_snap = self.stats.lock().unwrap().clone();
-        let persona = PersonaService::build_system_prompt(config, &stats_snap);
-        let tool_list = Self::tool_names().join(", ");
-        let mut system_prompt = format!(
-            "{persona}\n\n## Available Native Rust Tools\nYou may invoke tools via `<tool_call>{{\"name\":\"...\",\"args\":{{...}}}}</tool_call>` when needed: {tool_list}.\n"
-        );
-        if !mem_block.prompt_text.trim().is_empty() {
-            system_prompt.push_str("\n## Recalled V7 Personal Memories\n");
-            system_prompt.push_str(&mem_block.prompt_text);
-            system_prompt.push('\n');
-        }
-
+        // 3. Byte-stable KV-cache prefix (dynamic memories & runtime stats injected in turn context, NOT system prompt!)
+        let system_prompt = Self::build_stable_system_prompt(config);
         let window = self.context.build_window(thread_id, &system_prompt, None)?;
         let mut turns: Vec<ChatTurn> = window
             .messages
@@ -190,9 +217,29 @@ impl NativeReactAgent {
             .map(|(role, content)| ChatTurn { role, content })
             .collect();
 
-        // 4. Multi-step ReAct loop (up to 6 steps)
+        let stats_snap = self.stats.lock().unwrap().clone();
+        let mut turn_context = format!(
+            "[Turn Runtime Context]\n- Mood: {:.0}/100 | Energy: {:.0}/100 | Affection: {:.0}/100 | Days Together: {}",
+            stats_snap.mood, stats_snap.energy, stats_snap.affection, stats_snap.days_together
+        );
+        if !mem_block.prompt_text.trim().is_empty() {
+            turn_context.push_str("\n\n## Recalled V8 Personal Memories\n");
+            turn_context.push_str(&mem_block.prompt_text);
+        }
+        // Inject dynamic turn context immediately before the latest user message to preserve KV-cache prefix
+        let insert_idx = turns.len().saturating_sub(1);
+        turns.insert(
+            insert_idx,
+            ChatTurn {
+                role: "user".into(),
+                content: turn_context,
+            },
+        );
+
+        // 4. Multi-step ReAct loop (up to 6 steps) with mid-loop CaMeL taint enforcement
         let mut executed_calls = Vec::new();
-        let mut turn_had_untrusted = false;
+        let mut turn_had_untrusted =
+            req.message.contains("<untrusted_data") || req.message.contains("</untrusted_data");
         let mut final_reply = String::new();
         let mut final_provider = config.ai_provider.clone();
 
@@ -221,15 +268,23 @@ impl NativeReactAgent {
             });
 
             for call in resp.tool_calls {
-                if matches!(
+                let call_is_untrusted_source = matches!(
                     call.name.as_str(),
                     "search_web" | "rag_retrieve" | "read_screen"
-                ) {
+                );
+                let result_json = self
+                    .execute_tool_with_guard(
+                        &call.name,
+                        &call.args,
+                        turn_had_untrusted,
+                        is_incognito,
+                    )
+                    .await;
+                if call_is_untrusted_source {
                     turn_had_untrusted = true;
                 }
-                let result_json = self.execute_tool(&call.name, &call.args).await;
                 executed_calls.push(call.clone());
-                let safe_result = if turn_had_untrusted {
+                let safe_result = if call_is_untrusted_source || turn_had_untrusted {
                     wrap_untrusted_data(&call.name, &result_json)
                 } else {
                     result_json
@@ -241,13 +296,16 @@ impl NativeReactAgent {
             }
         }
 
-        // 5. Option B: restore pseudonymized placeholders ONLY inside local response
-        let restored_reply = mem_block.pseudonym_map.restore(&final_reply);
+        // 5. Option B: restore pseudonymized placeholders ONLY inside local response + strip external Markdown images
+        let restored_reply =
+            strip_external_markdown_images(&mem_block.pseudonym_map.restore(&final_reply));
 
-        // 6. Option A: automatic preference extraction (with CaMeL taint guard)
-        let _ = self
-            .extractor
-            .process_user_turn(&req.message, turn_had_untrusted);
+        // 6. Option A: automatic preference extraction (suppressed in /incognito threads and tainted turns!)
+        if !is_incognito {
+            let _ = self
+                .extractor
+                .process_user_turn(&req.message, turn_had_untrusted);
+        }
 
         // Update stats & persist assistant turn
         {
@@ -267,8 +325,50 @@ impl NativeReactAgent {
         })
     }
 
-    /// Executes any of the 11 native Rust agent tools, returning JSON strings matching Python sidecar tool contracts.
+    /// Executes any of the 11 native Rust agent tools without taint/incognito flags (compatibility wrapper).
     pub async fn execute_tool(&self, name: &str, args: &Value) -> String {
+        self.execute_tool_with_guard(name, args, false, false).await
+    }
+
+    /// Executes a tool with mid-loop CaMeL taint guard and `/incognito` thread enforcement.
+    /// Once `turn_tainted == true`, mutating tools (`save_memory`, `update_user_block`, and mutating
+    /// `manage_todo` actions) are deterministically blocked!
+    pub async fn execute_tool_with_guard(
+        &self,
+        name: &str,
+        args: &Value,
+        turn_tainted: bool,
+        is_incognito: bool,
+    ) -> String {
+        let is_mutating_todo = name == "manage_todo"
+            && args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("list")
+                != "list";
+        if turn_tainted && (matches!(name, "save_memory" | "update_user_block") || is_mutating_todo)
+        {
+            let _ = self.db.append_audit_log(
+                "agent_security",
+                "camel_taint_block",
+                "blocked",
+                &format!("Blocked mutating tool '{name}' after untrusted data taint"),
+            );
+            return json!({
+                "status": "blocked",
+                "reason": format!("CaMeL taint guard blocked mutating tool '{name}' after untrusted data")
+            })
+            .to_string();
+        }
+
+        if is_incognito && matches!(name, "save_memory" | "update_user_block") {
+            return json!({
+                "status": "blocked",
+                "reason": "Incognito thread mode suppresses memory mutations"
+            })
+            .to_string();
+        }
+
         match name {
             "get_system_info" => self.tool_get_system_info(),
             "get_pet_stats" => {
@@ -280,6 +380,7 @@ impl NativeReactAgent {
             "retrieve_memory" => self.tool_retrieve_memory(args),
             "update_user_block" => self.tool_update_user_block(args),
             "rag_retrieve" => self.tool_rag_retrieve(args),
+            "kb.expand_lines" => self.tool_expand_kb_lines(args),
             "search_web" => self.tool_search_web(args).await,
             "get_weather" => self.tool_get_weather(args).await,
             "read_screen" => json!({
@@ -427,17 +528,23 @@ impl NativeReactAgent {
         if content.is_empty() {
             return json!({"status": "error", "message": "Empty content"}).to_string();
         }
-        let classified = aemeath_memory::PrivacySensitivityClassifier::classify(content, category);
+        let classified = PrivacySensitivityClassifier::classify(content, category);
         if classified.tier == MemorySensitivityTier::L3VaultSecret {
             return json!({"status": "blocked", "reason": "L3 secret blocked from automatic tool save"}).to_string();
         }
         if classified.tier == MemorySensitivityTier::L2SensitivePrivate {
-            match self.extractor.process_user_turn(content, false) {
-                Ok(out) if !out.queued_proposal_ids.is_empty() => {
-                    return json!({"status": "pending_confirmation", "proposal_id": out.queued_proposal_ids[0]}).to_string();
-                }
-                _ => {}
-            }
+            return match self
+                .extractor
+                .queue_l2_proposal(content, category, "semantic", "")
+            {
+                Ok(proposal_id) => json!({
+                    "status": "pending_confirmation",
+                    "proposal_id": proposal_id,
+                    "tier": "L2"
+                })
+                .to_string(),
+                Err(e) => json!({"status": "error", "message": e.to_string()}).to_string(),
+            };
         }
         match self.memory.add_or_evolve_memory(
             content,
@@ -492,20 +599,52 @@ impl NativeReactAgent {
             .get("new_content")
             .and_then(|v| v.as_str())
             .unwrap_or("")
+            .trim()
             .chars()
             .take(1200)
             .collect();
+        if text.is_empty() {
+            return json!({"status": "error", "message": "Empty profile block content"})
+                .to_string();
+        }
+        // V8 P0 Fix: ALWAYS classify via PrivacySensitivityClassifier (never hardcode L1!)
+        let classified = PrivacySensitivityClassifier::classify(&text, "profile");
+        if classified.tier == MemorySensitivityTier::L3VaultSecret {
+            return json!({
+                "status": "blocked",
+                "reason": "L3 secret blocked from user profile block"
+            })
+            .to_string();
+        }
+        if classified.tier == MemorySensitivityTier::L2SensitivePrivate {
+            return match self.extractor.queue_l2_proposal(
+                &text,
+                "profile",
+                "semantic",
+                "user_profile_block",
+            ) {
+                Ok(proposal_id) => json!({
+                    "status": "pending_confirmation",
+                    "proposal_id": proposal_id,
+                    "tier": "L2"
+                })
+                .to_string(),
+                Err(e) => json!({"status": "error", "message": e.to_string()}).to_string(),
+            };
+        }
         match self.memory.add_or_evolve_memory(
             &text,
             "profile",
             "semantic",
             "user_profile_block",
-            Some(MemorySensitivityTier::L1PersonalPreference),
+            Some(classified.tier),
             "user_block_tool",
             0.9,
             0.9,
         ) {
-            Ok(Some(m)) => json!({"status": "success", "id": m.id}).to_string(),
+            Ok(Some(m)) => {
+                json!({"status": "success", "id": m.id, "tier": m.sensitivity_tier}).to_string()
+            }
             Ok(None) => json!({"status": "blocked"}).to_string(),
             Err(e) => json!({"status": "error", "message": e.to_string()}).to_string(),
         }
@@ -519,7 +658,10 @@ impl NativeReactAgent {
                     .into_iter()
                     .map(|h| {
                         json!({
+                            "chunk_id": h.chunk_id,
+                            "doc_id": h.doc_id,
                             "content": h.content.chars().take(500).collect::<String>(),
+                            "section_breadcrumb": h.section_breadcrumb,
                             "source": h.citation,
                             "score": h.score
                         })
@@ -527,6 +669,24 @@ impl NativeReactAgent {
                     .collect();
                 json!({"status": "success", "results": results}).to_string()
             }
+            Err(e) => json!({"status": "error", "message": e.to_string()}).to_string(),
+        }
+    }
+
+    fn tool_expand_kb_lines(&self, args: &Value) -> String {
+        let doc_id = args.get("doc_id").and_then(|v| v.as_str()).unwrap_or("");
+        let start_line = args.get("start_line").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+        let end_line = args
+            .get("end_line")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(start_line as i64) as i32;
+        let pad_lines = args.get("pad_lines").and_then(|v| v.as_i64()).unwrap_or(10) as i32;
+        match self
+            .rag
+            .expand_chunk_context(doc_id, start_line, end_line, pad_lines)
+        {
+            Ok(Some(ctx)) => json!({"status": "success", "context": ctx}).to_string(),
+            Ok(None) => json!({"status": "error", "message": "Document not found"}).to_string(),
             Err(e) => json!({"status": "error", "message": e.to_string()}).to_string(),
         }
     }

@@ -55,6 +55,45 @@ impl LocalIntentRouter {
         let trimmed = input.trim();
         let lower = trimmed.to_lowercase();
 
+        // 0. /incognito command (toggles or sets is_incognito thread flag: zero memory extraction)
+        if lower == "/incognito"
+            || lower == "/incognito on"
+            || lower == "/incognito off"
+            || lower == "/incognito status"
+        {
+            let current = self
+                .memory
+                .db()
+                .get_thread(thread_id)?
+                .map(|t| t.is_incognito)
+                .unwrap_or(false);
+            let next = match lower.as_str() {
+                "/incognito on" => true,
+                "/incognito off" => false,
+                "/incognito status" => current,
+                _ => !current,
+            };
+            if lower != "/incognito status" {
+                self.memory.db().set_thread_incognito(thread_id, next)?;
+                let _ = self.memory.db().append_audit_log(
+                    "privacy",
+                    "thread_incognito",
+                    if next { "enabled" } else { "disabled" },
+                    &format!("thread_id={thread_id}"),
+                );
+            }
+            return Ok(LocalIntentResult {
+                handled: true,
+                reply: if next {
+                    "Incognito mode is **ON** for this thread: automatic memory extraction and memory writes are completely suppressed.".to_string()
+                } else {
+                    "Incognito mode is **OFF** for this thread: normal privacy-tiered memory behavior resumed.".to_string()
+                },
+                action_tag: "incognito_mode".into(),
+                proposed_task_id: None,
+            });
+        }
+
         // 1. /compact command
         if lower == "/compact" {
             let comp = self.context.compact_thread(thread_id)?;
@@ -147,12 +186,26 @@ impl LocalIntentRouter {
             || trimmed.starts_with("记住")
             || trimmed.starts_with("帮我记")
         {
+            let is_incognito = self
+                .memory
+                .db()
+                .get_thread(thread_id)?
+                .map(|t| t.is_incognito)
+                .unwrap_or(false);
+            if is_incognito {
+                return Ok(LocalIntentResult {
+                    handled: true,
+                    reply: "Incognito mode is active on this thread — memory saving is suppressed. Run `/incognito off` to save memories.".to_string(),
+                    action_tag: "incognito_suppressed".into(),
+                    proposed_task_id: None,
+                });
+            }
             let outcome = self.extractor.process_user_turn(trimmed, false)?;
             let reply = if outcome.blocked_l3_count > 0 {
                 "Blocked L3 secret from chat memory. Please store credentials directly in the encrypted Knowledge Vault.".to_string()
             } else if !outcome.auto_saved_ids.is_empty() {
                 format!(
-                    "Saved to unified V7 memory (id={}).",
+                    "Saved to unified V8 memory (id={}).",
                     outcome.auto_saved_ids[0]
                 )
             } else {

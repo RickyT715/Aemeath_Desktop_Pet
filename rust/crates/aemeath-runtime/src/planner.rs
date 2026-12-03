@@ -27,6 +27,14 @@ pub struct DailyPlanItem {
     pub title: String,
     pub source: String,
     pub conflict: bool,
+    #[serde(default)]
+    pub is_overdue: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RolloverReport {
+    pub overdue_found: usize,
+    pub rolled_over_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,16 +126,87 @@ impl DailyPlannerService {
         Ok(Some(rem))
     }
 
+    /// Lists pending reminders whose `due_at_utc` is strictly earlier than `now`.
+    pub fn list_overdue_reminders(&self, now: DateTime<Utc>) -> Result<Vec<Reminder>> {
+        let reminders = self.db.list_reminders(false)?;
+        Ok(reminders
+            .into_iter()
+            .filter(|r| {
+                r.status == "pending"
+                    && DateTime::parse_from_rfc3339(&r.due_at_utc)
+                        .map(|dt| dt.with_timezone(&Utc) < now)
+                        .unwrap_or(false)
+            })
+            .collect())
+    }
+
+    /// Rolls overdue pending reminders forward to today in-place (zero duplicate rows, idempotent).
+    pub fn rollover_overdue_reminders(&self) -> Result<RolloverReport> {
+        self.rollover_overdue_reminders_at(Utc::now())
+    }
+
+    pub fn rollover_overdue_reminders_at(&self, now: DateTime<Utc>) -> Result<RolloverReport> {
+        let overdue = self.list_overdue_reminders(now)?;
+        let mut report = RolloverReport {
+            overdue_found: overdue.len(),
+            rolled_over_ids: Vec::new(),
+        };
+        if overdue.is_empty() {
+            return Ok(report);
+        }
+
+        let local_now = now.with_timezone(&Local);
+        let today_local = local_now.date_naive();
+        let morning_local = Local
+            .from_local_datetime(&today_local.and_time(NaiveTime::from_hms_opt(9, 0, 0).unwrap()))
+            .single()
+            .unwrap_or(local_now);
+        let end_of_today_local = Local
+            .from_local_datetime(&today_local.and_time(NaiveTime::from_hms_opt(23, 59, 0).unwrap()))
+            .single()
+            .unwrap_or(local_now);
+        let candidate = (now + Duration::minutes(30)).max(morning_local.with_timezone(&Utc));
+        let target_due_utc = candidate.min(end_of_today_local.with_timezone(&Utc));
+        let target_iso = target_due_utc.to_rfc3339();
+        let now_iso = now.to_rfc3339();
+
+        for mut rem in overdue {
+            rem.due_at_utc = target_iso.clone();
+            if !rem.notes.contains("[Rolled over]") {
+                if rem.notes.trim().is_empty() {
+                    rem.notes = "[Rolled over]".to_string();
+                } else {
+                    rem.notes = format!("{} [Rolled over]", rem.notes.trim());
+                }
+            }
+            rem.updated_at_utc = now_iso.clone();
+            self.db.upsert_reminder(&rem)?;
+            report.rolled_over_ids.push(rem.id);
+        }
+
+        Ok(report)
+    }
+
     pub fn build_daily_brief(&self) -> Result<String> {
         let reminders = self.db.list_reminders(false)?;
+        let overdue = self.list_overdue_reminders(Utc::now())?;
         let events = self.db.list_connector_items(Some("calendar_event"), 12)?;
         let recent_activity = self.db.list_recent_activity_sessions(5)?;
         let pending_tasks = self.db.list_tasks(Some("pending_approval"))?;
 
         let mut out = format!("## Daily Brief ({})\n", Local::now().format("%Y-%m-%d"));
-        out.push_str(&format!("- Active Reminders: **{}**\n", reminders.len()));
+        out.push_str(&format!(
+            "- Active Reminders: **{}** (Overdue: **{}**)\n",
+            reminders.len(),
+            overdue.len()
+        ));
         for r in reminders.iter().take(6) {
-            out.push_str(&format!("  - [ ] {} (due {})\n", r.title, r.due_at_utc));
+            let is_od = overdue.iter().any(|o| o.id == r.id);
+            let tag = if is_od { " [OVERDUE]" } else { "" };
+            out.push_str(&format!(
+                "  - [ ] {} (due {}){tag}\n",
+                r.title, r.due_at_utc
+            ));
         }
         out.push_str(&format!("- Calendar Events: **{}**\n", events.len()));
         for e in events.iter().take(5) {
@@ -141,8 +220,10 @@ impl DailyPlannerService {
         Ok(out)
     }
 
-    /// Synthesizes reminders + `.ics`/Feishu calendar events into a prioritized timeline with conflict detection & free focus slots.
+    /// Synthesizes reminders + `.ics`/Feishu calendar events into a prioritized timeline with conflict detection,
+    /// overdue flagging, & free focus slots.
     pub fn build_daily_plan(&self) -> Result<DailyPlan> {
+        let now = Utc::now();
         let reminders = self.db.list_reminders(false)?;
         let events = self.db.list_connector_items(Some("calendar_event"), 20)?;
         let date_label = Local::now().format("%Y-%m-%d").to_string();
@@ -158,19 +239,29 @@ impl DailyPlannerService {
                     title: ev.title.clone(),
                     source: "calendar".to_string(),
                     conflict: false,
+                    is_overdue: false,
                 },
             ));
         }
         for rem in &reminders {
             let mins = extract_local_minutes(&rem.due_at_utc).unwrap_or(14 * 60);
+            let is_overdue = rem.status == "pending"
+                && DateTime::parse_from_rfc3339(&rem.due_at_utc)
+                    .map(|dt| dt.with_timezone(&Utc) < now)
+                    .unwrap_or(false);
             timed.push((
                 mins,
                 DailyPlanItem {
-                    priority: "P1".to_string(),
+                    priority: if is_overdue {
+                        "P0".to_string()
+                    } else {
+                        "P1".to_string()
+                    },
                     time_label: format_hm(mins),
                     title: rem.title.clone(),
                     source: rem.source.clone(),
                     conflict: false,
+                    is_overdue,
                 },
             ));
         }
@@ -206,9 +297,10 @@ impl DailyPlannerService {
             md.push_str("- No scheduled items yet. Great day for deep focus!\n");
         } else {
             for it in &items {
-                let flag = if it.conflict { " [CONFLICT]" } else { "" };
+                let conflict_flag = if it.conflict { " [CONFLICT]" } else { "" };
+                let overdue_flag = if it.is_overdue { " [OVERDUE]" } else { "" };
                 md.push_str(&format!(
-                    "- **{}** [{}] {} ({}){flag}\n",
+                    "- **{}** [{}] {} ({}){overdue_flag}{conflict_flag}\n",
                     it.time_label, it.priority, it.title, it.source
                 ));
             }

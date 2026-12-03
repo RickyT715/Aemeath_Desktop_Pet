@@ -13,7 +13,7 @@ use std::time::Instant;
 pub struct RustBenchmarkSuite {
     pub runtime: &'static str,
     pub rust_version: &'static str,
-    pub cold_boot_and_schema_v7_ms: f64,
+    pub cold_boot_and_schema_v8_ms: f64,
     pub idle_working_set_mb: f64,
     pub idle_private_bytes_mb: f64,
     pub memory_insert_1000_ms: f64,
@@ -75,9 +75,10 @@ pub async fn run_full_benchmark() -> Result<RustBenchmarkSuite> {
                 Some(MemorySensitivityTier::L0General),
             ),
         };
+        let key = format!("bench_{i}");
         let _ = host
             .memory
-            .add_or_evolve_memory(&text, cat, "semantic", "", tier, "bench", 0.85, 0.70)?;
+            .add_or_evolve_memory(&text, cat, "semantic", &key, tier, "bench", 0.85, 0.70)?;
     }
     let memory_insert_1000_ms = t_ins.elapsed().as_secs_f64() * 1000.0;
 
@@ -113,12 +114,18 @@ pub async fn run_full_benchmark() -> Result<RustBenchmarkSuite> {
     std::hint::black_box(dot_acc);
     let sq8_dot_ms = t_dot.elapsed().as_secs_f64() * 1000.0;
 
-    // 5. 10,000x AES-256-GCM Encrypt + Decrypt roundtrips
+    // 5. 10,000x AES-256-GCM AAD v1 Encrypt + Decrypt roundtrips
     let sample_secret = "我叫林晓明，住在上海市浦东新区世纪大道100号，对花生严重过敏，月薪35000元";
     let t_aes = Instant::now();
-    for _ in 0..10_000 {
-        let (ct, nonce, tag) = host.crypto.encrypt(sample_secret)?;
-        let dec = host.crypto.decrypt(Some(&ct), &nonce, &tag).unwrap();
+    for i in 0..10_000 {
+        let row_id = format!("row-{i}");
+        let (ct, nonce, tag) =
+            host.crypto
+                .encrypt_with_aad(sample_secret, "memory_items", &row_id)?;
+        let dec = host
+            .crypto
+            .decrypt_with_aad(Some(&ct), &nonce, &tag, "memory_items", &row_id, 1)
+            .unwrap();
         std::hint::black_box(dec);
     }
     let aes_10k_ms = t_aes.elapsed().as_secs_f64() * 1000.0;
@@ -236,7 +243,7 @@ pub async fn run_full_benchmark() -> Result<RustBenchmarkSuite> {
     Ok(RustBenchmarkSuite {
         runtime: "Rust 1.93 (native release, zero GC)",
         rust_version: env!("CARGO_PKG_VERSION"),
-        cold_boot_and_schema_v7_ms: round2(cold_boot_ms),
+        cold_boot_and_schema_v8_ms: round2(cold_boot_ms),
         idle_working_set_mb: round2(idle_mem.working_set_mb),
         idle_private_bytes_mb: round2(idle_mem.private_bytes_mb),
         memory_insert_1000_ms: round2(memory_insert_1000_ms),

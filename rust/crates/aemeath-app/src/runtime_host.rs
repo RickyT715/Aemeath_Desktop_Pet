@@ -102,13 +102,17 @@ impl AppHost {
             db.clone(),
             config.context_token_budget,
         ));
-        let broker = Arc::new(CapabilityBroker::new(db.clone(), &data_dir));
+        let config_arc = Arc::new(Mutex::new(config.clone()));
+        let feishu = Arc::new(FeishuAssistantService::new(db.clone(), secrets.clone()));
+        let broker = Arc::new(
+            CapabilityBroker::new(db.clone(), &data_dir)
+                .with_feishu(feishu.clone(), config_arc.clone()),
+        );
         let planner = Arc::new(DailyPlannerService::new(db.clone()));
         let activity_tracker = Arc::new(BuiltInActivityTrackerService::new(
             db.clone(),
             config.vision.blacklisted_processes.clone(),
         ));
-        let feishu = Arc::new(FeishuAssistantService::new(db.clone(), secrets.clone()));
         let router = Arc::new(LocalIntentRouter::new(
             planner.clone(),
             memory.clone(),
@@ -161,7 +165,7 @@ impl AppHost {
             agent,
             voice,
             vision,
-            config: Arc::new(Mutex::new(config)),
+            config: config_arc,
             device_profile: Arc::new(Mutex::new(device_profile)),
             stats: stats_arc,
             pet_state: Arc::new(Mutex::new(PetState::Idle)),

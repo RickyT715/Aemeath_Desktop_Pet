@@ -3,13 +3,135 @@ use aemeath_core::{
 };
 use anyhow::Result;
 use serde::Deserialize;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
 
 pub const FALLBACK_MODEL_ID: &str = "local-semantic-hash-v1";
 pub const FALLBACK_DIMENSIONS: usize = 256;
+pub const NEURAL_COVERAGE_THRESHOLD: f64 = 0.90;
 const CONCEPT_BUCKET_COUNT: usize = 32;
+const POLARITY_BUCKET_OFFSET: usize = 24;
 const HASH_BUCKET_OFFSET: usize = CONCEPT_BUCKET_COUNT;
 const HASH_BUCKET_COUNT: usize = FALLBACK_DIMENSIONS - CONCEPT_BUCKET_COUNT;
+
+const NEGATIVE_POLARITY_CUES: &[&str] = &[
+    "不吃",
+    "不喝",
+    "不喜欢",
+    "不爱",
+    "讨厌",
+    "厌恶",
+    "忌口",
+    "过敏",
+    "避免",
+    "拒绝",
+    "千万别",
+    "别放",
+    "不要",
+    "从不",
+    "恨",
+    "hate",
+    "dislike",
+    "avoid",
+    "never",
+    "allergic",
+    "allergy",
+    "don't like",
+    "do not like",
+    "don't eat",
+    "do not eat",
+    "no cilantro",
+    "without ",
+];
+
+const POSITIVE_POLARITY_CUES: &[&str] = &[
+    "爱吃",
+    "喜欢吃",
+    "爱喝",
+    "喜欢喝",
+    "最爱",
+    "喜欢",
+    "偏好",
+    "热爱",
+    "钟爱",
+    "想要",
+    "love",
+    "like",
+    "prefer",
+    "favorite",
+    "enjoy",
+];
+
+/// Strictly validates that a URL points ONLY to an HTTP(S) loopback host (`127.0.0.1`, `::1`, or
+/// exact host `localhost`). Rejects SSRF bypasses such as `http://localhost.evil.com`,
+/// `http://127.0.0.1.attacker.io`, `http://169.254.169.254`, and userinfo tricks (`localhost@evil.com`).
+pub fn is_strict_loopback_http_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    unbracketed
+        .parse::<IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// Detects overall sentiment/preference polarity (`-1` avoidance/negation, `+1` preference/affirmation, `0` neutral).
+pub fn detect_text_polarity(text: &str) -> i32 {
+    let lower = text.to_lowercase();
+    let mut neg_score = 0i32;
+    let mut pos_score = 0i32;
+    for clause in split_polarity_clauses(&lower) {
+        let p = detect_clause_polarity(clause);
+        if p < 0 {
+            neg_score += 1;
+        } else if p > 0 {
+            pos_score += 1;
+        }
+    }
+    if neg_score > pos_score {
+        -1
+    } else {
+        1
+    }
+}
+
+fn split_polarity_clauses(lower: &str) -> Vec<&str> {
+    lower
+        .split(['，', ',', '。', ';', '；', '!', '！', '?', '？', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn detect_clause_polarity(clause: &str) -> i32 {
+    if NEGATIVE_POLARITY_CUES
+        .iter()
+        .any(|cue| clause.contains(cue))
+    {
+        return -1;
+    }
+    if POSITIVE_POLARITY_CUES
+        .iter()
+        .any(|cue| clause.contains(cue))
+    {
+        return 1;
+    }
+    0
+}
 
 /// Exact 24 bilingual concept anchors matching C# `LocalSemanticHashEmbedder`.
 const CONCEPT_ANCHORS: &[(usize, &[&str])] = &[
@@ -450,8 +572,8 @@ impl VectorMathSq8 {
     }
 }
 
-/// Zero-dependency deterministic bilingual (ZH/EN) semantic hash embedder (256-dim L2-norm).
-/// Exact parity with C# `LocalSemanticHashEmbedder`.
+/// Zero-dependency deterministic bilingual (ZH/EN) semantic hash embedder (256-dim L2-norm)
+/// with clause-scoped polarity projection (`+1` vs `-1` subspace) so opposing preferences diverge cleanly.
 pub struct LocalSemanticHashEmbedder;
 
 impl LocalSemanticHashEmbedder {
@@ -485,38 +607,71 @@ impl LocalSemanticHashEmbedder {
             vec[4] += 0.45;
         }
 
-        let chars: Vec<char> = lower.chars().collect();
-        let mut token_buf = String::new();
-        for i in 0..chars.len() {
-            let ch = chars[i];
-            if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
-                flush_ascii_token(&mut token_buf, &mut vec);
-                let mut unigram = [0u8; 4];
-                add_feature(&mut vec, ch.encode_utf8(&mut unigram), 0.35);
-                if i + 1 < chars.len() && ('\u{4E00}'..='\u{9FFF}').contains(&chars[i + 1]) {
-                    let mut bg = String::with_capacity(8);
-                    bg.push(ch);
-                    bg.push(chars[i + 1]);
-                    add_feature(&mut vec, &bg, 0.90);
+        // Clause-scoped lexical + balanced polarity projection (~30% energy so neutral cross-domain queries stay high-recall)
+        let clauses = split_polarity_clauses(&lower);
+        let clause_iter: Vec<&str> = if clauses.is_empty() {
+            vec![lower.as_str()]
+        } else {
+            clauses
+        };
+
+        for clause in clause_iter {
+            let pol = detect_clause_polarity(clause) as f32;
+            if pol != 0.0 {
+                vec[POLARITY_BUCKET_OFFSET] =
+                    (vec[POLARITY_BUCKET_OFFSET] + pol * 1.35).clamp(-2.0, 2.0);
+                for &(bucket, keywords) in CONCEPT_ANCHORS {
+                    if keywords.iter().any(|kw| clause.contains(kw)) {
+                        let pol_bucket = POLARITY_BUCKET_OFFSET + 1 + (bucket % 7);
+                        vec[pol_bucket] = (vec[pol_bucket] + pol * 0.65).clamp(-1.4, 1.4);
+                    }
                 }
-            } else if ch.is_alphanumeric() {
-                token_buf.push(ch);
-            } else {
-                flush_ascii_token(&mut token_buf, &mut vec);
             }
+
+            let chars: Vec<char> = clause.chars().collect();
+            let mut token_buf = String::new();
+            for i in 0..chars.len() {
+                let ch = chars[i];
+                if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+                    flush_ascii_token(&mut token_buf, &mut vec, pol);
+                    let mut unigram = [0u8; 4];
+                    let u = ch.encode_utf8(&mut unigram);
+                    add_feature(&mut vec, u, 0.35);
+                    if i + 1 < chars.len() && ('\u{4E00}'..='\u{9FFF}').contains(&chars[i + 1]) {
+                        let mut bg = String::with_capacity(8);
+                        bg.push(ch);
+                        bg.push(chars[i + 1]);
+                        add_feature(&mut vec, &bg, 0.90);
+                        if pol != 0.0 {
+                            add_polarity_feature(&mut vec, &bg, pol, 0.55);
+                        }
+                    }
+                } else if ch.is_alphanumeric() {
+                    token_buf.push(ch);
+                } else {
+                    flush_ascii_token(&mut token_buf, &mut vec, pol);
+                }
+            }
+            flush_ascii_token(&mut token_buf, &mut vec, pol);
         }
-        flush_ascii_token(&mut token_buf, &mut vec);
 
         VectorMathSq8::truncate_mrl_and_normalize(&vec, FALLBACK_DIMENSIONS)
     }
+
+    pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+        a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+    }
 }
 
-fn flush_ascii_token(buf: &mut String, vec: &mut [f32]) {
+fn flush_ascii_token(buf: &mut String, vec: &mut [f32], pol: f32) {
     if buf.is_empty() {
         return;
     }
     if buf.len() >= 2 {
         add_feature(vec, buf, 0.85);
+        if pol != 0.0 {
+            add_polarity_feature(vec, buf, pol, 0.55);
+        }
         if buf.len() >= 4 {
             let chars: Vec<char> = buf.chars().collect();
             if chars.len() >= 4 {
@@ -542,7 +697,20 @@ fn add_feature(vec: &mut [f32], feature: &str, weight: f32) {
     vec[bucket] += sign * weight;
 }
 
-/// Optional local Ollama embedding client (`qwen3-embedding:0.6b`, MRL-512 SQ8, loopback-only).
+/// Projects polarity-signed lexical feature so positive (`+1`) and negative (`-1`) assertions
+/// about the same target cancel out instead of colliding into high similarity.
+#[inline]
+fn add_polarity_feature(vec: &mut [f32], token: &str, pol: f32, weight: f32) {
+    let mut hash: u32 = 2166136261;
+    for ch in "pol:".chars().chain(token.chars()) {
+        hash ^= ch as u32;
+        hash = hash.wrapping_mul(16777619);
+    }
+    let bucket = HASH_BUCKET_OFFSET + (hash as usize % HASH_BUCKET_COUNT);
+    vec[bucket] += pol * weight;
+}
+
+/// Optional local Ollama embedding client (`qwen3-embedding:0.6b`, MRL-512 SQ8, strict loopback-only).
 pub struct OllamaEmbeddingProvider {
     base_url: String,
     model_id: String,
@@ -553,11 +721,12 @@ pub struct OllamaEmbeddingProvider {
 impl OllamaEmbeddingProvider {
     pub fn new(base_url: &str, model_id: &str, target_dims: usize) -> Option<Self> {
         let trimmed = base_url.trim().trim_end_matches('/');
-        if !trimmed.starts_with("http://127.0.0.1") && !trimmed.starts_with("http://localhost") {
-            return None; // Loopback-only guard: never send memory embeddings over external networks
+        if !is_strict_loopback_http_url(trimmed) {
+            return None; // Strict loopback-only SSRF guard: rejects localhost.evil.com, 169.254.169.254, etc.
         }
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(6))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .ok()?;
         Some(Self {
@@ -619,15 +788,37 @@ impl OllamaEmbeddingProvider {
     }
 }
 
-/// Embedded V7 Memory Vector Database (`assistant.db -> memory_vectors`).
+/// Embedded V8 Memory Vector Database (`assistant.db -> memory_vectors`) with
+/// `PRAGMA data_version`-keyed in-memory SQ8 cache for zero-deserialization hot recall.
 pub struct MemoryVectorIndexService {
     db: Arc<AssistantDatabase>,
     ollama: Option<Arc<OllamaEmbeddingProvider>>,
+    vector_cache: Mutex<HashMap<String, (i64, Vec<MemoryVectorRecord>)>>,
 }
 
 impl MemoryVectorIndexService {
     pub fn new(db: Arc<AssistantDatabase>, ollama: Option<Arc<OllamaEmbeddingProvider>>) -> Self {
-        Self { db, ollama }
+        Self {
+            db,
+            ollama,
+            vector_cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn load_vectors_cached(&self, model: &str) -> Result<Vec<MemoryVectorRecord>> {
+        let dv = self.db.data_version().unwrap_or(0);
+        {
+            let guard = self.vector_cache.lock().unwrap();
+            if let Some((cached_dv, rows)) = guard.get(model) {
+                if *cached_dv == dv {
+                    return Ok(rows.clone());
+                }
+            }
+        }
+        let rows = self.db.list_memory_vectors_by_model(model)?;
+        let mut guard = self.vector_cache.lock().unwrap();
+        guard.insert(model.to_string(), (dv, rows.clone()));
+        Ok(rows)
     }
 
     pub fn active_model_id(&self) -> &str {
@@ -744,6 +935,72 @@ impl MemoryVectorIndexService {
         self.score_vectors_for_model(FALLBACK_MODEL_ID, &qvec, top_k, min_score)
     }
 
+    /// Coverage-gated neural search with score-space union fallback:
+    /// - When neural vector coverage is `>= 90%` of active non-L3 memories, uses neural vectors alone.
+    /// - When coverage is `< 90%`, computes `max(neural_score, fallback_hash_score)` per memory ID
+    ///   so un-embedded rows are NEVER invisible!
+    pub fn search_with_neural_query_vec(
+        &self,
+        query: &str,
+        neural_model: &str,
+        neural_qvec: &[f32],
+        top_k: usize,
+    ) -> Result<(Vec<(String, f32)>, String)> {
+        if query.trim().is_empty() {
+            return Ok((Vec::new(), neural_model.to_string()));
+        }
+        let active_eligible = self
+            .db
+            .list_memories(true)?
+            .into_iter()
+            .filter(|m| {
+                MemorySensitivityTier::parse(&m.sensitivity_tier)
+                    != MemorySensitivityTier::L3VaultSecret
+            })
+            .count();
+        let neural_rows = self.load_vectors_cached(neural_model)?;
+        let coverage = if active_eligible == 0 {
+            0.0
+        } else {
+            (neural_rows.len() as f64) / (active_eligible as f64)
+        };
+
+        let mut neural_scores: HashMap<String, f32> = HashMap::new();
+        for row in &neural_rows {
+            let score = if row.quantization == "sq8" {
+                VectorMathSq8::dot_f32_sq8(neural_qvec, &row.vector_blob, row.scale)
+            } else {
+                VectorMathSq8::dot_f32_f32_bytes(neural_qvec, &row.vector_blob)
+            };
+            if score >= 0.12 {
+                neural_scores.insert(row.memory_id.clone(), score);
+            }
+        }
+
+        if coverage >= NEURAL_COVERAGE_THRESHOLD && !neural_scores.is_empty() {
+            let mut hits: Vec<(String, f32)> = neural_scores.into_iter().collect();
+            hits.sort_by(|a, b| b.1.total_cmp(&a.1));
+            hits.truncate(top_k);
+            return Ok((hits, neural_model.to_string()));
+        }
+
+        // Partial coverage (<90%): score-space union max(neural, hash) across all eligible memories
+        let fallback_qvec = LocalSemanticHashEmbedder::embed(query);
+        let fallback_hits =
+            self.score_vectors_for_model(FALLBACK_MODEL_ID, &fallback_qvec, usize::MAX, 0.08)?;
+        let mut union_scores = neural_scores;
+        for (id, hash_score) in fallback_hits {
+            union_scores
+                .entry(id)
+                .and_modify(|s| *s = s.max(hash_score))
+                .or_insert(hash_score);
+        }
+        let mut merged: Vec<(String, f32)> = union_scores.into_iter().collect();
+        merged.sort_by(|a, b| b.1.total_cmp(&a.1));
+        merged.truncate(top_k);
+        Ok((merged, format!("{neural_model}+hash_union")))
+    }
+
     pub async fn search_async(
         &self,
         query: &str,
@@ -751,9 +1008,10 @@ impl MemoryVectorIndexService {
     ) -> Result<(Vec<(String, f32)>, String)> {
         if let Some(ollama) = &self.ollama {
             if let Ok(qvec) = ollama.embed_query(query).await {
-                let hits = self.score_vectors_for_model(ollama.model_id(), &qvec, top_k, 0.12)?;
+                let (hits, model_label) =
+                    self.search_with_neural_query_vec(query, ollama.model_id(), &qvec, top_k)?;
                 if !hits.is_empty() {
-                    return Ok((hits, ollama.model_id().to_string()));
+                    return Ok((hits, model_label));
                 }
             }
         }
@@ -768,8 +1026,20 @@ impl MemoryVectorIndexService {
         top_k: usize,
         min_score: f32,
     ) -> Result<Vec<(String, f32)>> {
-        let rows = self.db.list_memory_vectors_by_model(model)?;
-        let mut scored: Vec<(String, f32)> = Vec::with_capacity(rows.len());
+        let dv = self.db.data_version().unwrap_or(0);
+        let mut guard = self.vector_cache.lock().unwrap();
+        let need_refresh = guard
+            .get(model)
+            .map(|(cached_dv, _)| *cached_dv != dv)
+            .unwrap_or(true);
+        if need_refresh {
+            drop(guard);
+            let rows = self.db.list_memory_vectors_by_model(model)?;
+            guard = self.vector_cache.lock().unwrap();
+            guard.insert(model.to_string(), (dv, rows));
+        }
+        let rows = &guard.get(model).unwrap().1;
+        let mut scored: Vec<(String, f32)> = Vec::with_capacity(rows.len().min(64));
         for row in rows {
             let score = if row.quantization == "sq8" {
                 VectorMathSq8::dot_f32_sq8(qvec, &row.vector_blob, row.scale)
@@ -777,9 +1047,10 @@ impl MemoryVectorIndexService {
                 VectorMathSq8::dot_f32_f32_bytes(qvec, &row.vector_blob)
             };
             if score >= min_score {
-                scored.push((row.memory_id, score));
+                scored.push((row.memory_id.clone(), score));
             }
         }
+        drop(guard);
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
         scored.truncate(top_k);
         Ok(scored)

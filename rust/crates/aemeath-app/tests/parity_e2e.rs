@@ -165,6 +165,30 @@ async fn e2e_compiled_exe_server_only_http_sse_and_bearer_auth() {
     assert!(sse_text.contains("\"type\":\"token\""));
     assert!(sse_text.contains("\"type\":\"done\""));
 
+    // Verify Schema v8 live status & /incognito thread isolation over HTTP
+    let status: serde_json::Value = client
+        .get(format!("{base}/memory/status"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["schema_version"], 8);
+
+    let inc_reply: serde_json::Value = client
+        .post(format!("{base}/agent/invoke"))
+        .bearer_auth(token)
+        .json(&serde_json::json!({"message": "/incognito on", "thread_id": "e2e-incognito"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(inc_reply["reply"].as_str().unwrap().contains("ON"));
+
     let _ = child.kill();
     let _ = child.wait();
 }

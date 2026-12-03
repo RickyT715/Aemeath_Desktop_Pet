@@ -2,12 +2,13 @@ use aemeath_core::{
     build_fts5_or_query, expand_cjk_for_fts, AssistantDatabase, KnowledgeChunk, KnowledgeRoot,
 };
 use aemeath_memory::{
-    LocalSemanticHashEmbedder, OllamaEmbeddingProvider, VectorMathSq8, FALLBACK_MODEL_ID,
+    is_strict_loopback_http_url, LocalSemanticHashEmbedder, OllamaEmbeddingProvider, VectorMathSq8,
+    FALLBACK_MODEL_ID,
 };
 use anyhow::{bail, Result};
 use chrono::Utc;
 use regex::Regex;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -52,12 +53,26 @@ pub fn redact_secrets(text: &str) -> (String, i32) {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KnowledgeSearchHit {
     pub chunk_id: String,
+    #[serde(default)]
+    pub doc_id: String,
     pub relative_path: String,
     pub full_path: String,
     pub start_line: i32,
     pub end_line: i32,
     pub content: String,
+    #[serde(default)]
+    pub section_breadcrumb: String,
     pub score: f64,
+    pub citation: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExpandedChunkContext {
+    pub doc_id: String,
+    pub relative_path: String,
+    pub start_line: i32,
+    pub end_line: i32,
+    pub content: String,
     pub citation: String,
 }
 
@@ -65,12 +80,15 @@ pub struct KnowledgeSearchHit {
 pub struct IndexReport {
     pub root_id: String,
     pub files_indexed: usize,
+    pub files_ignored: usize,
     pub chunks_created: usize,
     pub secrets_redacted: i32,
 }
 
-/// Local Knowledge Base (RAG v3): allowlisted folder indexing, secret redaction,
-/// FTS5 CJK bigram BM25 + SQ8 SIMD vector search + RRF fusion + optional Qwen3 reranker.
+/// Local Knowledge Base (RAG v4): allowlisted folder indexing, `.aemeathignore` filtering,
+/// Markdown `# / ## / ###` heading breadcrumbs (`section_breadcrumb`), secret redaction,
+/// FTS5 CJK bigram BM25 + SQ8 SIMD vector search + RRF fusion + `expand_chunk_context` (`kb.expand_lines`)
+/// + optional strict-loopback Qwen3 reranker.
 pub struct LocalKnowledgeService {
     db: Arc<AssistantDatabase>,
     ollama_embed: Option<Arc<OllamaEmbeddingProvider>>,
@@ -83,10 +101,9 @@ impl LocalKnowledgeService {
         ollama_embed: Option<Arc<OllamaEmbeddingProvider>>,
         reranker_url: Option<String>,
     ) -> Self {
-        let safe_reranker = reranker_url.filter(|u| {
-            let t = u.trim();
-            t.starts_with("http://127.0.0.1") || t.starts_with("http://localhost")
-        });
+        let safe_reranker = reranker_url
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| is_strict_loopback_http_url(u));
         Self {
             db,
             ollama_embed,
@@ -94,8 +111,12 @@ impl LocalKnowledgeService {
         }
     }
 
+    pub fn reranker_url(&self) -> Option<&str> {
+        self.reranker_url.as_deref()
+    }
+
     pub fn list_roots(&self) -> Result<Vec<KnowledgeRoot>> {
-        self.db.with_conn(|c| {
+        self.db.with_read_conn(|c| {
             let mut stmt = c.prepare(
                 "SELECT id, folder_path, display_name, added_at_utc, last_indexed_utc, doc_count
                  FROM knowledge_roots ORDER BY display_name ASC",
@@ -173,6 +194,8 @@ impl LocalKnowledgeService {
             ..Default::default()
         };
 
+        let ignore_patterns = load_aemeathignore(&canonical_root);
+
         // Collect & chunk all files in memory first, then commit the entire folder in ONE SQLite WAL transaction!
         let mut prepared_docs = Vec::new();
         for entry in WalkDir::new(&canonical_root)
@@ -184,6 +207,26 @@ impl LocalKnowledgeService {
             if !path.is_file() || entry.path_is_symlink() {
                 continue;
             }
+            let Ok(canon_file) = std::fs::canonicalize(path) else {
+                continue;
+            };
+            if !canon_file.starts_with(&canonical_root) {
+                continue;
+            }
+            let rel_path = canon_file
+                .strip_prefix(&canonical_root)
+                .unwrap_or(&canon_file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let file_name = canon_file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if is_ignored_path(&rel_path, file_name, &ignore_patterns) {
+                report.files_ignored += 1;
+                continue;
+            }
+
             let Some(ext) = path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -198,23 +241,13 @@ impl LocalKnowledgeService {
             if meta.len() == 0 || meta.len() > MAX_TEXT_FILE_BYTES {
                 continue;
             }
-            let Ok(canon_file) = std::fs::canonicalize(path) else {
-                continue;
-            };
-            if !canon_file.starts_with(&canonical_root) {
-                continue;
-            }
             let Ok(raw_text) = std::fs::read_to_string(&canon_file) else {
                 continue;
             };
-            let rel_path = canon_file
-                .strip_prefix(&canonical_root)
-                .unwrap_or(&canon_file)
-                .to_string_lossy()
-                .replace('\\', "/");
             let full_path = canon_file.to_string_lossy().into_owned();
+            let is_markdown = matches!(ext.as_str(), "md" | "markdown" | "mdx");
             let (doc_id, content_hash, line_count, chunks, redacted) =
-                Self::prepare_document_chunks(&raw_text);
+                Self::prepare_document_chunks(&raw_text, is_markdown);
             report.files_indexed += 1;
             report.chunks_created += chunks.len();
             report.secrets_redacted += redacted;
@@ -244,8 +277,8 @@ impl LocalKnowledgeService {
                      VALUES (?1,?2,?3,?4,?5,?6,?7)",
                 )?;
                 let mut ins_chunk = c.prepare(
-                    "INSERT INTO knowledge_chunks(id, doc_id, start_line, end_line, content, redacted_count)
-                     VALUES (?1,?2,?3,?4,?5,?6)",
+                    "INSERT INTO knowledge_chunks(id, doc_id, start_line, end_line, content, redacted_count, section_breadcrumb)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7)",
                 )?;
                 let mut ins_fts = c.prepare(
                     "INSERT INTO knowledge_chunks_fts(chunk_id, content) VALUES (?1,?2)",
@@ -271,7 +304,13 @@ impl LocalKnowledgeService {
                     ])?;
                     for (ch, expanded_fts, blob, scale) in chunks {
                         ins_chunk.execute(params![
-                            ch.id, ch.doc_id, ch.start_line, ch.end_line, ch.content, ch.redacted_count
+                            ch.id,
+                            ch.doc_id,
+                            ch.start_line,
+                            ch.end_line,
+                            ch.content,
+                            ch.redacted_count,
+                            ch.section_breadcrumb
                         ])?;
                         ins_fts.execute(params![ch.id, expanded_fts])?;
                         ins_vec.execute(params![
@@ -301,6 +340,7 @@ impl LocalKnowledgeService {
     #[allow(clippy::type_complexity)]
     fn prepare_document_chunks(
         raw_text: &str,
+        is_markdown: bool,
     ) -> (
         String,
         String,
@@ -312,6 +352,11 @@ impl LocalKnowledgeService {
         let lines: Vec<&str> = raw_text.lines().collect();
         let line_count = lines.len() as i32;
         let doc_id = uuid::Uuid::new_v4().to_string();
+        let line_breadcrumbs = if is_markdown {
+            compute_markdown_breadcrumbs(&lines)
+        } else {
+            vec![String::new(); lines.len()]
+        };
         let mut chunks = Vec::new();
         let mut total_redacted = 0i32;
 
@@ -323,9 +368,20 @@ impl LocalKnowledgeService {
             let (clean, redacted) = redact_secrets(&slice);
             total_redacted += redacted;
             if !clean.trim().is_empty() {
-                let vec = LocalSemanticHashEmbedder::embed(&clean);
+                let breadcrumb = line_breadcrumbs[start..end]
+                    .iter()
+                    .rev()
+                    .find(|b| !b.is_empty())
+                    .cloned()
+                    .unwrap_or_default();
+                let indexed_text = if breadcrumb.is_empty() {
+                    clean.clone()
+                } else {
+                    format!("{breadcrumb}\n{clean}")
+                };
+                let vec = LocalSemanticHashEmbedder::embed(&indexed_text);
                 let (blob, scale) = VectorMathSq8::quantize_sq8(&vec);
-                let expanded = expand_cjk_for_fts(&clean);
+                let expanded = expand_cjk_for_fts(&indexed_text);
                 chunks.push((
                     KnowledgeChunk {
                         id: uuid::Uuid::new_v4().to_string(),
@@ -334,6 +390,7 @@ impl LocalKnowledgeService {
                         end_line: end as i32,
                         content: clean,
                         redacted_count: redacted,
+                        section_breadcrumb: breadcrumb,
                     },
                     expanded,
                     blob,
@@ -355,46 +412,12 @@ impl LocalKnowledgeService {
         full_path: &str,
         raw_text: &str,
     ) -> Result<(usize, i32)> {
-        let content_hash = hex::encode(Sha256::digest(raw_text.as_bytes()));
-        let lines: Vec<&str> = raw_text.lines().collect();
-        let line_count = lines.len() as i32;
+        let is_markdown = relative_path.to_lowercase().ends_with(".md");
+        let (doc_id, content_hash, line_count, chunks, total_redacted) =
+            Self::prepare_document_chunks(raw_text, is_markdown);
         let now = Utc::now().to_rfc3339();
-
-        // Build sliding 24-line chunks with 4-line overlap + secret redaction
-        let mut chunks: Vec<(KnowledgeChunk, Vec<u8>, f32)> = Vec::new();
-        let mut total_redacted = 0i32;
-        let doc_id = uuid::Uuid::new_v4().to_string();
-
-        let step = (CHUNK_LINES - CHUNK_OVERLAP).max(1);
-        let mut start = 0usize;
-        while start < lines.len() {
-            let end = (start + CHUNK_LINES).min(lines.len());
-            let slice = lines[start..end].join("\n");
-            let (clean, redacted) = redact_secrets(&slice);
-            total_redacted += redacted;
-            if !clean.trim().is_empty() {
-                let vec = LocalSemanticHashEmbedder::embed(&clean);
-                let (blob, scale) = VectorMathSq8::quantize_sq8(&vec);
-                chunks.push((
-                    KnowledgeChunk {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        doc_id: doc_id.clone(),
-                        start_line: (start + 1) as i32,
-                        end_line: end as i32,
-                        content: clean,
-                        redacted_count: redacted,
-                    },
-                    blob,
-                    scale,
-                ));
-            }
-            if end == lines.len() {
-                break;
-            }
-            start += step;
-        }
-
         let created = chunks.len();
+
         self.db.with_conn(|c| {
             // Skip unchanged document if hash matches
             let existing: Option<(String, String)> = c
@@ -422,8 +445,8 @@ impl LocalKnowledgeService {
             )?;
 
             let mut ins_chunk = c.prepare(
-                "INSERT INTO knowledge_chunks(id, doc_id, start_line, end_line, content, redacted_count)
-                 VALUES (?1,?2,?3,?4,?5,?6)",
+                "INSERT INTO knowledge_chunks(id, doc_id, start_line, end_line, content, redacted_count, section_breadcrumb)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
             )?;
             let mut ins_fts = c.prepare(
                 "INSERT INTO knowledge_chunks_fts(chunk_id, content) VALUES (?1,?2)",
@@ -433,11 +456,16 @@ impl LocalKnowledgeService {
                  VALUES (?1,?2,?3,?4,'sq8',?5)",
             )?;
 
-            for (ch, blob, scale) in &chunks {
+            for (ch, expanded, blob, scale) in &chunks {
                 ins_chunk.execute(params![
-                    ch.id, ch.doc_id, ch.start_line, ch.end_line, ch.content, ch.redacted_count
+                    ch.id,
+                    ch.doc_id,
+                    ch.start_line,
+                    ch.end_line,
+                    ch.content,
+                    ch.redacted_count,
+                    ch.section_breadcrumb
                 ])?;
-                let expanded = expand_cjk_for_fts(&ch.content);
                 ins_fts.execute(params![ch.id, expanded])?;
                 ins_vec.execute(params![
                     ch.id, FALLBACK_MODEL_ID, blob.len() as i32, blob, *scale as f64
@@ -449,7 +477,82 @@ impl LocalKnowledgeService {
         Ok((created, total_redacted))
     }
 
-    /// Hybrid RAG v3 search: FTS5 BM25 (w=1.25) + SQ8 SIMD dense vectors (w=1.0) fused via RRF (k=60).
+    /// ReadAgent `kb.expand_lines`: expands surrounding lines `[start_line - pad_lines ..= end_line + pad_lines]`
+    /// from an indexed document (enforcing canonical root confinement + live secret redaction).
+    pub fn expand_chunk_context(
+        &self,
+        doc_id: &str,
+        start_line: i32,
+        end_line: i32,
+        pad_lines: i32,
+    ) -> Result<Option<ExpandedChunkContext>> {
+        let row: Option<(String, String, String)> = self.db.with_read_conn(|c| {
+            c.query_row(
+                "SELECT kd.relative_path, kd.full_path, kr.folder_path
+                 FROM knowledge_documents kd
+                 JOIN knowledge_roots kr ON kr.id = kd.root_id
+                 WHERE kd.id = ?1",
+                params![doc_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+        })?;
+        let Some((rel_path, full_path, root_path)) = row else {
+            return Ok(None);
+        };
+
+        let canon_root = std::fs::canonicalize(&root_path)?;
+        let canon_file = std::fs::canonicalize(&full_path)?;
+        if !canon_file.starts_with(&canon_root) {
+            bail!("Refused to expand chunk outside allowlisted knowledge root");
+        }
+        let raw = std::fs::read_to_string(&canon_file)?;
+        let lines: Vec<&str> = raw.lines().collect();
+        if lines.is_empty() {
+            return Ok(None);
+        }
+
+        let pad = pad_lines.max(0);
+        let lo = (start_line.min(end_line) - pad).max(1) as usize;
+        let hi = (start_line.max(end_line) + pad)
+            .min(lines.len() as i32)
+            .max(lo as i32) as usize;
+        let slice = lines[(lo - 1)..hi].join("\n");
+        let (clean, _) = redact_secrets(&slice);
+
+        Ok(Some(ExpandedChunkContext {
+            doc_id: doc_id.to_string(),
+            citation: format!("{rel_path}:L{lo}-L{hi}"),
+            relative_path: rel_path,
+            start_line: lo as i32,
+            end_line: hi as i32,
+            content: clean,
+        }))
+    }
+
+    pub fn expand_by_chunk_id(
+        &self,
+        chunk_id: &str,
+        pad_lines: i32,
+    ) -> Result<Option<ExpandedChunkContext>> {
+        let info: Option<(String, i32, i32)> = self.db.with_read_conn(|c| {
+            c.query_row(
+                "SELECT doc_id, start_line, end_line FROM knowledge_chunks WHERE id = ?1",
+                params![chunk_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+        })?;
+        let Some((doc_id, start, end)) = info else {
+            return Ok(None);
+        };
+        self.expand_chunk_context(&doc_id, start, end, pad_lines)
+    }
+
+    /// Hybrid RAG v4 search: FTS5 BM25 (w=1.25) + SQ8 SIMD dense vectors (w=1.0) fused via RRF (k=60),
+    /// returning structural Markdown `section_breadcrumb` citations via concurrent WAL read pool.
     pub fn search_sync(&self, query: &str, top_k: usize) -> Result<Vec<KnowledgeSearchHit>> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
@@ -459,7 +562,7 @@ impl LocalKnowledgeService {
         let fts_q = build_fts5_or_query(trimmed);
         let qvec = LocalSemanticHashEmbedder::embed(trimmed);
 
-        let (lex_hits, vec_rows) = self.db.with_conn(|c| {
+        let (lex_hits, vec_rows) = self.db.with_read_conn(|c| {
             let mut lex = Vec::new();
             if !fts_q.is_empty() {
                 let mut stmt = c.prepare(
@@ -527,26 +630,34 @@ impl LocalKnowledgeService {
         ranked.truncate(limit);
 
         let mut out = Vec::with_capacity(ranked.len());
-        self.db.with_conn(|c| {
+        self.db.with_read_conn(|c| {
             let mut stmt = c.prepare(
-                "SELECT kc.id, kd.relative_path, kd.full_path, kc.start_line, kc.end_line, kc.content
+                "SELECT kc.id, kc.doc_id, kd.relative_path, kd.full_path, kc.start_line, kc.end_line, kc.content, kc.section_breadcrumb
                  FROM knowledge_chunks kc
                  JOIN knowledge_documents kd ON kd.id = kc.doc_id
                  WHERE kc.id = ?1",
             )?;
             for (cid, score) in ranked {
                 if let Ok(mut hit) = stmt.query_row(params![cid], |r| {
-                    let rel: String = r.get(1)?;
-                    let start: i32 = r.get(3)?;
-                    let end: i32 = r.get(4)?;
+                    let rel: String = r.get(2)?;
+                    let start: i32 = r.get(4)?;
+                    let end: i32 = r.get(5)?;
+                    let breadcrumb: String = r.get(7)?;
+                    let citation = if breadcrumb.is_empty() {
+                        format!("{rel}:L{start}-L{end}")
+                    } else {
+                        format!("{rel}:L{start}-L{end} ({breadcrumb})")
+                    };
                     Ok(KnowledgeSearchHit {
                         chunk_id: r.get(0)?,
-                        citation: format!("{rel}:L{start}-L{end}"),
+                        doc_id: r.get(1)?,
+                        citation,
                         relative_path: rel,
-                        full_path: r.get(2)?,
+                        full_path: r.get(3)?,
                         start_line: start,
                         end_line: end,
-                        content: r.get(5)?,
+                        content: r.get(6)?,
+                        section_breadcrumb: breadcrumb,
                         score: 0.0,
                     })
                 }) {
@@ -560,7 +671,7 @@ impl LocalKnowledgeService {
         Ok(out)
     }
 
-    /// Optional async search that leverages Qwen3 reranker when running locally on loopback (600ms budget).
+    /// Optional async search that leverages Qwen3 reranker when running locally on strict loopback (600ms budget).
     pub async fn search_async(&self, query: &str, top_k: usize) -> Result<Vec<KnowledgeSearchHit>> {
         let _ = &self.ollama_embed;
         let mut hits = self.search_sync(query, top_k.max(8))?;
@@ -582,6 +693,132 @@ impl LocalKnowledgeService {
     }
 }
 
+/// Computes Markdown `# / ## / ###` heading breadcrumbs for every line (ignoring fenced code blocks).
+pub fn compute_markdown_breadcrumbs(lines: &[&str]) -> Vec<String> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut h1: Option<String> = None;
+    let mut h2: Option<String> = None;
+    let mut h3: Option<String> = None;
+    let mut in_fence = false;
+
+    for &line in lines {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+        } else if !in_fence {
+            if let Some(rest) = trimmed.strip_prefix("### ") {
+                let title = rest.trim();
+                if !title.is_empty() {
+                    h3 = Some(format!("### {title}"));
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("## ") {
+                let title = rest.trim();
+                if !title.is_empty() {
+                    h2 = Some(format!("## {title}"));
+                    h3 = None;
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("# ") {
+                let title = rest.trim();
+                if !title.is_empty() {
+                    h1 = Some(format!("# {title}"));
+                    h2 = None;
+                    h3 = None;
+                }
+            }
+        }
+        let mut parts = Vec::with_capacity(3);
+        if let Some(v) = &h1 {
+            parts.push(v.as_str());
+        }
+        if let Some(v) = &h2 {
+            parts.push(v.as_str());
+        }
+        if let Some(v) = &h3 {
+            parts.push(v.as_str());
+        }
+        out.push(parts.join(" > "));
+    }
+    out
+}
+
+fn load_aemeathignore(root: &Path) -> Vec<String> {
+    let ignore_path = root.join(".aemeathignore");
+    let Ok(raw) = std::fs::read_to_string(ignore_path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.replace('\\', "/"))
+        .collect()
+}
+
+fn is_ignored_path(rel_path: &str, file_name: &str, patterns: &[String]) -> bool {
+    if file_name == ".aemeathignore"
+        || rel_path.starts_with(".git/")
+        || rel_path.contains("/.git/")
+        || rel_path.starts_with("node_modules/")
+        || rel_path.contains("/node_modules/")
+        || rel_path.starts_with("target/")
+        || rel_path.contains("/target/")
+    {
+        return true;
+    }
+    patterns
+        .iter()
+        .any(|pat| matches_ignore_pattern(rel_path, file_name, pat))
+}
+
+fn matches_ignore_pattern(rel_path: &str, file_name: &str, pattern: &str) -> bool {
+    let p = pattern.trim().trim_start_matches("./");
+    if p.is_empty() {
+        return false;
+    }
+    // Directory prefix match (e.g. "private/" or "secrets/")
+    if let Some(dir) = p.strip_suffix('/') {
+        return rel_path.starts_with(&format!("{dir}/"))
+            || rel_path.contains(&format!("/{dir}/"))
+            || rel_path == dir;
+    }
+    if p.contains('/') {
+        let stripped = p.trim_start_matches("**/");
+        glob_match(stripped, rel_path) || glob_match(p, rel_path)
+    } else {
+        glob_match(p, file_name)
+            || glob_match(p, rel_path)
+            || rel_path.split('/').any(|seg| glob_match(p, seg))
+    }
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi].eq_ignore_ascii_case(&t[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 async fn try_rerank(
     base_url: &str,
     query: &str,
@@ -597,8 +834,13 @@ async fn try_rerank(
         results: Vec<RerankItem>,
     }
 
+    if !is_strict_loopback_http_url(base_url) {
+        bail!("Reranker URL rejected by strict loopback SSRF guard");
+    }
+
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_millis(600))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let docs: Vec<&str> = hits.iter().map(|h| h.content.as_str()).collect();
     let resp = client

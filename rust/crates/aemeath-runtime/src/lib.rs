@@ -1,9 +1,11 @@
+pub mod cron;
 pub mod planner;
 pub mod plugins;
 pub mod policy;
 pub mod router;
 
-pub use planner::{DailyPlan, DailyPlanItem, DailyPlannerService};
+pub use cron::CronScheduleMatcher;
+pub use planner::{DailyPlan, DailyPlanItem, DailyPlannerService, RolloverReport};
 pub use plugins::{
     BuiltInActivityTrackerService, FeishuAssistantService, IntegrationPluginService, PomodoroEvent,
 };
@@ -14,7 +16,7 @@ pub use router::{LocalIntentResult, LocalIntentRouter};
 mod tests {
     use super::*;
     use aemeath_core::{
-        AppConfig, AssistantDatabase, ExecutionProfile, InMemorySecretStore, RiskClass,
+        AppConfig, AssistantDatabase, ExecutionProfile, InMemorySecretStore, RiskClass, SecretStore,
     };
     use aemeath_knowledge::{ContextWindowManager, LocalKnowledgeService};
     use aemeath_memory::{
@@ -132,5 +134,212 @@ mod tests {
             .unwrap();
         assert!(res3.handled);
         assert!(res3.reply.contains("花生"));
+
+        // /incognito toggles incognito mode and suppresses memory saving
+        let inc_on = router.try_handle("t-inc", "/incognito on", &cfg).unwrap();
+        assert!(inc_on.handled);
+        assert_eq!(inc_on.action_tag, "incognito_mode");
+        assert!(db.get_thread("t-inc").unwrap().unwrap().is_incognito);
+
+        let blocked_rem = router
+            .try_handle("t-inc", "记住我喜欢喝抹茶拿铁", &cfg)
+            .unwrap();
+        assert!(blocked_rem.handled);
+        assert_eq!(blocked_rem.action_tag, "incognito_suppressed");
+        assert!(db
+            .list_memories(true)
+            .unwrap()
+            .iter()
+            .all(|m| !m.content.contains("抹茶拿铁")));
+
+        let inc_off = router.try_handle("t-inc", "/incognito off", &cfg).unwrap();
+        assert!(inc_off.handled);
+        assert!(!db.get_thread("t-inc").unwrap().unwrap().is_incognito);
+    }
+
+    #[test]
+    fn cap01_cron_schedule_matcher_5_field_ranges_and_steps() {
+        use chrono::TimeZone;
+
+        // 2026-12-07 is Monday (dow=1); 2026-12-06 is Sunday (dow=0/7); 2026-12-05 is Saturday (dow=6)
+        let mon_0930 = chrono::Utc.with_ymd_and_hms(2026, 12, 7, 9, 30, 0).unwrap();
+        let mon_0931 = chrono::Utc.with_ymd_and_hms(2026, 12, 7, 9, 31, 0).unwrap();
+        let sat_0930 = chrono::Utc.with_ymd_and_hms(2026, 12, 5, 9, 30, 0).unwrap();
+        let sun_0930 = chrono::Utc.with_ymd_and_hms(2026, 12, 6, 9, 30, 0).unwrap();
+
+        let weekday_930 = CronScheduleMatcher::parse("30 9 * * 1-5").unwrap();
+        assert!(weekday_930.matches(mon_0930));
+        assert!(!weekday_930.matches(mon_0931));
+        assert!(!weekday_930.matches(sat_0930));
+        assert!(!weekday_930.matches(sun_0930));
+
+        let every_15m = CronScheduleMatcher::parse("*/15 * * * *").unwrap();
+        assert!(every_15m.matches(chrono::Utc.with_ymd_and_hms(2026, 12, 7, 14, 0, 0).unwrap()));
+        assert!(every_15m.matches(
+            chrono::Utc
+                .with_ymd_and_hms(2026, 12, 7, 14, 15, 0)
+                .unwrap()
+        ));
+        assert!(every_15m.matches(
+            chrono::Utc
+                .with_ymd_and_hms(2026, 12, 7, 14, 45, 0)
+                .unwrap()
+        ));
+        assert!(!every_15m.matches(
+            chrono::Utc
+                .with_ymd_and_hms(2026, 12, 7, 14, 10, 0)
+                .unwrap()
+        ));
+
+        let first_of_month = CronScheduleMatcher::parse("0 0 1 * *").unwrap();
+        assert!(first_of_month.matches(chrono::Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap()));
+        assert!(
+            !first_of_month.matches(chrono::Utc.with_ymd_and_hms(2026, 12, 2, 0, 0, 0).unwrap())
+        );
+        assert!(
+            !first_of_month.matches(chrono::Utc.with_ymd_and_hms(2026, 12, 1, 1, 0, 0).unwrap())
+        );
+
+        // Sunday alias 7
+        let sunday_7 = CronScheduleMatcher::parse("30 9 * * 7").unwrap();
+        assert!(sunday_7.matches(sun_0930));
+        assert!(!sunday_7.matches(mon_0930));
+
+        // Invalid cron rejected
+        assert!(CronScheduleMatcher::parse("*/0 * * * *").is_err());
+        assert!(CronScheduleMatcher::parse("0 9 * *").is_err());
+    }
+
+    #[test]
+    fn cap02_daily_planner_overdue_reminder_rollover_is_idempotent() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(AssistantDatabase::open(dir.path()).unwrap());
+        let planner = DailyPlannerService::new(db.clone());
+        let now = chrono::Utc::now();
+
+        db.upsert_reminder(&aemeath_core::Reminder {
+            id: "rem-overdue-1".into(),
+            title: "Submit quarterly report".into(),
+            notes: String::new(),
+            due_at_utc: (now - chrono::Duration::days(2)).to_rfc3339(),
+            recurrence: String::new(),
+            status: "pending".into(),
+            snoozed_until_utc: None,
+            source: "manual".into(),
+            created_at_utc: (now - chrono::Duration::days(3)).to_rfc3339(),
+            updated_at_utc: (now - chrono::Duration::days(3)).to_rfc3339(),
+        })
+        .unwrap();
+
+        let plan_before = planner.build_daily_plan().unwrap();
+        assert!(plan_before.items.iter().any(|i| i.is_overdue));
+        assert!(plan_before.summary_markdown.contains("[OVERDUE]"));
+
+        let rep1 = planner.rollover_overdue_reminders_at(now).unwrap();
+        assert_eq!(rep1.overdue_found, 1);
+        assert_eq!(rep1.rolled_over_ids, vec!["rem-overdue-1".to_string()]);
+        assert_eq!(db.list_reminders(false).unwrap().len(), 1);
+
+        // Second rollover at same instant produces 0 changes and zero duplicate rows
+        let rep2 = planner.rollover_overdue_reminders_at(now).unwrap();
+        assert_eq!(rep2.overdue_found, 0);
+        assert!(rep2.rolled_over_ids.is_empty());
+        assert_eq!(db.list_reminders(false).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn capability_broker_file_organize_moves_and_undoes_reversibly() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("downloads");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("spec.md"), "# Spec").unwrap();
+        std::fs::write(target.join("photo.png"), "pngbytes").unwrap();
+        std::fs::write(target.join("main.rs"), "fn main() {}").unwrap();
+
+        let db = Arc::new(AssistantDatabase::open(dir.path()).unwrap());
+        let broker = CapabilityBroker::new(db, dir.path());
+
+        let task = broker
+            .propose_task(
+                ExecutionProfile::LocalOnly,
+                "Organize Downloads",
+                "file.organize",
+                &serde_json::json!({"target_dir": target.to_string_lossy()}),
+                "Sort files into documents/images/code",
+                "org-test-1",
+            )
+            .unwrap();
+        let receipt = broker.approve_and_execute(&task.id, None).unwrap();
+        assert!(receipt.can_undo);
+        assert!(target.join("documents").join("spec.md").is_file());
+        assert!(target.join("images").join("photo.png").is_file());
+        assert!(target.join("code").join("main.rs").is_file());
+
+        // Undo restores all moved files back to original paths
+        broker.undo_receipt(&receipt.id).unwrap();
+        assert!(target.join("spec.md").is_file());
+        assert!(target.join("photo.png").is_file());
+        assert!(target.join("main.rs").is_file());
+    }
+
+    #[tokio::test]
+    async fn capability_broker_wires_real_feishu_send_message_dispatch() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received = Arc::new(std::sync::Mutex::new(String::new()));
+        let rec_clone = Arc::clone(&received);
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                if let Ok(n) = sock.read(&mut buf).await {
+                    *rec_clone.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+                }
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(AssistantDatabase::open(dir.path()).unwrap());
+        let secrets = Arc::new(InMemorySecretStore::new());
+        secrets.set_secret(
+            aemeath_core::secret_keys::FEISHU_WEBHOOK_URL,
+            &format!("http://{addr}/hook"),
+        );
+        secrets.set_secret(
+            aemeath_core::secret_keys::FEISHU_WEBHOOK_SIGN_SECRET,
+            "feishu-test-secret",
+        );
+
+        let cfg = AppConfig {
+            execution_profile: ExecutionProfile::Hybrid,
+            ..Default::default()
+        };
+        let cfg_arc = Arc::new(std::sync::Mutex::new(cfg));
+        let feishu = Arc::new(FeishuAssistantService::new(db.clone(), secrets));
+        let broker = CapabilityBroker::new(db, dir.path()).with_feishu(feishu, cfg_arc);
+
+        let task = broker
+            .propose_task(
+                ExecutionProfile::Hybrid,
+                "Daily Standup Card",
+                "feishu.send_message",
+                &serde_json::json!({"title": "Standup", "body": "All V8 Rust checks green!"}),
+                "Send Feishu card",
+                "feishu-send-1",
+            )
+            .unwrap();
+        let receipt = broker
+            .approve_and_execute_async(&task.id, None)
+            .await
+            .unwrap();
+        assert!(receipt.summary.contains("Standup"));
+
+        let req_dump = received.lock().unwrap().clone();
+        assert!(req_dump.contains("All V8 Rust checks green!"));
+        assert!(req_dump.contains("\"sign\""));
     }
 }

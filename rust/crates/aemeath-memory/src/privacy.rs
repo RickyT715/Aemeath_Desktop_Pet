@@ -70,19 +70,25 @@ pub struct PreparedMemoryPromptBlock {
 }
 
 // =========================================================================
-// PrivacySensitivityClassifier (L0 / L1 / L2 / L3 + Scope & Cross-Scope Coupling)
+// PrivacySensitivityClassifier (L0 / L1 / L2 / L3 + Checksums + 12-Domain Coupling)
 // =========================================================================
 
-static L3_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+static L3_SECRET_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\b(?:sk-[a-zA-Z0-9\-_]{16,}|ghp_[a-zA-Z0-9]{20,}|AIza[0-9A-Za-z\-_]{25,}|AKIA[0-9A-Z]{16})\b|(?:密码|口令|password|passcode|pin\s*code|身份证号?|护照号?|银行卡号?|信用卡|cvv|私钥|助记词|secret\s*key|api\s*key)\s*(?:是|为|:|=|：)?\s*[^\s]{4,}|\b\d{17}[\dXx]\b|\b\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4}\b)",
+        r"(?i)(?:-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\b(?:sk-[a-zA-Z0-9\-_]{16,}|ghp_[a-zA-Z0-9]{20,}|AIza[0-9A-Za-z\-_]{25,}|AKIA[0-9A-Z]{16})\b|(?:密码|口令|password|passcode|pin\s*code|身份证号?|护照号?|银行卡号?|信用卡|cvv|私钥|助记词|secret\s*key|api\s*key)\s*(?:是|为|:|=|：)?\s*[^\s]{4,})",
     )
     .unwrap()
 });
 
+static CN_ID_CANDIDATE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(\d{17}[\dXx])\b").unwrap());
+
+static CARD_CANDIDATE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4})\b").unwrap());
+
 static L2_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:过敏|allergic|allergy|病史|住院|处方|服药|吃药|手术|诊断|血压|血糖|抑郁|焦虑症|医生|医院|诊所|月薪|年薪|工资|收入|存款|负债|房贷|车贷|银行账户|salary|income|net\s*worth|mortgage|debt|住址|家庭住址|住在|门牌号|小区|街道|address|live\s+at|手机号|电话号|微信号|我叫|真名叫|真名是|本名叫|妻子叫|老婆叫|丈夫叫|老公叫|父母|爸爸|妈妈|女儿|儿子|my\s+real\s+name\s+is|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b|\b1[3-9]\d{9}\b)",
+        r"(?i)(?:过敏|allergic|allergy|病史|住院|处方|服药|吃药|手术|诊断|血压|血糖|抑郁|焦虑症|医生|医院|诊所|月薪|年薪|月预算|每月预算|工资|收入|存款|负债|房贷|车贷|银行账户|salary|income|monthly\s+budget|net\s*worth|mortgage|debt|住址|家庭住址|住在|门牌号|小区|街道|address|live\s+at|手机号|电话号|微信号|我叫|真名叫|真名是|本名叫|妻子叫|老婆叫|丈夫叫|老公叫|父母|爸爸|妈妈|女儿|儿子|my\s+real\s+name\s+is|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b|\b1[3-9]\d{9}\b)",
     )
     .unwrap()
 });
@@ -94,9 +100,102 @@ static L1_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+static EXTERNAL_MD_IMAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)!\[([^\]]*)\]\(\s*(?:https?://|//)[^)\s]+(?:\s+[^)]*)?\)").unwrap()
+});
+
+static EXTERNAL_HTML_IMG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)<img\b[^>]*\bsrc\s*=\s*['"]?\s*(?:https?://|//)[^>]*>"#).unwrap()
+});
+
+/// Validates a 13–19 digit payment card number using the Luhn checksum algorithm.
+pub fn is_valid_luhn(raw: &str) -> bool {
+    let digits: Vec<u32> = raw.chars().filter_map(|c| c.to_digit(10)).collect();
+    if digits.len() < 13 || digits.len() > 19 {
+        return false;
+    }
+    if digits.iter().all(|&d| d == digits[0]) {
+        return false;
+    }
+    let mut sum = 0u32;
+    let mut double = false;
+    for &d in digits.iter().rev() {
+        let mut v = d;
+        if double {
+            v *= 2;
+            if v > 9 {
+                v -= 9;
+            }
+        }
+        sum += v;
+        double = !double;
+    }
+    sum.is_multiple_of(10)
+}
+
+/// Validates an 18-character Chinese Resident Identity Card number using ISO 7064:1983 MOD 11-2
+/// plus plausible birth-date bounds so benign 18-digit order/tracking numbers do not false-positive.
+pub fn is_valid_cn_national_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() != 18 {
+        return false;
+    }
+    if !bytes[..17].iter().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let year: u32 = trimmed[6..10].parse().unwrap_or(0);
+    let month: u32 = trimmed[10..12].parse().unwrap_or(0);
+    let day: u32 = trimmed[12..14].parse().unwrap_or(0);
+    if !(1900..=2099).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return false;
+    }
+    const WEIGHTS: [u32; 17] = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2];
+    const CHECK_MAP: [u8; 11] = [
+        b'1', b'0', b'X', b'9', b'8', b'7', b'6', b'5', b'4', b'3', b'2',
+    ];
+    let sum: u32 = bytes[..17]
+        .iter()
+        .zip(WEIGHTS.iter())
+        .map(|(&b, &w)| ((b - b'0') as u32) * w)
+        .sum();
+    let expected = CHECK_MAP[(sum % 11) as usize];
+    bytes[17].to_ascii_uppercase() == expected
+}
+
+/// Strips external Markdown image URLs (`![alt](https://...)`) and HTML `<img>` tags to prevent
+/// silent pixel/URL exfiltration in rendered assistant replies.
+pub fn strip_external_markdown_images(text: &str) -> String {
+    let stripped_md = EXTERNAL_MD_IMAGE_RE.replace_all(text, |caps: &regex::Captures<'_>| {
+        let alt = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+        if alt.is_empty() {
+            "[external image removed]".to_string()
+        } else {
+            format!("[external image removed: {alt}]")
+        }
+    });
+    EXTERNAL_HTML_IMG_RE
+        .replace_all(&stripped_md, "[external image removed]")
+        .into_owned()
+}
+
 pub struct PrivacySensitivityClassifier;
 
 impl PrivacySensitivityClassifier {
+    fn has_valid_l3_checksum_pii(text: &str) -> bool {
+        for caps in CN_ID_CANDIDATE_RE.captures_iter(text) {
+            if is_valid_cn_national_id(&caps[1]) {
+                return true;
+            }
+        }
+        for caps in CARD_CANDIDATE_RE.captures_iter(text) {
+            if is_valid_luhn(&caps[1]) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn classify(text: &str, category: &str) -> ClassificationResult {
         let trimmed = text.trim();
         let lower = trimmed.to_lowercase();
@@ -105,12 +204,16 @@ impl PrivacySensitivityClassifier {
         let scopes = Self::infer_scopes(&lower, &cat_lower);
         let scene_key = Self::infer_scene_key(&scopes, &cat_lower);
 
-        if L3_REGEX.is_match(trimmed) || cat_lower == "secret" || cat_lower == "vault" {
+        if L3_SECRET_REGEX.is_match(trimmed)
+            || Self::has_valid_l3_checksum_pii(trimmed)
+            || cat_lower == "secret"
+            || cat_lower == "vault"
+        {
             return ClassificationResult {
                 tier: MemorySensitivityTier::L3VaultSecret,
                 scopes,
                 scene_key: "vault_secrets".to_string(),
-                reason: "Matched L3 secret/credential/ID pattern".to_string(),
+                reason: "Matched L3 secret/credential/checksum-verified ID pattern".to_string(),
             };
         }
 
@@ -148,6 +251,9 @@ impl PrivacySensitivityClassifier {
         }
     }
 
+    /// 12-domain scope inference (`work`, `dining`, `health`, `finance`, `relationship`,
+    /// `schedule`, `hobby`, `location`, `travel`, `shopping`, `fitness`, `general`) with
+    /// safety coupling that strictly yields to Work Mode & Option B in `ContextualIntegrityGate`.
     pub fn infer_scopes(lower_text: &str, cat_lower: &str) -> Vec<String> {
         let mut set = Vec::new();
         let mut push_unique = |s: &str| {
@@ -181,6 +287,7 @@ impl PrivacySensitivityClassifier {
                 "咖啡",
                 "奶茶",
                 "饮食",
+                "香菜",
                 "food",
                 "eat",
                 "dinner",
@@ -193,13 +300,13 @@ impl PrivacySensitivityClassifier {
         ) || cat_lower == "dining"
         {
             push_unique("dining");
-            push_unique("health"); // SimpleMem cross-scope safety coupling: dining -> health allergies
+            push_unique("health"); // Safety coupling: dining -> health allergies
         }
         if Self::contains_any(
             lower_text,
             &[
-                "过敏", "花生", "海鲜", "健康", "医疗", "医院", "药", "睡眠", "失眠", "健身",
-                "allergy", "peanut", "health", "doctor", "sleep", "medical",
+                "过敏", "花生", "海鲜", "健康", "医疗", "医院", "药", "睡眠", "失眠", "体检",
+                "血压", "血糖", "allergy", "peanut", "health", "doctor", "sleep", "medical",
             ],
         ) || cat_lower == "health"
         {
@@ -208,28 +315,59 @@ impl PrivacySensitivityClassifier {
         if Self::contains_any(
             lower_text,
             &[
-                "预算",
-                "工资",
-                "月薪",
-                "年薪",
-                "存款",
-                "房贷",
-                "花钱",
-                "买",
-                "性价比",
-                "budget",
-                "salary",
-                "money",
-                "finance",
-                "shopping",
-                "price",
+                "健身",
+                "跑步",
+                "运动",
+                "锻炼",
+                "游泳",
+                "瑜伽",
+                "减脂",
+                "马拉松",
+                "gym",
+                "workout",
+                "fitness",
+                "running",
+                "exercise",
+                "yoga",
+            ],
+        ) || cat_lower == "fitness"
+        {
+            push_unique("fitness");
+            push_unique("health"); // Safety coupling: fitness -> health conditions
+        }
+        if Self::contains_any(
+            lower_text,
+            &[
+                "预算", "工资", "月薪", "年薪", "存款", "房贷", "花钱", "理财", "负债", "budget",
+                "salary", "money", "finance", "mortgage", "savings",
             ],
         ) || cat_lower == "finance"
         {
             push_unique("finance");
-            if Self::contains_any(lower_text, &["买", "购物", "shopping", "buy"]) {
-                push_unique("hobby");
-            }
+        }
+        if Self::contains_any(
+            lower_text,
+            &[
+                "购物",
+                "网购",
+                "买",
+                "下单",
+                "快递",
+                "性价比",
+                "价格",
+                "促销",
+                "购物车",
+                "shopping",
+                "buy",
+                "purchase",
+                "price",
+                "order",
+                "deal",
+            ],
+        ) || cat_lower == "shopping"
+        {
+            push_unique("shopping");
+            push_unique("finance"); // Coupling: shopping -> budget awareness
         }
         if Self::contains_any(
             lower_text,
@@ -237,7 +375,9 @@ impl PrivacySensitivityClassifier {
                 "家人", "父母", "妻子", "老婆", "丈夫", "老公", "伴侣", "朋友", "女儿", "儿子",
                 "family", "wife", "husband", "partner", "friend",
             ],
-        ) {
+        ) || cat_lower == "relationship"
+            || cat_lower == "family"
+        {
             push_unique("relationship");
         }
         if Self::contains_any(
@@ -246,20 +386,43 @@ impl PrivacySensitivityClassifier {
                 "日程", "计划", "提醒", "作息", "早起", "熬夜", "周末", "schedule", "plan",
                 "reminder", "calendar", "morning",
             ],
-        ) {
+        ) || cat_lower == "schedule"
+        {
             push_unique("schedule");
         }
         if Self::contains_any(
             lower_text,
             &[
-                "住址", "住在", "小区", "街道", "城市", "通勤", "旅行", "旅游", "出差", "机票",
-                "酒店", "address", "live", "travel", "trip", "flight", "hotel",
+                "住址", "住在", "小区", "街道", "城市", "通勤", "地址", "搬家", "address", "live",
+                "city", "commute", "location",
             ],
-        ) {
+        ) || cat_lower == "location"
+        {
             push_unique("location");
-            if Self::contains_any(lower_text, &["旅行", "旅游", "出差", "travel", "trip"]) {
-                push_unique("schedule");
-            }
+        }
+        if Self::contains_any(
+            lower_text,
+            &[
+                "旅行",
+                "旅游",
+                "出差",
+                "机票",
+                "酒店",
+                "航班",
+                "景点",
+                "度假",
+                "travel",
+                "trip",
+                "flight",
+                "hotel",
+                "vacation",
+                "itinerary",
+            ],
+        ) || cat_lower == "travel"
+        {
+            push_unique("travel");
+            push_unique("location");
+            push_unique("schedule");
         }
         if Self::contains_any(
             lower_text,
@@ -267,7 +430,8 @@ impl PrivacySensitivityClassifier {
                 "游戏", "鸣潮", "音乐", "电影", "动漫", "看书", "养猫", "宠物", "game", "music",
                 "anime", "book", "cat", "hobby",
             ],
-        ) {
+        ) || cat_lower == "hobby"
+        {
             push_unique("hobby");
         }
 
@@ -553,7 +717,7 @@ impl ContextualIntegrityGate {
         {
             if tier == MemorySensitivityTier::L2SensitivePrivate {
                 if let Some(qscopes) = query_scopes {
-                    if !qscopes.is_empty() && !has_scope_overlap(&item_scopes, qscopes) {
+                    if !has_scope_overlap(&item_scopes, qscopes) {
                         return MemoryEgressDecision {
                             kind: EgressDecisionKind::Block,
                             reason: "Off-scope L2 withheld for least privilege.".into(),
@@ -574,7 +738,7 @@ impl ContextualIntegrityGate {
         // Cloud LLM / Antigravity: Option B!
         if tier == MemorySensitivityTier::L2SensitivePrivate {
             if let Some(qscopes) = query_scopes {
-                if !qscopes.is_empty() && !has_scope_overlap(&item_scopes, qscopes) {
+                if !has_scope_overlap(&item_scopes, qscopes) {
                     return MemoryEgressDecision {
                         kind: EgressDecisionKind::Block,
                         reason: "Off-scope L2 withheld from cloud prompt.".into(),
@@ -654,18 +818,68 @@ impl ContextualIntegrityGate {
             }
         }
 
-        if !scenes.is_empty()
-            && !is_work_mode
-            && !matches!(
+        // V8 P0 Fix: strictly enforce max_sensitivity_tier & scope isolation on memory_scenes
+        let mut emitted_scenes = 0usize;
+        for sc in scenes {
+            if sc.summary_markdown.trim().is_empty() {
+                continue;
+            }
+            let scene_tier = MemorySensitivityTier::parse(&sc.max_sensitivity_tier);
+            if scene_tier == MemorySensitivityTier::L3VaultSecret {
+                blocked_count += 1;
+                continue;
+            }
+
+            let scene_scope = sc.scope_tag.trim().to_lowercase();
+
+            // WorkFeishu / ExternalMcp: strictly L0 work/general scenes ONLY
+            if matches!(
                 destination,
                 MemoryEgressDestination::WorkFeishu | MemoryEgressDestination::ExternalMcp
-            )
-        {
-            for sc in scenes.iter().take(2) {
-                if !sc.summary_markdown.trim().is_empty() {
-                    lines.push(format!("### Scene: {}\n{}", sc.title, sc.summary_markdown));
+            ) && (scene_tier != MemorySensitivityTier::L0General
+                || (scene_scope != "work" && scene_scope != "general"))
+            {
+                blocked_count += 1;
+                continue;
+            }
+
+            // Work Mode: strictly block L2/L3 scenes and non-work L1 scenes
+            if is_work_mode
+                && (scene_tier >= MemorySensitivityTier::L2SensitivePrivate
+                    || (scene_tier == MemorySensitivityTier::L1PersonalPreference
+                        && scene_scope != "work"))
+            {
+                blocked_count += 1;
+                continue;
+            }
+
+            // L2 scene: require explicit non-general scope overlap when query_scopes provided
+            if scene_tier == MemorySensitivityTier::L2SensitivePrivate {
+                if let Some(qs) = query_scopes {
+                    let scene_scopes = vec![scene_scope.clone()];
+                    if !has_scope_overlap(&scene_scopes, qs) {
+                        blocked_count += 1;
+                        continue;
+                    }
                 }
             }
+
+            if emitted_scenes >= 2 {
+                continue;
+            }
+
+            let safe_summary = if scene_tier == MemorySensitivityTier::L2SensitivePrivate
+                && matches!(
+                    destination,
+                    MemoryEgressDestination::CloudLlm | MemoryEgressDestination::Antigravity
+                ) {
+                ReversiblePseudonymizer::pseudonymize(&sc.summary_markdown, &mut pseudonym_map)
+            } else {
+                sc.summary_markdown.clone()
+            };
+
+            lines.push(format!("### Scene: {}\n{}", sc.title, safe_summary));
+            emitted_scenes += 1;
         }
 
         PreparedMemoryPromptBlock {
@@ -678,9 +892,14 @@ impl ContextualIntegrityGate {
     }
 }
 
+/// Checks explicit non-general scope overlap. `"general"` NEVER acts as a wildcard for L2 access!
 pub fn has_scope_overlap(item_scopes: &[String], query_scopes: &[String]) -> bool {
-    let set: HashSet<&str> = item_scopes.iter().map(|s| s.as_str()).collect();
+    let set: HashSet<&str> = item_scopes
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|&s| s != "general")
+        .collect();
     query_scopes
         .iter()
-        .any(|q| set.contains(q.as_str()) || q == "general")
+        .any(|q| q != "general" && set.contains(q.as_str()))
 }

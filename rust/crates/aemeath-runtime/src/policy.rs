@@ -1,12 +1,14 @@
+use crate::plugins::FeishuAssistantService;
 use aemeath_core::{
-    AssistantDatabase, AssistantTask, ExecutionProfile, ExecutionReceipt, RiskClass, ScratchNote,
+    AppConfig, AssistantDatabase, AssistantTask, ExecutionProfile, ExecutionReceipt, RiskClass,
+    ScratchNote,
 };
 use anyhow::{bail, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PolicyVerdict {
@@ -58,9 +60,12 @@ impl PolicyEngine {
 /// - Idempotency keys prevent duplicate side-effects
 /// - R1/R3 tasks queue in `assistant_tasks` (`pending_approval`) with human-readable diff previews
 /// - Approved executions write `execution_receipts` with reversible `undo_payload_json`
+/// - Real `file.organize` (reversible file moves) & `feishu.send_message` webhook dispatch wiring
 pub struct CapabilityBroker {
     db: Arc<AssistantDatabase>,
     data_dir: PathBuf,
+    feishu: Option<Arc<FeishuAssistantService>>,
+    config: Option<Arc<Mutex<AppConfig>>>,
 }
 
 impl CapabilityBroker {
@@ -68,7 +73,19 @@ impl CapabilityBroker {
         Self {
             db,
             data_dir: data_dir.to_path_buf(),
+            feishu: None,
+            config: None,
         }
+    }
+
+    pub fn with_feishu(
+        mut self,
+        feishu: Arc<FeishuAssistantService>,
+        config: Arc<Mutex<AppConfig>>,
+    ) -> Self {
+        self.feishu = Some(feishu);
+        self.config = Some(config);
+        self
     }
 
     pub fn propose_task(
@@ -159,35 +176,80 @@ impl CapabilityBroker {
             "calendar.export_ics" => self.exec_export_ics(&task, &payload)?,
             "mail.create_draft" => self.exec_mail_draft(&task, &payload)?,
             "file.organize" => self.exec_file_organize(&task, &payload)?,
-            _ => {
-                // External capabilities (feishu.send_message / mcp.invoke_tool / system.open_target)
-                // emit a receipt; async senders are invoked by caller or runtime dispatcher.
-                ExecutionReceipt {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    task_id: task.id.clone(),
-                    capability_id: task.capability_id.clone(),
-                    summary: format!("Approved & dispatched {}", task.capability_id),
-                    affected_resource: task.title.clone(),
-                    undo_payload_json: String::new(),
-                    can_undo: false,
-                    undone_at_utc: None,
-                    executed_at_utc: Utc::now().to_rfc3339(),
-                }
-            }
+            "feishu.send_message" => self.exec_feishu_sync(&task, &payload)?,
+            _ => ExecutionReceipt {
+                id: uuid::Uuid::new_v4().to_string(),
+                task_id: task.id.clone(),
+                capability_id: task.capability_id.clone(),
+                summary: format!("Approved & dispatched {}", task.capability_id),
+                affected_resource: task.title.clone(),
+                undo_payload_json: String::new(),
+                can_undo: false,
+                undone_at_utc: None,
+                executed_at_utc: Utc::now().to_rfc3339(),
+            },
         };
 
+        self.finalize_task_receipt(&mut task, &receipt)?;
+        Ok(receipt)
+    }
+
+    /// Async capability execution supporting real network dispatch (e.g., `feishu.send_message` webhook cards).
+    pub async fn approve_and_execute_async(
+        &self,
+        task_id: &str,
+        edited_payload: Option<&str>,
+    ) -> Result<ExecutionReceipt> {
+        let Some(mut task) = self.db.get_task_by_id(task_id)? else {
+            bail!("Task not found: {task_id}");
+        };
+        if let Some(ed) = edited_payload {
+            task.payload_json = ed.to_string();
+        }
+        self.db
+            .record_approval_decision(task_id, "approved", edited_payload)?;
+
+        let payload: Value = serde_json::from_str(&task.payload_json).unwrap_or(Value::Null);
+        let receipt = match task.capability_id.as_str() {
+            "scratch_note.upsert" | "file.patch_note" => self.exec_scratch_note(&task, &payload)?,
+            "calendar.export_ics" => self.exec_export_ics(&task, &payload)?,
+            "mail.create_draft" => self.exec_mail_draft(&task, &payload)?,
+            "file.organize" => self.exec_file_organize(&task, &payload)?,
+            "feishu.send_message" => self.exec_feishu_async(&task, &payload).await?,
+            _ => ExecutionReceipt {
+                id: uuid::Uuid::new_v4().to_string(),
+                task_id: task.id.clone(),
+                capability_id: task.capability_id.clone(),
+                summary: format!("Approved & dispatched {}", task.capability_id),
+                affected_resource: task.title.clone(),
+                undo_payload_json: String::new(),
+                can_undo: false,
+                undone_at_utc: None,
+                executed_at_utc: Utc::now().to_rfc3339(),
+            },
+        };
+
+        self.finalize_task_receipt(&mut task, &receipt)?;
+        Ok(receipt)
+    }
+
+    fn finalize_task_receipt(
+        &self,
+        task: &mut AssistantTask,
+        receipt: &ExecutionReceipt,
+    ) -> Result<()> {
         task.state = "completed".to_string();
         task.result_summary = receipt.summary.clone();
         task.updated_at_utc = Utc::now().to_rfc3339();
-        self.db.upsert_task(&task)?;
-        self.db.insert_receipt(&receipt)?;
+        self.db.upsert_task(task)?;
+        self.db.insert_receipt(receipt)?;
         self.db.append_audit_log(
             "capability",
             &task.capability_id,
             "completed",
             &receipt.summary,
         )?;
-        Ok(receipt)
+        Ok(())
     }
 
     pub fn undo_receipt(&self, receipt_id: &str) -> Result<String> {
@@ -199,7 +261,28 @@ impl CapabilityBroker {
             bail!("Receipt {receipt_id} is not undoable or was already undone");
         }
         let undo: Value = serde_json::from_str(&rec.undo_payload_json).unwrap_or(Value::Null);
-        let msg = if let Some(path_str) = undo.get("path").and_then(|v| v.as_str()) {
+        let msg = if undo.get("kind").and_then(|v| v.as_str()) == Some("file.organize") {
+            let mut restored = 0usize;
+            if let Some(moves) = undo.get("moves").and_then(|v| v.as_array()) {
+                for mv in moves.iter().rev() {
+                    if let (Some(from), Some(to)) = (
+                        mv.get("from").and_then(|v| v.as_str()),
+                        mv.get("to").and_then(|v| v.as_str()),
+                    ) {
+                        let to_path = Path::new(to);
+                        let from_path = Path::new(from);
+                        if to_path.exists() && !from_path.exists() {
+                            if let Some(parent) = from_path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            std::fs::rename(to_path, from_path)?;
+                            restored += 1;
+                        }
+                    }
+                }
+            }
+            format!("Restored {restored} organized file(s) to original paths")
+        } else if let Some(path_str) = undo.get("path").and_then(|v| v.as_str()) {
             let path = Path::new(path_str);
             if let Some(prev) = undo.get("previous_content").and_then(|v| v.as_str()) {
                 std::fs::write(path, prev)?;
@@ -331,25 +414,227 @@ impl CapabilityBroker {
         task: &AssistantTask,
         payload: &Value,
     ) -> Result<ExecutionReceipt> {
-        let summary = payload
-            .get("summary")
+        let target_str = payload
+            .get("target_dir")
             .and_then(|v| v.as_str())
-            .unwrap_or("Organized files in allowed folder");
+            .unwrap_or("")
+            .trim();
+        if target_str.is_empty() {
+            bail!("file.organize requires a non-empty 'target_dir'");
+        }
+        if target_str.starts_with(r"\\") || target_str.starts_with("//") {
+            bail!("UNC network paths are rejected for file.organize");
+        }
+        let canon_dir = std::fs::canonicalize(target_str)?;
+        if !canon_dir.is_dir() {
+            bail!("file.organize target_dir is not a directory: {target_str}");
+        }
+        let dry_run = payload
+            .get("dry_run")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let mut planned_moves: Vec<(PathBuf, PathBuf)> = Vec::new();
+
+        if let Some(explicit) = payload.get("moves").and_then(|v| v.as_array()) {
+            for mv in explicit {
+                let Some(from_rel) = mv.get("from").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let Some(to_subdir) = mv.get("to_subdir").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if from_rel.contains("..") || to_subdir.contains("..") {
+                    bail!("Path traversal rejected in file.organize move");
+                }
+                let src = canon_dir.join(from_rel);
+                if !src.is_file()
+                    || src
+                        .symlink_metadata()
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(true)
+                {
+                    continue;
+                }
+                let canon_src = std::fs::canonicalize(&src)?;
+                if !canon_src.starts_with(&canon_dir) {
+                    bail!("Source path escapes target_dir in file.organize");
+                }
+                let Some(fname) = canon_src.file_name() else {
+                    continue;
+                };
+                let dst_dir = canon_dir.join(to_subdir.trim_matches(['/', '\\']));
+                let dst = dst_dir.join(fname);
+                if !dst.exists() {
+                    planned_moves.push((canon_src, dst));
+                }
+            }
+        } else {
+            for entry in std::fs::read_dir(&canon_dir)?.flatten() {
+                let path = entry.path();
+                let Ok(meta) = entry.metadata() else { continue };
+                if !meta.is_file() || meta.file_type().is_symlink() {
+                    continue;
+                }
+                let fname = entry.file_name().to_string_lossy().into_owned();
+                if fname.starts_with('.') {
+                    continue;
+                }
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_lowercase())
+                    .unwrap_or_default();
+                let subdir = categorize_file_extension(&ext);
+                let dst = canon_dir.join(subdir).join(&fname);
+                if !dst.exists() {
+                    planned_moves.push((path, dst));
+                }
+            }
+        }
+
+        let mut executed_moves = Vec::new();
+        if !dry_run {
+            for (src, dst) in planned_moves {
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::rename(&src, &dst)?;
+                executed_moves.push(serde_json::json!({
+                    "from": src.to_string_lossy(),
+                    "to": dst.to_string_lossy()
+                }));
+            }
+        }
+
+        let moved_count = executed_moves.len();
+        let summary = if dry_run {
+            format!(
+                "Dry-run file.organize in {} (0 files moved)",
+                canon_dir.display()
+            )
+        } else {
+            format!("Organized {moved_count} file(s) in {}", canon_dir.display())
+        };
+        let undo_json = if moved_count > 0 {
+            serde_json::json!({
+                "kind": "file.organize",
+                "moves": executed_moves
+            })
+            .to_string()
+        } else {
+            String::new()
+        };
+
         Ok(ExecutionReceipt {
             id: uuid::Uuid::new_v4().to_string(),
             task_id: task.id.clone(),
             capability_id: task.capability_id.clone(),
-            summary: summary.to_string(),
-            affected_resource: payload
-                .get("target_dir")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
+            summary,
+            affected_resource: canon_dir.to_string_lossy().into_owned(),
+            undo_payload_json: undo_json,
+            can_undo: moved_count > 0,
+            undone_at_utc: None,
+            executed_at_utc: Utc::now().to_rfc3339(),
+        })
+    }
+
+    async fn exec_feishu_async(
+        &self,
+        task: &AssistantTask,
+        payload: &Value,
+    ) -> Result<ExecutionReceipt> {
+        let Some(feishu) = &self.feishu else {
+            bail!("Feishu service is not wired into CapabilityBroker");
+        };
+        let cfg = self
+            .config
+            .as_ref()
+            .map(|c| c.lock().unwrap().clone())
+            .unwrap_or_default();
+        let title = payload
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&task.title);
+        let body = payload
+            .get("body")
+            .or_else(|| payload.get("content"))
+            .or_else(|| payload.get("markdown"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if body.trim().is_empty() {
+            bail!("feishu.send_message requires non-empty 'body'/'content'");
+        }
+        feishu.send_interactive_card(&cfg, title, body).await?;
+        Ok(ExecutionReceipt {
+            id: uuid::Uuid::new_v4().to_string(),
+            task_id: task.id.clone(),
+            capability_id: task.capability_id.clone(),
+            summary: format!("Sent Feishu interactive card '{title}'"),
+            affected_resource: format!("feishu:{title}"),
             undo_payload_json: String::new(),
             can_undo: false,
             undone_at_utc: None,
             executed_at_utc: Utc::now().to_rfc3339(),
         })
+    }
+
+    fn exec_feishu_sync(&self, task: &AssistantTask, payload: &Value) -> Result<ExecutionReceipt> {
+        let Some(feishu) = self.feishu.clone() else {
+            bail!("Feishu service is not wired into CapabilityBroker");
+        };
+        let cfg = self
+            .config
+            .as_ref()
+            .map(|c| c.lock().unwrap().clone())
+            .unwrap_or_default();
+        let title = payload
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&task.title)
+            .to_string();
+        let body = payload
+            .get("body")
+            .or_else(|| payload.get("content"))
+            .or_else(|| payload.get("markdown"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if body.trim().is_empty() {
+            bail!("feishu.send_message requires non-empty 'body'/'content'");
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            tokio::task::block_in_place(|| {
+                handle.block_on(feishu.send_interactive_card(&cfg, &title, &body))
+            })?;
+        } else {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(feishu.send_interactive_card(&cfg, &title, &body))?;
+        }
+        Ok(ExecutionReceipt {
+            id: uuid::Uuid::new_v4().to_string(),
+            task_id: task.id.clone(),
+            capability_id: task.capability_id.clone(),
+            summary: format!("Sent Feishu interactive card '{title}'"),
+            affected_resource: format!("feishu:{title}"),
+            undo_payload_json: String::new(),
+            can_undo: false,
+            undone_at_utc: None,
+            executed_at_utc: Utc::now().to_rfc3339(),
+        })
+    }
+}
+
+fn categorize_file_extension(ext: &str) -> &'static str {
+    match ext {
+        "md" | "txt" | "pdf" | "doc" | "docx" | "csv" | "xlsx" | "pptx" | "rtf" => "documents",
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" => "images",
+        "zip" | "tar" | "gz" | "7z" | "rar" => "archives",
+        "rs" | "cs" | "py" | "js" | "ts" | "json" | "toml" | "yaml" | "yml" | "sql" | "html"
+        | "css" => "code",
+        _ => "other",
     }
 }
 

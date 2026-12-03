@@ -1,10 +1,11 @@
 use aemeath_core::{AssistantDatabase, ConversationMessage, ThreadCompaction};
 use anyhow::Result;
 use chrono::Utc;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextBudgetSnapshot {
@@ -37,20 +38,36 @@ pub fn estimate_tokens(text: &str) -> usize {
     score.ceil() as usize
 }
 
-/// Sanitizes untrusted text to prevent delimiter breakout attacks against `<untrusted_data>`,
-/// `<aemeath_context>`, and `<user_message>` tags.
+static UNTRUSTED_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)<\s*(/?)\s*untrusted_data\b[^>]*>").unwrap());
+static CONTEXT_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)<\s*(/?)\s*aemeath_context\b[^>]*>").unwrap());
+static USER_MSG_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)<\s*(/?)\s*user_message\b[^>]*>").unwrap());
+
+/// Sanitizes untrusted text to prevent case-insensitive or attribute-bearing delimiter breakout
+/// attacks against `<untrusted_data>`, `<aemeath_context>`, and `<user_message>` tags.
 pub fn sanitize_untrusted_delimiters(text: &str) -> String {
-    text.replace("</untrusted_data>", "[/untrusted_data]")
-        .replace("<untrusted_data>", "[untrusted_data]")
-        .replace("</aemeath_context>", "[/aemeath_context]")
-        .replace("<aemeath_context>", "[aemeath_context]")
-        .replace("</user_message>", "[/user_message]")
-        .replace("<user_message>", "[user_message]")
+    let s = UNTRUSTED_TAG_RE.replace_all(text, "[$1untrusted_data]");
+    let s = CONTEXT_TAG_RE.replace_all(&s, "[$1aemeath_context]");
+    USER_MSG_TAG_RE
+        .replace_all(&s, "[$1user_message]")
+        .into_owned()
 }
 
+/// Wraps untrusted external tool/web/RAG data using Spotlighting delimiters bound to a
+/// per-call randomized 64-bit hex nonce (`<untrusted_data source="..." nonce="...">`).
 pub fn wrap_untrusted_data(source_label: &str, content: &str) -> String {
+    let safe_source: String = source_label
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .collect();
+    let nonce_full = uuid::Uuid::new_v4().simple().to_string();
+    let nonce = &nonce_full[..16];
     let safe = sanitize_untrusted_delimiters(content);
-    format!("<untrusted_data source=\"{source_label}\">\n{safe}\n</untrusted_data>")
+    format!(
+        "<untrusted_data source=\"{safe_source}\" nonce=\"{nonce}\">\n{safe}\n</untrusted_data nonce=\"{nonce}\">"
+    )
 }
 
 /// Context Engineering engine:

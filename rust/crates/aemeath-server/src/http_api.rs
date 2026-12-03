@@ -316,7 +316,7 @@ async fn memory_status(
         "vector_count": vectors,
         "pending_l2_proposals": pending.len(),
         "l3_vault_entries": vault.len(),
-        "schema_version": st.db.schema_version().unwrap_or(7)
+        "schema_version": st.db.schema_version().unwrap_or(8)
     })))
 }
 

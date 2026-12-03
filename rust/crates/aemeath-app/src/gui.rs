@@ -129,7 +129,7 @@ impl AemeathGuiApp {
             secret_value_input: String::new(),
             sync_folder_input,
             sync_passphrase_input: String::new(),
-            status_banner: "Aemeath Pure-Rust Engine Ready (Schema v7 · Zero Python · Zero .NET)"
+            status_banner: "Aemeath Pure-Rust Engine Ready (Schema v8 · Zero Python · Zero .NET)"
                 .into(),
             show_settings: false,
             show_stats: false,
@@ -650,6 +650,7 @@ impl AemeathGuiApp {
                         id: id.clone(),
                         title: format!("Chat {}", &id[7..]),
                         is_pinned: false,
+                        is_incognito: false,
                         created_at_utc: now.clone(),
                         updated_at_utc: now,
                     });
@@ -883,7 +884,7 @@ impl AemeathGuiApp {
 
         ui.horizontal(|ui| {
             ui.label(format!(
-                "Schema v7 | Active: {active_count} | SQ8 Vectors: {vec_count} | Pending L2: {} | L3 Vault: {}",
+                "Schema v8 | Active: {active_count} | SQ8 Vectors: {vec_count} | Pending L2: {} | L3 Vault: {}",
                 pending_l2.len(),
                 vault_items.len()
             ));

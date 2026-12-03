@@ -12,11 +12,13 @@ use rand::RngCore;
 use std::sync::{Arc, Mutex};
 
 pub const ENCRYPTED_DISK_PLACEHOLDER: &str = "[Encrypted Private Memory]";
+pub const AAD_VERSION_LEGACY: i32 = 0;
+pub const AAD_VERSION_V8: i32 = 1;
 
 /// Authenticated AES-256-GCM field-level encryption engine for L2 Sensitive Private memories,
 /// pending L2 proposals, and MIRIX-2.0 L3 Knowledge Vault entries.
 /// Byte-for-byte compatible with C# `MemoryCryptoService.cs` (32B DEK in DPAPI `memory.dek_b64`,
-/// 12B nonce, 16B detached authentication tag).
+/// 12B nonce, 16B detached authentication tag, and V8 immutable AAD `"{table}|{id}|v8"`).
 pub struct MemoryCryptoService {
     secret_store: Arc<dyn SecretStore>,
     cached_key: Mutex<Option<[u8; 32]>>,
@@ -28,6 +30,12 @@ impl MemoryCryptoService {
             secret_store,
             cached_key: Mutex::new(None),
         }
+    }
+
+    /// Builds immutable V8 AES-GCM Associated Authenticated Data (`"{table}|{id}|v8"`).
+    /// Binds ciphertext to its owning table and primary key so row-swap tampering fails tag verification.
+    pub fn build_aad(table: &str, id: &str) -> Vec<u8> {
+        format!("{table}|{id}|v8").into_bytes()
     }
 
     pub fn get_or_create_key(&self) -> Result<[u8; 32]> {
@@ -58,8 +66,23 @@ impl MemoryCryptoService {
         Ok(key)
     }
 
-    /// Encrypts UTF-8 plaintext into `(ciphertext_bytes, nonce_b64, tag_b64)`.
+    /// Encrypts UTF-8 plaintext with legacy empty AAD (`aad_version = 0`) into `(ciphertext_bytes, nonce_b64, tag_b64)`.
     pub fn encrypt(&self, plaintext: &str) -> Result<(Vec<u8>, String, String)> {
+        self.encrypt_raw_aad(plaintext, b"")
+    }
+
+    /// Encrypts UTF-8 plaintext binding immutable V8 AAD `"{table}|{id}|v8"` (`aad_version = 1`).
+    pub fn encrypt_with_aad(
+        &self,
+        plaintext: &str,
+        table: &str,
+        id: &str,
+    ) -> Result<(Vec<u8>, String, String)> {
+        let aad = Self::build_aad(table, id);
+        self.encrypt_raw_aad(plaintext, &aad)
+    }
+
+    fn encrypt_raw_aad(&self, plaintext: &str, aad: &[u8]) -> Result<(Vec<u8>, String, String)> {
         let key = self.get_or_create_key()?;
         let cipher = Aes256Gcm::new_from_slice(&key)
             .map_err(|e| anyhow!("AES-256-GCM key init failed: {e}"))?;
@@ -70,18 +93,48 @@ impl MemoryCryptoService {
 
         let mut buffer = plaintext.as_bytes().to_vec();
         let tag = cipher
-            .encrypt_in_place_detached(nonce, b"", &mut buffer)
+            .encrypt_in_place_detached(nonce, aad, &mut buffer)
             .map_err(|e| anyhow!("AES-256-GCM encrypt failed: {e}"))?;
 
         Ok((buffer, B64.encode(nonce_bytes), B64.encode(tag)))
     }
 
-    /// Decrypts detached `(ciphertext, nonce_b64, tag_b64)` back to UTF-8 plaintext.
+    /// Decrypts detached `(ciphertext, nonce_b64, tag_b64)` using legacy empty AAD (`aad_version = 0`).
     pub fn decrypt(
         &self,
         ciphertext: Option<&[u8]>,
         nonce_b64: &str,
         tag_b64: &str,
+    ) -> Option<String> {
+        self.decrypt_raw_aad(ciphertext, nonce_b64, tag_b64, b"")
+    }
+
+    /// Decrypts detached ciphertext with versioned AAD:
+    /// - `aad_version >= 1`: strictly requires `AAD = "{table}|{id}|v8"` (no fallback, blocks row-swap tampering).
+    /// - `aad_version == 0`: backward-compatible V7 empty-AAD decryption.
+    pub fn decrypt_with_aad(
+        &self,
+        ciphertext: Option<&[u8]>,
+        nonce_b64: &str,
+        tag_b64: &str,
+        table: &str,
+        id: &str,
+        aad_version: i32,
+    ) -> Option<String> {
+        if aad_version >= AAD_VERSION_V8 {
+            let aad = Self::build_aad(table, id);
+            self.decrypt_raw_aad(ciphertext, nonce_b64, tag_b64, &aad)
+        } else {
+            self.decrypt_raw_aad(ciphertext, nonce_b64, tag_b64, b"")
+        }
+    }
+
+    fn decrypt_raw_aad(
+        &self,
+        ciphertext: Option<&[u8]>,
+        nonce_b64: &str,
+        tag_b64: &str,
+        aad: &[u8],
     ) -> Option<String> {
         let ct = ciphertext?;
         if nonce_b64.trim().is_empty() || tag_b64.trim().is_empty() {
@@ -99,7 +152,7 @@ impl MemoryCryptoService {
         cipher
             .decrypt_in_place_detached(
                 Nonce::from_slice(&nonce_bytes),
-                b"",
+                aad,
                 &mut buffer,
                 Tag::from_slice(&tag_bytes),
             )
@@ -114,7 +167,8 @@ impl MemoryCryptoService {
         safe_search_summary: &str,
     ) -> Result<CanonicalMemoryItem> {
         let plaintext = source.content.as_str();
-        let (cipher, nonce_b64, tag_b64) = self.encrypt(plaintext)?;
+        let (cipher, nonce_b64, tag_b64) =
+            self.encrypt_with_aad(plaintext, "memory_items", &source.id)?;
         let content_hash = if source.content_hash.trim().is_empty() {
             compute_normalized_content_hash(plaintext)
         } else {
@@ -127,21 +181,33 @@ impl MemoryCryptoService {
         cloned.ciphertext_blob = Some(cipher);
         cloned.nonce_b64 = nonce_b64;
         cloned.tag_b64 = tag_b64;
+        cloned.aad_version = AAD_VERSION_V8;
         cloned.search_summary = safe_search_summary.to_string();
         cloned.evidence_quote.clear();
         cloned.content_hash = content_hash;
         Ok(cloned)
     }
 
+    /// Strictly attempts to decrypt an encrypted memory item (returns `None` on AAD/tag tamper failure).
+    pub fn try_decrypt_memory(&self, item: &CanonicalMemoryItem) -> Option<String> {
+        if !item.is_encrypted {
+            return Some(item.content.clone());
+        }
+        self.decrypt_with_aad(
+            item.ciphertext_blob.as_deref(),
+            &item.nonce_b64,
+            &item.tag_b64,
+            "memory_items",
+            &item.id,
+            item.aad_version,
+        )
+    }
+
     pub fn resolve_plaintext_content(&self, item: &CanonicalMemoryItem) -> String {
         if !item.is_encrypted {
             return item.content.clone();
         }
-        if let Some(plain) = self.decrypt(
-            item.ciphertext_blob.as_deref(),
-            &item.nonce_b64,
-            &item.tag_b64,
-        ) {
+        if let Some(plain) = self.try_decrypt_memory(item) {
             return plain;
         }
         if !item.search_summary.trim().is_empty() {
@@ -156,11 +222,16 @@ impl MemoryCryptoService {
         proposal: &mut PendingMemoryProposal,
         masked_preview: &str,
     ) -> Result<()> {
-        let (cipher, nonce_b64, tag_b64) = self.encrypt(&proposal.proposed_content)?;
+        let (cipher, nonce_b64, tag_b64) = self.encrypt_with_aad(
+            &proposal.proposed_content,
+            "pending_memory_proposals",
+            &proposal.id,
+        )?;
         proposal.is_encrypted = true;
         proposal.ciphertext_blob = Some(cipher);
         proposal.nonce_b64 = nonce_b64;
         proposal.tag_b64 = tag_b64;
+        proposal.aad_version = AAD_VERSION_V8;
         proposal.proposed_content = masked_preview.to_string();
         Ok(())
     }
@@ -169,10 +240,13 @@ impl MemoryCryptoService {
         if !proposal.is_encrypted {
             return proposal.proposed_content.clone();
         }
-        self.decrypt(
+        self.decrypt_with_aad(
             proposal.ciphertext_blob.as_deref(),
             &proposal.nonce_b64,
             &proposal.tag_b64,
+            "pending_memory_proposals",
+            &proposal.id,
+            proposal.aad_version,
         )
         .unwrap_or_else(|| proposal.proposed_content.clone())
     }
@@ -184,9 +258,11 @@ impl MemoryCryptoService {
         secret_body: &str,
     ) -> Result<KnowledgeVaultEntry> {
         let now = Utc::now().to_rfc3339();
-        let (cipher, nonce_b64, tag_b64) = self.encrypt(secret_body)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let (cipher, nonce_b64, tag_b64) =
+            self.encrypt_with_aad(secret_body, "knowledge_vault", &id)?;
         Ok(KnowledgeVaultEntry {
-            id: uuid::Uuid::new_v4().to_string(),
+            id,
             title: title.to_string(),
             category: category.to_string(),
             ciphertext_blob: cipher,
@@ -194,14 +270,18 @@ impl MemoryCryptoService {
             tag_b64,
             created_at_utc: now.clone(),
             updated_at_utc: now,
+            aad_version: AAD_VERSION_V8,
         })
     }
 
     pub fn decrypt_vault_entry(&self, entry: &KnowledgeVaultEntry) -> Option<String> {
-        self.decrypt(
+        self.decrypt_with_aad(
             Some(&entry.ciphertext_blob),
             &entry.nonce_b64,
             &entry.tag_b64,
+            "knowledge_vault",
+            &entry.id,
+            entry.aad_version,
         )
     }
 }

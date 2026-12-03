@@ -299,17 +299,30 @@ pub enum EgressDecisionKind {
 pub struct Reminder {
     pub id: String,
     pub title: String,
+    #[serde(default)]
     pub notes: String,
+    #[serde(alias = "dueAtUtc")]
     pub due_at_utc: String,
+    #[serde(default)]
     pub recurrence: String,
+    #[serde(default = "default_pending")]
     pub status: String,
+    #[serde(default, alias = "snoozedUntilUtc")]
     pub snoozed_until_utc: Option<String>,
+    #[serde(default)]
     pub source: String,
+    #[serde(default, alias = "createdAtUtc")]
     pub created_at_utc: String,
+    #[serde(default, alias = "updatedAtUtc")]
     pub updated_at_utc: String,
 }
 
+fn default_pending() -> String {
+    "pending".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CanonicalMemoryItem {
     pub id: String,
     pub category: String,
@@ -342,6 +355,14 @@ pub struct CanonicalMemoryItem {
     pub evidence_quote: String,
     pub content_hash: String,
     pub ttl_days: Option<i32>,
+    // Schema v8 additive fields
+    pub aad_version: i32,
+    pub stability_days: f64,
+    pub cited_used_count: i32,
+    pub is_pinned: bool,
+    pub polarity: i32,
+    pub speaker_source: String,
+    pub invalidated_at_utc: Option<String>,
 }
 
 impl Default for CanonicalMemoryItem {
@@ -379,6 +400,13 @@ impl Default for CanonicalMemoryItem {
             evidence_quote: String::new(),
             content_hash: String::new(),
             ttl_days: None,
+            aad_version: 0,
+            stability_days: 14.0,
+            cited_used_count: 0,
+            is_pinned: false,
+            polarity: 1,
+            speaker_source: "user".to_string(),
+            invalidated_at_utc: None,
         }
     }
 }
@@ -394,6 +422,7 @@ pub struct MemoryVectorRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PendingMemoryProposal {
     pub id: String,
     pub proposed_content: String,
@@ -412,6 +441,37 @@ pub struct PendingMemoryProposal {
     pub status: String,
     pub created_at_utc: String,
     pub resolved_at_utc: Option<String>,
+    // Schema v8 additive fields
+    pub proposal_kind: String,
+    pub conflicting_memory_id: String,
+    pub aad_version: i32,
+}
+
+impl Default for PendingMemoryProposal {
+    fn default() -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            proposed_content: String::new(),
+            category: "preference".to_string(),
+            memory_type: "belief".to_string(),
+            memory_key: String::new(),
+            sensitivity_tier: "L2".to_string(),
+            scope_tags: r#"["general"]"#.to_string(),
+            scene_key: "personal_private".to_string(),
+            confidence: 0.72,
+            evidence_quote: String::new(),
+            is_encrypted: false,
+            ciphertext_blob: None,
+            nonce_b64: String::new(),
+            tag_b64: String::new(),
+            status: "pending".to_string(),
+            created_at_utc: chrono::Utc::now().to_rfc3339(),
+            resolved_at_utc: None,
+            proposal_kind: "sensitive_l2".to_string(),
+            conflicting_memory_id: String::new(),
+            aad_version: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -424,6 +484,28 @@ pub struct KnowledgeVaultEntry {
     pub tag_b64: String,
     pub created_at_utc: String,
     pub updated_at_utc: String,
+    #[serde(default)]
+    pub aad_version: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VectorIndexQueueItem {
+    pub id: String,
+    pub target_kind: String,
+    pub target_id: String,
+    pub attempts: i32,
+    pub next_retry_utc: String,
+    pub created_at_utc: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryForesight {
+    pub id: String,
+    pub memory_id: Option<String>,
+    pub trigger_cue: String,
+    pub expires_at_utc: Option<String>,
+    pub status: String,
+    pub created_at_utc: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -522,6 +604,8 @@ pub struct ConversationThread {
     pub id: String,
     pub title: String,
     pub is_pinned: bool,
+    #[serde(default)]
+    pub is_incognito: bool,
     pub created_at_utc: String,
     pub updated_at_utc: String,
 }
@@ -579,6 +663,8 @@ pub struct KnowledgeChunk {
     pub end_line: i32,
     pub content: String,
     pub redacted_count: i32,
+    #[serde(default)]
+    pub section_breadcrumb: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

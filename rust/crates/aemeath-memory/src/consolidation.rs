@@ -34,9 +34,12 @@ impl MemoryConsolidationService {
         let db = self.memory.db();
         let mut active = db.list_memories(true)?;
 
-        // 0. Expire TTL / expires_at_utc
+        // 0. Expire TTL / expires_at_utc (pinned memories are immune to automatic expiry)
         let mut archived_ids = HashSet::new();
         for item in &active {
+            if item.is_pinned {
+                continue;
+            }
             let expired_explicit = item
                 .expires_at_utc
                 .as_deref()
@@ -64,7 +67,7 @@ impl MemoryConsolidationService {
         }
         active.retain(|m| !archived_ids.contains(&m.id));
 
-        // 1. Privacy-safe deduplication (content_hash for encrypted, Jaccard >= 0.86 for plaintext)
+        // 1. Privacy-safe & polarity-safe deduplication (content_hash for encrypted, same-polarity Jaccard >= 0.86 for plaintext)
         let mut merged_ids = HashSet::new();
         for i in 0..active.len() {
             if merged_ids.contains(&active[i].id) {
@@ -74,12 +77,28 @@ impl MemoryConsolidationService {
                 if merged_ids.contains(&active[j].id) {
                     continue;
                 }
+                if active[i].polarity * active[j].polarity < 0 {
+                    continue; // Never merge opposing preferences
+                }
                 let dup_hash = !active[i].content_hash.is_empty()
                     && active[i].content_hash == active[j].content_hash;
                 let dup_text = !active[i].is_encrypted
                     && !active[j].is_encrypted
                     && token_jaccard(&active[i].content, &active[j].content) >= 0.86;
                 if dup_hash || dup_text {
+                    if active[j].is_pinned && !active[i].is_pinned {
+                        let mut loser = active[i].clone();
+                        loser.status = "archived".to_string();
+                        loser.superseded_by_id = active[j].id.clone();
+                        loser.updated_at_utc = now_iso.clone();
+                        db.upsert_memory_item(&loser)?;
+                        let _ = db.delete_memory_vectors(&loser.id);
+                        merged_ids.insert(loser.id);
+                        report.duplicates_merged += 1;
+                        break;
+                    } else if active[j].is_pinned {
+                        continue; // Keep both pinned memories intact
+                    }
                     let mut loser = active[j].clone();
                     loser.status = "archived".to_string();
                     loser.superseded_by_id = active[i].id.clone();
@@ -93,13 +112,25 @@ impl MemoryConsolidationService {
         }
         active.retain(|m| !merged_ids.contains(&m.id));
 
-        // 2. Archive stale low-importance unaccessed episodic memories (>30d)
+        // 2. Archive stale low-importance uncited episodic memories (>30d & low FSRS retrievability)
+        //    Pinned memories (`is_pinned = 1`) are strictly immune to AutoDream archival!
         let cutoff = now - Duration::days(30);
         let mut decayed_ids = HashSet::new();
         for item in &active {
-            if item.memory_type == "episodic" && item.importance <= 0.45 && item.access_count == 0 {
+            if item.is_pinned {
+                continue;
+            }
+            if item.memory_type == "episodic"
+                && item.importance <= 0.45
+                && item.cited_used_count == 0
+                && item.access_count == 0
+            {
                 if let Ok(created) = DateTime::parse_from_rfc3339(&item.created_at_utc) {
-                    if created.with_timezone(&Utc) < cutoff {
+                    let age_days = ((now - created.with_timezone(&Utc)).num_seconds().max(0)
+                        as f64)
+                        / 86_400.0;
+                    let retrievability = (-age_days / item.stability_days.max(1.0)).exp();
+                    if created.with_timezone(&Utc) < cutoff && retrievability < 0.25 {
                         let mut decayed = item.clone();
                         decayed.status = "archived".to_string();
                         decayed.updated_at_utc = now_iso.clone();

@@ -25,21 +25,26 @@ const PBKDF2_ITERATIONS: u32 = 100_000;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SyncEnvelope {
     version: u32,
+    #[serde(alias = "deviceId")]
     device_id: String,
+    #[serde(alias = "exportedAtUtc")]
     exported_at_utc: String,
     encrypted: bool,
-    #[serde(default)]
+    #[serde(default, alias = "saltB64")]
     salt_b64: String,
-    #[serde(default)]
+    #[serde(default, alias = "nonceB64")]
     nonce_b64: String,
-    #[serde(default)]
+    #[serde(default, alias = "tagB64")]
     tag_b64: String,
+    #[serde(alias = "payloadB64")]
     payload_b64: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SyncPayload {
+    #[serde(default)]
     memories: Vec<SyncMemoryRecord>,
+    #[serde(default)]
     reminders: Vec<Reminder>,
 }
 
@@ -47,18 +52,49 @@ struct SyncPayload {
 struct SyncMemoryRecord {
     id: String,
     category: String,
+    #[serde(default, alias = "memoryKey")]
     memory_key: String,
+    #[serde(default, alias = "plaintextContent", alias = "content")]
     plaintext_content: String,
+    #[serde(default = "default_tier", alias = "sensitivityTier")]
     sensitivity_tier: String,
+    #[serde(default = "default_scopes", alias = "scopeTags")]
     scope_tags: String,
+    #[serde(default, alias = "sceneKey")]
     scene_key: String,
+    #[serde(default = "default_mem_type", alias = "memoryType")]
     memory_type: String,
+    #[serde(default = "default_conf")]
     confidence: f64,
+    #[serde(default = "default_imp")]
     importance: f64,
+    #[serde(default = "default_status")]
     status: String,
+    #[serde(default, alias = "preventRelearn")]
     prevent_relearn: bool,
+    #[serde(default, alias = "contentHash")]
     content_hash: String,
+    #[serde(default, alias = "updatedAtUtc")]
     updated_at_utc: String,
+}
+
+fn default_tier() -> String {
+    "L0".to_string()
+}
+fn default_scopes() -> String {
+    r#"["general"]"#.to_string()
+}
+fn default_mem_type() -> String {
+    "semantic".to_string()
+}
+fn default_conf() -> f64 {
+    0.85
+}
+fn default_imp() -> f64 {
+    0.65
+}
+fn default_status() -> String {
+    "active".to_string()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -68,6 +104,7 @@ pub struct SyncReport {
     pub imported_memories: usize,
     pub imported_tombstones: usize,
     pub imported_reminders: usize,
+    pub rejected_unencrypted_l2: usize,
 }
 
 /// Vendor-neutral Cross-Device Sync over any shared folder (OneDrive / iCloud / Syncthing / NAS).
@@ -234,22 +271,27 @@ impl CrossDeviceSyncService {
                 };
 
                 let peer_payload: SyncPayload = serde_json::from_slice(&payload_bytes)?;
-                self.merge_peer_payload(peer_payload, &mut report)?;
+                self.merge_peer_payload(peer_payload, env.encrypted, &mut report)?;
             }
         }
 
         Ok(report)
     }
 
-    fn merge_peer_payload(&self, peer: SyncPayload, report: &mut SyncReport) -> Result<()> {
+    fn merge_peer_payload(
+        &self,
+        peer: SyncPayload,
+        envelope_encrypted: bool,
+        report: &mut SyncReport,
+    ) -> Result<()> {
         let db = self.memory.db();
         for m in peer.memories {
-            let tier = MemorySensitivityTier::parse(&m.sensitivity_tier);
-            if tier == MemorySensitivityTier::L3VaultSecret {
+            let declared_tier = MemorySensitivityTier::parse(&m.sensitivity_tier);
+            if declared_tier == MemorySensitivityTier::L3VaultSecret {
                 continue;
             }
 
-            // Tombstone-Wins across devices!
+            // Tombstone-Wins across devices! (Tombstones carry zero plaintext, only content_hash)
             if m.status == "forgotten" && m.prevent_relearn {
                 if let Some(local) = db.get_memory_by_id(&m.id)? {
                     if local.status != "forgotten" {
@@ -260,7 +302,7 @@ impl CrossDeviceSyncService {
                     let tomb = CanonicalMemoryItem {
                         id: m.id,
                         category: m.category,
-                        content: "[Synced Tombstone]".to_string(),
+                        content: String::new(),
                         status: "forgotten".to_string(),
                         prevent_relearn: true,
                         sensitivity_tier: m.sensitivity_tier,
@@ -271,6 +313,27 @@ impl CrossDeviceSyncService {
                     db.upsert_memory_item(&tomb)?;
                     report.imported_tombstones += 1;
                 }
+                continue;
+            }
+
+            // Re-classify incoming plaintext to catch spoofed tiers & enforce E2EE requirement for L2
+            let classified =
+                PrivacySensitivityClassifier::classify(&m.plaintext_content, &m.category);
+            let effective_tier = declared_tier.max(classified.tier);
+            if effective_tier == MemorySensitivityTier::L3VaultSecret {
+                continue;
+            }
+            if !envelope_encrypted && effective_tier == MemorySensitivityTier::L2SensitivePrivate {
+                report.rejected_unencrypted_l2 += 1;
+                let _ = db.append_audit_log(
+                    "sync",
+                    "reject_unencrypted_l2",
+                    "blocked",
+                    &format!(
+                        "Rejected active L2 memory '{}' from unencrypted peer sync envelope",
+                        m.id
+                    ),
+                );
                 continue;
             }
 
@@ -300,7 +363,7 @@ impl CrossDeviceSyncService {
                 prevent_relearn: m.prevent_relearn,
                 memory_type: m.memory_type,
                 importance: m.importance,
-                sensitivity_tier: m.sensitivity_tier,
+                sensitivity_tier: effective_tier.code().to_string(),
                 scope_tags: m.scope_tags,
                 scene_key: m.scene_key,
                 content_hash: m.content_hash,
@@ -308,8 +371,8 @@ impl CrossDeviceSyncService {
                 ..Default::default()
             };
 
-            // Re-encrypt L2 with THIS target device's local DPAPI-protected DEK!
-            if tier == MemorySensitivityTier::L2SensitivePrivate {
+            // Re-encrypt L2 with THIS target device's local DPAPI-protected DEK (with V8 AAD)!
+            if effective_tier == MemorySensitivityTier::L2SensitivePrivate {
                 let summary = ReversiblePseudonymizer::build_safe_search_summary(
                     &m.plaintext_content,
                     &scopes,

@@ -80,6 +80,48 @@ impl PreferenceExtractionService {
         out
     }
 
+    /// Queues an L2 sensitive memory encrypted (AES-256-GCM AAD v1) in `pending_memory_proposals`
+    /// with a safe scrubbed preview, awaiting explicit Option A user approval.
+    pub fn queue_l2_proposal(
+        &self,
+        content: &str,
+        category: &str,
+        memory_type: &str,
+        memory_key: &str,
+    ) -> Result<String> {
+        let now = Utc::now().to_rfc3339();
+        let classified = PrivacySensitivityClassifier::classify(content, category);
+        let safe_preview =
+            ReversiblePseudonymizer::build_safe_search_summary(content, &classified.scopes);
+        let mut proposal = PendingMemoryProposal {
+            id: uuid::Uuid::new_v4().to_string(),
+            proposed_content: content.to_string(),
+            category: category.to_string(),
+            memory_type: memory_type.to_string(),
+            memory_key: memory_key.to_string(),
+            sensitivity_tier: "L2".to_string(),
+            scope_tags: serde_json::to_string(&classified.scopes)?,
+            scene_key: classified.scene_key,
+            confidence: 0.78,
+            evidence_quote: String::new(),
+            is_encrypted: false,
+            ciphertext_blob: None,
+            nonce_b64: String::new(),
+            tag_b64: String::new(),
+            status: "pending".to_string(),
+            created_at_utc: now,
+            resolved_at_utc: None,
+            proposal_kind: "sensitive_l2".to_string(),
+            conflicting_memory_id: String::new(),
+            aad_version: 0,
+        };
+        self.memory
+            .crypto()
+            .encrypt_proposal_in_place(&mut proposal, &safe_preview)?;
+        self.memory.db().insert_pending_proposal(&proposal)?;
+        Ok(proposal.id)
+    }
+
     pub fn process_user_turn(
         &self,
         user_message: &str,
@@ -168,35 +210,9 @@ impl PreferenceExtractionService {
             }
             MemorySensitivityTier::L2SensitivePrivate => {
                 // Option A: queue encrypted in pending_memory_proposals awaiting user approval
-                let now = Utc::now().to_rfc3339();
-                let safe_preview = ReversiblePseudonymizer::build_safe_search_summary(
-                    &normalized,
-                    &classified.scopes,
-                );
-                let mut proposal = PendingMemoryProposal {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    proposed_content: normalized,
-                    category: "preference".to_string(),
-                    memory_type: "belief".to_string(),
-                    memory_key: String::new(),
-                    sensitivity_tier: "L2".to_string(),
-                    scope_tags: serde_json::to_string(&classified.scopes)?,
-                    scene_key: classified.scene_key,
-                    confidence: 0.78,
-                    evidence_quote: String::new(),
-                    is_encrypted: false,
-                    ciphertext_blob: None,
-                    nonce_b64: String::new(),
-                    tag_b64: String::new(),
-                    status: "pending".to_string(),
-                    created_at_utc: now,
-                    resolved_at_utc: None,
-                };
-                self.memory
-                    .crypto()
-                    .encrypt_proposal_in_place(&mut proposal, &safe_preview)?;
-                self.memory.db().insert_pending_proposal(&proposal)?;
-                outcome.queued_proposal_ids.push(proposal.id);
+                let proposal_id =
+                    self.queue_l2_proposal(&normalized, "preference", "belief", "")?;
+                outcome.queued_proposal_ids.push(proposal_id);
             }
             MemorySensitivityTier::L0General | MemorySensitivityTier::L1PersonalPreference => {
                 if let Some(saved) = self.memory.add_or_evolve_memory(
