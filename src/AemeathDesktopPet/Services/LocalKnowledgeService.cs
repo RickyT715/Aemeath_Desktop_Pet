@@ -20,6 +20,20 @@ public sealed record KnowledgeIndexReport(
     int RedactedSecrets,
     string Message);
 
+public sealed record ExpandedChunkResult(
+    string DocumentId,
+    string RelativePath,
+    int StartLine,
+    int EndLine,
+    int TotalLines,
+    string Content,
+    string SectionBreadcrumb = "")
+{
+    public string CitationLabel => string.IsNullOrWhiteSpace(SectionBreadcrumb)
+        ? $"[Doc: {RelativePath}#L{StartLine}-L{EndLine}]"
+        : $"[Doc: {RelativePath}#L{StartLine}-L{EndLine} | {SectionBreadcrumb}]";
+}
+
 /// <summary>
 /// Local-first, host-authoritative Hybrid RAG indexing engine backed by SQLite FTS5 + local
 /// character/token semantic vectors fused with Reciprocal Rank Fusion (RRF).
@@ -229,7 +243,7 @@ public sealed partial class LocalKnowledgeService : IDisposable
             else
             {
                 var docTexts = rrfCandidates
-                    .Select(h => BuildContextualChunkText(h.RelativePath, h.StartLine, h.EndLine, h.Snippet))
+                    .Select(h => BuildContextualChunkText(h.RelativePath, h.StartLine, h.EndLine, h.Snippet, h.SectionBreadcrumb))
                     .ToList();
 
                 List<(int Index, double Score)>? reranked = _governor != null
@@ -352,8 +366,157 @@ public sealed partial class LocalKnowledgeService : IDisposable
         return (embeddedTotal, false);
     }
 
-    public static string BuildContextualChunkText(string relativePath, int startLine, int endLine, string content)
-        => $"[Doc: {relativePath} | Lines {startLine}-{endLine}]\n{content}";
+    public static string BuildContextualChunkText(
+        string relativePath,
+        int startLine,
+        int endLine,
+        string content,
+        string? sectionBreadcrumb = null)
+        => string.IsNullOrWhiteSpace(sectionBreadcrumb)
+            ? $"[Doc: {relativePath} | Lines {startLine}-{endLine}]\n{content}"
+            : $"[Doc: {relativePath} | Lines {startLine}-{endLine} | {sectionBreadcrumb}]\n{content}";
+
+    /// <summary>
+    /// RAG v4 ReadAgent-style line expansion (`kb.expand_lines`): safely expands a retrieved
+    /// chunk range by `padLines` above and below inside an indexed allowlisted document.
+    /// </summary>
+    public ExpandedChunkResult? ExpandChunkContext(
+        string docId,
+        int startLine,
+        int endLine,
+        int padLines = 12)
+    {
+        if (string.IsNullOrWhiteSpace(docId))
+            return null;
+
+        var doc = _db.GetKnowledgeDocument(docId);
+        if (doc == null)
+            return null;
+
+        var (resolvedId, rootId, relPath, fullPath, _) = doc.Value;
+        var root = _db.ListKnowledgeRoots().FirstOrDefault(r => string.Equals(r.Id, rootId, StringComparison.Ordinal));
+        if (root == null)
+            return null;
+
+        try
+        {
+            var rootWithSep = root.FolderPath.EndsWith(Path.DirectorySeparatorChar)
+                ? root.FolderPath
+                : root.FolderPath + Path.DirectorySeparatorChar;
+            var canonicalFull = Path.GetFullPath(fullPath);
+            if (!canonicalFull.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            var fi = new FileInfo(canonicalFull);
+            if (!fi.Exists || fi.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                return null;
+
+            var ext = Path.GetExtension(canonicalFull);
+            var rawText = ExtractDocumentText(canonicalFull, ext);
+            if (string.IsNullOrEmpty(rawText))
+                return null;
+
+            var lines = rawText.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+            if (lines.Length == 0)
+                return null;
+
+            var safePad = Math.Clamp(padLines, 0, 100);
+            var clampedStart = Math.Clamp(Math.Min(startLine, endLine) - safePad, 1, lines.Length);
+            var clampedEnd = Math.Clamp(Math.Max(startLine, endLine) + safePad, clampedStart, lines.Length);
+
+            var slice = string.Join('\n', lines[(clampedStart - 1)..clampedEnd]);
+            var (clean, _) = ContextCaptureService.RedactSensitiveText(slice);
+            var breadcrumbs = ComputeLineBreadcrumbs(lines);
+            var breadcrumb = ResolveChunkBreadcrumb(breadcrumbs, clampedStart - 1, clampedEnd);
+
+            return new ExpandedChunkResult(
+                DocumentId: resolvedId,
+                RelativePath: relPath,
+                StartLine: clampedStart,
+                EndLine: clampedEnd,
+                TotalLines: lines.Length,
+                Content: clean,
+                SectionBreadcrumb: breadcrumb);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Computes per-line hierarchical Markdown heading breadcrumbs (e.g. `# Title > ## Section > ### Sub`),
+    /// skipping headings inside fenced code blocks (``` or ~~~).
+    /// </summary>
+    public static string[] ComputeLineBreadcrumbs(string[] lines)
+    {
+        var result = new string[lines.Length];
+        var stack = new string?[7]; // levels 1..6
+        var inFence = false;
+
+        for (var i = 0; i < lines.Length; i++)
+        {
+            var trimmed = lines[i].TrimStart();
+            if (trimmed.StartsWith("```", StringComparison.Ordinal) || trimmed.StartsWith("~~~", StringComparison.Ordinal))
+            {
+                inFence = !inFence;
+                result[i] = BuildBreadcrumbString(stack);
+                continue;
+            }
+
+            if (!inFence)
+            {
+                var headingMatch = MarkdownHeadingRegex().Match(trimmed);
+                if (headingMatch.Success)
+                {
+                    var hashes = headingMatch.Groups[1].Value;
+                    var title = headingMatch.Groups[2].Value.Trim().TrimEnd('#').Trim();
+                    var level = hashes.Length;
+                    if (level is >= 1 and <= 6 && !string.IsNullOrEmpty(title))
+                    {
+                        stack[level] = $"{hashes} {title}";
+                        for (var deeper = level + 1; deeper <= 6; deeper++)
+                            stack[deeper] = null;
+                    }
+                }
+            }
+
+            result[i] = BuildBreadcrumbString(stack);
+        }
+
+        return result;
+    }
+
+    private static string BuildBreadcrumbString(string?[] stack)
+    {
+        var parts = new List<string>(6);
+        for (var level = 1; level <= 6; level++)
+        {
+            if (!string.IsNullOrEmpty(stack[level]))
+                parts.Add(stack[level]!);
+        }
+        return parts.Count == 0 ? "" : string.Join(" > ", parts);
+    }
+
+    private static string ResolveChunkBreadcrumb(string[] lineBreadcrumbs, int startIdx, int endExclusive)
+    {
+        var best = "";
+        var bestDepth = -1;
+        var limit = Math.Min(endExclusive, lineBreadcrumbs.Length);
+        for (var i = Math.Max(0, startIdx); i < limit; i++)
+        {
+            var bc = lineBreadcrumbs[i];
+            if (string.IsNullOrEmpty(bc))
+                continue;
+            var depth = bc.Count(c => c == '>');
+            if (depth > bestDepth)
+            {
+                bestDepth = depth;
+                best = bc;
+            }
+        }
+        return best;
+    }
 
     private async Task<List<KnowledgeSearchHit>> SearchDenseSq8VectorsAsync(
         string query,
@@ -493,7 +656,7 @@ public sealed partial class LocalKnowledgeService : IDisposable
 
         var existingHashes = _db.GetDocumentHashesForRoot(root.Id);
         var validPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var pendingBatch = new List<(string DocId, string RootId, string RelativePath, string FullPath, string ContentHash, int LineCount, IReadOnlyList<(string ChunkId, int StartLine, int EndLine, string Content, int RedactedCount)> Chunks)>();
+        var pendingBatch = new List<(string DocId, string RootId, string RelativePath, string FullPath, string ContentHash, int LineCount, IReadOnlyList<(string ChunkId, int StartLine, int EndLine, string Content, int RedactedCount, string SectionBreadcrumb)> Chunks)>();
         var pendingVectors = new List<(string ChunkId, string Model, float[] Vector)>();
 
         var indexed = 0;
@@ -540,7 +703,11 @@ public sealed partial class LocalKnowledgeService : IDisposable
             var docId = existing.DocId ?? Guid.NewGuid().ToString("N")[..12];
             var relPath = Path.GetRelativePath(root.FolderPath, filePath).Replace('\\', '/');
             var lines = rawText.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
-            var chunks = new List<(string ChunkId, int StartLine, int EndLine, string Content, int RedactedCount)>();
+            var lineBreadcrumbs = string.Equals(ext, ".md", StringComparison.OrdinalIgnoreCase)
+                                  || string.Equals(ext, ".txt", StringComparison.OrdinalIgnoreCase)
+                ? ComputeLineBreadcrumbs(lines)
+                : Array.Empty<string>();
+            var chunks = new List<(string ChunkId, int StartLine, int EndLine, string Content, int RedactedCount, string SectionBreadcrumb)>();
 
             var step = Math.Max(1, ChunkLines - ChunkOverlap);
             for (var start = 0; start < lines.Length; start += step)
@@ -552,9 +719,13 @@ public sealed partial class LocalKnowledgeService : IDisposable
 
                 var (clean, redCount) = ContextCaptureService.RedactSensitiveText(slice);
                 redactedTotal += redCount;
+                var breadcrumb = lineBreadcrumbs.Length > 0
+                    ? ResolveChunkBreadcrumb(lineBreadcrumbs, start, end)
+                    : "";
                 var chunkId = Guid.NewGuid().ToString("N")[..12];
-                chunks.Add((chunkId, start + 1, end, clean, redCount));
-                pendingVectors.Add((chunkId, LocalVectorModel, ComputeLocalSemanticVector(clean)));
+                chunks.Add((chunkId, start + 1, end, clean, redCount, breadcrumb));
+                var vecInput = string.IsNullOrWhiteSpace(breadcrumb) ? clean : $"{breadcrumb}\n{clean}";
+                pendingVectors.Add((chunkId, LocalVectorModel, ComputeLocalSemanticVector(vecInput)));
 
                 if (end >= lines.Length)
                     break;
@@ -567,7 +738,7 @@ public sealed partial class LocalKnowledgeService : IDisposable
         // Single atomic WAL transaction for all updated documents + vectors
         if (pendingBatch.Count > 0)
         {
-            _db.ReplaceKnowledgeDocumentsBatch(pendingBatch);
+            _db.ReplaceKnowledgeDocumentsBatchWithBreadcrumbs(pendingBatch);
             if (pendingVectors.Count > 0)
                 _db.UpsertChunkVectorsBatch(pendingVectors);
         }
@@ -903,6 +1074,7 @@ public sealed partial class LocalKnowledgeService : IDisposable
 
     private static IEnumerable<string> EnumerateSafeFiles(string rootDir)
     {
+        var ignoreRules = LoadAemeathIgnoreRules(rootDir);
         var stack = new Stack<string>();
         stack.Push(rootDir);
         var rootWithSep = rootDir.EndsWith(Path.DirectorySeparatorChar)
@@ -927,6 +1099,9 @@ public sealed partial class LocalKnowledgeService : IDisposable
                     var fullSub = Path.GetFullPath(sub);
                     if (!fullSub.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase))
                         continue;
+                    var relSub = Path.GetRelativePath(rootDir, fullSub).Replace('\\', '/');
+                    if (IsIgnoredByRules(relSub, di.Name, isDirectory: true, ignoreRules))
+                        continue;
                     stack.Push(fullSub);
                 }
                 catch { }
@@ -939,14 +1114,114 @@ public sealed partial class LocalKnowledgeService : IDisposable
 
             foreach (var f in files)
             {
+                var fileName = Path.GetFileName(f);
+                if (string.Equals(fileName, ".aemeathignore", StringComparison.OrdinalIgnoreCase))
+                    continue;
                 if (!SupportedExtensions.Contains(Path.GetExtension(f)))
                     continue;
                 var fullFile = Path.GetFullPath(f);
                 if (!fullFile.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase))
                     continue;
+                var relFile = Path.GetRelativePath(rootDir, fullFile).Replace('\\', '/');
+                if (IsIgnoredByRules(relFile, fileName, isDirectory: false, ignoreRules))
+                    continue;
                 yield return fullFile;
             }
         }
+    }
+
+    internal static List<(Regex Pattern, bool DirectoryOnly, bool MatchPath)> LoadAemeathIgnoreRules(string rootDir)
+    {
+        var rules = new List<(Regex, bool, bool)>();
+        var ignorePath = Path.Combine(rootDir, ".aemeathignore");
+        if (!File.Exists(ignorePath))
+            return rules;
+
+        try
+        {
+            foreach (var rawLine in File.ReadLines(ignorePath, Encoding.UTF8))
+            {
+                var line = rawLine.Trim();
+                if (string.IsNullOrEmpty(line) || line.StartsWith('#'))
+                    continue;
+
+                var dirOnly = line.EndsWith('/');
+                var pattern = line.Trim('/');
+                if (string.IsNullOrEmpty(pattern))
+                    continue;
+
+                var matchPath = pattern.Contains('/');
+                var regexPattern = ConvertGlobToRegex(pattern);
+                rules.Add((new Regex(regexPattern, RegexOptions.IgnoreCase | RegexOptions.Compiled), dirOnly, matchPath));
+            }
+        }
+        catch
+        {
+            // Ignore unreadable .aemeathignore files safely
+        }
+
+        return rules;
+    }
+
+    private static bool IsIgnoredByRules(
+        string normalizedRelativePath,
+        string name,
+        bool isDirectory,
+        List<(Regex Pattern, bool DirectoryOnly, bool MatchPath)> rules)
+    {
+        if (rules.Count == 0)
+            return false;
+
+        foreach (var (pattern, dirOnly, matchPath) in rules)
+        {
+            if (dirOnly && !isDirectory)
+                continue;
+
+            if (matchPath)
+            {
+                if (pattern.IsMatch(normalizedRelativePath))
+                    return true;
+            }
+            else if (pattern.IsMatch(name) || pattern.IsMatch(normalizedRelativePath))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string ConvertGlobToRegex(string glob)
+    {
+        var sb = new StringBuilder("^");
+        for (var i = 0; i < glob.Length; i++)
+        {
+            var ch = glob[i];
+            if (ch == '*')
+            {
+                if (i + 1 < glob.Length && glob[i + 1] == '*')
+                {
+                    sb.Append(".*");
+                    i++;
+                    if (i + 1 < glob.Length && glob[i + 1] == '/')
+                        i++;
+                }
+                else
+                {
+                    sb.Append("[^/]*");
+                }
+            }
+            else if (ch == '?')
+            {
+                sb.Append("[^/]");
+            }
+            else
+            {
+                sb.Append(Regex.Escape(ch.ToString()));
+            }
+        }
+        sb.Append('$');
+        return sb.ToString();
     }
 
     public static string? NormalizeSafeFolderPath(string path)
@@ -1015,4 +1290,7 @@ public sealed partial class LocalKnowledgeService : IDisposable
 
     [GeneratedRegex(@"[a-z0-9_]{2,}", RegexOptions.Compiled)]
     private static partial Regex TokenRegex();
+
+    [GeneratedRegex(@"^(#{1,6})\s+(.+)$", RegexOptions.Compiled)]
+    private static partial Regex MarkdownHeadingRegex();
 }

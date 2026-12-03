@@ -23,17 +23,104 @@ logger = logging.getLogger(__name__)
 
 _L3_PATTERN = re.compile(
     r"(?i)(密码|银行卡号|信用卡号|身份证号|护照号|助记词|私钥|password|passcode|"
-    r"api[\s_-]?key|secret[\s_-]?key|credit[\s_-]?card|ssn|private\s+key|\b\d{17}[\dXx]\b)"
+    r"api[\s_-]?key|secret[\s_-]?key|credit[\s_-]?card|ssn|private\s+key|"
+    r"sk-(?:ant-|proj-)?[a-zA-Z0-9_\-]{12,}|AIza[0-9A-Za-z\-_]{20,})"
 )
+_CANDIDATE_CARD_RE = re.compile(r"(?<!\d)\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4}(?!\d)")
+_CANDIDATE_CN_ID_RE = re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)")
+_CN_ID_WEIGHTS = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
+_CN_ID_CHECK_CHARS = "10X98765432"
+
 _L2_PATTERN = re.compile(
     r"(?i)(过敏|哮喘|糖尿病|高血压|医院|焦虑|抑郁|失眠|工资|月薪|年薪|存款|负债|房贷|"
-    r"月预算|家庭住址|住址|手机号|allergic|allergy|medical|diagnosis|salary|income|"
-    r"mortgage|debt|home\s+address|phone\s+number|\b1[3-9]\d{9}\b)"
+    r"月预算|家庭住址|住址|住在|手机号|我叫[\u4e00-\u9fffA-Za-z]{2,8}|allergic|allergy|"
+    r"medical|diagnosis|salary|income|mortgage|debt|home\s+address|phone\s+number|"
+    r"my\s+(?:real\s+)?name\s+is|\b1[3-9]\d{9}\b|\b[\w.+-]+@[\w-]+\.[\w.-]+\b)"
 )
 _L1_PATTERN = re.compile(
     r"(?i)(喜欢|不喜欢|讨厌|偏好|习惯|爱吃|不吃|忌口|咖啡|奶茶|作息|早起|熬夜|游戏|音乐|"
     r"prefer|favorite|favourite|hobby|coffee|spicy|vegetarian)"
 )
+
+_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9.-])"
+)
+_CN_PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+_INTL_PHONE_RE = re.compile(
+    r"(?<!\d)(?:\+\d{1,3}[-\s]?)?\(?\d{3}\)?[-\s]?\d{3,4}[-\s]?\d{4}(?!\d)"
+)
+_CN_NAME_RE = re.compile(
+    r"(?P<prefix>(?:我叫|真名叫|真名是|本名叫|本名是|名字叫|名字是|妻子叫|老婆叫|丈夫叫|老公叫|伴侣叫|朋友叫|医生叫|联系人(?:是|叫)?))"
+    r"(?P<name>[\u4e00-\u9fff]{2,4})"
+)
+_EN_NAME_RE = re.compile(
+    r"(?P<prefix>(?:my\s+(?:real\s+)?name\s+is|called|wife\s+is|husband\s+is|doctor\s+is|dr\.?)\s+)"
+    r"(?P<name>[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)",
+    re.IGNORECASE,
+)
+_CN_ADDR_RE = re.compile(
+    r"(?:[\u4e00-\u9fff]{2,6}(?:省|市))?[\u4e00-\u9fff]{2,8}(?:区|县|镇|街道)"
+    r"[\u4e00-\u9fff0-9\-]{2,24}(?:路|街|道|巷|小区|花园|大厦|广场|苑|号|栋|单元|室)?|"
+    r"(?<=住在)[\u4e00-\u9fff0-9\-]{3,20}(?:小区|花园|路|街|号|栋|区|市)?"
+)
+_EN_ADDR_RE = re.compile(
+    r"\b\d{1,5}\s+[A-Za-z0-9.\s]{2,28}\b(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Way|Court|Ct)\.?\b",
+    re.IGNORECASE,
+)
+_AMOUNT_RE = re.compile(
+    r"(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*\d[\d,]*(?:\.\d+)?|"
+    r"\d[\d,]*(?:\.\d+)?\s*(?:万元|万块|千元|元|块钱|人民币|美元|RMB|USD|CNY))",
+    re.IGNORECASE,
+)
+_CN_ORG_RE = re.compile(r"[\u4e00-\u9fff]{2,10}(?:医院|诊所|银行|有限公司|股份有限公司|集团)")
+
+
+def _is_valid_luhn(raw: str) -> bool:
+    digits = [int(ch) for ch in raw if ch.isdigit()]
+    if len(digits) != 16 or len(set(digits)) == 1:
+        return False
+    total = 0
+    for idx, d in enumerate(reversed(digits)):
+        if idx % 2 == 1:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return total % 10 == 0
+
+
+def _is_valid_cn_id(raw: str) -> bool:
+    s = raw.strip()
+    if len(s) != 18 or not s[:17].isdigit() or s[:17] == "0" * 17:
+        return False
+    total = sum(int(s[i]) * _CN_ID_WEIGHTS[i] for i in range(17))
+    return s[17].upper() == _CN_ID_CHECK_CHARS[total % 11]
+
+
+def _mask_l2_pii_summary(content: str) -> str:
+    """Scrub direct L2 PII before queuing into pending_memory_proposals."""
+    text = (content or "").strip()
+    if not text:
+        return "[L2 Redacted Pending Approval]"
+
+    text = _EMAIL_RE.sub("[CONTACT_REDACTED]", text)
+    text = _CN_PHONE_RE.sub("[PHONE_REDACTED]", text)
+    text = _INTL_PHONE_RE.sub("[PHONE_REDACTED]", text)
+    text = _CN_NAME_RE.sub(r"\g<prefix>[PERSON_REDACTED]", text)
+    text = _EN_NAME_RE.sub(r"\g<prefix>[PERSON_REDACTED]", text)
+    text = _CN_ADDR_RE.sub("[ADDRESS_REDACTED]", text)
+    text = _EN_ADDR_RE.sub("[ADDRESS_REDACTED]", text)
+    text = _AMOUNT_RE.sub("[AMOUNT_REDACTED]", text)
+    text = _CN_ORG_RE.sub("[ORG_REDACTED]", text)
+    text = re.sub(r"\s{2,}", " ", text).strip()
+    return f"[L2 Redacted Pending Approval] {text}"[:260]
+
+
+def _expand_fts_with_cjk_bigrams(text: str) -> str:
+    from aemeath_agent.tools.retrieve_memory import _extract_cjk_bigrams
+
+    bigrams = _extract_cjk_bigrams(text, max_bigrams=500)
+    return f"{text}\n{' '.join(bigrams)}" if bigrams else text
 
 
 def _compute_content_hash(content: str) -> str:
@@ -46,7 +133,10 @@ def _compute_content_hash(content: str) -> str:
 def _classify_sensitivity(content: str, category: str) -> str:
     text = (content or "").strip()
     cat = (category or "").strip().lower()
-    if _L3_PATTERN.search(text) or cat in ("secret", "credential", "vault"):
+    has_validated_l3_id = any(
+        _is_valid_cn_id(m.group(0)) for m in _CANDIDATE_CN_ID_RE.finditer(text)
+    ) or any(_is_valid_luhn(m.group(0)) for m in _CANDIDATE_CARD_RE.finditer(text))
+    if _L3_PATTERN.search(text) or has_validated_l3_id or cat in ("secret", "credential", "vault"):
         return "L3"
     if _L2_PATTERN.search(text) or cat in ("health", "finance", "private", "medical"):
         return "L2"
@@ -130,23 +220,41 @@ def _sync_to_canonical_db(
         cat_map = {"facts": "fact", "preferences": "preference", "episodes": "episode"}
         canonical_cat = cat_map.get(category, category)
 
-        # Option A: L2 sensitive items extracted from Python never write plaintext into memory_items
-        # or ChromaDB — queue them into pending_memory_proposals for C# host encryption & approval!
+        # Option A (V8 Security SEC-11): L2 sensitive items extracted from Python NEVER write raw
+        # PII into memory_items, ChromaDB, or pending_memory_proposals.proposed_content!
         if tier == "L2" and _table_exists(conn, "pending_memory_proposals"):
             prop_id = uuid.uuid4().hex[:12]
-            conn.execute(
-                """
-                INSERT INTO pending_memory_proposals(
-                    id, proposed_content, category, memory_type, memory_key,
-                    sensitivity_tier, scope_tags, scene_key, confidence,
-                    evidence_quote, is_encrypted, ciphertext_blob, nonce_b64,
-                    tag_b64, status, created_at_utc, resolved_at_utc
+            masked_summary = _mask_l2_pii_summary(content)
+            prop_cols = _table_columns(conn, "pending_memory_proposals")
+            if "proposal_kind" in prop_cols and "aad_version" in prop_cols:
+                conn.execute(
+                    """
+                    INSERT INTO pending_memory_proposals(
+                        id, proposed_content, category, memory_type, memory_key,
+                        sensitivity_tier, scope_tags, scene_key, confidence,
+                        evidence_quote, is_encrypted, ciphertext_blob, nonce_b64,
+                        tag_b64, proposal_kind, conflicting_memory_id, aad_version,
+                        status, created_at_utc, resolved_at_utc
+                    )
+                    VALUES(?, ?, ?, 'belief', '', 'L2', '["general"]', 'personal_private',
+                           0.72, '', 0, NULL, '', '', 'sensitive_l2', '', 0, 'pending', ?, NULL)
+                    """,
+                    (prop_id, masked_summary, canonical_cat, now_iso),
                 )
-                VALUES(?, ?, ?, 'belief', '', 'L2', '["general"]', 'personal_private',
-                       0.72, '', 0, NULL, '', '', 'pending', ?, NULL)
-                """,
-                (prop_id, content, canonical_cat, now_iso),
-            )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO pending_memory_proposals(
+                        id, proposed_content, category, memory_type, memory_key,
+                        sensitivity_tier, scope_tags, scene_key, confidence,
+                        evidence_quote, is_encrypted, ciphertext_blob, nonce_b64,
+                        tag_b64, status, created_at_utc, resolved_at_utc
+                    )
+                    VALUES(?, ?, ?, 'belief', '', 'L2', '["general"]', 'personal_private',
+                           0.72, '', 0, NULL, '', '', 'pending', ?, NULL)
+                    """,
+                    (prop_id, masked_summary, canonical_cat, now_iso),
+                )
             conn.commit()
             return False, f"Queued L2 private memory for confirmation ({prop_id})."
 
@@ -192,7 +300,7 @@ def _sync_to_canonical_db(
         if _table_exists(conn, "memory_fts"):
             conn.execute(
                 "INSERT INTO memory_fts(memory_id, content_text) VALUES(?, ?)",
-                (mem_id, f"{canonical_cat} {content}"),
+                (mem_id, _expand_fts_with_cjk_bigrams(f"{canonical_cat} {content}")),
             )
 
         conn.commit()

@@ -96,8 +96,8 @@ public sealed partial class CanonicalMemoryManager
     }
 
     /// <summary>
-    /// Ranked cognitive retrieval using Stanford tripartite scoring (Recency x Importance x Relevance)
-    /// + FTS5 + synaptic access reinforcement + optional 1-hop Zettelkasten associative graph expansion.
+    /// Ranked cognitive retrieval using Stanford/FSRS scoring + FTS5 + CRAG Abstention Gate
+    /// + optional 1-hop Zettelkasten associative graph expansion with JIT Top-K L2 decryption.
     /// </summary>
     public List<CanonicalMemoryItem> RecallForContext(
         string? query,
@@ -106,16 +106,38 @@ public sealed partial class CanonicalMemoryManager
         bool recordAccess = true)
     {
         var now = DateTime.UtcNow;
-        var active = LoadActiveRecallableMemories(now);
+        var active = LoadActiveRecallableMemories(now, decryptAll: false);
         if (active.Count == 0)
             return new List<CanonicalMemoryItem>();
 
         var ranked = RankMemories(active, query, now);
+        if (!string.IsNullOrWhiteSpace(query))
+        {
+            var ftsIds = new HashSet<string>(_db.SearchMemoryFts(query, limit: 20).Select(x => x.MemoryId), StringComparer.Ordinal);
+            var inferredScopes = PrivacySensitivityClassifier.InferQueryScopes(query);
+
+            ranked = ranked
+                .Where(r =>
+                {
+                    if (ftsIds.Contains(r.Item.Id) || r.Relevance >= 0.10)
+                        return true;
+                    var itemScopes = PrivacySensitivityClassifier.ParseScopeTags(r.Item.ScopeTagsJson);
+                    return itemScopes.Any(s => s != "general" && inferredScopes.Contains(s, StringComparer.OrdinalIgnoreCase));
+                })
+                .ToList();
+
+            if (ranked.Count == 0)
+                return new List<CanonicalMemoryItem>();
+        }
+
         var primaryCount = includeAssociativeHops ? Math.Max(1, maxItems - 2) : maxItems;
         var selected = ranked.Take(primaryCount).Select(r => r.Item).ToList();
 
-        if (includeAssociativeHops && selected.Count < maxItems)
+        if (includeAssociativeHops && selected.Count > 0 && selected.Count < maxItems)
             ExpandAssociativeHops(selected, active, maxItems);
+
+        // V8 JIT Top-K Decryption: decrypt ONLY the final returned Top-K items!
+        DecryptAllInPlace(selected);
 
         if (recordAccess && selected.Count > 0)
             _db.RecordMemoryAccess(selected.Select(m => m.Id));
@@ -124,13 +146,13 @@ public sealed partial class CanonicalMemoryManager
     }
 
     /// <summary>
-    /// V7 4-Way Hybrid RRF Memory Recall:
-    /// Channel 1: Embedded Vector DB (Qwen3-Embedding-0.6B SQ8 SIMD or local-semantic-hash-v1 fallback)
+    /// V8 4-Way Hybrid RRF Memory Recall with CRAG Abstention Gate &amp; JIT Top-K Decryption:
+    /// Channel 1: Embedded Vector DB (Coverage-gated Qwen3-Embedding-0.6B SQ8 / local-semantic-hash-v1 union)
     /// Channel 2: SQLite FTS5 BM25 (with CJK bigrams)
-    /// Channel 3: Stanford Tripartite Cognitive Ranking (Recency x Importance x Relevance + access boost)
-    /// Channel 4: 1-hop Zettelkasten Entity Graph + SimpleMem Intent-Aware Scope Boost
+    /// Channel 3: FSRS + Stanford Cognitive Ranking (Stability x Importance x Relevance + citation boost)
+    /// Channel 4: 1-hop Zettelkasten Entity Graph (PPR hub-damped) + SimpleMem 12-Domain Scope Boost
     /// Optional stage: Qwen3-Reranker cross-encoder refinement.
-    /// NEVER recalls L3 Vault secrets.
+    /// NEVER recalls L3 Vault secrets; abstains cleanly (returns 0) when query has zero grounded signals!
     /// </summary>
     public async Task<(List<CanonicalMemoryItem> Items, MemoryRecallTelemetry Telemetry)> RecallForContextAsync(
         string? query,
@@ -142,7 +164,7 @@ public sealed partial class CanonicalMemoryManager
         var sw = Stopwatch.StartNew();
         var now = DateTime.UtcNow;
         var inferredScopes = PrivacySensitivityClassifier.InferQueryScopes(query);
-        var active = LoadActiveRecallableMemories(now);
+        var active = LoadActiveRecallableMemories(now, decryptAll: false);
 
         if (active.Count == 0)
         {
@@ -164,6 +186,7 @@ public sealed partial class CanonicalMemoryManager
         if (string.IsNullOrWhiteSpace(query))
         {
             var top = RankMemories(active, null, now).Take(maxItems).Select(r => r.Item).ToList();
+            DecryptAllInPlace(top);
             if (recordAccess && top.Count > 0)
                 _db.RecordMemoryAccess(top.Select(m => m.Id));
             sw.Stop();
@@ -183,6 +206,7 @@ public sealed partial class CanonicalMemoryManager
 
         var byId = active.ToDictionary(m => m.Id, StringComparer.Ordinal);
         var rrfScores = new Dictionary<string, double>(StringComparer.Ordinal);
+        var groundedIds = new HashSet<string>(StringComparer.Ordinal);
         const double rrfK = 60.0;
 
         void AddRrfRankings(IEnumerable<string> orderedIds, double weight)
@@ -197,9 +221,10 @@ public sealed partial class CanonicalMemoryManager
             }
         }
 
-        // Channel 1: Embedded Dense Vector DB
+        // Channel 1: Embedded Dense Vector DB (Coverage-Gated Neural Union)
         var usedVectors = false;
         var modelUsed = "none";
+        var vecHitIds = new List<string>();
         if (_vectorIndex != null)
         {
             var (vecHits, usedModel) = await _vectorIndex.SearchVectorsAsync(query, topK: 20, ct).ConfigureAwait(false);
@@ -207,7 +232,15 @@ public sealed partial class CanonicalMemoryManager
             if (vecHits.Count > 0)
             {
                 usedVectors = true;
-                AddRrfRankings(vecHits.Select(h => h.MemoryId), weight: 0.42);
+                foreach (var (memId, _) in vecHits)
+                {
+                    if (byId.ContainsKey(memId))
+                    {
+                        vecHitIds.Add(memId);
+                        groundedIds.Add(memId);
+                    }
+                }
+                AddRrfRankings(vecHitIds, weight: 0.42);
             }
         }
 
@@ -215,22 +248,57 @@ public sealed partial class CanonicalMemoryManager
         var ftsHits = _db.SearchMemoryFts(query, limit: 20);
         var usedFts = ftsHits.Count > 0;
         if (usedFts)
+        {
+            foreach (var (memId, _) in ftsHits)
+            {
+                if (byId.ContainsKey(memId))
+                    groundedIds.Add(memId);
+            }
             AddRrfRankings(ftsHits.Select(h => h.MemoryId), weight: 0.28);
+        }
 
-        // Channel 3: Stanford Tripartite Cognitive Ranking
+        // Channel 3: Stanford / FSRS Cognitive Ranking (scored over SearchSummary for encrypted L2 — zero bulk decrypt!)
         var tripartite = RankMemories(active, query, now);
-        AddRrfRankings(tripartite.Take(20).Select(r => r.Item.Id), weight: 0.22);
+        foreach (var r in tripartite)
+        {
+            if (r.Relevance >= 0.10)
+                groundedIds.Add(r.Item.Id);
+        }
 
-        // Channel 4: SimpleMem Scope Alignment bonus (boosts dining+health allergies when asking about meals, etc.)
+        // Channel 4: SimpleMem Scope Alignment bonus (explicit non-general overlap only)
         foreach (var item in active)
         {
             var itemScopes = PrivacySensitivityClassifier.ParseScopeTags(item.ScopeTagsJson);
             var scopeOverlap = itemScopes.Any(s => s != "general" && inferredScopes.Contains(s, StringComparer.OrdinalIgnoreCase));
             if (scopeOverlap)
+            {
+                groundedIds.Add(item.Id);
                 rrfScores[item.Id] = rrfScores.GetValueOrDefault(item.Id) + (0.08 / (rrfK + 5.0));
+            }
         }
 
+        // V8 Memory Recall CRAG Abstention Gate: require >= 1 query-grounded signal before Cognitive/Stability promotes any row!
+        if (groundedIds.Count == 0)
+        {
+            sw.Stop();
+            return (new List<CanonicalMemoryItem>(), new MemoryRecallTelemetry(
+                TotalMs: (int)sw.ElapsedMilliseconds,
+                EmbeddingModelUsed: modelUsed,
+                UsedDenseVectors: usedVectors,
+                UsedFts5: usedFts,
+                UsedGraphHops: false,
+                UsedReranker: false,
+                InferredScopes: inferredScopes,
+                CandidateCount: active.Count,
+                ReturnedCount: 0,
+                PseudonymizedCount: 0,
+                BlockedCount: 0));
+        }
+
+        AddRrfRankings(tripartite.Where(r => groundedIds.Contains(r.Item.Id)).Take(20).Select(r => r.Item.Id), weight: 0.22);
+
         var orderedCandidates = rrfScores
+            .Where(kv => groundedIds.Contains(kv.Key))
             .OrderByDescending(kv => kv.Value)
             .Select(kv => byId[kv.Key])
             .Take(Math.Max(maxItems * 2, 16))
@@ -270,9 +338,12 @@ public sealed partial class CanonicalMemoryManager
         var selected = orderedCandidates.Take(primaryCount).ToList();
 
         var beforeHops = selected.Count;
-        if (includeAssociativeHops && selected.Count < maxItems)
+        if (includeAssociativeHops && selected.Count > 0 && selected.Count < maxItems)
             ExpandAssociativeHops(selected, active, maxItems);
         var usedGraphHops = selected.Count > beforeHops;
+
+        // V8 JIT Top-K Decryption: decrypt ONLY the final returned Top-K items!
+        DecryptAllInPlace(selected);
 
         if (recordAccess && selected.Count > 0)
             _db.RecordMemoryAccess(selected.Select(m => m.Id));
@@ -340,6 +411,20 @@ public sealed partial class CanonicalMemoryManager
         return block;
     }
 
+    public void RecordCitedUsage(IEnumerable<string> memoryIds, DateTime? nowUtcOverride = null)
+        => _db.RecordMemoryCitedUsage(memoryIds, nowUtcOverride);
+
+    public bool SetPinned(string id, bool isPinned)
+    {
+        var ok = _db.SetMemoryPinned(id, isPinned);
+        if (ok)
+        {
+            _db.AppendAudit("memory", isPinned ? "pin" : "unpin", "completed", $"id={id}");
+            MemoriesChanged?.Invoke();
+        }
+        return ok;
+    }
+
     public CanonicalMemoryItem? AddMemory(
         string content,
         string category = "fact",
@@ -350,11 +435,14 @@ public sealed partial class CanonicalMemoryManager
         string? memoryType = null,
         double? importance = null,
         string? sensitivityTier = null,
-        int? ttlDays = null)
+        int? ttlDays = null,
+        string speakerSource = "user",
+        bool isPinned = false)
     {
         var result = AddMemoryInternal(
             content, category, memoryKey, provenance, status,
             expiresAtUtc, memoryType, importance, sensitivityTier, ttlDays,
+            speakerSource, isPinned,
             out var diskItem);
 
         if (result != null && diskItem != null && _vectorIndex != null && status == "active")
@@ -374,11 +462,14 @@ public sealed partial class CanonicalMemoryManager
         double? importance = null,
         string? sensitivityTier = null,
         int? ttlDays = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string speakerSource = "user",
+        bool isPinned = false)
     {
         var result = AddMemoryInternal(
             content, category, memoryKey, provenance, status,
             expiresAtUtc, memoryType, importance, sensitivityTier, ttlDays,
+            speakerSource, isPinned,
             out var diskItem);
 
         if (result != null && diskItem != null && _vectorIndex != null && status == "active")
@@ -398,6 +489,8 @@ public sealed partial class CanonicalMemoryManager
         double? importance,
         string? sensitivityTier,
         int? ttlDays,
+        string speakerSource,
+        bool isPinned,
         out CanonicalMemoryItem? persistedItem)
     {
         persistedItem = null;
@@ -422,6 +515,7 @@ public sealed partial class CanonicalMemoryManager
             return null;
         }
 
+        var resolvedKey = SlotKeyResolver.ResolveSlotKey(safeContent, memoryKey, category);
         var resolvedType = ResolveMemoryType(category, memoryType ?? classification.SuggestedMemoryType);
         var resolvedImportance = importance ?? Math.Max(ResolveDefaultImportance(category, provenance), classification.DefaultImportance);
         var isSensitiveL2 = classification.Tier == MemorySensitivityTier.L2_SensitivePrivate && _crypto != null;
@@ -430,13 +524,15 @@ public sealed partial class CanonicalMemoryManager
             : "";
         var entities = ExtractEntities(isSensitiveL2 ? searchSummary : safeContent);
         var contentHash = MemoryCryptoService.ComputeNormalizedContentHash(safeContent);
+        var polarity = LocalSemanticHashEmbedder.DetectTextPolarity(safeContent);
+        var normalizedSpeaker = string.IsNullOrWhiteSpace(speakerSource) ? "user" : speakerSource.Trim().ToLowerInvariant();
         var effectiveExpires = expiresAtUtc ?? (ttlDays.HasValue ? DateTime.UtcNow.AddDays(ttlDays.Value) : null);
 
         var ramItem = new CanonicalMemoryItem
         {
             Category = category,
             MemoryType = resolvedType,
-            MemoryKey = memoryKey,
+            MemoryKey = resolvedKey,
             Content = safeContent,
             Importance = Math.Clamp(resolvedImportance, 0.05, 1.0),
             EntitiesJson = JsonSerializer.Serialize(entities),
@@ -449,7 +545,11 @@ public sealed partial class CanonicalMemoryManager
             SceneKey = classification.SceneKey,
             SearchSummary = searchSummary,
             ContentHash = contentHash,
-            TtlDays = ttlDays
+            TtlDays = ttlDays,
+            StabilityDays = 14.0,
+            IsPinned = isPinned,
+            Polarity = polarity,
+            SpeakerSource = normalizedSpeaker
         };
 
         var diskItem = isSensitiveL2
@@ -468,6 +568,7 @@ public sealed partial class CanonicalMemoryManager
         ramItem.CiphertextBlob = diskItem.CiphertextBlob;
         ramItem.NonceB64 = diskItem.NonceB64;
         ramItem.TagB64 = diskItem.TagB64;
+        ramItem.AadVersion = diskItem.AadVersion;
         persistedItem = diskItem;
 
         if (status == "active" && entities.Count > 0)
@@ -483,10 +584,12 @@ public sealed partial class CanonicalMemoryManager
     }
 
     /// <summary>
-    /// Mem0 + Zep admission &amp; conflict evolution:
-    /// - Identical/near-duplicate memory -> reinforces existing item (NOOP/reinforce)
-    /// - Same non-empty MemoryKey with changed content -> bi-temporal SupersedeMemory
-    /// - Otherwise -> inserts active memory (encrypted if L2) and creates Zettelkasten entity links.
+    /// Mem0 + Zep admission &amp; conflict evolution (V8 Encrypted-L2-Safe):
+    /// - Exact ContentHash match -> reinforces existing item
+    /// - Matching canonical slot key (SlotKeyResolver) OR matching encrypted-L2 SearchSummary with
+    ///   changed ContentHash -> bi-temporal SupersedeMemory (NEVER falsely deduplicated!)
+    /// - Plaintext near-duplicate with matching polarity -> reinforces existing item
+    /// - Otherwise -> inserts active memory (AAD-encrypted if L2) and creates Zettelkasten entity links.
     /// </summary>
     public (CanonicalMemoryItem? Item, string Outcome) AddOrEvolveMemory(
         string content,
@@ -496,10 +599,11 @@ public sealed partial class CanonicalMemoryManager
         string? memoryType = null,
         double? importance = null,
         string? sensitivityTier = null,
-        int? ttlDays = null)
+        int? ttlDays = null,
+        string speakerSource = "user")
     {
         var result = AddOrEvolveInternal(
-            content, category, memoryKey, provenance, memoryType, importance, sensitivityTier, ttlDays,
+            content, category, memoryKey, provenance, memoryType, importance, sensitivityTier, ttlDays, speakerSource,
             out var diskItem);
 
         if (result.Item != null && diskItem != null && _vectorIndex != null)
@@ -517,10 +621,11 @@ public sealed partial class CanonicalMemoryManager
         double? importance = null,
         string? sensitivityTier = null,
         int? ttlDays = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string speakerSource = "user")
     {
         var result = AddOrEvolveInternal(
-            content, category, memoryKey, provenance, memoryType, importance, sensitivityTier, ttlDays,
+            content, category, memoryKey, provenance, memoryType, importance, sensitivityTier, ttlDays, speakerSource,
             out var diskItem);
 
         if (result.Item != null && diskItem != null && _vectorIndex != null)
@@ -538,6 +643,7 @@ public sealed partial class CanonicalMemoryManager
         double? importance,
         string? sensitivityTier,
         int? ttlDays,
+        string speakerSource,
         out CanonicalMemoryItem? persistedItem)
     {
         persistedItem = null;
@@ -546,18 +652,74 @@ public sealed partial class CanonicalMemoryManager
 
         var (safeContent, _) = ContextCaptureService.RedactSensitiveText(content.Trim());
         var incomingHash = MemoryCryptoService.ComputeNormalizedContentHash(safeContent);
+        var resolvedKey = SlotKeyResolver.ResolveSlotKey(safeContent, memoryKey, category);
+        var incomingPolarity = LocalSemanticHashEmbedder.DetectTextPolarity(safeContent);
+        var classification = PrivacySensitivityClassifier.Classify(safeContent, category, sensitivityTier);
+        var isIncomingL2 = classification.Tier == MemorySensitivityTier.L2_SensitivePrivate;
+        var incomingSummary = isIncomingL2
+            ? ReversiblePseudonymizer.BuildSafeSearchSummary(safeContent, classification.Scopes)
+            : "";
         var active = _db.ListMemoryItems("active", null);
 
-        // 1. Check exact hash or near-duplicate active memory (works for both plaintext L0/L1 and encrypted L2)
+        // 1. Exact SHA-256 content_hash match (works for both plaintext L0/L1 and encrypted L2 without bulk decrypt!)
+        foreach (var existing in active)
+        {
+            if (!string.IsNullOrEmpty(incomingHash)
+                && string.Equals(existing.ContentHash, incomingHash, StringComparison.OrdinalIgnoreCase))
+            {
+                existing.Importance = Math.Min(1.0, Math.Max(existing.Importance, importance ?? existing.Importance) + 0.05);
+                existing.AccessCount++;
+                existing.LastAccessedUtc = DateTime.UtcNow;
+                _db.UpsertMemoryItem(existing);
+                _db.AppendAudit("memory", "reinforce_duplicate", "completed", existing.Id);
+                MemoriesChanged?.Invoke();
+
+                var existingPlain = _crypto != null ? _crypto.ResolvePlaintextContent(existing) : existing.Content;
+                persistedItem = existing;
+                return (CloneForRam(existing, existingPlain), "reinforced");
+            }
+        }
+
+        // 2. Canonical MemoryKey / SlotKey conflict with changed content_hash -> bi-temporal SUPERSEDE!
+        if (!string.IsNullOrWhiteSpace(resolvedKey))
+        {
+            var sameKey = active.FirstOrDefault(m =>
+                !string.IsNullOrWhiteSpace(m.MemoryKey) &&
+                string.Equals(m.MemoryKey.Trim(), resolvedKey, StringComparison.OrdinalIgnoreCase));
+            if (sameKey != null)
+            {
+                var evolved = SupersedeMemoryInternal(sameKey.Id, safeContent, category, sensitivityTier, speakerSource, out persistedItem);
+                return evolved != null ? (evolved, "superseded") : (null, "blocked");
+            }
+        }
+
+        // 3. Encrypted-L2 update guard: matching scrubbed search_summary with DIFFERENT content_hash
+        //    (e.g. "月预算 5000 元" -> "月预算 8000 元") MUST SUPERSEDE instead of false dedup!
+        if (isIncomingL2 && !string.IsNullOrWhiteSpace(incomingSummary))
+        {
+            var sameSummaryL2 = active.FirstOrDefault(m =>
+                m.IsEncrypted &&
+                !string.IsNullOrWhiteSpace(m.SearchSummary) &&
+                string.Equals(m.SearchSummary.Trim(), incomingSummary.Trim(), StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(m.ContentHash, incomingHash, StringComparison.OrdinalIgnoreCase));
+            if (sameSummaryL2 != null)
+            {
+                var evolved = SupersedeMemoryInternal(sameSummaryL2.Id, safeContent, category, sensitivityTier, speakerSource, out persistedItem);
+                return evolved != null ? (evolved, "superseded") : (null, "blocked");
+            }
+        }
+
+        // 4. Plaintext near-duplicate reinforcement (strictly requires same polarity & never collapses encrypted L2)
         var normalizedNew = NormalizeForMatch(safeContent);
         foreach (var existing in active)
         {
-            var existingPlain = _crypto != null ? _crypto.ResolvePlaintextContent(existing) : existing.Content;
-            var hashMatch = !string.IsNullOrEmpty(incomingHash)
-                            && string.Equals(existing.ContentHash, incomingHash, StringComparison.OrdinalIgnoreCase);
+            if (existing.IsEncrypted || isIncomingL2)
+                continue;
+            if (existing.Polarity != incomingPolarity)
+                continue;
 
-            if (hashMatch
-                || NormalizeForMatch(existingPlain) == normalizedNew
+            var existingPlain = existing.Content;
+            if (NormalizeForMatch(existingPlain) == normalizedNew
                 || ComputeTokenJaccard(existingPlain, safeContent) >= 0.88)
             {
                 existing.Importance = Math.Min(1.0, Math.Max(existing.Importance, importance ?? existing.Importance) + 0.05);
@@ -567,28 +729,14 @@ public sealed partial class CanonicalMemoryManager
                 _db.AppendAudit("memory", "reinforce_duplicate", "completed", existing.Id);
                 MemoriesChanged?.Invoke();
 
-                var returnItem = CloneForRam(existing, existingPlain);
                 persistedItem = existing;
-                return (returnItem, "reinforced");
-            }
-        }
-
-        // 2. Check same MemoryKey conflict -> bi-temporal supersede
-        if (!string.IsNullOrWhiteSpace(memoryKey))
-        {
-            var sameKey = active.FirstOrDefault(m =>
-                !string.IsNullOrWhiteSpace(m.MemoryKey) &&
-                string.Equals(m.MemoryKey.Trim(), memoryKey.Trim(), StringComparison.OrdinalIgnoreCase));
-            if (sameKey != null)
-            {
-                var evolved = SupersedeMemoryInternal(sameKey.Id, safeContent, category, sensitivityTier, out persistedItem);
-                return evolved != null ? (evolved, "superseded") : (null, "blocked");
+                return (CloneForRam(existing, existingPlain), "reinforced");
             }
         }
 
         var added = AddMemoryInternal(
-            safeContent, category, memoryKey, provenance, "active", null,
-            memoryType, importance, sensitivityTier, ttlDays, out persistedItem);
+            safeContent, category, resolvedKey, provenance, "active", null,
+            memoryType, importance, sensitivityTier, ttlDays, speakerSource, isPinned: false, out persistedItem);
         return added != null ? (added, "added") : (null, "blocked");
     }
 
@@ -614,6 +762,7 @@ public sealed partial class CanonicalMemoryManager
         existing.ScopeTagsJson = PrivacySensitivityClassifier.SerializeScopeTags(classification.Scopes);
         existing.SceneKey = classification.SceneKey;
         existing.ContentHash = MemoryCryptoService.ComputeNormalizedContentHash(safeContent);
+        existing.Polarity = LocalSemanticHashEmbedder.DetectTextPolarity(safeContent);
         existing.Importance = Math.Min(1.0, existing.Importance + 0.05);
         existing.Status = "active";
 
@@ -658,7 +807,7 @@ public sealed partial class CanonicalMemoryManager
     /// </summary>
     public CanonicalMemoryItem? SupersedeMemory(string oldId, string newContent, string? newCategory = null, string? sensitivityTier = null)
     {
-        var replacement = SupersedeMemoryInternal(oldId, newContent, newCategory, sensitivityTier, out var diskItem);
+        var replacement = SupersedeMemoryInternal(oldId, newContent, newCategory, sensitivityTier, "user", out var diskItem);
         if (replacement != null && diskItem != null && _vectorIndex != null)
             _ = Task.Run(() => _vectorIndex.IndexMemoryAsync(diskItem));
         return replacement;
@@ -669,6 +818,7 @@ public sealed partial class CanonicalMemoryManager
         string newContent,
         string? newCategory,
         string? sensitivityTier,
+        string speakerSource,
         out CanonicalMemoryItem? persistedItem)
     {
         persistedItem = null;
@@ -687,6 +837,8 @@ public sealed partial class CanonicalMemoryManager
             importance: Math.Max(existing.Importance, 0.75),
             sensitivityTier: sensitivityTier ?? existing.SensitivityTier,
             ttlDays: existing.TtlDays,
+            speakerSource: speakerSource,
+            isPinned: existing.IsPinned,
             persistedItem: out persistedItem);
         if (replacement == null)
             return null;
@@ -1065,20 +1217,38 @@ public sealed partial class CanonicalMemoryManager
     /// Formats a byte-stable pinned memory block ordered deterministically (by ID/type)
     /// so cloud/local KV-cache prefixes remain identical between turns until memory revision changes.
     /// Excludes L2 Sensitive Private and L3 Vault items by default so static system-prompt prefixes
-    /// never leak raw private memories unconditionally! (L2 is injected per-turn via PreparePromptBlockAsync.)
+    /// never leak raw private memories unconditionally! In Work Mode, personal L1/L2 items are strictly blocked.
     /// </summary>
-    public string FormatForPrompt(int maxItems = 12, string? query = null, bool includeL2Unsafe = false)
+    public string FormatForPrompt(int maxItems = 12, string? query = null, bool includeL2Unsafe = false, bool isWorkMode = false)
     {
+        bool IsAllowedForPrefix(CanonicalMemoryItem m)
+        {
+            var tier = MemorySensitivityHelper.Parse(m.SensitivityTier);
+            if (!includeL2Unsafe && tier >= MemorySensitivityTier.L2_SensitivePrivate)
+                return false;
+            if (isWorkMode)
+            {
+                var decision = ContextualIntegrityGate.Evaluate(m, MemoryEgressDestination.CloudLlm, queryScopes: null, isWorkMode: true);
+                if (decision.Action == EgressDecisionKind.Block)
+                    return false;
+            }
+            return true;
+        }
+
         var items = string.IsNullOrWhiteSpace(query)
-            ? LoadActiveRecallableMemories(DateTime.UtcNow)
-                .Where(m => includeL2Unsafe || MemorySensitivityHelper.Parse(m.SensitivityTier) < MemorySensitivityTier.L2_SensitivePrivate)
-                .OrderByDescending(m => m.Importance)
+            ? LoadActiveRecallableMemories(DateTime.UtcNow, decryptAll: false)
+                .Where(IsAllowedForPrefix)
+                .OrderByDescending(m => m.IsPinned)
+                .ThenByDescending(m => m.Importance)
                 .ThenBy(m => m.Id, StringComparer.Ordinal)
                 .Take(maxItems)
                 .ToList()
             : RecallForContext(query, maxItems, includeAssociativeHops: true, recordAccess: true)
-                .Where(m => includeL2Unsafe || MemorySensitivityHelper.Parse(m.SensitivityTier) < MemorySensitivityTier.L2_SensitivePrivate)
+                .Where(IsAllowedForPrefix)
                 .ToList();
+
+        if (includeL2Unsafe)
+            DecryptAllInPlace(items);
 
         if (items.Count == 0)
             return "";
@@ -1093,13 +1263,14 @@ public sealed partial class CanonicalMemoryManager
         return sb.ToString().TrimEnd();
     }
 
-    private List<CanonicalMemoryItem> LoadActiveRecallableMemories(DateTime nowUtc)
+    private List<CanonicalMemoryItem> LoadActiveRecallableMemories(DateTime nowUtc, bool decryptAll = false)
     {
         var active = _db.ListMemoryItems("active", null)
             .Where(m => !m.ExpiresAtUtc.HasValue || m.ExpiresAtUtc.Value > nowUtc)
             .Where(m => !string.Equals(m.SensitivityTier, "L3", StringComparison.OrdinalIgnoreCase))
             .ToList();
-        DecryptAllInPlace(active);
+        if (decryptAll)
+            DecryptAllInPlace(active);
         return active;
     }
 
@@ -1142,6 +1313,13 @@ public sealed partial class CanonicalMemoryManager
         EvidenceQuote = disk.EvidenceQuote,
         ContentHash = disk.ContentHash,
         TtlDays = disk.TtlDays,
+        AadVersion = disk.AadVersion,
+        StabilityDays = disk.StabilityDays,
+        CitedUsedCount = disk.CitedUsedCount,
+        IsPinned = disk.IsPinned,
+        Polarity = disk.Polarity,
+        SpeakerSource = disk.SpeakerSource,
+        InvalidatedAtUtc = disk.InvalidatedAtUtc,
         CreatedAtUtc = disk.CreatedAtUtc,
         UpdatedAtUtc = disk.UpdatedAtUtc
     };
@@ -1154,12 +1332,26 @@ public sealed partial class CanonicalMemoryManager
 
         foreach (var seed in selected.Take(4))
         {
-            foreach (var link in _db.ListMemoryLinksFor(seed.Id))
+            var seedLinks = _db.ListMemoryLinksFor(seed.Id);
+            var seedDegreeNorm = Math.Sqrt(Math.Max(1, seedLinks.Count));
+
+            foreach (var link in seedLinks)
             {
+                // V8 Graph Safety: NEVER traverse supersedes / contradicts edges back into recall
+                if (string.Equals(link.RelationType, "supersedes", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(link.RelationType, "contradicts", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
                 var neighborId = link.SourceMemoryId == seed.Id ? link.TargetMemoryId : link.SourceMemoryId;
                 if (selectedIds.Contains(neighborId) || !byId.ContainsKey(neighborId))
                     continue;
-                candidates[neighborId] = Math.Max(candidates.GetValueOrDefault(neighborId), link.Weight);
+
+                // Inverse-degree PPR hub damping so high-degree hub nodes don't flood recall
+                var neighborDegree = Math.Max(1, _db.ListMemoryLinksFor(neighborId).Count);
+                var dampedScore = link.Weight / (seedDegreeNorm * Math.Sqrt(neighborDegree));
+                candidates[neighborId] = Math.Max(candidates.GetValueOrDefault(neighborId), dampedScore);
             }
         }
 
@@ -1176,25 +1368,31 @@ public sealed partial class CanonicalMemoryManager
     {
         var anchorTime = item.LastAccessedUtc ?? item.UpdatedAtUtc;
         var ageDays = Math.Max(0.0, (nowUtc - anchorTime).TotalDays);
-        var halfLifeDays = item.MemoryType switch
+        var defaultHalfLife = item.MemoryType switch
         {
             "procedural" => 180.0,
             "episodic" => 14.0,
             "belief" => 120.0,
             _ => 90.0
         };
-        var recency = Math.Exp(-Math.Log(2.0) * ageDays / halfLifeDays);
+        var stability = item.StabilityDays > 0 ? Math.Max(1.0, item.StabilityDays) : defaultHalfLife;
+        var effectiveStability = Math.Max(stability, defaultHalfLife * 0.5);
+        // FSRS-inspired retrievability curve R(t, S) = (1 + t / (9*S))^-1; pinned items never decay
+        var recency = item.IsPinned ? 1.0 : 1.0 / (1.0 + (ageDays / (9.0 * effectiveStability)));
         var importance = Math.Clamp(item.Importance, 0.05, 1.0);
-        var accessBoost = Math.Min(0.15, Math.Log(1.0 + Math.Max(0, item.AccessCount)) * 0.05);
+        // Drive reinforcement strictly from explicit cited_used_count (not passive access_count!)
+        var citeBoost = Math.Min(0.15, Math.Log(1.0 + Math.Max(0, item.CitedUsedCount)) * 0.06);
+        // Anti-echo damping: assistant self-echoed statements rank below user-originated facts
+        var speakerFactor = string.Equals(item.SpeakerSource, "assistant", StringComparison.OrdinalIgnoreCase) ? 0.70 : 1.0;
 
         if (string.IsNullOrWhiteSpace(query))
         {
             relevance = 0.5;
-            return (0.45 * recency) + (0.40 * importance) + accessBoost;
+            return ((0.45 * recency) + (0.40 * importance) + citeBoost) * speakerFactor;
         }
 
         relevance = ComputeQueryRelevance(item, query);
-        return (0.20 * recency) + (0.25 * importance) + (0.55 * relevance) + accessBoost;
+        return ((0.20 * recency) + (0.25 * importance) + (0.55 * relevance) + citeBoost) * speakerFactor;
     }
 
     private static List<(CanonicalMemoryItem Item, double Score, double Relevance)> RankMemories(
@@ -1289,7 +1487,11 @@ public sealed partial class CanonicalMemoryManager
         var q = query.Trim().ToLowerInvariant();
         if (string.IsNullOrEmpty(q))
             return 0.5;
-        var haystack = $"{item.Category} {item.MemoryKey} {item.Content} {item.SearchSummary} {item.EntitiesJson} {item.ScopeTagsJson}".ToLowerInvariant();
+        // JIT Top-K Decryption safety: never match against EncryptedDiskPlaceholder; use SearchSummary for encrypted L2
+        var bodyText = item.IsEncrypted && item.Content == MemoryCryptoService.EncryptedDiskPlaceholder
+            ? item.SearchSummary
+            : $"{item.Content} {item.SearchSummary}";
+        var haystack = $"{item.Category} {item.MemoryKey} {bodyText} {item.EntitiesJson} {item.ScopeTagsJson}".ToLowerInvariant();
         if (haystack.Contains(q, StringComparison.Ordinal))
             return 1.0;
 
