@@ -266,7 +266,7 @@ public class PetViewModel : INotifyPropertyChanged
         if (ShouldRunScreenAwareness())
             _screenAwareness.Start();
 
-        // Memory bridge unified onto single-track V7 CanonicalMemoryManager + Option A PreferenceExtractor
+        // Memory bridge unified onto single-track V7/V8.1 CanonicalMemoryManager + real WorkMode & destination
         _memoryBridge = MemoryBridgeService.CreateDynamic(
             _coreMemory,
             _proceduralMemory,
@@ -274,7 +274,19 @@ public class PetViewModel : INotifyPropertyChanged
             () => _assistantHost?.Sidecar.Manager,
             httpHandler: null,
             canonicalMemory: _assistantHost?.CanonicalMemory,
-            preferenceExtractor: _assistantHost?.PreferenceExtractor);
+            preferenceExtractor: _assistantHost?.PreferenceExtractor,
+            isWorkModeProvider: () => !_config.Config.EnableDesktopPet && !_config.Config.EnableProactiveChatter,
+            destinationProvider: () =>
+            {
+                if (_chat is OllamaChatService { IsAvailable: true })
+                    return MemoryEgressDestination.LocalOllama;
+                if (_chat is OpenAiCompatibleChatService { IsAvailable: true }
+                    && OllamaChatService.IsLoopbackEndpoint(_config.Config.OpenAiCompatBaseUrl))
+                    return MemoryEgressDestination.LocalOllama;
+                if (_chat is AntigravityChatService)
+                    return MemoryEgressDestination.Antigravity;
+                return MemoryEgressDestination.CloudLlm;
+            });
 
         // Start unified host-governed sidecar ONLY when explicitly enabled AND profile permits it
         var allowBackend = _config.Config.Backend.Enabled &&

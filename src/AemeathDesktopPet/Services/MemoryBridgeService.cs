@@ -24,6 +24,8 @@ public class MemoryBridgeService : IDisposable
     private readonly Func<BackendProcessManager?> _getBackend;
     private readonly CanonicalMemoryManager? _canonicalMemory;
     private readonly PreferenceExtractionService? _preferenceExtractor;
+    private readonly Func<bool>? _isWorkModeProvider;
+    private readonly Func<MemoryEgressDestination>? _destinationProvider;
     private readonly HttpMessageHandler? _httpHandler;
     private readonly HttpClient _http;
     private bool _disposed;
@@ -37,7 +39,7 @@ public class MemoryBridgeService : IDisposable
         ObservationBufferService observationBuffer,
         BackendProcessManager? backend,
         HttpMessageHandler? httpHandler = null)
-        : this(coreMemory, proceduralMemory, observationBuffer, () => backend, httpHandler, null, null)
+        : this(coreMemory, proceduralMemory, observationBuffer, () => backend, httpHandler, null, null, null, null)
     {
     }
 
@@ -48,8 +50,10 @@ public class MemoryBridgeService : IDisposable
         Func<BackendProcessManager?> getBackend,
         HttpMessageHandler? httpHandler = null,
         CanonicalMemoryManager? canonicalMemory = null,
-        PreferenceExtractionService? preferenceExtractor = null)
-        => new(coreMemory, proceduralMemory, observationBuffer, getBackend, httpHandler, canonicalMemory, preferenceExtractor);
+        PreferenceExtractionService? preferenceExtractor = null,
+        Func<bool>? isWorkModeProvider = null,
+        Func<MemoryEgressDestination>? destinationProvider = null)
+        => new(coreMemory, proceduralMemory, observationBuffer, getBackend, httpHandler, canonicalMemory, preferenceExtractor, isWorkModeProvider, destinationProvider);
 
     private MemoryBridgeService(
         CoreMemoryService coreMemory,
@@ -58,7 +62,9 @@ public class MemoryBridgeService : IDisposable
         Func<BackendProcessManager?> getBackend,
         HttpMessageHandler? httpHandler = null,
         CanonicalMemoryManager? canonicalMemory = null,
-        PreferenceExtractionService? preferenceExtractor = null)
+        PreferenceExtractionService? preferenceExtractor = null,
+        Func<bool>? isWorkModeProvider = null,
+        Func<MemoryEgressDestination>? destinationProvider = null)
     {
         _coreMemory = coreMemory;
         _proceduralMemory = proceduralMemory;
@@ -67,6 +73,8 @@ public class MemoryBridgeService : IDisposable
         _httpHandler = httpHandler;
         _canonicalMemory = canonicalMemory;
         _preferenceExtractor = preferenceExtractor;
+        _isWorkModeProvider = isWorkModeProvider;
+        _destinationProvider = destinationProvider;
         _http = CreateHttpClient(TimeSpan.FromMilliseconds(500));
     }
 
@@ -93,19 +101,29 @@ public class MemoryBridgeService : IDisposable
     /// Local reads are instant; Python episodic retrieval has a 500ms timeout.
     /// Target: &lt;200ms total.
     /// </summary>
-    public async Task<MemoryContext> GetMemoryContextAsync(string userMessage)
+    public Task<MemoryContext> GetMemoryContextAsync(string userMessage)
+        => GetMemoryContextAsync(userMessage, destinationOverride: null, isWorkModeOverride: null);
+
+    public async Task<MemoryContext> GetMemoryContextAsync(
+        string userMessage,
+        MemoryEgressDestination? destinationOverride,
+        bool? isWorkModeOverride)
     {
         var context = new MemoryContext();
 
-        // Single-track V7 mode: read directly from canonical SQLite assistant.db (with Vector + FTS5 + Contextual Integrity)
+        // Single-track V7/V8.1 mode: read directly from canonical SQLite assistant.db
+        // passing REAL runtime WorkMode & destination (NEVER hardcoding isWorkMode: false!)
         if (_canonicalMemory != null)
         {
+            var effectiveWorkMode = isWorkModeOverride ?? (_isWorkModeProvider?.Invoke() == true);
+            var effectiveDestination = destinationOverride ?? (_destinationProvider?.Invoke() ?? MemoryEgressDestination.CloudLlm);
             var prepared = await _canonicalMemory.PreparePromptBlockAsync(
                 userMessage,
-                MemoryEgressDestination.CloudLlm,
-                isWorkMode: false,
+                effectiveDestination,
+                isWorkMode: effectiveWorkMode,
                 maxItems: 10).ConfigureAwait(false);
 
+            var queryScopes = PrivacySensitivityClassifier.InferQueryScopes(userMessage);
             var canonicalFacts = new List<string>();
             var prefs = new List<string>();
             var topics = new List<string>();
@@ -113,10 +131,15 @@ public class MemoryBridgeService : IDisposable
 
             foreach (var item in prepared.IncludedMemories)
             {
-                var tier = MemorySensitivityHelper.Parse(item.SensitivityTier);
-                var text = tier == MemorySensitivityTier.L2_SensitivePrivate
-                    ? ReversiblePseudonymizer.Pseudonymize(item.Content, prepared.PseudonymMap)
-                    : item.Content;
+                var text = ContextualIntegrityGate.ResolveSafeOutgoingText(
+                    item,
+                    effectiveDestination,
+                    prepared.PseudonymMap,
+                    _canonicalMemory.Crypto,
+                    queryScopes,
+                    effectiveWorkMode);
+                if (string.IsNullOrWhiteSpace(text))
+                    continue;
 
                 if (item.Category is "preference" or "belief" || item.MemoryType == "belief")
                     prefs.Add(text);

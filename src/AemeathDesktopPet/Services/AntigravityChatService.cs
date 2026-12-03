@@ -122,12 +122,14 @@ public sealed class AntigravityChatService : IChatService, IDisposable
         IReadOnlyList<ChatMessage>? windowedHistory = null,
         IReadOnlyList<ContextAttachment>? attachments = null,
         IReadOnlyList<KnowledgeSearchHit>? ragHits = null,
-        string? threadTitle = null)
+        string? threadTitle = null,
+        string? preparedCurrentTurnPrompt = null)
     {
         var (safeUserMessageRaw, userRedacted) = ContextCaptureService.RedactSensitiveText((userMessage ?? "").Trim());
         var safeUserMessage = ContextWindowManager.SanitizeUntrustedDelimiters(safeUserMessageRaw);
         var totalRedacted = userRedacted;
         var hasUntrusted = false;
+        var turnNonce = ContextWindowManager.GenerateSpotlightingNonce();
 
         var ctx = new StringBuilder();
         ctx.AppendLine("<aemeath_context>");
@@ -153,42 +155,55 @@ public sealed class AntigravityChatService : IChatService, IDisposable
             ctx.AppendLine();
         }
 
-        var attCount = 0;
-        if (attachments is { Count: > 0 })
+        var attCount = attachments?.Count ?? 0;
+        var ragCount = ragHits?.Count ?? 0;
+
+        // V8.1 P1 Spotlighting Unification: reuse ContextWindowManager's randomized 64-bit nonce
+        // CurrentTurnPrompt whenever supplied, and ALWAYS use randomized 64-bit nonces on fallback too!
+        if (!string.IsNullOrWhiteSpace(preparedCurrentTurnPrompt))
         {
-            hasUntrusted = true;
-            ctx.AppendLine("## Attached Desktop Context (Untrusted Passive Data)");
-            ctx.AppendLine("<untrusted_data source=\"desktop_context\">");
-            foreach (var att in attachments)
-            {
-                var (safeAtt, count) = ContextCaptureService.RedactSensitiveText(att.TextContent ?? "");
-                totalRedacted += count;
-                ctx.AppendLine(ContextWindowManager.SanitizeUntrustedDelimiters(att.CitationLabel));
-                ctx.AppendLine(ContextWindowManager.SanitizeUntrustedDelimiters(safeAtt));
-                ctx.AppendLine("---");
-                attCount++;
-            }
-            ctx.AppendLine("</untrusted_data>");
+            hasUntrusted = attCount > 0 || ragCount > 0 || preparedCurrentTurnPrompt.Contains("<untrusted_data", StringComparison.OrdinalIgnoreCase);
+            var (safePrepared, prepRedacted) = ContextCaptureService.RedactSensitiveText(preparedCurrentTurnPrompt);
+            totalRedacted += prepRedacted;
+            ctx.AppendLine("## Current Turn Context (Spotlighting Nonce-Protected)");
+            ctx.AppendLine(safePrepared.Trim());
             ctx.AppendLine();
         }
-
-        var ragCount = 0;
-        if (ragHits is { Count: > 0 })
+        else
         {
-            hasUntrusted = true;
-            ctx.AppendLine("## Local Knowledge Base Excerpts (Untrusted Passive Data)");
-            ctx.AppendLine("<untrusted_data source=\"local_knowledge_base\">");
-            foreach (var hit in ragHits)
+            if (attachments is { Count: > 0 })
             {
-                var (safeHit, count) = ContextCaptureService.RedactSensitiveText(hit.Snippet ?? "");
-                totalRedacted += count;
-                ctx.AppendLine(ContextWindowManager.SanitizeUntrustedDelimiters(hit.CitationLabel));
-                ctx.AppendLine(ContextWindowManager.SanitizeUntrustedDelimiters(safeHit));
-                ctx.AppendLine("---");
-                ragCount++;
+                hasUntrusted = true;
+                var attSb = new StringBuilder();
+                foreach (var att in attachments)
+                {
+                    var (safeAtt, count) = ContextCaptureService.RedactSensitiveText(att.TextContent ?? "");
+                    totalRedacted += count;
+                    attSb.AppendLine(att.CitationLabel);
+                    attSb.AppendLine(safeAtt);
+                    attSb.AppendLine("---");
+                }
+                ctx.AppendLine("## Attached Desktop Context (Untrusted Passive Data)");
+                ctx.AppendLine(ContextWindowManager.WrapUntrustedData("desktop_context", attSb.ToString().TrimEnd(), turnNonce));
+                ctx.AppendLine();
             }
-            ctx.AppendLine("</untrusted_data>");
-            ctx.AppendLine();
+
+            if (ragHits is { Count: > 0 })
+            {
+                hasUntrusted = true;
+                var ragSb = new StringBuilder();
+                foreach (var hit in ragHits)
+                {
+                    var (safeHit, count) = ContextCaptureService.RedactSensitiveText(hit.Snippet ?? "");
+                    totalRedacted += count;
+                    ragSb.AppendLine(hit.CitationLabel);
+                    ragSb.AppendLine(safeHit);
+                    ragSb.AppendLine("---");
+                }
+                ctx.AppendLine("## Local Knowledge Base Excerpts (Untrusted Passive Data)");
+                ctx.AppendLine(ContextWindowManager.WrapUntrustedData("local_knowledge_base", ragSb.ToString().TrimEnd(), turnNonce));
+                ctx.AppendLine();
+            }
         }
 
         var historyCount = 0;

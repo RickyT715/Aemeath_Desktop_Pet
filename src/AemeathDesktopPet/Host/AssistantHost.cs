@@ -21,6 +21,8 @@ public sealed class ReminderSchedulerService : BackgroundService
     private readonly ConfigService? _config;
     private readonly BuiltInActivityTrackerService? _activityTracker;
     private readonly CrossDeviceSyncService? _crossDeviceSync;
+    private readonly MemoryVectorIndexService? _vectorIndex;
+    private readonly CanonicalMemoryManager? _canonicalMemory;
     private readonly HashSet<string> _notifiedKeys = new(StringComparer.Ordinal);
     private DateTime _lastIdleCompactionCheckUtc = DateTime.MinValue;
     private DateTime _lastSyncCheckUtc = DateTime.MinValue;
@@ -37,7 +39,9 @@ public sealed class ReminderSchedulerService : BackgroundService
         ContextWindowManager? contextWindow = null,
         ConfigService? config = null,
         BuiltInActivityTrackerService? activityTracker = null,
-        CrossDeviceSyncService? crossDeviceSync = null)
+        CrossDeviceSyncService? crossDeviceSync = null,
+        MemoryVectorIndexService? vectorIndex = null,
+        CanonicalMemoryManager? canonicalMemory = null)
     {
         _reminders = reminders;
         _automations = automations;
@@ -49,6 +53,8 @@ public sealed class ReminderSchedulerService : BackgroundService
         _config = config;
         _activityTracker = activityTracker;
         _crossDeviceSync = crossDeviceSync;
+        _vectorIndex = vectorIndex;
+        _canonicalMemory = canonicalMemory;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -64,6 +70,10 @@ public sealed class ReminderSchedulerService : BackgroundService
                 if (_automations != null)
                     await _automations.EvaluateDueRulesAsync(now, stoppingToken).ConfigureAwait(false);
                 _consolidation?.RunIfDue(now);
+                if (_vectorIndex != null)
+                    await _vectorIndex.DrainDueQueueAsync(maxItems: 10, stoppingToken).ConfigureAwait(false);
+                if (_canonicalMemory != null)
+                    await _canonicalMemory.DrainPendingSidecarDeletesAsync(stoppingToken).ConfigureAwait(false);
                 TryIdleThreadCompaction(now);
                 TryCrossDeviceSync(now);
                 if (_ragGovernor != null)
@@ -111,6 +121,8 @@ public sealed class ReminderSchedulerService : BackgroundService
 
         foreach (var thread in _db.ListConversationThreads(limit: 3))
         {
+            if (thread.IsIncognito)
+                continue;
             if (_contextWindow.ShouldTriggerIdleCompaction(thread.Id, profile, nowUtc))
             {
                 if (_contextWindow.CompactThread(thread.Id) != null)
@@ -309,7 +321,12 @@ public sealed class AssistantHost : IDisposable
                 pomodoro: null,
                 authToken: InternalApiServer.GenerateEphemeralToken(),
                 knowledge: sp.GetRequiredService<LocalKnowledgeService>(),
-                memory: sp.GetRequiredService<CanonicalMemoryManager>()));
+                memory: sp.GetRequiredService<CanonicalMemoryManager>(),
+                isWorkModeProvider: () =>
+                {
+                    var cfg = sp.GetRequiredService<ConfigService>().Config;
+                    return !cfg.EnableDesktopPet && !cfg.EnableProactiveChatter;
+                }));
         builder.Services.AddSingleton<LocalConnectorService>();
         builder.Services.AddSingleton<WorkflowRecipeService>();
         builder.Services.AddSingleton<ProactiveAutomationService>();
@@ -401,7 +418,9 @@ public sealed class AssistantHost : IDisposable
                 sp.GetRequiredService<ContextWindowManager>(),
                 sp.GetRequiredService<ConfigService>(),
                 sp.GetRequiredService<BuiltInActivityTrackerService>(),
-                sp.GetRequiredService<CrossDeviceSyncService>()));
+                sp.GetRequiredService<CrossDeviceSyncService>(),
+                sp.GetRequiredService<MemoryVectorIndexService>(),
+                sp.GetRequiredService<CanonicalMemoryManager>()));
         builder.Services.AddHostedService(sp => sp.GetRequiredService<ReminderSchedulerService>());
 
         var host = builder.Build();

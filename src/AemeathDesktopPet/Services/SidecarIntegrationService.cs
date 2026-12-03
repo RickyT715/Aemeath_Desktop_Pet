@@ -173,13 +173,35 @@ public sealed class SidecarIntegrationService : IDisposable
         return snap;
     }
 
-    public IChatService? CreateLiveChatService(Func<AemeathStats>? statsProvider = null)
+    public IChatService? CreateLiveChatService(
+        Func<AemeathStats>? statsProvider = null,
+        string? threadId = null)
     {
         var mgr = _manager;
         if (mgr is not { IsReady: true, IsDegraded: false })
             return null;
         if (_config.Config.ResolveExecutionProfile() == ExecutionProfile.LocalOnly)
             return null;
+
+        bool IsWorkMode() => !_config.Config.EnableDesktopPet && !_config.Config.EnableProactiveChatter;
+        string ResolveDestination() =>
+            string.Equals(_config.Config.AiProvider, "ollama", StringComparison.OrdinalIgnoreCase)
+            && OllamaChatService.IsLoopbackEndpoint(_config.Config.OllamaChatBaseUrl)
+                ? "local_ollama"
+                : "cloud_llm";
+
+        // V8.1 P0-04: when caller supplies an explicit WPF threadId, return a thread-scoped BackendAgentService
+        // instead of reusing one shared fixed _threadId across distinct WPF threads!
+        if (!string.IsNullOrWhiteSpace(threadId))
+        {
+            return new BackendAgentService(
+                mgr,
+                statsProvider ?? (() => new AemeathStats()),
+                threadId.Trim(),
+                httpHandler: null,
+                isWorkModeProvider: IsWorkMode,
+                destinationProvider: ResolveDestination);
+        }
 
         if (_cachedChatService != null)
             return _cachedChatService;
@@ -193,7 +215,10 @@ public sealed class SidecarIntegrationService : IDisposable
         _cachedChatService = new BackendAgentService(
             mgr,
             statsProvider ?? (() => new AemeathStats()),
-            _config.Config.AgentThreadId);
+            _config.Config.AgentThreadId,
+            httpHandler: null,
+            isWorkModeProvider: IsWorkMode,
+            destinationProvider: ResolveDestination);
         return _cachedChatService;
     }
 

@@ -19,6 +19,8 @@ public class BackendAgentService : IChatService, IDisposable
     private readonly bool _ownsHttp;
     private readonly Func<AemeathStats> _getStats;
     private readonly string _threadId;
+    private readonly Func<bool>? _isWorkModeProvider;
+    private readonly Func<string>? _destinationProvider;
     private bool _disposed;
 
     private static readonly JsonSerializerOptions JsonOpts = new()
@@ -30,11 +32,15 @@ public class BackendAgentService : IChatService, IDisposable
         BackendProcessManager backend,
         Func<AemeathStats> getStats,
         string threadId,
-        HttpMessageHandler? httpHandler = null)
+        HttpMessageHandler? httpHandler = null,
+        Func<bool>? isWorkModeProvider = null,
+        Func<string>? destinationProvider = null)
     {
         _backend = backend;
         _getStats = getStats;
         _threadId = threadId;
+        _isWorkModeProvider = isWorkModeProvider;
+        _destinationProvider = destinationProvider;
         _ownsHttp = httpHandler == null;
         _http = httpHandler != null
             ? new HttpClient(httpHandler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(60) }
@@ -55,17 +61,41 @@ public class BackendAgentService : IChatService, IDisposable
 
     public async Task<string> SendMessageAsync(string userMessage, IReadOnlyList<ChatMessage> history)
     {
-        return await SendMessageAsync(userMessage, history, null);
+        return await SendMessageWithOptionsAsync(userMessage, history, screenshot: null);
     }
 
     public async Task<string> SendMessageAsync(string userMessage, IReadOnlyList<ChatMessage> history, byte[]? screenshot)
+    {
+        return await SendMessageWithOptionsAsync(userMessage, history, screenshot);
+    }
+
+    public async Task<string> SendMessageWithOptionsAsync(
+        string userMessage,
+        IReadOnlyList<ChatMessage> history,
+        byte[]? screenshot = null,
+        string? threadId = null,
+        bool isIncognito = false,
+        bool? isWorkMode = null,
+        string? destination = null,
+        CancellationToken ct = default)
     {
         if (!IsAvailable)
             return OfflineResponses.GetContextual(_getStats(), DateTime.Now);
 
         try
         {
-            var payload = BuildPayload(userMessage, screenshot, null);
+            var effectiveWorkMode = isWorkMode ?? (_isWorkModeProvider?.Invoke() == true);
+            var effectiveDest = !string.IsNullOrWhiteSpace(destination)
+                ? destination
+                : (_destinationProvider?.Invoke() ?? "cloud_llm");
+            var payload = BuildPayload(
+                userMessage,
+                screenshot,
+                memoryContext: null,
+                threadIdOverride: threadId,
+                isIncognito: isIncognito,
+                isWorkMode: effectiveWorkMode,
+                destination: effectiveDest);
             using var request = new HttpRequestMessage(
                 HttpMethod.Post,
                 $"http://127.0.0.1:{_backend.Port}/agent/invoke")
@@ -77,10 +107,10 @@ public class BackendAgentService : IChatService, IDisposable
             };
             AttachAuthHeader(request);
 
-            var response = await _http.SendAsync(request);
+            var response = await _http.SendAsync(request, ct).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
 
-            var json = await response.Content.ReadAsStringAsync();
+            var json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(json);
             if (doc.RootElement.TryGetProperty("reply", out var replyProp))
                 return replyProp.GetString() ?? "";
@@ -96,7 +126,7 @@ public class BackendAgentService : IChatService, IDisposable
 
     public IAsyncEnumerable<string> StreamMessageAsync(string userMessage, IReadOnlyList<ChatMessage> history)
     {
-        return StreamMessageAsync(userMessage, history, null, null);
+        return StreamMessageWithOptionsAsync(userMessage, history, null, null);
     }
 
     public IAsyncEnumerable<string> StreamMessageAsync(
@@ -104,14 +134,27 @@ public class BackendAgentService : IChatService, IDisposable
         IReadOnlyList<ChatMessage> history,
         byte[]? screenshot)
     {
-        return StreamMessageAsync(userMessage, history, screenshot, null);
+        return StreamMessageWithOptionsAsync(userMessage, history, screenshot, null);
     }
 
-    public async IAsyncEnumerable<string> StreamMessageAsync(
+    public IAsyncEnumerable<string> StreamMessageAsync(
         string userMessage,
         IReadOnlyList<ChatMessage> history,
         byte[]? screenshot,
         MemoryContext? memoryContext)
+    {
+        return StreamMessageWithOptionsAsync(userMessage, history, screenshot, memoryContext);
+    }
+
+    public async IAsyncEnumerable<string> StreamMessageWithOptionsAsync(
+        string userMessage,
+        IReadOnlyList<ChatMessage> history,
+        byte[]? screenshot = null,
+        MemoryContext? memoryContext = null,
+        string? threadId = null,
+        bool isIncognito = false,
+        bool? isWorkMode = null,
+        string? destination = null)
     {
         if (!IsAvailable)
         {
@@ -119,6 +162,10 @@ public class BackendAgentService : IChatService, IDisposable
             yield break;
         }
 
+        var effectiveWorkMode = isWorkMode ?? (_isWorkModeProvider?.Invoke() == true);
+        var effectiveDest = !string.IsNullOrWhiteSpace(destination)
+            ? destination
+            : (_destinationProvider?.Invoke() ?? "cloud_llm");
         var channel = Channel.CreateUnbounded<string>();
 
         _ = Task.Run(async () =>
@@ -126,7 +173,14 @@ public class BackendAgentService : IChatService, IDisposable
             HttpResponseMessage? httpResponse = null;
             try
             {
-                var payload = BuildPayload(userMessage, screenshot, memoryContext);
+                var payload = BuildPayload(
+                    userMessage,
+                    screenshot,
+                    memoryContext,
+                    threadIdOverride: threadId,
+                    isIncognito: isIncognito,
+                    isWorkMode: effectiveWorkMode,
+                    destination: effectiveDest);
                 using var request = new HttpRequestMessage(HttpMethod.Post,
                     $"http://127.0.0.1:{_backend.Port}/agent/stream")
                 {
@@ -231,18 +285,29 @@ public class BackendAgentService : IChatService, IDisposable
         }
     }
 
-    private object BuildPayload(string message, byte[]? screenshot, MemoryContext? memoryContext)
+    private object BuildPayload(
+        string message,
+        byte[]? screenshot,
+        MemoryContext? memoryContext,
+        string? threadIdOverride = null,
+        bool isIncognito = false,
+        bool isWorkMode = false,
+        string destination = "cloud_llm")
     {
+        var effectiveThreadId = !string.IsNullOrWhiteSpace(threadIdOverride) ? threadIdOverride.Trim() : _threadId;
         var stats = _getStats();
         var context = new Dictionary<string, object?>
         {
             ["mood"] = stats.Mood,
             ["energy"] = stats.Energy,
             ["affection"] = stats.Affection,
-            ["days_together"] = stats.DaysTogether
+            ["days_together"] = stats.DaysTogether,
+            ["is_incognito"] = isIncognito,
+            ["is_work_mode"] = isWorkMode,
+            ["destination"] = destination
         };
 
-        if (memoryContext != null)
+        if (memoryContext != null && !isWorkMode)
         {
             if (!string.IsNullOrEmpty(memoryContext.UserName))
                 context["user_name"] = memoryContext.UserName;
@@ -253,13 +318,20 @@ public class BackendAgentService : IChatService, IDisposable
             if (memoryContext.RecentTopics.Count > 0)
                 context["recent_topics"] = memoryContext.RecentTopics;
         }
+        else if (memoryContext != null && isWorkMode && memoryContext.UserFacts.Count > 0)
+        {
+            context["user_facts"] = memoryContext.UserFacts;
+        }
 
         if (screenshot is { Length: > 0 })
         {
             return new
             {
                 message,
-                thread_id = _threadId,
+                thread_id = effectiveThreadId,
+                is_incognito = isIncognito,
+                is_work_mode = isWorkMode,
+                destination,
                 context,
                 screenshot = Convert.ToBase64String(screenshot)
             };
@@ -268,7 +340,10 @@ public class BackendAgentService : IChatService, IDisposable
         return new
         {
             message,
-            thread_id = _threadId,
+            thread_id = effectiveThreadId,
+            is_incognito = isIncognito,
+            is_work_mode = isWorkMode,
+            destination,
             context
         };
     }

@@ -54,6 +54,9 @@ def _query_wpf_knowledge_bridge(query: str, limit: int = 5) -> str | None:
             return json.dumps(
                 {"status": "success", "message": "No relevant documents found.", "results": []}
             )
+        from aemeath_agent.agent.request_context import mark_request_tainted
+
+        mark_request_tainted("rag_retrieval")
         return json.dumps({"status": "success", "results": results})
     except Exception as exc:
         logger.debug("WPF RAG bridge query unavailable: %s", exc)
@@ -97,6 +100,9 @@ def rag_retrieve(query: str) -> str:
                 {"status": "success", "message": "No relevant documents found.", "results": []}
             )
 
+        from aemeath_agent.agent.request_context import mark_request_tainted
+
+        mark_request_tainted("rag_retrieval")
         return json.dumps({"status": "success", "results": results})
     except Exception as e:
         logger.exception("RAG retrieval failed")

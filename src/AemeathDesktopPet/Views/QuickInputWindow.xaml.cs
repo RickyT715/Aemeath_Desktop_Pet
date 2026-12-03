@@ -84,8 +84,11 @@ public partial class QuickInputWindow : Window
                 db.UpsertConversationThread(thread);
             }
 
+            var isWorkMode = _coordinator.ContextWindow?.IsWorkModeActive() == true;
             var priorHistory = db.ListConversationMessages(thread.Id, limit: 20)
-                .Select(m => new ChatMessage(m.Role, m.Content))
+                .Select(m => new ChatMessage(
+                    m.Role,
+                    !string.IsNullOrWhiteSpace(m.LlmSafeContent) ? m.LlmSafeContent : m.Content))
                 .ToList();
 
             db.AppendConversationMessage(new ConversationMessageRecord
@@ -93,6 +96,7 @@ public partial class QuickInputWindow : Window
                 ThreadId = thread.Id,
                 Role = "user",
                 Content = input,
+                LlmSafeContent = ContextWindowManager.ScrubTextForCloudHistory(input, isWorkMode),
                 ProviderLabel = "QuickInput"
             });
 
@@ -122,6 +126,9 @@ public partial class QuickInputWindow : Window
                 ThreadId = thread.Id,
                 Role = "assistant",
                 Content = resp.ReplyText,
+                LlmSafeContent = !string.IsNullOrWhiteSpace(resp.LlmSafeReplyText)
+                    ? resp.LlmSafeReplyText
+                    : ContextWindowManager.ScrubTextForCloudHistory(resp.ReplyText, isWorkMode),
                 ProviderLabel = resp.HandledLocally ? "Local" : "AI",
                 LatencyMs = Math.Max(1, (int)sw.ElapsedMilliseconds),
                 CitationsJson = JsonSerializer.Serialize(resp.Citations)

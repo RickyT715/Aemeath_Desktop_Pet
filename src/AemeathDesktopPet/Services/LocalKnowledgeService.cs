@@ -49,6 +49,8 @@ public sealed partial class LocalKnowledgeService : IDisposable
     private const int ChunkOverlap = 4;
     private const int VectorDimensions = 128;
     private const string LocalVectorModel = "local-trigram-128";
+    // V8.1 P0-09: versioned hash salt ensures V7/V8 indexed documents automatically re-index with redacted breadcrumbs
+    private const string IndexerContentHashVersion = "rag-v4.1-redacted-bc:";
 
     private static readonly HashSet<string> SupportedExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -400,15 +402,28 @@ public sealed partial class LocalKnowledgeService : IDisposable
 
         try
         {
-            var rootWithSep = root.FolderPath.EndsWith(Path.DirectorySeparatorChar)
-                ? root.FolderPath
-                : root.FolderPath + Path.DirectorySeparatorChar;
+            var canonicalRoot = Path.GetFullPath(root.FolderPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var rootWithSep = canonicalRoot + Path.DirectorySeparatorChar;
             var canonicalFull = Path.GetFullPath(fullPath);
             if (!canonicalFull.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase))
                 return null;
 
+            // V8.1 P0-09: verify root + every intermediate directory + target file has NO ReparsePoint
+            // and re-apply current `.aemeathignore` rules & IgnoredDirectoryNames!
+            if (HasAnyReparsePointUnderRoot(canonicalRoot, canonicalFull))
+                return null;
+
             var fi = new FileInfo(canonicalFull);
             if (!fi.Exists || fi.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                return null;
+
+            var fileName = Path.GetFileName(canonicalFull);
+            if (string.Equals(fileName, ".aemeathignore", StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            var ignoreRules = LoadAemeathIgnoreRules(canonicalRoot);
+            var normalizedRel = Path.GetRelativePath(canonicalRoot, canonicalFull).Replace('\\', '/');
+            if (IsPathOrAncestorIgnored(normalizedRel, fileName, ignoreRules))
                 return null;
 
             var ext = Path.GetExtension(canonicalFull);
@@ -416,7 +431,9 @@ public sealed partial class LocalKnowledgeService : IDisposable
             if (string.IsNullOrEmpty(rawText))
                 return null;
 
-            var lines = rawText.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+            // V8.1 P0-09: ALWAYS redact sensitive values BEFORE splitting lines & computing heading breadcrumbs!
+            var (redactedDoc, _) = ContextCaptureService.RedactSensitiveText(rawText);
+            var lines = redactedDoc.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
             if (lines.Length == 0)
                 return null;
 
@@ -424,8 +441,7 @@ public sealed partial class LocalKnowledgeService : IDisposable
             var clampedStart = Math.Clamp(Math.Min(startLine, endLine) - safePad, 1, lines.Length);
             var clampedEnd = Math.Clamp(Math.Max(startLine, endLine) + safePad, clampedStart, lines.Length);
 
-            var slice = string.Join('\n', lines[(clampedStart - 1)..clampedEnd]);
-            var (clean, _) = ContextCaptureService.RedactSensitiveText(slice);
+            var clean = string.Join('\n', lines[(clampedStart - 1)..clampedEnd]);
             var breadcrumbs = ComputeLineBreadcrumbs(lines);
             var breadcrumb = ResolveChunkBreadcrumb(breadcrumbs, clampedStart - 1, clampedEnd);
 
@@ -442,6 +458,54 @@ public sealed partial class LocalKnowledgeService : IDisposable
         {
             return null;
         }
+    }
+
+    private static bool HasAnyReparsePointUnderRoot(string canonicalRoot, string canonicalFile)
+    {
+        try
+        {
+            var rootInfo = new DirectoryInfo(canonicalRoot);
+            if (!rootInfo.Exists || rootInfo.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                return true;
+
+            var dir = Path.GetDirectoryName(canonicalFile);
+            while (!string.IsNullOrEmpty(dir))
+            {
+                var trimmed = dir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (string.Equals(trimmed, canonicalRoot, StringComparison.OrdinalIgnoreCase))
+                    break;
+                var di = new DirectoryInfo(trimmed);
+                if (!di.Exists || di.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                    return true;
+                dir = Path.GetDirectoryName(trimmed);
+            }
+
+            return false;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private static bool IsPathOrAncestorIgnored(
+        string normalizedRelPath,
+        string fileName,
+        List<(Regex Pattern, bool DirectoryOnly, bool MatchPath)> rules)
+    {
+        var segments = normalizedRelPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var accum = "";
+        for (var i = 0; i < segments.Length - 1; i++)
+        {
+            var seg = segments[i];
+            if (IgnoredDirectoryNames.Contains(seg))
+                return true;
+            accum = string.IsNullOrEmpty(accum) ? seg : $"{accum}/{seg}";
+            if (IsIgnoredByRules(accum, seg, isDirectory: true, rules))
+                return true;
+        }
+
+        return IsIgnoredByRules(normalizedRelPath, fileName, isDirectory: false, rules);
     }
 
     /// <summary>
@@ -692,7 +756,7 @@ public sealed partial class LocalKnowledgeService : IDisposable
 
             validPaths.Add(filePath);
 
-            var hash = ComputeSha256(rawText);
+            var hash = ComputeSha256(IndexerContentHashVersion + rawText);
             if (existingHashes.TryGetValue(filePath, out var existing) &&
                 string.Equals(existing.ContentHash, hash, StringComparison.Ordinal))
             {
@@ -702,7 +766,11 @@ public sealed partial class LocalKnowledgeService : IDisposable
 
             var docId = existing.DocId ?? Guid.NewGuid().ToString("N")[..12];
             var relPath = Path.GetRelativePath(root.FolderPath, filePath).Replace('\\', '/');
-            var lines = rawText.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+            // V8.1 P0-09: Redact sensitive values BEFORE splitting lines & computing heading breadcrumbs,
+            // so secrets in Markdown headings NEVER leak into section_breadcrumb, FTS5, vectors, or citations!
+            var (redactedDocText, docRedacted) = ContextCaptureService.RedactSensitiveText(rawText);
+            redactedTotal += docRedacted;
+            var lines = redactedDocText.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
             var lineBreadcrumbs = string.Equals(ext, ".md", StringComparison.OrdinalIgnoreCase)
                                   || string.Equals(ext, ".txt", StringComparison.OrdinalIgnoreCase)
                 ? ComputeLineBreadcrumbs(lines)
@@ -723,7 +791,7 @@ public sealed partial class LocalKnowledgeService : IDisposable
                     ? ResolveChunkBreadcrumb(lineBreadcrumbs, start, end)
                     : "";
                 var chunkId = Guid.NewGuid().ToString("N")[..12];
-                chunks.Add((chunkId, start + 1, end, clean, redCount, breadcrumb));
+                chunks.Add((chunkId, start + 1, end, clean, redCount + docRedacted, breadcrumb));
                 var vecInput = string.IsNullOrWhiteSpace(breadcrumb) ? clean : $"{breadcrumb}\n{clean}";
                 pendingVectors.Add((chunkId, LocalVectorModel, ComputeLocalSemanticVector(vecInput)));
 

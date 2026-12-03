@@ -133,9 +133,19 @@ public sealed class VectorIndexQueueRecord
     public string Id { get; set; } = Guid.NewGuid().ToString("N")[..12];
     public string TargetKind { get; set; } = "memory";
     public string TargetId { get; set; } = "";
+    public long TargetRevision { get; set; }
     public int Attempts { get; set; }
     public DateTime NextRetryUtc { get; set; } = DateTime.UtcNow;
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+}
+
+public sealed class PendingSidecarDeleteRecord
+{
+    public string MemoryId { get; set; } = "";
+    public string ContentHash { get; set; } = "";
+    public DateTime QueuedAtUtc { get; set; } = DateTime.UtcNow;
+    public int Attempts { get; set; }
+    public string LastError { get; set; } = "";
 }
 
 public sealed class MemoryForesightRecord

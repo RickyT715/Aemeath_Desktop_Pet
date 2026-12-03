@@ -283,10 +283,12 @@ public static class AemeathPetTools
             query,
             hits = hits.Select(h => new
             {
+                doc_id = h.DocumentId,
                 citation = h.CitationLabel,
                 relative_path = h.RelativePath,
                 start_line = h.StartLine,
                 end_line = h.EndLine,
+                section_breadcrumb = h.SectionBreadcrumb,
                 snippet = h.Snippet,
                 score = h.Score
             })
@@ -299,17 +301,43 @@ public static class AemeathPetTools
             return JsonSerializer.Serialize(new { error = "AssistantHost not initialized" });
 
         var query = arguments?.TryGetProperty("query", out var q) == true ? q.GetString() ?? "" : "";
-        var items = host.CanonicalMemory.Search(query, "active").Take(15);
-        return JsonSerializer.Serialize(new
+        var isWorkMode = host.ContextWindow.IsWorkModeActive();
+        // V8.1 P0-01: ALWAYS route external MCP memory search through ContextualIntegrityGate (ExternalMcp + WorkMode).
+        // Raw decrypted L1/L2/L3 personal memories MUST NEVER leave the host via MCP!
+        var prepared = Task.Run(async () => await host.CanonicalMemory.PreparePromptBlockAsync(
+            query,
+            MemoryEgressDestination.ExternalMcp,
+            isWorkMode: isWorkMode,
+            maxItems: 15).ConfigureAwait(false)).GetAwaiter().GetResult();
+
+        var queryScopes = PrivacySensitivityClassifier.InferQueryScopes(query);
+        var safeMemories = new List<object>();
+        foreach (var m in prepared.IncludedMemories)
         {
-            status = "ok",
-            memories = items.Select(m => new
+            var safeText = ContextualIntegrityGate.ResolveSafeOutgoingText(
+                m,
+                MemoryEgressDestination.ExternalMcp,
+                prepared.PseudonymMap,
+                host.CanonicalMemory.Crypto,
+                queryScopes,
+                isWorkMode);
+            if (string.IsNullOrWhiteSpace(safeText))
+                continue;
+
+            safeMemories.Add(new
             {
                 id = m.Id,
                 category = m.Category,
-                content = m.Content,
+                sensitivity_tier = m.SensitivityTier,
+                content = safeText,
                 revision = m.Revision
-            })
+            });
+        }
+
+        return JsonSerializer.Serialize(new
+        {
+            status = "ok",
+            memories = safeMemories
         });
     }
 

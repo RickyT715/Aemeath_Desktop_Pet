@@ -156,18 +156,64 @@ public sealed class DailyPlannerService
         // 5. Optional local activity context (only when activity tracker plugin is enabled on this device)
         var activityNote = _activityTracker?.GetRecentActivitySummary(TimeSpan.FromHours(4)) ?? "";
 
-        // 6. Optional memory preferences (e.g. work habits)
-        var prefHints = _memory.Search(null, "active")
-            .Where(m => string.Equals(m.Category, "preference", StringComparison.OrdinalIgnoreCase) ||
-                        m.Content.Contains("morning", StringComparison.OrdinalIgnoreCase) ||
-                        m.Content.Contains("focus", StringComparison.OrdinalIgnoreCase) ||
-                        m.Content.Contains("日程", StringComparison.OrdinalIgnoreCase))
-            .Take(3)
-            .Select(m => m.Content)
-            .ToList();
+        // 6. Optional memory preferences (V8.1 P0-01: strictly destination & WorkMode gated — NEVER raw L2!)
+        var isWorkMode = IsWorkModeActive();
+        var prefHints = LoadSafePreferenceHints(MemoryEgressDestination.CloudLlm, isWorkMode, new PseudonymMap());
 
         var markdown = FormatPlanMarkdown(dayLocal, resolvedBlocks, freeSlots, overdue, activityNote, prefHints);
         return new DailySchedulePlan(dayLocal, resolvedBlocks, freeSlots, overdue, activityNote, markdown);
+    }
+
+    private bool IsWorkModeActive()
+    {
+        var cfg = _getConfig?.Invoke();
+        return cfg != null && !cfg.EnableDesktopPet && !cfg.EnableProactiveChatter;
+    }
+
+    private List<string> LoadSafePreferenceHints(
+        MemoryEgressDestination destination,
+        bool isWorkMode,
+        PseudonymMap pseudonymMap)
+    {
+        var scheduleScopes = new[] { "schedule", "work", "general" };
+        var recalled = _memory.RecallForContext(
+            query: null,
+            maxItems: 24,
+            includeAssociativeHops: false,
+            recordAccess: false);
+
+        var hints = new List<string>(3);
+        foreach (var item in recalled)
+        {
+            var tier = MemorySensitivityHelper.Parse(item.SensitivityTier);
+            // Daily planner preference hints NEVER inject L2 private memories directly into plans
+            if (tier >= MemorySensitivityTier.L2_SensitivePrivate && destination == MemoryEgressDestination.WorkFeishu)
+                continue;
+
+            var safeText = ContextualIntegrityGate.ResolveSafeOutgoingText(
+                item,
+                destination,
+                pseudonymMap,
+                _memory.Crypto,
+                scheduleScopes,
+                isWorkMode);
+            if (string.IsNullOrWhiteSpace(safeText))
+                continue;
+
+            var isSchedulePref = string.Equals(item.Category, "preference", StringComparison.OrdinalIgnoreCase)
+                                 || safeText.Contains("morning", StringComparison.OrdinalIgnoreCase)
+                                 || safeText.Contains("focus", StringComparison.OrdinalIgnoreCase)
+                                 || safeText.Contains("日程", StringComparison.OrdinalIgnoreCase)
+                                 || safeText.Contains("work", StringComparison.OrdinalIgnoreCase);
+            if (!isSchedulePref)
+                continue;
+
+            hints.Add(safeText);
+            if (hints.Count >= 3)
+                break;
+        }
+
+        return hints;
     }
 
     /// <summary>
@@ -216,25 +262,43 @@ public sealed class DailyPlannerService
     {
         var plan = BuildDailyPlan(targetDateLocal);
 
-        var profile = _getConfig?.Invoke().ResolveExecutionProfile() ?? ExecutionProfile.LocalOnly;
+        var cfg = _getConfig?.Invoke();
+        var profile = cfg?.ResolveExecutionProfile() ?? ExecutionProfile.LocalOnly;
         var isLocalLlm = chatService is OllamaChatService { IsAvailable: true }
-                      || chatService is OpenAiCompatibleChatService { IsAvailable: true };
+                      || (chatService is OpenAiCompatibleChatService { IsAvailable: true }
+                          && OllamaChatService.IsLoopbackEndpoint(cfg?.OpenAiCompatBaseUrl));
         var canUseLlm = chatService != null && chatService.IsAvailable &&
                         (isLocalLlm || _policy?.IsCloudEgressAllowed(profile) == true);
 
         if (!canUseLlm)
             return (plan, plan.MarkdownSummary);
 
+        var destination = isLocalLlm ? MemoryEgressDestination.LocalOllama : MemoryEgressDestination.CloudLlm;
+        var isWorkMode = IsWorkModeActive();
+        var pseudonymMap = new PseudonymMap();
+        var safeHints = LoadSafePreferenceHints(destination, isWorkMode, pseudonymMap);
+        var promptMarkdown = FormatPlanMarkdown(
+            plan.DateLocal,
+            plan.Blocks,
+            plan.FreeSlots,
+            plan.OverdueReminders,
+            plan.ActivityNote,
+            safeHints);
+
         try
         {
             var prompt = new StringBuilder();
             prompt.AppendLine("Please review today's structured schedule below and suggest a concise, actionable day plan (priorities P0/P1/P2, conflict resolution if any, and how to use the best focus windows). Match the user's language (Chinese/English).");
             prompt.AppendLine();
-            prompt.AppendLine(plan.MarkdownSummary);
+            prompt.AppendLine(promptMarkdown);
 
             var reply = await chatService!.SendMessageAsync(prompt.ToString(), Array.Empty<ChatMessage>()).ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(reply))
-                return (plan, $"{plan.MarkdownSummary}\n\n---\n### Aemeath 建议\n{reply.Trim()}");
+            {
+                var safeReply = MarkdownSanitizer.StripExternalImages(reply.Trim());
+                var restoredReply = pseudonymMap.Count > 0 ? pseudonymMap.Restore(safeReply) : safeReply;
+                return (plan, $"{plan.MarkdownSummary}\n\n---\n### Aemeath 建议\n{restoredReply}");
+            }
         }
         catch
         {
@@ -262,13 +326,26 @@ public sealed class DailyPlannerService
 
     /// <summary>
     /// Queues an R3 approval-gated Feishu briefing card with today's schedule.
+    /// V8.1 P0-01: ALWAYS re-filters preference hints under `MemoryEgressDestination.WorkFeishu`
+    /// so ZERO personal L1/L2 memories ever enter Feishu approval payloads!
     /// </summary>
     public Task<BrokerSubmitResult> ProposeFeishuDailyBriefAsync(
         DailySchedulePlan plan,
         CancellationToken ct = default)
     {
         var title = $"Aemeath 今日日程规划 ({plan.DateLocal:yyyy-MM-dd})";
-        var payload = JsonSerializer.Serialize(new FeishuSendMessagePayload(title, plan.MarkdownSummary, AsInteractiveCard: true));
+        var feishuSafeHints = LoadSafePreferenceHints(
+            MemoryEgressDestination.WorkFeishu,
+            isWorkMode: true,
+            new PseudonymMap());
+        var feishuMarkdown = FormatPlanMarkdown(
+            plan.DateLocal,
+            plan.Blocks,
+            plan.FreeSlots,
+            plan.OverdueReminders,
+            activityNote: "",
+            feishuSafeHints);
+        var payload = JsonSerializer.Serialize(new FeishuSendMessagePayload(title, feishuMarkdown, AsInteractiveCard: true));
         return _broker.SubmitAsync(
             FeishuSendMessageCapabilityHandler.Id,
             $"Send Feishu daily plan: {plan.DateLocal:yyyy-MM-dd}",
