@@ -347,7 +347,12 @@ impl DeviceProfile {
     pub fn load_or_create(data_dir: &Path) -> Self {
         let path = data_dir.join("device-profile.json");
         if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(parsed) = serde_json::from_str::<Self>(&raw) {
+            if let Ok(mut parsed) = serde_json::from_str::<Self>(&raw) {
+                if parsed.device_id.trim().is_empty() {
+                    parsed.device_id =
+                        format!("dev-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+                    let _ = parsed.save(data_dir);
+                }
                 return parsed;
             }
         }

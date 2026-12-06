@@ -468,6 +468,10 @@ impl CrossDeviceSyncService {
         device_name: &str,
         passphrase: Option<&str>,
     ) -> Result<SyncReport> {
+        let device_id = device_id.trim();
+        if device_id.is_empty() {
+            bail!("Cross-device sync requires a non-empty device_id");
+        }
         let devices_dir = sync_folder.join("devices");
         std::fs::create_dir_all(&devices_dir)?;
 
@@ -506,7 +510,17 @@ impl CrossDeviceSyncService {
                     continue;
                 }
             };
-            if env.device_id.trim().is_empty() || env.device_id == device_id {
+            if env.device_id.trim().is_empty() {
+                report.rejected_invalid_envelopes += 1;
+                let _ = self.memory.db().append_audit_log(
+                    "sync",
+                    "reject_empty_device_id",
+                    "blocked",
+                    "Rejected peer sync envelope with empty deviceId",
+                );
+                continue;
+            }
+            if env.device_id.trim() == device_id {
                 continue;
             }
 
@@ -868,7 +882,7 @@ impl CrossDeviceSyncService {
             .collect();
 
         let mut memories_to_upsert: Vec<CanonicalMemoryItem> = Vec::new();
-        let mut forget_ids: Vec<(String, bool)> = Vec::new();
+        let mut forget_ids: Vec<(String, bool, String)> = Vec::new();
 
         for m in peer.memories {
             if m.id.trim().is_empty() {
@@ -884,11 +898,14 @@ impl CrossDeviceSyncService {
             if is_remote_tombstone {
                 if let Some(local) = local_by_id.get(&m.id) {
                     if !local.status.eq_ignore_ascii_case("forgotten") {
-                        forget_ids.push((local.id.clone(), m.prevent_relearn));
+                        forget_ids.push((
+                            local.id.clone(),
+                            m.prevent_relearn,
+                            m.content_hash.trim().to_string(),
+                        ));
                         if !m.content_hash.trim().is_empty() {
                             local_tombstone_hashes.insert(m.content_hash.to_lowercase());
                         }
-                        report.imported_tombstones += 1;
                     } else if m.prevent_relearn
                         && (!local.prevent_relearn
                             || (local.content_hash.trim().is_empty()
@@ -942,7 +959,6 @@ impl CrossDeviceSyncService {
                     }
                     local_by_id.insert(tomb.id.clone(), tomb.clone());
                     memories_to_upsert.push(tomb);
-                    report.imported_tombstones += 1;
                 }
                 continue;
             }
@@ -1059,7 +1075,7 @@ impl CrossDeviceSyncService {
                 last_accessed_utc: normalize_opt_ts(m.last_accessed_utc),
                 entities_json: serde_json::to_string(&entities)?,
                 sensitivity_tier: effective_tier.code().to_string(),
-                scope_tags: m.scope_tags_json,
+                scope_tags: serde_json::to_string(&scopes)?,
                 scene_key: m.scene_key,
                 search_summary: m.search_summary,
                 content_hash: computed_hash,
@@ -1225,6 +1241,7 @@ impl CrossDeviceSyncService {
             &messages_to_upsert,
         )?;
         report.imported_memories += commit.applied_memories.len();
+        report.imported_tombstones += commit.applied_tombstones;
         report.imported_messages += commit.inserted_messages;
 
         for item in &commit.applied_memories {
@@ -1250,7 +1267,11 @@ fn reminder_allowed_for_sync(title: &str, notes: &str, encrypt_e2ee: bool) -> bo
 }
 
 fn decrypt_envelope_payload(env: &SyncEnvelope, passphrase: &str) -> Result<Vec<u8>> {
-    // P0-07 First-Packet Defense-in-Depth: NEVER decrypt an E2EE envelope with unauthenticated AAD or seq < 1!
+    // P0-07 First-Packet Defense-in-Depth: NEVER decrypt an E2EE envelope with empty deviceId,
+    // unauthenticated AAD, or seq < 1!
+    if env.device_id.trim().is_empty() {
+        bail!("Rejected E2EE envelope with empty deviceId");
+    }
     if env.envelope_aad_version < ENVELOPE_AAD_VERSION_V1 {
         bail!(
             "Rejected E2EE envelope with unauthenticated envelopeAadVersion={}",

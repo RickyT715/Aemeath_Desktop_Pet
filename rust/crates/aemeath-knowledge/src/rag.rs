@@ -19,7 +19,7 @@ use walkdir::WalkDir;
 const MAX_TEXT_FILE_BYTES: u64 = 1_048_576;
 const CHUNK_LINES: usize = 24;
 const CHUNK_OVERLAP: usize = 4;
-const INDEXER_VERSION: &str = "v4.1";
+const INDEXER_VERSION: &str = "v4.2-trunc-pem";
 
 const ALLOWED_EXTS: &[&str] = &[
     "md", "txt", "rs", "cs", "py", "json", "yaml", "yml", "xml", "csv", "log", "toml", "ini",
@@ -31,8 +31,9 @@ static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         // Complete PEM private key block (including legacy Proc-Type/DEK-Info headers and blank lines).
         Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----").unwrap(),
         // NEW-3: Truncated PEM private key block missing an END marker (covers legacy encrypted PEM
-        // Proc-Type/DEK-Info headers, blank separator lines, and Base64/Base64url body lines to EOF or prose).
-        Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\r?\n[ \t]*[A-Za-z][A-Za-z0-9-]*:[ \t]*[^\r\n]+)*(?:\r?\n(?:[ \t]*\r?\n)*[ \t]*(?:[A-Za-z0-9+/=_-]{8,}|[A-Za-z0-9+/=_-]+={1,2})[ \t]*)*").unwrap(),
+        // Proc-Type/DEK-Info headers, blank separator lines, and full-line Base64/Base64url body lines
+        // including short unpadded final lines, strictly anchored to line-end so trailing prose is untouched).
+        Regex::new(r"(?m)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[ \t]*\r?$(?:\r?\n[ \t]*[A-Za-z][A-Za-z0-9-]*:[ \t]*[^\r\n]+)*(?:\r?\n[ \t]*[A-Za-z0-9+/=_-]+[ \t]*\r?$|\r?\n(?:[ \t]*\r?\n)+[ \t]*(?:[A-Za-z0-9+/=_-]{16,}|[A-Za-z0-9+/=_-]+={1,2})[ \t]*\r?$)*").unwrap(),
         Regex::new(r"\b(?:sk-ant-|sk-proj-|sk-)[A-Za-z0-9\-_]{16,}\b").unwrap(),
         Regex::new(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b").unwrap(),
         Regex::new(r"\bAIza[0-9A-Za-z\-_]{25,}\b").unwrap(),
@@ -855,11 +856,36 @@ fn matches_ignore_pattern(rel_path: &str, file_name: &str, pattern: &str) -> boo
     if p.is_empty() {
         return false;
     }
-    // Directory prefix match (e.g. "private/" or "secrets/")
-    if let Some(dir) = p.strip_suffix('/') {
-        return rel_path.starts_with(&format!("{dir}/"))
-            || rel_path.contains(&format!("/{dir}/"))
-            || rel_path == dir;
+    // Directory pattern match (e.g. "private/", "secrets/", "draft-*/", "work/draft-*/", "**/draft-*/")
+    if let Some(raw_dir) = p.strip_suffix('/') {
+        let anywhere = raw_dir.starts_with("**/");
+        let dir = raw_dir.trim_start_matches("**/");
+        if dir.is_empty() {
+            return false;
+        }
+        let segments: Vec<&str> = rel_path.split('/').collect();
+        // Only match directory segments (excluding the final file name segment)
+        if segments.len() < 2 {
+            return false;
+        }
+        let dir_segments = &segments[..segments.len() - 1];
+        if dir.contains('/') {
+            let start_range = if anywhere {
+                0..dir_segments.len()
+            } else {
+                0..1
+            };
+            for start in start_range {
+                for end in (start + 1)..=dir_segments.len() {
+                    let candidate = dir_segments[start..end].join("/");
+                    if glob_match(dir, &candidate) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        return dir_segments.iter().any(|seg| glob_match(dir, seg));
     }
     if p.contains('/') {
         let stripped = p.trim_start_matches("**/");

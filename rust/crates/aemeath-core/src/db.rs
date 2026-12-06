@@ -2171,11 +2171,15 @@ impl AssistantDatabase {
         peer_seq: i64,
         require_authenticated_seq: bool,
         memories_to_upsert: &[CanonicalMemoryItem],
-        forget_ids: &[(String, bool)],
+        forget_ids: &[(String, bool, String)],
         reminders_to_upsert: &[Reminder],
         threads_to_upsert: &[ConversationThread],
         messages_to_upsert: &[ConversationMessage],
     ) -> Result<SyncImportCommitResult> {
+        let peer_device_id = peer_device_id.trim();
+        if peer_device_id.is_empty() {
+            anyhow::bail!("Rejected sync import with empty peer_device_id");
+        }
         let now = Utc::now().to_rfc3339();
         let mut had_forget = false;
         let commit_result = self.with_write_conn(|guard| {
@@ -2198,9 +2202,17 @@ impl AssistantDatabase {
                 );
             }
 
-            for (id, prevent_relearn) in forget_ids {
-                if forget_memory_item_in_tx(&tx, id, *prevent_relearn, &now)? {
+            let mut applied_tombstones = 0usize;
+            for (id, prevent_relearn, incoming_hash) in forget_ids {
+                if forget_memory_item_in_tx_with_hash(
+                    &tx,
+                    id,
+                    *prevent_relearn,
+                    incoming_hash,
+                    &now,
+                )? {
                     had_forget = true;
+                    applied_tombstones += 1;
                 }
             }
 
@@ -2208,6 +2220,12 @@ impl AssistantDatabase {
             let mut skipped_tombstoned_memories = 0usize;
 
             for item in memories_to_upsert {
+                // In-tx defense-in-depth: never accept L3 Vault secrets through sync (including tombstones).
+                let incoming_tier = MemorySensitivityTier::parse(&item.sensitivity_tier);
+                if incoming_tier == MemorySensitivityTier::L3VaultSecret {
+                    continue;
+                }
+
                 let live: Option<LiveMemoryRow> = tx
                     .query_row(
                         "SELECT status, prevent_relearn, revision, content, is_encrypted, content_hash, search_summary, updated_at_utc, sensitivity_tier
@@ -2235,43 +2253,63 @@ impl AssistantDatabase {
                     if let Some(live_row) = live {
                         let effective_prevent = live_row.prevent_relearn || item.prevent_relearn;
                         if !live_row.status.eq_ignore_ascii_case("forgotten") {
-                            if forget_memory_item_in_tx(&tx, &item.id, effective_prevent, &now)? {
+                            if forget_memory_item_in_tx_with_hash(
+                                &tx,
+                                &item.id,
+                                effective_prevent,
+                                &item.content_hash,
+                                &now,
+                            )? {
                                 had_forget = true;
-                            }
-                            if effective_prevent && !item.content_hash.trim().is_empty() {
-                                tx.execute(
-                                    "UPDATE memory_items
-                                     SET content_hash = CASE WHEN content_hash = '' THEN ?2 ELSE content_hash END
-                                     WHERE id = ?1",
-                                    params![item.id, item.content_hash.trim()],
-                                )?;
+                                applied_tombstones += 1;
                             }
                         } else if effective_prevent
                             && (!live_row.prevent_relearn
                                 || (live_row.content_hash.trim().is_empty()
                                     && !item.content_hash.trim().is_empty()))
                         {
+                            let effective_hash = if !live_row.content_hash.trim().is_empty() {
+                                live_row.content_hash.trim()
+                            } else {
+                                item.content_hash.trim()
+                            };
                             tx.execute(
                                 "UPDATE memory_items
                                  SET prevent_relearn = 1,
                                      content_hash = CASE WHEN content_hash = '' THEN ?2 ELSE content_hash END,
-                                     updated_at_utc = ?3
+                                     updated_at_utc = ?3,
+                                     revision = revision + 1
                                  WHERE id = ?1",
-                                params![item.id, item.content_hash.trim(), now],
+                                params![item.id, effective_hash, now],
                             )?;
+                            tx.execute(
+                                "INSERT INTO pending_sidecar_deletes(memory_id, content_hash, queued_at_utc, attempts, last_error)
+                                 VALUES (?1, ?2, ?3, 0, '')
+                                 ON CONFLICT(memory_id) DO UPDATE SET
+                                   content_hash = CASE WHEN excluded.content_hash != '' THEN excluded.content_hash ELSE pending_sidecar_deletes.content_hash END,
+                                   queued_at_utc = excluded.queued_at_utc",
+                                params![item.id, effective_hash, now],
+                            )?;
+                            had_forget = true;
+                            applied_tombstones += 1;
                         }
                     } else {
                         let mut tomb = item.clone();
                         tomb.status = "forgotten".to_string();
                         tomb.revision = tomb.revision.max(1);
-                        let _ = upsert_memory_item_in_tx(&tx, &tomb)?;
+                        if upsert_memory_item_in_tx(&tx, &tomb)? {
+                            tx.execute(
+                                "INSERT INTO pending_sidecar_deletes(memory_id, content_hash, queued_at_utc, attempts, last_error)
+                                 VALUES (?1, ?2, ?3, 0, '')
+                                 ON CONFLICT(memory_id) DO UPDATE SET
+                                   content_hash = CASE WHEN excluded.content_hash != '' THEN excluded.content_hash ELSE pending_sidecar_deletes.content_hash END,
+                                   queued_at_utc = excluded.queued_at_utc",
+                                params![tomb.id, tomb.content_hash.trim(), now],
+                            )?;
+                            had_forget = true;
+                            applied_tombstones += 1;
+                        }
                     }
-                    continue;
-                }
-
-                // In-tx defense-in-depth: never accept L3 Vault secrets through sync.
-                let incoming_tier = MemorySensitivityTier::parse(&item.sensitivity_tier);
-                if incoming_tier == MemorySensitivityTier::L3VaultSecret {
                     continue;
                 }
 
@@ -2469,6 +2507,7 @@ impl AssistantDatabase {
             tx.commit()?;
             Ok(SyncImportCommitResult {
                 applied_memories,
+                applied_tombstones,
                 skipped_tombstoned_memories,
                 inserted_messages: msg_inserted,
             })
@@ -3110,6 +3149,8 @@ fn is_raw_memory_expired(
 pub struct SyncImportCommitResult {
     /// Non-tombstone memories actually upserted in-transaction (with their final committed `revision`).
     pub applied_memories: Vec<CanonicalMemoryItem>,
+    /// Tombstones actually committed (newly forgotten, newly inserted, or upgraded weak->strong) in-transaction.
+    pub applied_tombstones: usize,
     /// Non-tombstone memories skipped in-transaction because a live tombstone existed by ID or `content_hash`.
     pub skipped_tombstoned_memories: usize,
     /// Number of newly inserted conversation messages.
@@ -3270,20 +3311,20 @@ fn forget_memory_item_in_tx(
     prevent_relearn: bool,
     now: &str,
 ) -> Result<bool> {
+    forget_memory_item_in_tx_with_hash(tx, id, prevent_relearn, "", now)
+}
+
+fn forget_memory_item_in_tx_with_hash(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    prevent_relearn: bool,
+    incoming_hash: &str,
+    now: &str,
+) -> Result<bool> {
     #[allow(clippy::type_complexity)]
-    let existing: Option<(
-        String,
-        bool,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        bool,
-    )> = tx
+    let existing: Option<(String, bool, String, String, String, String, String, bool)> = tx
         .query_row(
-            "SELECT content, is_encrypted, content_hash, scene_key, memory_key, search_summary, sensitivity_tier, status, prevent_relearn
+            "SELECT content, is_encrypted, content_hash, scene_key, memory_key, sensitivity_tier, status, prevent_relearn
              FROM memory_items WHERE id=?1",
             params![id],
             |r| {
@@ -3295,8 +3336,7 @@ fn forget_memory_item_in_tx(
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
-                    r.get(7)?,
-                    r.get::<_, i32>(8)? != 0,
+                    r.get::<_, i32>(7)? != 0,
                 ))
             },
         )
@@ -3308,7 +3348,6 @@ fn forget_memory_item_in_tx(
         old_hash,
         old_scene_key,
         old_memory_key,
-        old_search_summary,
         old_tier,
         old_status,
         old_prevent_relearn,
@@ -3320,9 +3359,12 @@ fn forget_memory_item_in_tx(
     // Monotonic tombstone strength: never downgrade a live `prevent_relearn = 1` tombstone
     // back to `0` or clear its existing non-empty `content_hash`.
     let effective_prevent_relearn = old_prevent_relearn || prevent_relearn;
+    let incoming_hash = incoming_hash.trim();
 
     let delete_hash = if !old_hash.trim().is_empty() {
-        old_hash.clone()
+        old_hash.trim().to_string()
+    } else if !incoming_hash.is_empty() {
+        incoming_hash.to_string()
     } else if !old_encrypted && !old_content.trim().is_empty() {
         compute_normalized_content_hash(&old_content)
     } else {
@@ -3336,14 +3378,25 @@ fn forget_memory_item_in_tx(
     };
 
     if old_status.eq_ignore_ascii_case("forgotten") {
-        if effective_prevent_relearn && !old_prevent_relearn {
+        let needs_upgrade = effective_prevent_relearn
+            && (!old_prevent_relearn || (old_hash.trim().is_empty() && !final_hash.is_empty()));
+        if needs_upgrade {
             tx.execute(
                 "UPDATE memory_items
                  SET prevent_relearn = 1,
                      content_hash = CASE WHEN content_hash = '' THEN ?1 ELSE content_hash END,
-                     updated_at_utc = ?2
+                     updated_at_utc = ?2,
+                     revision = revision + 1
                  WHERE id = ?3",
                 params![final_hash, now, id],
+            )?;
+            tx.execute(
+                "INSERT INTO pending_sidecar_deletes(memory_id, content_hash, queued_at_utc, attempts, last_error)
+                 VALUES (?1, ?2, ?3, 0, '')
+                 ON CONFLICT(memory_id) DO UPDATE SET
+                   content_hash = CASE WHEN excluded.content_hash != '' THEN excluded.content_hash ELSE pending_sidecar_deletes.content_hash END,
+                   queued_at_utc = excluded.queued_at_utc",
+                params![id, final_hash, now],
             )?;
             return Ok(true);
         }
@@ -3388,6 +3441,9 @@ fn forget_memory_item_in_tx(
         params![i32::from(effective_prevent_relearn), final_hash, now, id],
     )?;
 
+    // P0-10 Exact Forget: scrub ONLY proposals explicitly linked by conflicting_memory_id,
+    // exact canonical memory_key, or exact unencrypted plaintext content (NEVER match lossy
+    // redacted `search_summary` previews, which could cross-wipe unrelated encrypted proposals!).
     tx.execute(
         "UPDATE pending_memory_proposals
          SET status = CASE WHEN status = 'pending' THEN 'rejected' ELSE status END,
@@ -3402,13 +3458,11 @@ fn forget_memory_item_in_tx(
              scope_tags = '[]'
          WHERE conflicting_memory_id = ?2
             OR (?3 != '' AND memory_key = ?3)
-            OR (?4 != '' AND proposed_content = ?4)
-            OR (?5 != '' AND proposed_content = ?5)",
+            OR (?4 != '' AND is_encrypted = 0 AND proposed_content = ?4)",
         params![
             now,
             id,
             old_memory_key,
-            old_search_summary,
             if old_encrypted {
                 ""
             } else {

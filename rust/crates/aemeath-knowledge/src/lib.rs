@@ -335,7 +335,7 @@ mod tests {
                 .map_err(Into::into)
             })
             .unwrap();
-        assert!(new_hash.starts_with("v4.1:"));
+        assert!(new_hash.starts_with("v4.2-trunc-pem:"));
 
         // Newly `.aemeathignore`-excluded doc is immediately blocked in expand_chunk_context AND purged on re-scan!
         let extra_hits = rag.search_sync("UniquePurgeMarker7744", 5).unwrap();
@@ -572,7 +572,8 @@ mod tests {
         let db = Arc::new(AssistantDatabase::open(dir.path()).unwrap());
         let rag = LocalKnowledgeService::new(db, None, None);
 
-        // Truncated legacy encrypted PEM (NO END marker, includes Proc-Type/DEK-Info headers & blank line)
+        // Truncated legacy encrypted PEM (NO END marker, includes Proc-Type/DEK-Info headers, blank line,
+        // and a short unpadded 4-char final Base64 line right before normal trailing prose!)
         let doc = [
             "# Truncated Key Runbook",
             "Intro line before truncated key.",
@@ -582,6 +583,7 @@ mod tests {
             "",
             "MIIEpAIBAAKCAQEA_TRUNCATED_SECRET_LINE_ONE_1111",
             "MIIEpAIBAAKCAQEA_TRUNCATED_SECRET_LINE_TWO_2222",
+            "aB3x",
             "",
             "Post-block note: safe runbook instructions remain visible.",
         ]
@@ -600,32 +602,132 @@ mod tests {
                 "{}",
                 h.content
             );
+            assert!(
+                !h.content.contains("aB3x"),
+                "Short unpadded PEM tail leaked: {}",
+                h.content
+            );
             assert!(!h.content.contains("DEK-Info"), "{}", h.content);
             assert!(!h.content.contains("Proc-Type"), "{}", h.content);
         }
         let doc_id = &hits[0].doc_id;
 
-        // Request ONLY interior lines 7..=8 of the truncated PEM body
+        // Request ONLY interior lines 7..=9 of the truncated PEM body (including short unpadded line 9!)
         let expanded_body = rag
-            .expand_chunk_context(doc_id, 7, 8, 0)
+            .expand_chunk_context(doc_id, 7, 9, 0)
             .unwrap()
             .expect("Expected expanded truncated PEM lines");
         assert_eq!(expanded_body.start_line, 7);
-        assert_eq!(expanded_body.end_line, 8);
+        assert_eq!(expanded_body.end_line, 9);
         assert!(
             !expanded_body.content.contains("TRUNCATED_SECRET_LINE"),
             "Truncated PEM body lines MUST be redacted in kb.expand_lines! Got: {}",
             expanded_body.content
         );
+        assert!(
+            !expanded_body.content.contains("aB3x"),
+            "Short unpadded final PEM line MUST be redacted! Got: {}",
+            expanded_body.content
+        );
         assert!(expanded_body.content.contains("[REDACTED_SECRET]"));
 
-        // Non-secret prose after the truncated PEM block remains intact at line 10
+        // Non-secret prose after the truncated PEM block MUST be preserved VERBATIM (including "Post-block ")!
         let expanded_tail = rag
-            .expand_chunk_context(doc_id, 10, 10, 0)
+            .expand_chunk_context(doc_id, 11, 11, 0)
             .unwrap()
             .expect("Expected tail line");
-        assert!(expanded_tail
-            .content
-            .contains("safe runbook instructions remain visible"));
+        assert_eq!(
+            expanded_tail.content,
+            "Post-block note: safe runbook instructions remain visible."
+        );
+    }
+
+    #[test]
+    fn v811_r5_p1_07_new3_dir_glob_ignore_and_index_version_salt_reindexes_unchanged_files() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(AssistantDatabase::open(dir.path()).unwrap());
+        let rag = LocalKnowledgeService::new(db.clone(), None, None);
+
+        std::fs::write(
+            dir.path().join(".aemeathignore"),
+            "draft-*/\nwork/secret-*/\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("draft-2026")).unwrap();
+        std::fs::create_dir_all(dir.path().join("nested").join("draft-2026")).unwrap();
+        std::fs::create_dir_all(dir.path().join("work").join("secret-ops")).unwrap();
+
+        std::fs::write(
+            dir.path().join("draft-2026").join("leak.md"),
+            "# Draft Leak\nShould never be indexed.",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path()
+                .join("nested")
+                .join("draft-2026")
+                .join("leak2.md"),
+            "# Nested Draft Leak\nShould never be indexed.",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("work").join("secret-ops").join("leak3.md"),
+            "# Secret Ops Leak\nShould never be indexed.",
+        )
+        .unwrap();
+        // Root-level FILE named draft-2026.md must NOT be matched by trailing-slash directory rule `draft-*/`
+        std::fs::write(
+            dir.path().join("draft-2026.md"),
+            "# Public Draft Summary\nVisible root file.\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA_SALT_REINDEX_SECRET_9999\nxyZ1",
+        )
+        .unwrap();
+
+        let rep = rag.index_folder(dir.path(), Some("GlobTest")).unwrap();
+        assert_eq!(
+            rep.files_indexed, 1,
+            "Only root file draft-2026.md should be indexed"
+        );
+        assert_eq!(
+            rep.files_ignored, 4,
+            "All 3 glob-ignored directory files plus .aemeathignore must be skipped"
+        );
+        assert!(rag
+            .search_sync("Should never be indexed", 5)
+            .unwrap()
+            .iter()
+            .all(|h| h.relative_path == "draft-2026.md"));
+        assert!(rag
+            .search_sync("Secret Ops Leak", 5)
+            .unwrap()
+            .iter()
+            .all(|h| h.relative_path == "draft-2026.md"));
+        let indexed_paths: Vec<String> = db
+            .with_read_conn(|c| {
+                let mut st = c.prepare("SELECT relative_path FROM knowledge_documents")?;
+                let rows = st.query_map([], |r| r.get(0))?;
+                Ok(rows.filter_map(Result::ok).collect())
+            })
+            .unwrap();
+        assert_eq!(indexed_paths, vec!["draft-2026.md".to_string()]);
+
+        let hits = rag.search_sync("Public Draft Summary", 5).unwrap();
+        assert!(!hits.is_empty());
+        assert!(!hits[0].content.contains("SALT_REINDEX_SECRET_9999"));
+        assert!(!hits[0].content.contains("xyZ1"));
+
+        // Verify upgrading from legacy v4.1 content_hash triggers re-indexing of unchanged file
+        db.with_write_conn(|c| {
+            c.execute(
+                "UPDATE knowledge_documents SET content_hash = 'v4.1:legacyhash' WHERE relative_path = 'draft-2026.md'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let rep2 = rag.index_folder(dir.path(), Some("GlobTest")).unwrap();
+        assert_eq!(
+            rep2.files_indexed, 1,
+            "Bumped INDEXER_VERSION salt MUST force re-indexing of unchanged legacy v4.1 docs!"
+        );
     }
 }

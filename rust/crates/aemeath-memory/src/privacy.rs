@@ -88,7 +88,7 @@ static CARD_CANDIDATE_RE: LazyLock<Regex> =
 
 static L2_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:过敏|allergic|allergy|病史|住院|处方|服药|吃药|手术|诊断|血压|血糖|抑郁|焦虑症|医生|医院|诊所|月薪|年薪|日薪|时薪|月预算|每月预算|预算\s*(?:(?:是|为|有|达|约|大约|大概|左右|：|:|=)\s*){0,3}(?:(?:(?:^|[^A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)\s*)?\d|工资|薪资|薪水|薪酬|收入|奖金|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalar(?:y|ies)\b|\bincome\b|monthly\s+budget|\bbudget\s*(?:(?:\b(?:is|are|was|were|of|around|about|approximately|roughly|at)\b|\bapprox(?:\.|\b)|[:=])\s*){0,3}(?:(?:(?:^|[^A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)\s*)?\d|\bnet\s*worth\b|\bsavings\b|\bmortgage\b|\bdebt\b|\bwages?\b|\bcompensation\b|\bbonus\b|\bloans?\b|(?:(?:^|[^A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)\s*\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s*(?:万元|万块|千元|元|块钱|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?:$|[^A-Za-z]))|住址|家庭住址|住在|门牌号|小区|街道|address|live\s+at|手机号|电话号|微信号|我叫|真名叫|真名是|本名叫|妻子叫|老婆叫|丈夫叫|老公叫|父母|爸爸|妈妈|女儿|儿子|my\s+real\s+name\s+is|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b|\b1[3-9]\d{9}\b)",
+        r"(?i)(?:过敏|allergic|allergy|病史|住院|处方|服药|吃药|手术|诊断|血压|血糖|抑郁|焦虑症|医生|医院|诊所|月薪|年薪|日薪|时薪|月预算|每月预算|预算\s*(?:(?:是|为|有|达|约|大约|大概|左右|：|:|=)\s*){0,4}(?:(?:(?:^|[^A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)\s*)?\d|工资|薪资|薪水|薪酬|收入|奖金|补贴|年终奖|分红|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalar(?:y|ies)\b|\bbonus(?:es)?\b|\bincomes?\b|monthly\s+budgets?|\bbudgets?\s*(?:(?:\b(?:is|are|was|were|of|around|about|approximately|roughly|nearly|at)\b|\bapprox(?:\.|\b)|[:=])\s*){0,4}(?:(?:(?:^|[^A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)\s*)?\d|\bnet\s*worth\b|\bsavings?\b|\bmortgages?\b|\bdebts?\b|\bwages?\b|\bearnings?\b|\bcompensation\b|\bloans?\b|(?:(?:^|[^A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)\s*\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s*(?:万元|万块|千元|元|块钱|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?:$|[^A-Za-z]))|住址|家庭住址|住在|门牌号|小区|街道|address|live\s+at|手机号|电话号|微信号|我叫|真名叫|真名是|本名叫|妻子叫|老婆叫|丈夫叫|老公叫|父母|爸爸|妈妈|女儿|儿子|my\s+real\s+name\s+is|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b|\b1[3-9]\d{9}\b)",
     )
     .unwrap()
 });
@@ -342,24 +342,46 @@ impl PrivacySensitivityClassifier {
                 "年薪",
                 "存款",
                 "房贷",
+                "车贷",
                 "花钱",
                 "理财",
                 "负债",
+                "欠款",
+                "资产",
                 "结余",
                 "收入",
+                "奖金",
+                "补贴",
+                "年终奖",
+                "分红",
+                "积蓄",
+                "报税",
                 "银行账户",
                 "budget",
+                "budgets",
                 "salary",
                 "salaries",
+                "bonus",
+                "bonuses",
+                "wages",
+                "earnings",
+                "compensation",
                 "money",
                 "finance",
                 "mortgage",
+                "mortgages",
                 "savings",
+                "saving",
+                "loan",
+                "loans",
                 "income",
+                "incomes",
                 "debt",
+                "debts",
             ],
         ) || AMOUNT_PREFIX_CODE_RE.is_match(lower_text)
-            || AMOUNT_SYMBOL_UNIT_RE.is_match(lower_text)
+            || AMOUNT_PREFIX_SYMBOL_RE.is_match(lower_text)
+            || AMOUNT_POSTFIX_UNIT_RE.is_match(lower_text)
             || AMOUNT_SUFFIX_CODE_RE.is_match(lower_text)
             || cat_lower == "finance"
         {
@@ -461,9 +483,40 @@ impl PrivacySensitivityClassifier {
         set
     }
 
+    pub const CANONICAL_SCOPE_TAGS: &'static [&'static str] = &[
+        "work",
+        "dining",
+        "health",
+        "finance",
+        "relationship",
+        "schedule",
+        "hobby",
+        "location",
+        "travel",
+        "shopping",
+        "fitness",
+        "general",
+    ];
+
+    pub fn filter_canonical_scopes(raw: impl IntoIterator<Item = String>) -> Vec<String> {
+        let mut out = Vec::new();
+        for tag in raw {
+            let norm = tag.trim().to_lowercase();
+            if Self::CANONICAL_SCOPE_TAGS.contains(&norm.as_str())
+                && !out.iter().any(|x| x == &norm)
+            {
+                out.push(norm);
+            }
+        }
+        if out.is_empty() {
+            out.push("general".to_string());
+        }
+        out
+    }
+
     pub fn parse_scope_tags(scope_tags_json: &str) -> Vec<String> {
-        serde_json::from_str::<Vec<String>>(scope_tags_json)
-            .unwrap_or_else(|_| vec!["general".to_string()])
+        let parsed = serde_json::from_str::<Vec<String>>(scope_tags_json).unwrap_or_default();
+        Self::filter_canonical_scopes(parsed)
     }
 
     fn is_pure_work_tech(lower: &str) -> bool {
@@ -548,27 +601,35 @@ static EN_ADDR_RE: LazyLock<Regex> = LazyLock::new(|| {
 // preceding non-ASCII character (such as CJK) while avoiding false matches inside words like "Amateur 500".
 static AMOUNT_PREFIX_CODE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?P<pre>^|[^A-Za-z])(?P<val>(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:[-~～–—]|到|至|\bto\b)\s*(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|¥|￥|\$|€|£)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?)?)",
+        r"(?i)(?P<pre>^|[^A-Za-z])(?P<val>(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万|千))?(?:\s*(?:[-~～–—]|到|至|\bto\b)\s*(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|¥|￥|\$|€|£)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万|千))?|\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?))?)",
     )
     .unwrap()
 });
-// Currency symbols or CJK/postfixed currency-unit amounts (e.g. "£250", "€1,200", "500€", "200£", "35000元 到 45000").
-static AMOUNT_SYMBOL_UNIT_RE: LazyLock<Regex> = LazyLock::new(|| {
+// Prefixed currency-symbol amounts (e.g. "£250", "€1,200", "$500-700", "¥3000～5000") — runs BEFORE postfix units
+// so adjacent amounts like "500 £250" never steal the leading symbol from "£250".
+static AMOUNT_PREFIX_SYMBOL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:(?:¥|￥|\$|€|£)\s*\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s*(?:万元|万块|千元|元|块钱|人民币|美元|欧元|港币|英镑|日元|€|£))(?:\s*(?:[-~～–—]|到|至|\bto\b)\s*(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|¥|￥|\$|€|£)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?)?",
+        r"(?i)(?:¥|￥|\$|€|£)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万|千))?(?:\s*(?:[-~～–—]|到|至|\bto\b)\s*(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|¥|￥|\$|€|£)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万|千))?|\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£))?))?",
+    )
+    .unwrap()
+});
+// Postfixed CJK/symbol currency-unit amounts (e.g. "500€", "200£", "500 € to 700 €", "35000元 到 45000").
+static AMOUNT_POSTFIX_UNIT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\d[\d,]*(?:\.\d+)?\s*(?:万元|万块|千元|元|块钱|人民币|美元|欧元|港币|英镑|日元|€|£)(?:\s*(?:[-~～–—]|到|至|\bto\b)\s*(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|¥|￥|\$|€|£)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万|千))?|\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£))?))?",
     )
     .unwrap()
 });
 // Trailing currency-code amounts and ranges (e.g. "3000 USD", "500 EUR to 700", "500EUR本月"), preserving any trailing non-ASCII char.
 static AMOUNT_SUFFIX_CODE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?P<val>\d[\d,]*(?:\.\d+)?\s*(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?:\s*(?:[-~～–—]|到|至|\bto\b)\s*(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|¥|￥|\$|€|£)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?)?)(?P<post>$|[^A-Za-z])",
+        r"(?i)(?P<val>\d[\d,]*(?:\.\d+)?\s*(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?:\s*(?:[-~～–—]|到|至|\bto\b)\s*(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|¥|￥|\$|€|£)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万|千))?|\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?))?)(?P<post>$|[^A-Za-z])",
     )
     .unwrap()
 });
 static KEYWORD_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?P<prefix>(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|每月预算|预算|奖金|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalar(?:y|ies)\b|\bincome\b|\bbudget\b|\bwages?\b|\bpay\b|\bcompensation\b|\bbonus\b|\bsavings\b|\bmortgage\b|\bdebt\b|\bnet\s*worth\b|\bloans?\b)\s*(?:(?:是|为|有|达|约|大概|大约|左右|[:：=]|[-~～–—]|到|至|\b(?:is|are|was|were|of|around|about|approximately|roughly|at|to)\b|\bapprox(?:\.|\b))\s*){0,4})(?P<val>(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|\$|¥|￥|€|£)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?(?:\s*(?:[-~～–—]|到|至|\bto\b)\s*(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|\$|¥|￥|€|£)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?)?)",
+        r"(?i)(?P<prefix>(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|每月预算|预算|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalar(?:y|ies)\b|\bbonus(?:es)?\b|\bincomes?\b|\bbudgets?\b|\bwages?\b|\bearnings?\b|\bpay\b|\bcompensation\b|\bsavings?\b|\bmortgages?\b|\bdebts?\b|\bnet\s*worth\b|\bloans?\b)\s*(?:(?:是|为|有|达|约|大概|大约|左右|[:：=]|[-~～–—]|到|至|\b(?:is|are|was|were|of|around|about|approximately|roughly|nearly|at|to)\b|\bapprox(?:\.|\b))\s*){0,4})(?P<val>(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|\$|¥|￥|€|£)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万|千))?|\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?)(?:\s*(?:[-~～–—]|到|至|\bto\b)\s*(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|\$|¥|￥|€|£)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万|千))?|\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?))?)",
     )
     .unwrap()
 });
@@ -658,7 +719,10 @@ impl ReversiblePseudonymizer {
                     )
                 })
                 .into_owned();
-            text = replace_regex(&AMOUNT_SYMBOL_UNIT_RE, &text, |m| {
+            text = replace_regex(&AMOUNT_PREFIX_SYMBOL_RE, &text, |m| {
+                map.get_or_create_placeholder("AMOUNT", m)
+            });
+            text = replace_regex(&AMOUNT_POSTFIX_UNIT_RE, &text, |m| {
                 map.get_or_create_placeholder("AMOUNT", m)
             });
             text = AMOUNT_SUFFIX_CODE_RE

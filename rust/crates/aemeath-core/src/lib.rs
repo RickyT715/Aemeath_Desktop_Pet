@@ -1049,7 +1049,7 @@ mod tests {
                 1,
                 false,
                 &[],
-                &[("tomb-strong-1".into(), false)],
+                &[("tomb-strong-1".into(), false, String::new())],
                 &[],
                 &[],
                 &[],
@@ -1134,5 +1134,128 @@ mod tests {
                 "v10 summary scrubber leaked '{leaked}': {scrubbed}"
             );
         }
+    }
+
+    #[test]
+    fn v811_r5_p1_04_weak_to_strong_tombstone_preserves_hash_bumps_revision_rejects_l3_and_empty_device_id(
+    ) {
+        let dir = tempdir().unwrap();
+        let db = AssistantDatabase::open(dir.path()).unwrap();
+
+        // 1. Weak local forget (prevent_relearn=false, content_hash="") upgraded via peer forget_ids carrying hash
+        let peer_hash_1 = compute_normalized_content_hash("Secret one");
+        let m1 = CanonicalMemoryItem {
+            id: "weak-upgrade-1".into(),
+            category: "work".into(),
+            content: "Secret one".into(),
+            status: "active".into(),
+            revision: 1,
+            content_hash: peer_hash_1.clone(),
+            created_at_utc: "2026-06-01T00:00:00Z".into(),
+            updated_at_utc: "2026-06-01T00:00:00Z".into(),
+            valid_from_utc: "2026-06-01T00:00:00Z".into(),
+            ..Default::default()
+        };
+        db.upsert_memory_item(&m1).unwrap();
+        assert!(db.forget_memory_item("weak-upgrade-1", false).unwrap());
+        let weak1 = db.get_memory_by_id("weak-upgrade-1").unwrap().unwrap();
+        assert!(!weak1.prevent_relearn);
+        assert!(weak1.content_hash.is_empty());
+        let rev_before_1 = weak1.revision;
+
+        let c1 = db
+            .apply_sync_import_atomic(
+                "peer-r5",
+                1,
+                false,
+                &[],
+                &[("weak-upgrade-1".into(), true, peer_hash_1.clone())],
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(c1.applied_tombstones, 1);
+        let strong1 = db.get_memory_by_id("weak-upgrade-1").unwrap().unwrap();
+        assert!(strong1.prevent_relearn);
+        assert_eq!(strong1.content_hash, peer_hash_1);
+        assert_eq!(
+            strong1.revision,
+            rev_before_1 + 1,
+            "Weak->strong tombstone upgrade via forget_ids MUST bump revision!"
+        );
+
+        // 2. Weak local forget upgraded via memories_to_upsert tombstone MUST also bump revision & preserve hash
+        let peer_hash_2 = compute_normalized_content_hash("Secret two");
+        let m2 = CanonicalMemoryItem {
+            id: "weak-upgrade-2".into(),
+            category: "work".into(),
+            content: "Secret two".into(),
+            status: "active".into(),
+            revision: 1,
+            content_hash: peer_hash_2.clone(),
+            created_at_utc: "2026-06-01T00:00:00Z".into(),
+            updated_at_utc: "2026-06-01T00:00:00Z".into(),
+            valid_from_utc: "2026-06-01T00:00:00Z".into(),
+            ..Default::default()
+        };
+        db.upsert_memory_item(&m2).unwrap();
+        assert!(db.forget_memory_item("weak-upgrade-2", false).unwrap());
+        let rev_before_2 = db
+            .get_memory_by_id("weak-upgrade-2")
+            .unwrap()
+            .unwrap()
+            .revision;
+
+        let mut tomb2 = m2.clone();
+        tomb2.status = "forgotten".into();
+        tomb2.prevent_relearn = true;
+        tomb2.content.clear();
+        let c2 = db
+            .apply_sync_import_atomic("peer-r5", 2, false, &[tomb2], &[], &[], &[], &[])
+            .unwrap();
+        assert_eq!(c2.applied_tombstones, 1);
+        let strong2 = db.get_memory_by_id("weak-upgrade-2").unwrap().unwrap();
+        assert!(strong2.prevent_relearn);
+        assert_eq!(strong2.content_hash, peer_hash_2);
+        assert_eq!(
+            strong2.revision,
+            rev_before_2 + 1,
+            "Weak->strong tombstone upgrade via memories_to_upsert MUST bump revision!"
+        );
+
+        // 3. In-tx L3 rejection runs BEFORE tombstone branch (even an L3 tombstone is rejected!)
+        let l3_tomb = CanonicalMemoryItem {
+            id: "l3-tomb-reject".into(),
+            category: "secret".into(),
+            status: "forgotten".into(),
+            prevent_relearn: true,
+            sensitivity_tier: "L3".into(),
+            created_at_utc: "2026-06-01T00:00:00Z".into(),
+            updated_at_utc: "2026-06-01T00:00:00Z".into(),
+            valid_from_utc: "2026-06-01T00:00:00Z".into(),
+            ..Default::default()
+        };
+        let c3 = db
+            .apply_sync_import_atomic("peer-r5", 3, false, &[l3_tomb], &[], &[], &[], &[])
+            .unwrap();
+        assert_eq!(c3.applied_tombstones, 0);
+        assert!(db.get_memory_by_id("l3-tomb-reject").unwrap().is_none());
+
+        // 4. Empty peer_device_id rejected in-tx, and DeviceProfile::load_or_create repairs blank device_id
+        assert!(db
+            .apply_sync_import_atomic("   ", 1, false, &[], &[], &[], &[], &[])
+            .is_err());
+
+        std::fs::write(
+            dir.path().join("device-profile.json"),
+            r#"{"device_id":"   ","device_name":"TestPC","mode":"home","enabled_plugins":{}}"#,
+        )
+        .unwrap();
+        let repaired = DeviceProfile::load_or_create(dir.path());
+        assert!(
+            !repaired.device_id.trim().is_empty(),
+            "DeviceProfile::load_or_create MUST repair empty/whitespace device_id!"
+        );
     }
 }

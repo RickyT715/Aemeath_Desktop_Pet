@@ -3643,4 +3643,202 @@ mod tests {
             "Plain sync MUST re-classify & exclude plural salaries and postfixed €£ rows!"
         );
     }
+
+    #[test]
+    fn v811_r5_p0_10_forget_never_cross_wipes_unrelated_encrypted_proposals_sharing_redacted_preview(
+    ) {
+        let mgr = make_manager();
+        let db = mgr.db();
+        let extractor = PreferenceExtractionService::new(mgr.clone());
+
+        // Active encrypted L2 memory with empty memory_key and lossy redacted search_summary "[finance] 月薪"
+        let active = mgr
+            .add_or_evolve_memory(
+                "月薪 35000",
+                "finance",
+                "belief",
+                "",
+                None,
+                "user",
+                0.9,
+                0.85,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(active.is_encrypted);
+
+        // Two unrelated encrypted L2 pending proposals that produce the EXACT same redacted preview!
+        let pid_a = extractor
+            .queue_l2_proposal("月薪 50000", "finance", "belief", "")
+            .unwrap();
+        let pid_b = extractor
+            .queue_l2_proposal("月薪 80000", "finance", "belief", "")
+            .unwrap();
+
+        let props_before = db.list_pending_proposals(true).unwrap();
+        assert_eq!(props_before.len(), 2);
+        assert_eq!(props_before[0].proposed_content, active.search_summary);
+        assert_eq!(props_before[1].proposed_content, active.search_summary);
+
+        // Forgetting the active memory MUST NOT reject or wipe either unrelated pending proposal!
+        assert!(db.forget_memory_item(&active.id, true).unwrap());
+
+        let props_after = db.list_pending_proposals(true).unwrap();
+        assert_eq!(
+            props_after.len(),
+            2,
+            "Unrelated encrypted pending proposals sharing a lossy summary preview MUST stay pending!"
+        );
+        for (pid, expected_plain) in [(&pid_a, "月薪 50000"), (&pid_b, "月薪 80000")] {
+            let p = props_after.iter().find(|x| &x.id == pid).unwrap();
+            assert_eq!(p.status, "pending");
+            assert!(p.ciphertext_blob.is_some());
+            assert_eq!(
+                mgr.crypto().try_decrypt_proposal(p).as_deref(),
+                Some(expected_plain)
+            );
+        }
+    }
+
+    #[test]
+    fn v811_r5_p0_01_p0_07_p0_09_finance_plurals_empty_device_id_and_canonical_scope_filter() {
+        for sample in [
+            "Our bonuses were 42000",
+            "Our salaries were approximately 42000",
+            "Monthly budgets are nearly 5000",
+            "Earnings were roughly 90000",
+            "Loans are approx. 120000",
+            "年终奖 50000",
+            "EUR 500 to 700",
+        ] {
+            let res = PrivacySensitivityClassifier::classify(sample, "fact");
+            assert_eq!(
+                res.tier,
+                MemorySensitivityTier::L2SensitivePrivate,
+                "Expected L2SensitivePrivate for '{sample}', got {:?} ({})",
+                res.tier,
+                res.reason
+            );
+            assert!(
+                res.scopes.iter().any(|s| s == "finance"),
+                "Expected finance scope for '{sample}', got {:?}",
+                res.scopes
+            );
+            let mut map = PseudonymMap::default();
+            let scrubbed = ReversiblePseudonymizer::pseudonymize(sample, &mut map);
+            for num in ["42000", "5000", "90000", "120000", "50000", "500", "700"] {
+                if sample.contains(num) {
+                    assert!(
+                        !scrubbed.contains(num),
+                        "Scrubbed '{sample}' leaked '{num}': {scrubbed}"
+                    );
+                }
+            }
+            assert_eq!(map.restore(&scrubbed), sample);
+        }
+
+        // Plaintext sync re-classifies & blocks mis-labeled L0 "Our bonuses were 42000"
+        let dir = tempdir().unwrap();
+        let mgr_src = make_manager();
+        let now = chrono::Utc::now().to_rfc3339();
+        mgr_src
+            .db()
+            .upsert_memory_item(&CanonicalMemoryItem {
+                id: "mis-bonus".into(),
+                category: "fact".into(),
+                content: "Our bonuses were 42000".into(),
+                sensitivity_tier: "L0".into(),
+                status: "active".into(),
+                revision: 1,
+                content_hash: aemeath_core::compute_normalized_content_hash(
+                    "Our bonuses were 42000",
+                ),
+                created_at_utc: now.clone(),
+                updated_at_utc: now.clone(),
+                valid_from_utc: now.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+        let rep = CrossDeviceSyncService::new(mgr_src.clone())
+            .sync_now(dir.path(), "plain-bonus-src", None)
+            .unwrap();
+        assert_eq!(rep.exported_memories, 0);
+
+        // P0-07: Empty/whitespace device_id rejected on export AND on peer import
+        assert!(CrossDeviceSyncService::new(mgr_src.clone())
+            .sync_now(dir.path(), "   ", Some("pass-r5"))
+            .is_err());
+        assert!(CrossDeviceSyncService::new(mgr_src)
+            .sync_now(dir.path(), "", None)
+            .is_err());
+
+        let e2ee_dir = tempdir().unwrap();
+        let devices = e2ee_dir.path().join("devices");
+        std::fs::create_dir_all(&devices).unwrap();
+        let bad_env = serde_json::json!({
+            "schemaVersion": 2,
+            "deviceId": "   ",
+            "deviceName": "NoId",
+            "exportedAtUtc": now,
+            "seq": 1,
+            "envelopeAadVersion": 1,
+            "encrypted": true,
+            "ciphertextBase64": "AAAA"
+        });
+        std::fs::write(devices.join("empty-id.jsonl"), format!("{bad_env}\n")).unwrap();
+        let mgr_rx = make_manager();
+        let rx_rep = CrossDeviceSyncService::new(mgr_rx.clone())
+            .sync_now(e2ee_dir.path(), "dev-rx", Some("pass-r5"))
+            .unwrap();
+        assert_eq!(rx_rep.rejected_invalid_envelopes, 1);
+        assert_eq!(rx_rep.imported_memories, 0);
+
+        // P0-09: Peer free-text scope tags are strictly filtered to canonical allowlist on sync import
+        let scope_dir = tempdir().unwrap();
+        let scope_devs = scope_dir.path().join("devices");
+        std::fs::create_dir_all(&scope_devs).unwrap();
+        let peer_payload = serde_json::json!({
+            "memories": [{
+                "id": "peer-free-scope",
+                "category": "work",
+                "memoryKey": "",
+                "content": "Uses Rust workspace",
+                "sensitivityTier": "L0",
+                "scopeTagsJson": "[\"alice_secret_scope_998877\", \"work\"]",
+                "status": "active",
+                "revision": 1,
+                "createdAtUtc": "2026-06-01T00:00:00Z",
+                "updatedAtUtc": "2026-06-01T00:00:00Z",
+                "validFromUtc": "2026-06-01T00:00:00Z"
+            }],
+            "reminders": [],
+            "threads": [],
+            "messages": []
+        });
+        let scope_env = serde_json::json!({
+            "schemaVersion": 2,
+            "deviceId": "peer-scope",
+            "deviceName": "PeerScope",
+            "exportedAtUtc": "2026-06-01T00:00:00Z",
+            "seq": 1,
+            "envelopeAadVersion": 1,
+            "encrypted": false,
+            "payloadJson": peer_payload.to_string()
+        });
+        std::fs::write(
+            scope_devs.join("peer-scope.jsonl"),
+            format!("{scope_env}\n"),
+        )
+        .unwrap();
+        CrossDeviceSyncService::new(mgr_rx.clone())
+            .sync_now(scope_dir.path(), "dev-rx-scope", None)
+            .unwrap();
+        let imported = mgr_rx
+            .db()
+            .get_memory_by_id("peer-free-scope")
+            .unwrap()
+            .unwrap();
+        assert_eq!(imported.scope_tags, r#"["work"]"#);
+        assert!(!imported.scope_tags.contains("alice_secret_scope_998877"));
+    }
 }
