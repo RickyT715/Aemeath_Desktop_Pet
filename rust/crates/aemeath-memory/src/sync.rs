@@ -874,10 +874,7 @@ impl CrossDeviceSyncService {
             .collect();
         let mut local_tombstone_hashes: HashSet<String> = all_local
             .iter()
-            .filter(|m| {
-                (m.status.eq_ignore_ascii_case("forgotten") || m.prevent_relearn)
-                    && !m.content_hash.trim().is_empty()
-            })
+            .filter(|m| m.prevent_relearn && !m.content_hash.trim().is_empty())
             .map(|m| m.content_hash.to_lowercase())
             .collect();
 
@@ -903,7 +900,7 @@ impl CrossDeviceSyncService {
                             m.prevent_relearn,
                             m.content_hash.trim().to_string(),
                         ));
-                        if !m.content_hash.trim().is_empty() {
+                        if m.prevent_relearn && !m.content_hash.trim().is_empty() {
                             local_tombstone_hashes.insert(m.content_hash.to_lowercase());
                         }
                     } else if m.prevent_relearn
@@ -954,10 +951,14 @@ impl CrossDeviceSyncService {
                             .or(Some(m.updated_at_utc)),
                         ..Default::default()
                     };
-                    if !tomb.content_hash.trim().is_empty() {
+                    let mut local_shadow = tomb.clone();
+                    if !local_shadow.prevent_relearn {
+                        local_shadow.content_hash.clear();
+                    }
+                    if tomb.prevent_relearn && !tomb.content_hash.trim().is_empty() {
                         local_tombstone_hashes.insert(tomb.content_hash.to_lowercase());
                     }
-                    local_by_id.insert(tomb.id.clone(), tomb.clone());
+                    local_by_id.insert(local_shadow.id.clone(), local_shadow);
                     memories_to_upsert.push(tomb);
                 }
                 continue;

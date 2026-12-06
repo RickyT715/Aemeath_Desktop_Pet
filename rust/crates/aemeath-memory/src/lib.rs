@@ -4049,4 +4049,342 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn v811_r8_p0_01_p0_06_p0_09_p1_04_dash_pay_double_newline_adjacent_usd_secondary_amount_and_weak_tombstone_same_snapshot(
+    ) {
+        // 1. P0-01 / P0-06: "My pay - 9500" -> L2 + finance + masked + excluded from plain sync;
+        //    double-newline "My pay:\n\n9500" stays L0 (single-newline parity with C# & Python).
+        for dash_pay in [
+            "My pay - 9500",
+            "My pay – 9500",
+            "My pay ~ 9500",
+            "预算 - 9500",
+        ] {
+            let cls = PrivacySensitivityClassifier::classify(dash_pay, "fact");
+            assert_eq!(
+                cls.tier,
+                MemorySensitivityTier::L2SensitivePrivate,
+                "Expected L2 for '{dash_pay}'"
+            );
+            assert!(cls.scopes.iter().any(|s| s == "finance"), "{dash_pay}");
+            let mut map = PseudonymMap::default();
+            let scrubbed = ReversiblePseudonymizer::pseudonymize(dash_pay, &mut map);
+            assert!(!scrubbed.contains("9500"), "{scrubbed}");
+            assert_eq!(map.restore(&scrubbed), dash_pay);
+        }
+        let double_nl = PrivacySensitivityClassifier::classify("My pay:\n\n9500", "fact");
+        assert_eq!(
+            double_nl.tier,
+            MemorySensitivityTier::L0General,
+            "Double newline MUST NOT cross paragraph boundary"
+        );
+
+        let mgr_plain = make_manager();
+        let plain_dir = tempdir().unwrap();
+        mgr_plain
+            .db()
+            .upsert_memory_item(&CanonicalMemoryItem {
+                id: "forced-dash-pay".into(),
+                category: "fact".into(),
+                content: "My pay - 9500".into(),
+                sensitivity_tier: "L0".into(),
+                scope_tags: r#"["general"]"#.into(),
+                status: "active".into(),
+                revision: 1,
+                created_at_utc: "2026-06-01T00:00:00Z".into(),
+                updated_at_utc: "2026-06-01T00:00:00Z".into(),
+                valid_from_utc: "2026-06-01T00:00:00Z".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        CrossDeviceSyncService::new(mgr_plain)
+            .sync_now(plain_dir.path(), "dev-r8-plain", None)
+            .unwrap();
+        let plain_env_raw =
+            std::fs::read_to_string(plain_dir.path().join("devices").join("dev-r8-plain.jsonl"))
+                .unwrap();
+        let plain_env: serde_json::Value = serde_json::from_str(plain_env_raw.trim()).unwrap();
+        let plain_payload: serde_json::Value =
+            serde_json::from_str(plain_env["payloadJson"].as_str().unwrap()).unwrap();
+        assert!(plain_payload["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["id"].as_str() != Some("forced-dash-pay")));
+
+        // 2. Tightly adjacent "EUR 500 to 700USD 42000" and secondary finance amount "My pay is 9500 (previously 8200)"
+        for (input, forbidden, keep_date) in [
+            ("EUR 500 to 700USD 42000", vec!["500", "700", "42000"], None),
+            (
+                "My pay is 9500 (previously 8200)",
+                vec!["9500", "8200"],
+                None,
+            ),
+            (
+                "My budget is 9500 (previously 8200) since 2026-12-06",
+                vec!["9500", "8200"],
+                Some("2026-12-06"),
+            ),
+        ] {
+            let cls = PrivacySensitivityClassifier::classify(input, "fact");
+            assert_eq!(
+                cls.tier,
+                MemorySensitivityTier::L2SensitivePrivate,
+                "{input}"
+            );
+            let mut map = PseudonymMap::default();
+            let scrubbed = ReversiblePseudonymizer::pseudonymize(input, &mut map);
+            let summary = ReversiblePseudonymizer::build_safe_search_summary(input, &cls.scopes);
+            for bad in &forbidden {
+                assert!(
+                    !scrubbed.contains(bad),
+                    "scrubbed leaked '{bad}': {scrubbed}"
+                );
+                assert!(!summary.contains(bad), "summary leaked '{bad}': {summary}");
+            }
+            if let Some(dt) = keep_date {
+                assert!(scrubbed.contains(dt), "lost date {dt}: {scrubbed}");
+                assert!(summary.contains(dt), "summary lost date {dt}: {summary}");
+            }
+            assert_eq!(map.restore(&scrubbed), input);
+        }
+
+        // 3. P1-04: Weak tombstone (`preventRelearn: false`) with contentHash in SAME snapshot MUST NOT block
+        //    legitimate different-ID re-learning, MUST clear stored memory_items.content_hash while keeping
+        //    pending_sidecar_deletes hash, and MUST still block same-ID resurrection!
+        //    Meanwhile a STRONG tombstone (`preventRelearn: true`) in the same snapshot MUST block re-learning!
+        let sync_dir = tempdir().unwrap();
+        let dev_dir = sync_dir.path().join("devices");
+        std::fs::create_dir_all(&dev_dir).unwrap();
+        let mgr_rx = make_manager();
+
+        // Pre-seed a known local active row for known-ID weak tombstone testing
+        let known_text = "Team holds Tuesday architecture sync";
+        let known_hash = aemeath_core::compute_normalized_content_hash(known_text);
+        mgr_rx
+            .db()
+            .upsert_memory_item(&CanonicalMemoryItem {
+                id: "known-weak-old".into(),
+                category: "work".into(),
+                content: known_text.into(),
+                sensitivity_tier: "L0".into(),
+                scope_tags: r#"["work"]"#.into(),
+                status: "active".into(),
+                revision: 1,
+                content_hash: known_hash.clone(),
+                created_at_utc: "2026-06-01T00:00:00Z".into(),
+                updated_at_utc: "2026-06-01T00:00:00Z".into(),
+                valid_from_utc: "2026-06-01T00:00:00Z".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let unknown_text = "Team uses weekly release checklists";
+        let unknown_hash = aemeath_core::compute_normalized_content_hash(unknown_text);
+        let strong_text = "Team retired old staging cluster";
+        let strong_hash = aemeath_core::compute_normalized_content_hash(strong_text);
+
+        let peer_payload = serde_json::json!({
+            "memories": [
+                {
+                    "id": "unknown-weak-old",
+                    "category": "work",
+                    "memoryKey": "",
+                    "content": "",
+                    "sensitivityTier": "L0",
+                    "scopeTagsJson": "[]",
+                    "status": "forgotten",
+                    "preventRelearn": false,
+                    "contentHash": unknown_hash,
+                    "revision": 2,
+                    "createdAtUtc": "2026-06-01T00:00:00Z",
+                    "updatedAtUtc": "2026-06-02T00:00:00Z",
+                    "validFromUtc": "2026-06-01T00:00:00Z"
+                },
+                {
+                    "id": "unknown-relearn-new",
+                    "category": "work",
+                    "memoryKey": "",
+                    "content": unknown_text,
+                    "sensitivityTier": "L0",
+                    "scopeTagsJson": "[\"work\"]",
+                    "status": "active",
+                    "preventRelearn": false,
+                    "contentHash": unknown_hash,
+                    "revision": 1,
+                    "createdAtUtc": "2026-06-03T00:00:00Z",
+                    "updatedAtUtc": "2026-06-03T00:00:00Z",
+                    "validFromUtc": "2026-06-03T00:00:00Z"
+                },
+                {
+                    "id": "known-weak-old",
+                    "category": "work",
+                    "memoryKey": "",
+                    "content": "",
+                    "sensitivityTier": "L0",
+                    "scopeTagsJson": "[]",
+                    "status": "forgotten",
+                    "preventRelearn": false,
+                    "contentHash": known_hash,
+                    "revision": 2,
+                    "createdAtUtc": "2026-06-01T00:00:00Z",
+                    "updatedAtUtc": "2026-06-02T00:00:00Z",
+                    "validFromUtc": "2026-06-01T00:00:00Z"
+                },
+                {
+                    "id": "known-relearn-new",
+                    "category": "work",
+                    "memoryKey": "",
+                    "content": known_text,
+                    "sensitivityTier": "L0",
+                    "scopeTagsJson": "[\"work\"]",
+                    "status": "active",
+                    "preventRelearn": false,
+                    "contentHash": known_hash,
+                    "revision": 1,
+                    "createdAtUtc": "2026-06-03T00:00:00Z",
+                    "updatedAtUtc": "2026-06-03T00:00:00Z",
+                    "validFromUtc": "2026-06-03T00:00:00Z"
+                },
+                {
+                    "id": "strong-tomb-old",
+                    "category": "work",
+                    "memoryKey": "",
+                    "content": "",
+                    "sensitivityTier": "L0",
+                    "scopeTagsJson": "[]",
+                    "status": "forgotten",
+                    "preventRelearn": true,
+                    "contentHash": strong_hash,
+                    "revision": 2,
+                    "createdAtUtc": "2026-06-01T00:00:00Z",
+                    "updatedAtUtc": "2026-06-02T00:00:00Z",
+                    "validFromUtc": "2026-06-01T00:00:00Z"
+                },
+                {
+                    "id": "strong-relearn-blocked",
+                    "category": "work",
+                    "memoryKey": "",
+                    "content": strong_text,
+                    "sensitivityTier": "L0",
+                    "scopeTagsJson": "[\"work\"]",
+                    "status": "active",
+                    "preventRelearn": false,
+                    "contentHash": strong_hash,
+                    "revision": 1,
+                    "createdAtUtc": "2026-06-03T00:00:00Z",
+                    "updatedAtUtc": "2026-06-03T00:00:00Z",
+                    "validFromUtc": "2026-06-03T00:00:00Z"
+                }
+            ],
+            "reminders": [],
+            "threads": [],
+            "messages": []
+        });
+        let env1 = serde_json::json!({
+            "schemaVersion": 2,
+            "deviceId": "peer-r8-tomb",
+            "deviceName": "PeerR8",
+            "exportedAtUtc": "2026-06-03T00:00:00Z",
+            "seq": 1,
+            "envelopeAadVersion": 1,
+            "encrypted": false,
+            "payloadJson": peer_payload.to_string()
+        });
+        std::fs::write(dev_dir.join("peer-r8-tomb.jsonl"), format!("{env1}\n")).unwrap();
+        CrossDeviceSyncService::new(mgr_rx.clone())
+            .sync_now(sync_dir.path(), "dev-r8-rx", None)
+            .unwrap();
+
+        // Unknown weak tombstone stored with empty content_hash, Sidecar delete queued with hash, new ID imported!
+        let unk_tomb = mgr_rx
+            .db()
+            .get_memory_by_id("unknown-weak-old")
+            .unwrap()
+            .unwrap();
+        assert_eq!(unk_tomb.status, "forgotten");
+        assert!(!unk_tomb.prevent_relearn);
+        assert!(unk_tomb.content_hash.is_empty());
+        let sidecar_q = mgr_rx.db().list_pending_sidecar_deletes(20).unwrap();
+        assert!(sidecar_q
+            .iter()
+            .any(|d| d.memory_id == "unknown-weak-old" && d.content_hash == unknown_hash));
+
+        let unk_relearned = mgr_rx
+            .db()
+            .get_memory_by_id("unknown-relearn-new")
+            .unwrap()
+            .expect("Different-ID re-learn MUST NOT be dropped by unknown weak tombstone!");
+        assert_eq!(unk_relearned.status, "active");
+
+        let known_tomb = mgr_rx
+            .db()
+            .get_memory_by_id("known-weak-old")
+            .unwrap()
+            .unwrap();
+        assert_eq!(known_tomb.status, "forgotten");
+        assert!(!known_tomb.prevent_relearn);
+        assert!(known_tomb.content_hash.is_empty());
+        let known_relearned = mgr_rx
+            .db()
+            .get_memory_by_id("known-relearn-new")
+            .unwrap()
+            .expect("Different-ID re-learn MUST NOT be dropped by known weak tombstone!");
+        assert_eq!(known_relearned.status, "active");
+
+        // Strong tombstone MUST still block different-ID re-learning!
+        assert!(
+            mgr_rx
+                .db()
+                .get_memory_by_id("strong-relearn-blocked")
+                .unwrap()
+                .is_none(),
+            "Strong tombstone MUST block different-ID re-learning!"
+        );
+
+        // Follow-up snapshot attempting same-ID resurrection of unknown-weak-old MUST stay forgotten!
+        let stale_payload = serde_json::json!({
+            "memories": [{
+                "id": "unknown-weak-old",
+                "category": "work",
+                "memoryKey": "",
+                "content": unknown_text,
+                "sensitivityTier": "L0",
+                "scopeTagsJson": "[\"work\"]",
+                "status": "active",
+                "revision": 99,
+                "createdAtUtc": "2026-06-01T00:00:00Z",
+                "updatedAtUtc": "2026-06-09T00:00:00Z",
+                "validFromUtc": "2026-06-01T00:00:00Z"
+            }],
+            "reminders": [],
+            "threads": [],
+            "messages": []
+        });
+        let env2 = serde_json::json!({
+            "schemaVersion": 2,
+            "deviceId": "peer-r8-stale",
+            "deviceName": "PeerStale",
+            "exportedAtUtc": "2026-06-09T00:00:00Z",
+            "seq": 1,
+            "envelopeAadVersion": 1,
+            "encrypted": false,
+            "payloadJson": stale_payload.to_string()
+        });
+        std::fs::write(dev_dir.join("peer-r8-stale.jsonl"), format!("{env2}\n")).unwrap();
+        CrossDeviceSyncService::new(mgr_rx.clone())
+            .sync_now(sync_dir.path(), "dev-r8-rx", None)
+            .unwrap();
+        assert_eq!(
+            mgr_rx
+                .db()
+                .get_memory_by_id("unknown-weak-old")
+                .unwrap()
+                .unwrap()
+                .status,
+            "forgotten",
+            "Same-ID resurrection MUST remain blocked by weak tombstone!"
+        );
+    }
 }

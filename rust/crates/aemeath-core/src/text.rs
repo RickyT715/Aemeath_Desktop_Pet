@@ -167,7 +167,17 @@ fn summary_keyword_amount_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?P<prefix>(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|每月预算|预算|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalar(?:y|ies)\b|\bbonus(?:es)?\b|\bincomes?\b|\bbudgets?\b|\bwages?\b|\bearnings?\b|\bpay\b|\bcompensation\b|\bsavings?\b|\bmortgages?\b|\bdebts?\b|\bnet\s*worth\b|\bloans?\b)\s*(?:(?:是|为|有|达|约|大概|大约|左右|[:：=]|[-~～–—]|到|至|\b(?:is|are|was|were|of|around|about|approximately|roughly|nearly|at|to)\b|\bapprox(?:\.|\b))\s*){0,4})(?P<val>(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|\$|¥|￥|€|£)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万|千))?|\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?)(?:\s*(?:[-~～–—]|到|至|\bto\b)\s*(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|\$|¥|￥|€|£)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万|千))?|\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?))?)",
+            r"(?i)(?P<prefix>(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|每月预算|预算|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalar(?:y|ies)\b|\bbonus(?:es)?\b|\bincomes?\b|\bbudgets?\b|\bwages?\b|\bearnings?\b|\bpay\b|\bcompensation\b|\bsavings?\b|\bmortgages?\b|\bdebts?\b|\bnet\s*worth\b|\bloans?\b)[ \t]*(?:(?:是|为|有|达|约|大概|大约|左右|[:：=]|[-~～–—]|到|至|\b(?:is|are|was|were|of|around|about|approximately|roughly|nearly|at|to)\b|\bapprox(?:\.|\b))[ \t]*){0,4}(?:\r?\n[ \t]*)?)(?P<val>(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|\$|¥|￥|€|£)[ \t]*\d[\d,]*(?:\.\d+)?(?:[ \t]*(?:[kmw]\b|万|千))?|\d[\d,]*(?:\.\d+)?(?:[ \t]*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?)(?:[ \t]*(?:[-~～–—]|到|至|\bto\b)[ \t]*(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|\$|¥|￥|€|£)[ \t]*\d[\d,]*(?:\.\d+)?(?:[ \t]*(?:[kmw]\b|万|千))?|\d[\d,]*(?:\.\d+)?(?:[ \t]*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?))?)",
+        )
+        .unwrap()
+    })
+}
+
+fn summary_finance_standalone_num_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?P<pre>^|[^0-9A-Za-z\-/_])(?P<val>\d[\d,]*\d(?:\.\d+)?)(?P<post>$|[^0-9A-Za-z\-/_])",
         )
         .unwrap()
     })
@@ -269,7 +279,7 @@ pub fn filter_canonical_scope_tags_json(scope_tags_json: &str) -> String {
 
 fn summary_leading_scope_prefix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\s*\[([^\]]+)\]\s*").unwrap())
+    RE.get_or_init(|| Regex::new(r"^\s*\[([^\]\r\n]+)(?:\]|\r?\n|$)\s*").unwrap())
 }
 
 fn summary_multi_space_re() -> &'static Regex {
@@ -339,19 +349,27 @@ pub fn scrub_search_summary_for_v10(summary: &str) -> String {
             })
             .into_owned();
     }
-    // Run currency-prefixed amount redaction FIRST (preventing "Salary 35000 USD 42000" token stealing),
-    // THEN keyword-range amount redaction, THEN postfixed units/codes!
+    // Run currency-prefixed amount redaction FIRST in a bounded multi-pass loop (so tightly adjacent
+    // "EUR 500 to 700USD 42000" masks BOTH amounts), THEN keyword-range amount redaction, THEN postfixed units/codes!
     if text.bytes().any(|b| b.is_ascii_digit()) {
-        text = summary_amount_prefix_code_re()
-            .replace_all(&text, |caps: &regex::Captures<'_>| {
-                format!("{} ", &caps["pre"])
-            })
-            .into_owned();
+        for _ in 0..4 {
+            let next = summary_amount_prefix_code_re()
+                .replace_all(&text, |caps: &regex::Captures<'_>| {
+                    format!("{} ", &caps["pre"])
+                })
+                .into_owned();
+            if next == text {
+                break;
+            }
+            text = next;
+        }
         text = summary_amount_prefix_symbol_re()
             .replace_all(&text, " ")
             .into_owned();
+        let mut keyword_amount_matched = false;
         text = summary_keyword_amount_re()
             .replace_all(&text, |caps: &regex::Captures<'_>| {
+                keyword_amount_matched = true;
                 format!("{} ", &caps["prefix"])
             })
             .into_owned();
@@ -363,6 +381,21 @@ pub fn scrub_search_summary_for_v10(summary: &str) -> String {
                 format!(" {}", &caps["post"])
             })
             .into_owned();
+        if (keyword_amount_matched || preserved_scopes.iter().any(|s| s == "finance"))
+            && text.bytes().any(|b| b.is_ascii_digit())
+        {
+            for _ in 0..4 {
+                let next = summary_finance_standalone_num_re()
+                    .replace_all(&text, |caps: &regex::Captures<'_>| {
+                        format!("{} {}", &caps["pre"], &caps["post"])
+                    })
+                    .into_owned();
+                if next == text {
+                    break;
+                }
+                text = next;
+            }
+        }
     }
     text = summary_cn_org_re().replace_all(&text, " ").into_owned();
     text = summary_placeholder_re()

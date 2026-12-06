@@ -2340,9 +2340,13 @@ impl AssistantDatabase {
                             applied_tombstones += 1;
                         }
                     } else {
+                        let sidecar_hash = item.content_hash.trim().to_string();
                         let mut tomb = item.clone();
                         tomb.status = "forgotten".to_string();
                         tomb.revision = tomb.revision.max(1);
+                        if !tomb.prevent_relearn {
+                            tomb.content_hash.clear();
+                        }
                         if upsert_memory_item_in_tx(&tx, &tomb)? {
                             tx.execute(
                                 "INSERT INTO pending_sidecar_deletes(memory_id, content_hash, queued_at_utc, attempts, last_error)
@@ -2350,7 +2354,7 @@ impl AssistantDatabase {
                                  ON CONFLICT(memory_id) DO UPDATE SET
                                    content_hash = CASE WHEN excluded.content_hash != '' THEN excluded.content_hash ELSE pending_sidecar_deletes.content_hash END,
                                    queued_at_utc = excluded.queued_at_utc",
-                                params![tomb.id, tomb.content_hash.trim(), now],
+                                params![tomb.id, sidecar_hash, now],
                             )?;
                             had_forget = true;
                             applied_tombstones += 1;

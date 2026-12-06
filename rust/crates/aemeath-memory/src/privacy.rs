@@ -88,7 +88,7 @@ static CARD_CANDIDATE_RE: LazyLock<Regex> =
 
 static L2_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:过敏|allergic|allergy|病史|住院|处方|服药|吃药|手术|诊断|血压|血糖|抑郁|焦虑症|医生|医院|诊所|哮喘|糖尿病|高血压|失眠|\basthma\b|\bdiabetes\b|\bhypertension\b|\binsomnia\b|月薪|年薪|日薪|时薪|月预算|每月预算|预算\s*(?:(?:是|为|有|达|约|大约|大概|左右|：|:|=)\s*){0,4}(?:(?:(?:^|[^A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)\s*)?\d|工资|薪资|薪水|薪酬|收入|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalar(?:y|ies)\b|\bbonus(?:es)?\b|\bincomes?\b|monthly\s+budgets?|\b(?:budgets?|pay)\s*(?:(?:\b(?:is|are|was|were|of|around|about|approximately|roughly|nearly|at)\b|\bapprox(?:\.|\b)|[:=])\s*){0,4}(?:(?:(?:^|[^A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)\s*)?\d|\bnet\s*worth\b|\bsavings?\b|\bmortgages?\b|\bdebts?\b|\bwages?\b|\bearnings?\b|\bcompensation\b|\bloans?\b|(?:(?:^|[^A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)\s*\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s*(?:万元|万块|千元|元|块钱|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?:$|[^A-Za-z]))|住址|家庭住址|住在|门牌号|小区|街道|address|live\s+at|手机号|电话号|微信号|我叫|真名叫|真名是|本名叫|妻子叫|老婆叫|丈夫叫|老公叫|父母|爸爸|妈妈|女儿|儿子|my\s+real\s+name\s+is|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b|\b1[3-9]\d{9}\b)",
+        r"(?i)(?:过敏|allergic|allergy|病史|住院|处方|服药|吃药|手术|诊断|血压|血糖|抑郁|焦虑症|医生|医院|诊所|哮喘|糖尿病|高血压|失眠|\basthma\b|\bdiabetes\b|\bhypertension\b|\binsomnia\b|月薪|年薪|日薪|时薪|月预算|每月预算|预算[ \t]*(?:(?:是|为|有|达|约|大约|大概|左右|：|:|=|[-~～–—])[ \t]*){0,4}(?:\r?\n[ \t]*)?(?:(?:(?:^|[^A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)[ \t]*)?\d|工资|薪资|薪水|薪酬|收入|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalar(?:y|ies)\b|\bbonus(?:es)?\b|\bincomes?\b|monthly\s+budgets?|\b(?:budgets?|pay)\b[ \t]*(?:(?:\b(?:is|are|was|were|of|around|about|approximately|roughly|nearly|at)\b|\bapprox(?:\.|\b)|[:=\-~～–—])[ \t]*){0,4}(?:\r?\n[ \t]*)?(?:(?:(?:^|[^A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)[ \t]*)?\d|\bnet\s*worth\b|\bsavings?\b|\bmortgages?\b|\bdebts?\b|\bwages?\b|\bearnings?\b|\bcompensation\b|\bloans?\b|(?:(?:^|[^A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)\s*\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s*(?:万元|万块|千元|元|块钱|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?:$|[^A-Za-z]))|住址|家庭住址|住在|门牌号|小区|街道|address|live\s+at|手机号|电话号|微信号|我叫|真名叫|真名是|本名叫|妻子叫|老婆叫|丈夫叫|老公叫|父母|爸爸|妈妈|女儿|儿子|my\s+real\s+name\s+is|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b|\b1[3-9]\d{9}\b)",
     )
     .unwrap()
 });
@@ -629,7 +629,15 @@ static AMOUNT_SUFFIX_CODE_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static KEYWORD_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?P<prefix>(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|每月预算|预算|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalar(?:y|ies)\b|\bbonus(?:es)?\b|\bincomes?\b|\bbudgets?\b|\bwages?\b|\bearnings?\b|\bpay\b|\bcompensation\b|\bsavings?\b|\bmortgages?\b|\bdebts?\b|\bnet\s*worth\b|\bloans?\b)\s*(?:(?:是|为|有|达|约|大概|大约|左右|[:：=]|[-~～–—]|到|至|\b(?:is|are|was|were|of|around|about|approximately|roughly|nearly|at|to)\b|\bapprox(?:\.|\b))\s*){0,4})(?P<val>(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|\$|¥|￥|€|£)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万|千))?|\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?)(?:\s*(?:[-~～–—]|到|至|\bto\b)\s*(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|\$|¥|￥|€|£)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万|千))?|\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?))?)",
+        r"(?i)(?P<prefix>(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|每月预算|预算|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalar(?:y|ies)\b|\bbonus(?:es)?\b|\bincomes?\b|\bbudgets?\b|\bwages?\b|\bearnings?\b|\bpay\b|\bcompensation\b|\bsavings?\b|\bmortgages?\b|\bdebts?\b|\bnet\s*worth\b|\bloans?\b)[ \t]*(?:(?:是|为|有|达|约|大概|大约|左右|[:：=]|[-~～–—]|到|至|\b(?:is|are|was|were|of|around|about|approximately|roughly|nearly|at|to)\b|\bapprox(?:\.|\b))[ \t]*){0,4}(?:\r?\n[ \t]*)?)(?P<val>(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|\$|¥|￥|€|£)[ \t]*\d[\d,]*(?:\.\d+)?(?:[ \t]*(?:[kmw]\b|万|千))?|\d[\d,]*(?:\.\d+)?(?:[ \t]*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?)(?:[ \t]*(?:[-~～–—]|到|至|\bto\b)[ \t]*(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|\$|¥|￥|€|£)[ \t]*\d[\d,]*(?:\.\d+)?(?:[ \t]*(?:[kmw]\b|万|千))?|\d[\d,]*(?:\.\d+)?(?:[ \t]*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?))?)",
+    )
+    .unwrap()
+});
+// Secondary standalone >=2-digit numeric amounts inside finance-keyword / finance-scoped text
+// (e.g. "My pay is 9500 (previously 8200)") while preserving ISO dates (`2026-12-06`) and placeholders (`[AMOUNT_1]`).
+static FINANCE_STANDALONE_NUM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?P<pre>^|[^0-9A-Za-z\-/_])(?P<val>\d[\d,]*\d(?:\.\d+)?)(?P<post>$|[^0-9A-Za-z\-/_])",
     )
     .unwrap()
 });
@@ -698,25 +706,32 @@ impl ReversiblePseudonymizer {
                 .into_owned();
         }
 
-        // Run currency-prefixed amount redaction FIRST so patterns like "Salary 35000 USD 42000"
-        // or "In 2026 EUR 500 to 700" mask "USD 42000" / "EUR 500 to 700" before KEYWORD_AMOUNT_RE
-        // or postfixed units can steal the leading currency token; then run KEYWORD_AMOUNT_RE so
-        // mixed ranges like "月薪 35000元 到 45000" mask BOTH ends cleanly before postfix units!
+        // Run currency-prefixed amount redaction FIRST in a bounded multi-pass loop so tightly adjacent
+        // ranges like "EUR 500 to 700USD 42000" mask BOTH amounts; then run KEYWORD_AMOUNT_RE so mixed
+        // ranges like "月薪 35000元 到 45000" mask BOTH ends cleanly before postfix units!
         if text.bytes().any(|b| b.is_ascii_digit()) {
-            text = AMOUNT_PREFIX_CODE_RE
-                .replace_all(&text, |caps: &regex::Captures<'_>| {
-                    format!(
-                        "{}{}",
-                        &caps["pre"],
-                        map.get_or_create_placeholder("AMOUNT", &caps["val"])
-                    )
-                })
-                .into_owned();
+            for _ in 0..4 {
+                let next = AMOUNT_PREFIX_CODE_RE
+                    .replace_all(&text, |caps: &regex::Captures<'_>| {
+                        format!(
+                            "{}{}",
+                            &caps["pre"],
+                            map.get_or_create_placeholder("AMOUNT", &caps["val"])
+                        )
+                    })
+                    .into_owned();
+                if next == text {
+                    break;
+                }
+                text = next;
+            }
             text = replace_regex(&AMOUNT_PREFIX_SYMBOL_RE, &text, |m| {
                 map.get_or_create_placeholder("AMOUNT", m)
             });
+            let mut keyword_amount_matched = false;
             text = KEYWORD_AMOUNT_RE
                 .replace_all(&text, |caps: &regex::Captures<'_>| {
+                    keyword_amount_matched = true;
                     format!(
                         "{}{}",
                         &caps["prefix"],
@@ -736,6 +751,24 @@ impl ReversiblePseudonymizer {
                     )
                 })
                 .into_owned();
+            if keyword_amount_matched {
+                for _ in 0..4 {
+                    let next = FINANCE_STANDALONE_NUM_RE
+                        .replace_all(&text, |caps: &regex::Captures<'_>| {
+                            format!(
+                                "{}{}{}",
+                                &caps["pre"],
+                                map.get_or_create_placeholder("AMOUNT", &caps["val"]),
+                                &caps["post"]
+                            )
+                        })
+                        .into_owned();
+                    if next == text {
+                        break;
+                    }
+                    text = next;
+                }
+            }
         }
         text = replace_regex(&CN_ORG_RE, &text, |m| {
             map.get_or_create_placeholder("ORG", m)
@@ -749,14 +782,30 @@ impl ReversiblePseudonymizer {
     pub fn build_safe_search_summary(plaintext: &str, scopes: &[String]) -> String {
         let mut temp_map = PseudonymMap::default();
         let scrubbed = Self::pseudonymize(plaintext, &mut temp_map);
-        let stripped = PLACEHOLDER_STRIP_RE.replace_all(&scrubbed, " ");
-        let collapsed = MULTI_SPACE_RE.replace_all(&stripped, " ");
-        let trimmed = collapsed.trim();
+        let mut stripped = PLACEHOLDER_STRIP_RE
+            .replace_all(&scrubbed, " ")
+            .into_owned();
         let canonical = if scopes.is_empty() {
             Vec::new()
         } else {
             PrivacySensitivityClassifier::filter_canonical_scopes(scopes.iter().cloned())
         };
+        if canonical.iter().any(|s| s == "finance") && stripped.bytes().any(|b| b.is_ascii_digit())
+        {
+            for _ in 0..4 {
+                let next = FINANCE_STANDALONE_NUM_RE
+                    .replace_all(&stripped, |caps: &regex::Captures<'_>| {
+                        format!("{} {}", &caps["pre"], &caps["post"])
+                    })
+                    .into_owned();
+                if next == stripped {
+                    break;
+                }
+                stripped = next;
+            }
+        }
+        let collapsed = MULTI_SPACE_RE.replace_all(&stripped, " ");
+        let trimmed = collapsed.trim();
         let prefix = if canonical.is_empty() {
             String::new()
         } else {

@@ -1513,7 +1513,8 @@ mod tests {
         assert_eq!(active_home.len(), 1);
         assert_eq!(active_home[0].id, "slot-c");
 
-        // 4. Round 7 P0-01 / P0-09: range-tail in v10 summary scrub never steals following currency code
+        // 4. Round 7/8 P0-01 / P0-09: range-tail, tightly adjacent currency code, secondary finance amount,
+        //    and 260-char v9 truncated scope bracket without closing `]`
         let scrubbed_range = crate::text::scrub_search_summary_for_v10(
             "[finance,orchidmarker] EUR 500 to 700 USD 42000",
         );
@@ -1524,5 +1525,27 @@ mod tests {
                 "scrub_search_summary_for_v10 leaked '{bad}': {scrubbed_range}"
             );
         }
+        let scrubbed_tight = crate::text::scrub_search_summary_for_v10("EUR 500 to 700USD 42000");
+        for bad in ["500", "700", "42000"] {
+            assert!(
+                !scrubbed_tight.contains(bad),
+                "scrub_search_summary_for_v10 tight adjacent leaked '{bad}': {scrubbed_tight}"
+            );
+        }
+        let scrubbed_secondary = crate::text::scrub_search_summary_for_v10(
+            "[finance] My pay is 9500 (previously 8200) on 2026-12-06",
+        );
+        for bad in ["9500", "8200"] {
+            assert!(
+                !scrubbed_secondary.contains(bad),
+                "scrub_search_summary_for_v10 secondary finance leaked '{bad}': {scrubbed_secondary}"
+            );
+        }
+        assert!(scrubbed_secondary.contains("2026-12-06"));
+        let truncated_v9_prefix = format!("[finance,{}", "z".repeat(251));
+        assert_eq!(truncated_v9_prefix.len(), 260);
+        let scrubbed_trunc = crate::text::scrub_search_summary_for_v10(&truncated_v9_prefix);
+        assert_eq!(scrubbed_trunc, "[finance]");
+        assert!(!scrubbed_trunc.contains('z'));
     }
 }
