@@ -253,7 +253,11 @@ public class ProxyApiService : IChatService, IDisposable
     {
         var config = _getConfig();
         var stats = _getStats();
-        var systemPrompt = ChatPromptBuilder.BuildSystemPrompt(stats, config, memoryContext);
+        var systemPrompt = ChatPromptBuilder.BuildSystemPrompt(stats, config, memory: null);
+        var memoryUserBlock = ChatPromptBuilder.BuildSpotlightedMemoryUserMessage(memoryContext);
+        var combinedUserText = string.IsNullOrWhiteSpace(memoryUserBlock)
+            ? userMessage
+            : $"{memoryUserBlock}\n\n{userMessage}";
 
         var messages = new List<object>();
         foreach (var msg in history)
@@ -266,13 +270,13 @@ public class ProxyApiService : IChatService, IDisposable
             var contentParts = new object[]
             {
                 new { type = "image", source = new { type = "base64", media_type = ScreenCaptureService.DetectImageMimeType(screenshot), data = Convert.ToBase64String(screenshot) } },
-                new { type = "text", text = userMessage }
+                new { type = "text", text = combinedUserText }
             };
             messages.Add(new { role = "user", content = contentParts });
         }
         else
         {
-            messages.Add(new { role = "user", content = userMessage });
+            messages.Add(new { role = "user", content = combinedUserText });
         }
 
         var model = string.IsNullOrWhiteSpace(config.ProxyModel)

@@ -6,7 +6,7 @@ import os
 import uuid
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 
 from aemeath_agent.api.auth import require_auth
 from aemeath_agent.api.models import (
@@ -78,6 +78,27 @@ Respond with ONLY valid JSON, no markdown fences.
 def _get_extraction_llm():
     """Get a lightweight LLM for extraction (prefers Gemini Flash for cost)."""
     settings = get_settings()
+
+    # Never leak to cloud providers when Ollama local mode is configured
+    if (settings.ai_provider or "").strip().lower() == "ollama":
+        from aemeath_agent.agent.graph import is_loopback_url
+
+        base_url = (settings.ollama_chat_base_url or "").strip().rstrip("/")
+        if not is_loopback_url(base_url):
+            logger.warning("Refusing non-loopback Ollama base URL for extraction")
+            return None
+        try:
+            from langchain_ollama import ChatOllama
+
+            return ChatOllama(
+                model=(settings.ollama_chat_model or "").strip() or "qwen2.5:7b",
+                base_url=base_url,
+                temperature=0,
+                client_kwargs={"follow_redirects": False},
+            )
+        except Exception:
+            logger.warning("Ollama unavailable for extraction; refusing cloud fallback")
+            return None
 
     # Always prefer Gemini Flash for extraction (cheapest, fastest)
     if settings.google_api_key:
@@ -182,7 +203,7 @@ async def extract_memories(request: MemoryExtractRequest) -> MemoryExtractRespon
         from aemeath_agent.tools.save_memory import (
             _is_canonical_data_dir_configured,
             _resolve_assistant_db,
-            _sync_to_canonical_db_detailed,
+            _sync_to_canonical_db_detailed_async,
         )
 
         with scoped_request_context(
@@ -192,7 +213,9 @@ async def extract_memories(request: MemoryExtractRequest) -> MemoryExtractRespon
         ):
             filtered_facts: list[ExtractedFact] = []
             for f in facts:
-                res = _sync_to_canonical_db_detailed(f.fact, f.category, source="extract")
+                res = await _sync_to_canonical_db_detailed_async(
+                    f.fact, f.category, source="extract"
+                )
                 if res.allowed_for_plain_cache:
                     filtered_facts.append(f)
             facts = filtered_facts
@@ -201,7 +224,9 @@ async def extract_memories(request: MemoryExtractRequest) -> MemoryExtractRespon
             for p in preferences:
                 pref_text = p.get("preference", "")
                 if pref_text:
-                    res = _sync_to_canonical_db_detailed(pref_text, "preference", source="extract")
+                    res = await _sync_to_canonical_db_detailed_async(
+                        pref_text, "preference", source="extract"
+                    )
                     if res.allowed_for_plain_cache:
                         filtered_prefs.append(p)
             preferences = filtered_prefs
@@ -210,7 +235,9 @@ async def extract_memories(request: MemoryExtractRequest) -> MemoryExtractRespon
             for e in events:
                 ev_text = e.get("event", "")
                 if ev_text:
-                    res = _sync_to_canonical_db_detailed(ev_text, "event", source="extract")
+                    res = await _sync_to_canonical_db_detailed_async(
+                        ev_text, "event", source="extract"
+                    )
                     if res.allowed_for_plain_cache:
                         filtered_events.append(e)
             events = filtered_events
@@ -445,12 +472,14 @@ async def distill_observations(request: MemoryDistillRequest) -> MemoryDistillRe
         from aemeath_agent.tools.save_memory import (
             _is_canonical_data_dir_configured,
             _resolve_assistant_db,
-            _sync_to_canonical_db_detailed,
+            _sync_to_canonical_db_detailed_async,
         )
 
         allowed_distilled: list[DistilledMemory] = []
         for item in distilled:
-            res = _sync_to_canonical_db_detailed(item.content, item.type or "episode")
+            res = await _sync_to_canonical_db_detailed_async(
+                item.content, item.type or "episode"
+            )
             if res.allowed_for_plain_cache:
                 allowed_distilled.append(item)
         distilled = allowed_distilled
@@ -513,7 +542,7 @@ async def update_core_memory(request: MemoryCoreUpdateRequest) -> MemoryCoreUpda
         from aemeath_agent.tools.save_memory import (
             _is_canonical_data_dir_configured,
             _resolve_assistant_db,
-            _sync_to_canonical_db_detailed,
+            _sync_to_canonical_db_detailed_async,
         )
 
         canonical_mode = _resolve_assistant_db() is not None or _is_canonical_data_dir_configured()
@@ -524,7 +553,7 @@ async def update_core_memory(request: MemoryCoreUpdateRequest) -> MemoryCoreUpda
             if not fact_text:
                 continue
             category = fact_dict.get("category", "general")
-            res = _sync_to_canonical_db_detailed(fact_text, category)
+            res = await _sync_to_canonical_db_detailed_async(fact_text, category)
             if not res.allowed_for_plain_cache:
                 conflicts.append(f"blocked_relearn:{fact_text}")
                 continue
@@ -540,7 +569,7 @@ async def update_core_memory(request: MemoryCoreUpdateRequest) -> MemoryCoreUpda
             pref_text = pref_dict.get("preference", "")
             if not pref_text:
                 continue
-            res = _sync_to_canonical_db_detailed(pref_text, "preference")
+            res = await _sync_to_canonical_db_detailed_async(pref_text, "preference")
             if not res.allowed_for_plain_cache:
                 conflicts.append(f"blocked_relearn:{pref_text}")
                 continue
@@ -615,81 +644,73 @@ async def memory_status() -> MemoryStatusResponse:
 
 @router.delete("/forget", response_model=MemoryForgetResponse)
 async def forget_memories(request: MemoryForgetRequest) -> MemoryForgetResponse:
-    """Delete memories matching memory_id, content_hash, or query.
+    """Delete memories by EXACT memory_id and/or content_hash only.
 
-    Searches across both the persistent store and ChromaDB episodic collection.
+    Fuzzy query/similarity expansion and substring matching are disabled (P0-10).
+    Store failures propagate as HTTP 500 so the host retains its retry entry.
     """
     deleted = 0
     target_id = (request.memory_id or "").strip()
     target_hash = (request.content_hash or "").strip().lower()
-    target_query = (request.query or "").strip()
 
-    if not target_id and not target_hash and not target_query:
-        return MemoryForgetResponse(deleted_count=0)
+    if not target_id and not target_hash:
+        raise HTTPException(
+            status_code=400,
+            detail="Exact memory_id or content_hash is required; query-based deletion is disabled.",
+        )
 
     from aemeath_agent.tools.save_memory import _compute_content_hash
 
-    # Delete from ChromaDB episodic memories
+    errors: list[str] = []
+
+    # Delete exact matches from ChromaDB episodic memories (never similarity search)
     try:
         from aemeath_agent.rag.memory_vectorstore import get_memory_vectorstore
 
         vs = get_memory_vectorstore()
         if vs is not None:
             ids_to_delete: list[str] = []
-
-            if target_id or target_hash:
-                collection = getattr(vs, "_collection", None)
-                if collection is not None and hasattr(collection, "get"):
-                    try:
-                        dump = collection.get(include=["documents", "metadatas"]) or {}
-                        all_ids = dump.get("ids") or []
-                        all_docs = dump.get("documents") or []
-                        all_metas = dump.get("metadatas") or []
-                        for idx, doc_id in enumerate(all_ids):
-                            meta = (
-                                all_metas[idx]
-                                if idx < len(all_metas) and all_metas[idx]
-                                else {}
-                            )
-                            doc_text = (
-                                all_docs[idx]
-                                if idx < len(all_docs) and all_docs[idx]
-                                else ""
-                            )
-                            meta_mem_id = str(meta.get("memory_id") or meta.get("id") or "")
-                            meta_hash = str(meta.get("content_hash") or "").lower()
-                            doc_hash = _compute_content_hash(doc_text) if doc_text else ""
-                            if (
-                                (target_id and (doc_id == target_id or meta_mem_id == target_id))
-                                or (
-                                    target_hash
-                                    and (meta_hash == target_hash or doc_hash == target_hash)
-                                )
-                            ) and doc_id not in ids_to_delete:
-                                ids_to_delete.append(doc_id)
-                    except Exception:
-                        logger.debug("ChromaDB collection scan skipped during forget")
-
-            if target_query:
-                results = vs.similarity_search_with_relevance_scores(target_query, k=20)
-                for doc, score in results:
-                    if score > 0.5:
-                        doc_id = doc.metadata.get("id")
-                        if doc_id and doc_id not in ids_to_delete:
-                            ids_to_delete.append(doc_id)
+            collection = getattr(vs, "_collection", None)
+            if collection is not None and hasattr(collection, "get"):
+                dump = collection.get(include=["documents", "metadatas"]) or {}
+                all_ids = dump.get("ids") or []
+                all_docs = dump.get("documents") or []
+                all_metas = dump.get("metadatas") or []
+                for idx, doc_id in enumerate(all_ids):
+                    meta = (
+                        all_metas[idx]
+                        if idx < len(all_metas) and all_metas[idx]
+                        else {}
+                    )
+                    doc_text = (
+                        all_docs[idx]
+                        if idx < len(all_docs) and all_docs[idx]
+                        else ""
+                    )
+                    meta_mem_id = str(meta.get("memory_id") or meta.get("id") or "")
+                    meta_hash = str(meta.get("content_hash") or "").lower()
+                    doc_hash = _compute_content_hash(doc_text) if doc_text else ""
+                    if (
+                        (target_id and (doc_id == target_id or meta_mem_id == target_id))
+                        or (
+                            target_hash
+                            and (meta_hash == target_hash or doc_hash == target_hash)
+                        )
+                    ) and doc_id not in ids_to_delete:
+                        ids_to_delete.append(doc_id)
 
             if ids_to_delete:
                 vs.delete(ids=ids_to_delete)
                 deleted += len(ids_to_delete)
-    except Exception:
-        logger.exception("Failed to delete episodic memories")
+    except Exception as exc:
+        logger.exception("Failed to delete episodic memories from ChromaDB")
+        errors.append(f"chromadb: {type(exc).__name__}")
 
-    # Delete from persistent store by memory_id, content_hash, or query
+    # Delete exact matches from persistent store (never substring search)
     try:
         from aemeath_agent.agent.memory_store import get_memory_store
 
         store = get_memory_store()
-        query_lower = target_query.lower()
         keys_to_delete: list[tuple[tuple[str, ...], str]] = []
 
         for namespace, items in store._data.items():
@@ -705,8 +726,6 @@ async def forget_memories(request: MemoryForgetRequest) -> MemoryForgetResponse:
                     matched = True
                 elif target_hash and (val_hash == target_hash or computed_hash == target_hash):
                     matched = True
-                elif query_lower and query_lower in content.lower():
-                    matched = True
 
                 if matched:
                     keys_to_delete.append((namespace, key))
@@ -714,7 +733,14 @@ async def forget_memories(request: MemoryForgetRequest) -> MemoryForgetResponse:
         for ns, k in keys_to_delete:
             store.delete(ns, k)
             deleted += 1
-    except Exception:
+    except Exception as exc:
         logger.exception("Failed to delete from persistent store")
+        errors.append(f"memory_store: {type(exc).__name__}")
+
+    if errors:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Memory forget failed in store(s): {', '.join(errors)}",
+        )
 
     return MemoryForgetResponse(deleted_count=deleted)

@@ -6,9 +6,12 @@ import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.checkpoint.memory import InMemorySaver
 from sse_starlette.sse import EventSourceResponse
 
-from aemeath_agent.agent.request_context import scoped_request_context
+from aemeath_agent.agent.graph import create_incognito_agent
+from aemeath_agent.agent.request_context import mark_request_tainted, scoped_request_context
 from aemeath_agent.api.auth import require_auth
 from aemeath_agent.api.models import AgentRequest, AgentResponse
 from aemeath_agent.api.sse import build_sse_payload
@@ -16,28 +19,110 @@ from aemeath_agent.api.sse import build_sse_payload
 router = APIRouter(prefix="/agent", tags=["agent"], dependencies=[Depends(require_auth)])
 logger = logging.getLogger(__name__)
 
+_VALID_PROVIDERS = frozenset({"ollama", "claude", "gemini", "proxy", "none"})
+
 # The agent is injected at startup via set_agent()
 _agent: Any = None
+_incognito_agent: Any = None
 _agent_kwargs: dict[str, Any] = {}
 _agent_init_error: str = ""
+_agent_provider: str = "none"
+_agent_llm_base_url: str = ""
 
 
-def set_agent(agent: Any, init_error: str = "", **kwargs: Any) -> None:
-    """Set the global agent instance (called during app lifespan)."""
-    global _agent, _agent_kwargs, _agent_init_error
+def set_agent(
+    agent: Any,
+    init_error: str = "",
+    *,
+    provider: str | None = None,
+    llm_base_url: str | None = None,
+    incognito_agent: Any = None,
+    **kwargs: Any,
+) -> None:
+    """Set the global agent instance and companion in-memory incognito graph."""
+    global _agent, _incognito_agent, _agent_kwargs, _agent_init_error
+    global _agent_provider, _agent_llm_base_url
+
     _agent = agent
     _agent_kwargs = kwargs
     _agent_init_error = init_error
 
+    if agent is None:
+        _incognito_agent = None
+        _agent_provider = "none"
+        _agent_llm_base_url = ""
+        return
+
+    _incognito_agent = (
+        incognito_agent if incognito_agent is not None else create_incognito_agent(agent)
+    )
+
+    if isinstance(provider, str) and provider in _VALID_PROVIDERS:
+        _agent_provider = provider
+    else:
+        agent_prov = getattr(agent, "_aemeath_provider", None)
+        _agent_provider = (
+            agent_prov
+            if isinstance(agent_prov, str) and agent_prov in _VALID_PROVIDERS
+            else "none"
+        )
+
+    if isinstance(llm_base_url, str):
+        _agent_llm_base_url = llm_base_url
+    else:
+        agent_url = getattr(agent, "_aemeath_llm_base_url", None)
+        _agent_llm_base_url = agent_url if isinstance(agent_url, str) else ""
+
 
 def get_agent() -> Any:
-    """Return the active agent instance (or None when degraded)."""
+    """Return the active persistent agent instance (or None when degraded)."""
     return _agent
+
+
+def get_incognito_agent() -> Any:
+    """Return the active in-memory incognito agent instance (or None if unavailable)."""
+    return _incognito_agent
 
 
 def get_agent_init_error() -> str:
     """Return the last initialization error, if any."""
     return _agent_init_error
+
+
+def get_agent_provider() -> str:
+    """Return the effective provider actually used by the live agent ('none' if degraded)."""
+    if _agent is None:
+        return "none"
+    return _agent_provider
+
+
+def get_agent_llm_base_url() -> str:
+    """Return the live agent's LLM base URL (Ollama or proxy URL; '' otherwise)."""
+    if _agent is None:
+        return ""
+    return _agent_llm_base_url
+
+
+def _select_agent_for_request(*, is_incognito: bool) -> Any:
+    """Select the persistent graph for normal turns or an in-memory graph for incognito turns.
+
+    Incognito turns NEVER run on a disk checkpointer (e.g. AsyncSqliteSaver).
+    """
+    if not is_incognito:
+        return _agent
+    if _incognito_agent is not None:
+        return _incognito_agent
+    checkpointer = getattr(_agent, "checkpointer", None)
+    if isinstance(checkpointer, BaseCheckpointSaver) and not isinstance(
+        checkpointer, InMemorySaver
+    ):
+        derived = create_incognito_agent(_agent)
+        if derived is not None:
+            return derived
+        raise RuntimeError(
+            "Incognito turn refused: cannot isolate from persistent disk checkpointer."
+        )
+    return _agent
 
 
 def _resolve_request_flags(request: AgentRequest) -> tuple[bool, bool, str, bool]:
@@ -49,7 +134,7 @@ def _resolve_request_flags(request: AgentRequest) -> tuple[bool, bool, str, bool
         str(request.destination or ctx.get("destination") or "cloud_llm").strip().lower()
         or "cloud_llm"
     )
-    tainted = bool(ctx.get("tainted", False))
+    tainted = bool(request.tainted or ctx.get("tainted", False))
     return is_incognito, is_work_mode, destination, tainted
 
 
@@ -68,24 +153,16 @@ def _build_config(
     return {"configurable": {"thread_id": effective_thread, "user_id": "owner"}}
 
 
-async def _purge_ephemeral_checkpoint(agent: Any, ephemeral_thread_id: str) -> None:
-    """Best-effort purge of ephemeral incognito checkpoint rows so nothing lingers on disk."""
+async def _clear_incognito_checkpoint(agent: Any, ephemeral_thread_id: str) -> None:
+    """Clear the ephemeral incognito thread from the in-memory checkpointer after the turn."""
     checkpointer = getattr(agent, "checkpointer", None)
-    if checkpointer is None:
-        return
-    conn = getattr(checkpointer, "conn", None)
-    if conn is None:
+    if checkpointer is None or not isinstance(checkpointer, BaseCheckpointSaver):
         return
     try:
-        for table in ("checkpoints", "writes", "checkpoint_writes", "checkpoint_blobs"):
-            try:
-                await conn.execute(
-                    f"DELETE FROM {table} WHERE thread_id = ?",
-                    (ephemeral_thread_id,),
-                )
-            except Exception:
-                pass
-        await conn.commit()
+        if hasattr(checkpointer, "adelete_thread"):
+            await checkpointer.adelete_thread(ephemeral_thread_id)
+        elif hasattr(checkpointer, "delete_thread"):
+            checkpointer.delete_thread(ephemeral_thread_id)
     except Exception:
         logger.debug("Ephemeral incognito checkpoint cleanup skipped")
 
@@ -141,6 +218,7 @@ async def stream_agent(request: AgentRequest) -> EventSourceResponse:
         if request.context:
             input_messages["context"] = request.context
 
+        active_agent: Any = None
         with scoped_request_context(
             thread_id=request.thread_id,
             is_incognito=is_incognito,
@@ -148,8 +226,11 @@ async def stream_agent(request: AgentRequest) -> EventSourceResponse:
             destination=destination,
             tainted=tainted,
         ):
+            if tainted:
+                mark_request_tainted("host_request")
             try:
-                async for mode, chunk in _agent.astream(
+                active_agent = _select_agent_for_request(is_incognito=is_incognito)
+                async for mode, chunk in active_agent.astream(
                     input_messages,
                     config=config,
                     stream_mode=["messages", "updates"],
@@ -177,8 +258,8 @@ async def stream_agent(request: AgentRequest) -> EventSourceResponse:
                 logger.exception("Agent stream error")
                 yield build_sse_payload("error", content="Internal agent error")
             finally:
-                if is_incognito:
-                    await _purge_ephemeral_checkpoint(_agent, effective_thread_id)
+                if is_incognito and active_agent is not None:
+                    await _clear_incognito_checkpoint(active_agent, effective_thread_id)
 
         yield build_sse_payload("done")
 
@@ -207,6 +288,7 @@ async def invoke_agent(request: AgentRequest) -> AgentResponse:
     if request.context:
         input_messages["context"] = request.context
 
+    active_agent: Any = None
     with scoped_request_context(
         thread_id=request.thread_id,
         is_incognito=is_incognito,
@@ -214,8 +296,11 @@ async def invoke_agent(request: AgentRequest) -> AgentResponse:
         destination=destination,
         tainted=tainted,
     ):
+        if tainted:
+            mark_request_tainted("host_request")
         try:
-            result = await _agent.ainvoke(input_messages, config=config)
+            active_agent = _select_agent_for_request(is_incognito=is_incognito)
+            result = await active_agent.ainvoke(input_messages, config=config)
             messages = result.get("messages", [])
             reply = ""
             tool_calls: list[dict[str, Any]] = []
@@ -244,5 +329,5 @@ async def invoke_agent(request: AgentRequest) -> AgentResponse:
                 thread_id=request.thread_id,
             )
         finally:
-            if is_incognito:
-                await _purge_ephemeral_checkpoint(_agent, effective_thread_id)
+            if is_incognito and active_agent is not None:
+                await _clear_incognito_checkpoint(active_agent, effective_thread_id)

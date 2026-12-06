@@ -39,7 +39,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # AI provider: "claude", "gemini", or "proxy"
+    # AI provider: "claude", "gemini", "proxy", or "ollama"
     ai_provider: str = "claude"
 
     # API keys
@@ -71,9 +71,11 @@ class Settings(BaseSettings):
     # Vision provider: "gemini", "claude", "ollama", "hybrid"
     vision_provider: str = "gemini"
 
-    # Ollama settings
+    # Ollama settings (vision + local chat agent)
     ollama_base_url: str = "http://localhost:11434"
     ollama_model_name: str = "llava"
+    ollama_chat_base_url: str = "http://localhost:11434"
+    ollama_chat_model: str = "qwen2.5:7b"
 
     # Proxy settings (claude-code-proxy)
     proxy_base_url: str = "http://localhost:42069"

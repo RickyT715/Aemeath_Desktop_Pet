@@ -183,7 +183,11 @@ public class GeminiApiService : IChatService, IDisposable
     {
         var config = _getConfig();
         var stats = _getStats();
-        var systemPrompt = ChatPromptBuilder.BuildSystemPrompt(stats, config, memoryContext);
+        var systemPrompt = ChatPromptBuilder.BuildSystemPrompt(stats, config, memory: null);
+        var memoryUserBlock = ChatPromptBuilder.BuildSpotlightedMemoryUserMessage(memoryContext);
+        var combinedUserText = string.IsNullOrWhiteSpace(memoryUserBlock)
+            ? userMessage
+            : $"{memoryUserBlock}\n\n{userMessage}";
 
         // Build contents array (Gemini format: role "user" / "model")
         var contents = new List<object>();
@@ -206,7 +210,7 @@ public class GeminiApiService : IChatService, IDisposable
                 }
             });
         }
-        userParts.Add(new { text = userMessage });
+        userParts.Add(new { text = combinedUserText });
 
         contents.Add(new { role = "user", parts = userParts });
 

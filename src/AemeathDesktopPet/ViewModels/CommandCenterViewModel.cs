@@ -1032,14 +1032,19 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
             .Select(m => new ChatMessage(m.Role, !string.IsNullOrWhiteSpace(m.LlmSafeContent) ? m.LlmSafeContent : m.Content))
             .ToList();
 
-        // Auto-title fresh threads from the first user prompt
+        var isWorkMode = _host.ContextWindow.IsWorkModeActive();
+        var llmSafeUserText = ContextWindowManager.ScrubTextForCloudHistory(text, isWorkMode: isWorkMode);
+
+        // V8.1.1 P0-02: Auto-title fresh threads strictly from scrubbed safe text (never raw first input!)
         if (priorHistory.Count == 0 && (activeThread.Title.StartsWith("Session ", StringComparison.Ordinal) || activeThread.Title == "General Assistant"))
         {
-            activeThread.Title = text.Length <= 36 ? text : text[..36] + "...";
+            activeThread.Title = ContextWindowManager.BuildSafeThreadTitle(
+                text,
+                isIncognito: activeThread.IsIncognito,
+                maxChars: 36);
             _host.Database.UpsertConversationThread(activeThread);
         }
 
-        var llmSafeUserText = ContextWindowManager.ScrubTextForCloudHistory(text, isWorkMode: false);
         Conversation.Add(new ConversationMessageVm { Role = "user", Content = text });
         _host.Database.AppendConversationMessage(new ConversationMessageRecord
         {
@@ -1047,7 +1052,8 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
             Role = "user",
             Content = text,
             LlmSafeContent = llmSafeUserText,
-            ProviderLabel = ""
+            ProviderLabel = "",
+            IsIncognito = activeThread.IsIncognito
         });
         _legacyChatMemory?.AddMessage(new ChatMessage("user", llmSafeUserText));
 
@@ -1698,9 +1704,18 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
     {
         if (_host.VoiceSession.State == VoiceSessionState.Listening)
         {
+            // V8.1.1 P0-04: Always scope Command Center voice turns to the active thread ID
+            // so Sidecar checkpoints and incognito state stay strictly isolated per thread!
+            if (_selectedThread == null)
+                StartNewConversation("General Assistant");
+            var activeThread = _selectedThread!;
+            var threadHistory = _host.Database.ListConversationMessages(activeThread.Id, limit: 20)
+                .Select(m => new ChatMessage(m.Role, !string.IsNullOrWhiteSpace(m.LlmSafeContent) ? m.LlmSafeContent : m.Content))
+                .ToList();
             var result = await _host.VoiceSession.StopListeningAndProcessAsync(
-                _host.Sidecar.CreateLiveChatService() ?? _getChatService(),
-                _legacyChatMemory?.GetContextWindow());
+                _host.Sidecar.CreateLiveChatService(threadId: activeThread.Id) ?? _getChatService(),
+                threadHistory,
+                threadId: activeThread.Id);
             ApplyVoiceResultToConversation(result);
             return;
         }

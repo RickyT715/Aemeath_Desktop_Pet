@@ -453,7 +453,7 @@ public sealed class MemoryVectorIndexService
         if (active.Count == 0)
             return 0;
 
-        var records = new List<MemoryVectorRecord>(active.Count * 2);
+        var records = new List<(MemoryVectorRecord Vector, long ExpectedRevision)>(active.Count * 2);
         var texts = new List<string>(active.Count);
         var validItems = new List<CanonicalMemoryItem>(active.Count);
 
@@ -468,13 +468,13 @@ public sealed class MemoryVectorIndexService
 
             var fbVec = LocalSemanticHashEmbedder.Embed(text);
             var (fbBlob, fbScale) = VectorMathSq8.QuantizeSq8(fbVec);
-            records.Add(new MemoryVectorRecord(
+            records.Add((new MemoryVectorRecord(
                 item.Id,
                 LocalSemanticHashEmbedder.FallbackModelId,
                 fbVec.Length,
                 "sq8",
                 fbScale,
-                fbBlob));
+                fbBlob), item.Revision));
         }
 
         if (_embeddingProvider is { IsConfigured: true } && texts.Count > 0)
@@ -494,19 +494,20 @@ public sealed class MemoryVectorIndexService
                         continue;
                     var truncated = VectorMathSq8.TruncateMrlAndNormalize(embeddings[j], _embeddingProvider.TargetDimensions);
                     var (blob, scale) = VectorMathSq8.QuantizeSq8(truncated);
-                    records.Add(new MemoryVectorRecord(
+                    records.Add((new MemoryVectorRecord(
                         validItems[i + j].Id,
                         _embeddingProvider.ModelId,
                         truncated.Length,
                         "sq8",
                         scale,
-                        blob));
+                        blob), validItems[i + j].Revision));
                 }
             }
         }
 
-        _db.UpsertMemoryVectorsBatch(records);
-        return validItems.Count;
+        // V8.1.1 P1: Guard full-rebuild writes by status='active' AND revision inside SQLite tx
+        // so concurrently forgotten or edited memories never have stale vectors resurrected!
+        return _db.UpsertMemoryVectorsBatchIfRevisionMatches(records);
     }
 
     /// <summary>
@@ -588,7 +589,7 @@ public sealed class MemoryVectorIndexService
             .Where(m => MemorySensitivityHelper.Parse(m.SensitivityTier) != MemorySensitivityTier.L3_VaultSecret)
             .ToList();
 
-        var records = new List<MemoryVectorRecord>(active.Count);
+        var records = new List<(MemoryVectorRecord Vector, long ExpectedRevision)>(active.Count);
         foreach (var item in active)
         {
             var text = BuildEmbeddableText(item);
@@ -596,16 +597,16 @@ public sealed class MemoryVectorIndexService
                 continue;
             var vec = LocalSemanticHashEmbedder.Embed(text);
             var (blob, scale) = VectorMathSq8.QuantizeSq8(vec);
-            records.Add(new MemoryVectorRecord(
+            records.Add((new MemoryVectorRecord(
                 item.Id,
                 LocalSemanticHashEmbedder.FallbackModelId,
                 vec.Length,
                 "sq8",
                 scale,
-                blob));
+                blob), item.Revision));
         }
 
-        _db.UpsertMemoryVectorsBatch(records);
+        _db.UpsertMemoryVectorsBatchIfRevisionMatches(records);
         return Task.CompletedTask;
     }
 

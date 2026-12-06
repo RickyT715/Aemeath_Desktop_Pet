@@ -170,8 +170,17 @@ public sealed class CrossDeviceSyncService
                         continue;
                     }
 
+                    // V8.1.1 P0-07 Strict E2EE first-packet rule: when local E2EE is enabled, reject ANY
+                    // envelope with envelopeAadVersion < 1 or seq < 1 REGARDLESS of last_seq (first packet included)!
+                    if (sc.EncryptPayload && (envelope.EnvelopeAadVersion < 1 || envelope.Seq < 1))
+                    {
+                        _db.AppendAudit("sync", "reject_unauthenticated_e2ee_header", "blocked",
+                            $"device={peerCursorKey} aad={envelope.EnvelopeAadVersion} seq={envelope.Seq}");
+                        continue;
+                    }
+
                     // V8.1 P0-07 Replay & Downgrade Protection: enforce persisted per-peer monotonic sequence cursor!
-                    if (envelope.Seq < 0 || (sc.EncryptPayload && envelope.SchemaVersion >= 2 && envelope.Seq <= 0))
+                    if (envelope.Seq < 0)
                     {
                         _db.AppendAudit("sync", "reject_invalid_seq", "blocked", $"device={peerCursorKey} seq={envelope.Seq}");
                         continue;
@@ -181,12 +190,6 @@ public sealed class CrossDeviceSyncService
                     if (lastSeq > 0 && envelope.Seq <= lastSeq)
                     {
                         _db.AppendAudit("sync", "skip_replayed_seq", "skipped", $"device={peerCursorKey} seq={envelope.Seq} last={lastSeq}");
-                        continue;
-                    }
-
-                    if (sc.EncryptPayload && lastSeq > 0 && envelope.EnvelopeAadVersion < 1)
-                    {
-                        _db.AppendAudit("sync", "reject_aad_downgrade", "blocked", $"device={peerCursorKey} aad={envelope.EnvelopeAadVersion} last={lastSeq}");
                         continue;
                     }
 
@@ -203,7 +206,7 @@ public sealed class CrossDeviceSyncService
                         ? PlanMemoryMergeOps(payload.Memories, sourceWasEncrypted: envelope.Encrypted)
                         : new List<(CanonicalMemoryItem Item, bool IsForgetAction, bool PreventRelearn)>();
                     var reminderOps = sc.SyncReminders
-                        ? PlanReminderMergeOps(payload.Reminders)
+                        ? PlanReminderMergeOps(payload.Reminders, sourceWasEncrypted: envelope.Encrypted)
                         : new List<ReminderItem>();
                     var (threadOps, messageOps) = (sc.SyncThreads && envelope.Encrypted)
                         ? PlanConversationMergeOps(payload.Threads, payload.Messages)
@@ -224,7 +227,7 @@ public sealed class CrossDeviceSyncService
                     impMsgs += msgChg;
 
                     if (sc.SyncNotes)
-                        impNotes += MergeScratchNotes(payload.ScratchNotes);
+                        impNotes += MergeScratchNotes(payload.ScratchNotes, sourceWasEncrypted: envelope.Encrypted);
                     if (sc.SyncPersona && payload.Persona != null && (!sc.EncryptPayload || envelope.Encrypted))
                         personaUpdated |= MergePersona(payload.Persona);
                 }
@@ -320,10 +323,16 @@ public sealed class CrossDeviceSyncService
             }
         }
         if (sc.SyncReminders)
-            payload.Reminders = _db.ListReminders(includeCompleted: true);
+        {
+            var allReminders = _db.ListReminders(includeCompleted: true);
+            payload.Reminders = sc.EncryptPayload
+                ? allReminders
+                : allReminders.Where(IsPlainSyncSafeReminder).ToList();
+        }
 
-        // V8.1 P0-06 & A1/A2: NEVER export threads/messages in unencrypted plain sync,
-        // and PERMANENTLY skip is_incognito == 1 threads even in E2EE encrypted sync!
+        // V8.1.1 P0-06 & A1/A2: NEVER export threads/messages in unencrypted plain sync,
+        // and PERMANENTLY exclude is_incognito == 1 threads AND is_incognito == 1 messages
+        // (even if the thread later toggled incognito off)!
         if (sc.SyncThreads && sc.EncryptPayload)
         {
             var nonIncognitoThreads = _db.ListConversationThreads(limit: 100)
@@ -331,10 +340,19 @@ public sealed class CrossDeviceSyncService
                 .ToList();
             payload.Threads = nonIncognitoThreads;
             foreach (var t in nonIncognitoThreads)
-                payload.Messages.AddRange(_db.ListConversationMessages(t.Id, limit: 200));
+            {
+                payload.Messages.AddRange(
+                    _db.ListConversationMessages(t.Id, limit: 200, excludeIncognito: true)
+                       .Where(m => !m.IsIncognito));
+            }
         }
         if (sc.SyncNotes)
-            payload.ScratchNotes = _db.ListScratchNotesWithLatestContent();
+        {
+            var allNotes = _db.ListScratchNotesWithLatestContent();
+            payload.ScratchNotes = sc.EncryptPayload
+                ? allNotes
+                : allNotes.Where(IsPlainSyncSafeNote).ToList();
+        }
         if (sc.SyncPersona)
         {
             var p = _config.Config.Persona;
@@ -564,7 +582,15 @@ public sealed class CrossDeviceSyncService
         return remote;
     }
 
-    private List<ReminderItem> PlanReminderMergeOps(List<ReminderItem>? incoming)
+    private static bool IsPlainSyncSafeReminder(ReminderItem reminder)
+        => PrivacySensitivityClassifier.Classify($"{reminder.Title}\n{reminder.Notes}", "reminder").Tier
+           == MemorySensitivityTier.L0_General;
+
+    private static bool IsPlainSyncSafeNote(ScratchNoteSyncEntry note)
+        => PrivacySensitivityClassifier.Classify($"{note.Title}\n{note.Content}", "note").Tier
+           == MemorySensitivityTier.L0_General;
+
+    private List<ReminderItem> PlanReminderMergeOps(List<ReminderItem>? incoming, bool sourceWasEncrypted)
     {
         var ops = new List<ReminderItem>();
         if (incoming == null || incoming.Count == 0)
@@ -576,6 +602,8 @@ public sealed class CrossDeviceSyncService
         foreach (var remote in incoming)
         {
             if (string.IsNullOrWhiteSpace(remote.Id))
+                continue;
+            if (!sourceWasEncrypted && !IsPlainSyncSafeReminder(remote))
                 continue;
 
             remote.CreatedAtUtc = NormalizeUtc(remote.CreatedAtUtc);
@@ -638,7 +666,7 @@ public sealed class CrossDeviceSyncService
             {
                 if (string.IsNullOrWhiteSpace(msg.Id) || string.IsNullOrWhiteSpace(msg.ThreadId))
                     continue;
-                if (incognitoIds.Contains(msg.ThreadId))
+                if (msg.IsIncognito || incognitoIds.Contains(msg.ThreadId))
                     continue;
                 msg.CreatedAtUtc = NormalizeUtc(msg.CreatedAtUtc);
                 msgOps.Add(msg);
@@ -648,7 +676,7 @@ public sealed class CrossDeviceSyncService
         return (threadOps, msgOps);
     }
 
-    private int MergeScratchNotes(List<ScratchNoteSyncEntry>? notes)
+    private int MergeScratchNotes(List<ScratchNoteSyncEntry>? notes, bool sourceWasEncrypted)
     {
         if (notes == null || notes.Count == 0)
             return 0;
@@ -660,6 +688,8 @@ public sealed class CrossDeviceSyncService
         foreach (var remote in notes)
         {
             if (string.IsNullOrWhiteSpace(remote.Slug))
+                continue;
+            if (!sourceWasEncrypted && !IsPlainSyncSafeNote(remote))
                 continue;
 
             var remoteUtc = NormalizeUtc(remote.UpdatedAtUtc);
@@ -774,8 +804,9 @@ public sealed class CrossDeviceSyncService
                 if (string.IsNullOrWhiteSpace(passphrase))
                     return null;
 
-                // Reject AAD-stripping downgrade attempts on v2+ envelopes
-                if (envelope.SchemaVersion >= 2 && envelope.EnvelopeAadVersion < 1)
+                // V8.1.1 P0-07 Strict E2EE first-packet rule: EVERY encrypted envelope MUST carry
+                // authenticated header AAD (envelopeAadVersion >= 1) and a positive sequence number (seq >= 1).
+                if (envelope.EnvelopeAadVersion < 1 || envelope.Seq < 1)
                     return null;
 
                 var salt = Convert.FromBase64String(envelope.SaltBase64);
@@ -791,15 +822,8 @@ public sealed class CrossDeviceSyncService
                 var plainBytes = new byte[cipherBytes.Length];
                 using (var aes = new AesGcm(key, 16))
                 {
-                    if (envelope.EnvelopeAadVersion >= 1)
-                    {
-                        var aad = BuildEnvelopeAad(envelope.DeviceId, envelope.SchemaVersion, envelope.Seq, envelope.Encrypted);
-                        aes.Decrypt(nonce, cipherBytes, tag, plainBytes, aad);
-                    }
-                    else
-                    {
-                        aes.Decrypt(nonce, cipherBytes, tag, plainBytes);
-                    }
+                    var aad = BuildEnvelopeAad(envelope.DeviceId, envelope.SchemaVersion, envelope.Seq, envelope.Encrypted);
+                    aes.Decrypt(nonce, cipherBytes, tag, plainBytes, aad);
                 }
                 json = Encoding.UTF8.GetString(plainBytes);
             }

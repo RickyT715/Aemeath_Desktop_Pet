@@ -46,6 +46,12 @@ public static class ReversiblePseudonymizer
         @"\b\d{1,5}\s+[A-Z][A-Za-z0-9.\s]{2,28}\b(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Way|Court|Ct)\.?\b",
         RegexOptions.Compiled);
 
+    // Unit-less or shorthand monetary amounts following salary/income/budget/finance keywords
+    // e.g. "月薪 35000", "月薪35000", "年薪：50万", "salary 120k", "my income is 8,500", "budget around 3000"
+    private static readonly Regex KeywordAmountRegex = new(
+        @"(?<prefix>(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|预算|奖金|存款|积蓄|房贷|车贷|负债|欠款|税前|税后|\bsalary\b|\bincome\b|\bbudget\b|\bwages?\b|\bpay\b|\bcompensation\b|\bbonus\b|\bsavings\b|\bmortgage\b|\bdebt\b)(?:\s*(?:是|为|约|大约|大概|大概是|约为|左右|：|:|=|≈|~|\b(?:is|of|around|about|at)\b)){0,3}\s*)(?<amount>(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kKmMwW]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|RMB|USD|CNY))?)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
     // Monetary amounts (preserve prefix label like "月预算", replace exact number + currency)
     private static readonly Regex AmountRegex = new(
         @"(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s*(?:万元|万块|千元|元|块钱|人民币|美元|RMB|USD|CNY))",
@@ -75,6 +81,8 @@ public static class ReversiblePseudonymizer
         text = CnAddressRegex.Replace(text, m => map.GetOrCreatePlaceholder("ADDRESS", m.Value));
         text = EnAddressRegex.Replace(text, m => map.GetOrCreatePlaceholder("ADDRESS", m.Value));
 
+        text = KeywordAmountRegex.Replace(text, m =>
+            m.Groups["prefix"].Value + map.GetOrCreatePlaceholder("AMOUNT", m.Groups["amount"].Value));
         text = AmountRegex.Replace(text, m => map.GetOrCreatePlaceholder("AMOUNT", m.Value));
         text = CnOrgRegex.Replace(text, m => map.GetOrCreatePlaceholder("ORG", m.Value));
 

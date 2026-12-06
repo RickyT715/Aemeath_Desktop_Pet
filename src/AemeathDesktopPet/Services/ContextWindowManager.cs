@@ -597,6 +597,49 @@ public sealed class ContextWindowManager
         return pseudonymized;
     }
 
+    /// <summary>
+    /// V8.1.1 P0-02: Generates a safe thread title from scrubbed text — NEVER from raw user input.
+    /// Incognito threads and L2/L3-sensitive prompts collapse to neutral titles so subsequent turns
+    /// (including Antigravity CombinedPrompt) can never leak Turn-1 privacy via thread titles.
+    /// </summary>
+    public static string BuildSafeThreadTitle(
+        string? rawText,
+        bool isIncognito = false,
+        int maxChars = 36,
+        string fallback = "General Assistant")
+    {
+        if (isIncognito)
+            return "Incognito Conversation";
+        if (string.IsNullOrWhiteSpace(rawText))
+            return fallback;
+
+        var scrubbed = ScrubTextForCloudHistory(rawText, isWorkMode: false)
+            .Replace("\r", " ")
+            .Replace("\n", " ")
+            .Trim();
+        if (string.IsNullOrWhiteSpace(scrubbed))
+            return fallback;
+
+        var rawTier = PrivacySensitivityClassifier.Classify(rawText, category: null, explicitTier: null).Tier;
+        var scrubbedTier = PrivacySensitivityClassifier.Classify(scrubbed, category: null, explicitTier: null).Tier;
+        var containsRedaction = scrubbed.Contains("[PERSON_", StringComparison.Ordinal)
+            || scrubbed.Contains("[ADDRESS_", StringComparison.Ordinal)
+            || scrubbed.Contains("[AMOUNT_", StringComparison.Ordinal)
+            || scrubbed.Contains("[CONTACT_", StringComparison.Ordinal)
+            || scrubbed.Contains("[ORG_", StringComparison.Ordinal)
+            || scrubbed.Contains("[REDACTED", StringComparison.OrdinalIgnoreCase);
+
+        if (rawTier >= MemorySensitivityTier.L2_SensitivePrivate
+            || scrubbedTier >= MemorySensitivityTier.L2_SensitivePrivate
+            || containsRedaction)
+        {
+            return "Private Conversation";
+        }
+
+        var clean = SanitizeUntrustedDelimiters(scrubbed);
+        return clean.Length <= maxChars ? clean : clean[..maxChars] + "...";
+    }
+
     private static string MergeMemoryBlocks(string? pinnedBlock, string? dynamicBlock)
     {
         var hasPinned = !string.IsNullOrWhiteSpace(pinnedBlock);

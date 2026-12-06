@@ -157,7 +157,8 @@ public sealed class VoiceAssistantSessionService : IDisposable
     public async Task<VoiceTurnResult> StopListeningAndProcessAsync(
         IChatService? chatOverride = null,
         IReadOnlyList<ChatMessage>? history = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? threadId = null)
     {
         byte[] wav;
         try
@@ -221,7 +222,7 @@ public sealed class VoiceAssistantSessionService : IDisposable
                 return new VoiceTurnResult(false, "", "", Array.Empty<string>(), false, "Could not recognize speech (empty transcript).");
             }
 
-            return await ExecuteTranscriptPipelineAsync(transcript.Trim(), chatOverride, history, token).ConfigureAwait(false);
+            return await ExecuteTranscriptPipelineAsync(transcript.Trim(), chatOverride, history, token, threadId).ConfigureAwait(false);
         }
         finally
         {
@@ -236,7 +237,8 @@ public sealed class VoiceAssistantSessionService : IDisposable
         string transcript,
         IChatService? chatOverride = null,
         IReadOnlyList<ChatMessage>? history = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? threadId = null)
     {
         if (string.IsNullOrWhiteSpace(transcript))
             return new VoiceTurnResult(false, "", "", Array.Empty<string>(), false, "Empty transcript.");
@@ -245,7 +247,7 @@ public sealed class VoiceAssistantSessionService : IDisposable
         var linked = CreateLinkedTurnCts(ct);
         try
         {
-            return await ExecuteTranscriptPipelineAsync(transcript.Trim(), chatOverride, history, linked.Token).ConfigureAwait(false);
+            return await ExecuteTranscriptPipelineAsync(transcript.Trim(), chatOverride, history, linked.Token, threadId).ConfigureAwait(false);
         }
         finally
         {
@@ -304,7 +306,8 @@ public sealed class VoiceAssistantSessionService : IDisposable
         string transcript,
         IChatService? chatOverride,
         IReadOnlyList<ChatMessage>? history,
-        CancellationToken token)
+        CancellationToken token,
+        string? threadId = null)
     {
         LastTranscript = transcript;
         SetState(VoiceSessionState.Thinking);
@@ -316,7 +319,8 @@ public sealed class VoiceAssistantSessionService : IDisposable
                 transcript,
                 chatOverride ?? _getChat(),
                 history,
-                token);
+                token,
+                threadId: threadId);
             token.ThrowIfCancellationRequested();
         }
         catch (OperationCanceledException)

@@ -124,12 +124,17 @@ public class AssistantLoopsTests
             string pendingTaskId;
             using (var host1 = AssistantHost.BuildAndStart(dir))
             {
-                // Remember & Forget with prevent_relearn
+                // Remember & Forget with prevent_relearn (V8.1.1 P0-10: substring-only returns candidate ID, exact ID deletes)
                 var rem = await host1.Coordinator.HandleUserInputAsync("remember that my favorite editor is Neovim");
                 Assert.True(rem.HandledLocally);
+                var savedItem = Assert.Single(host1.CanonicalMemory.Search("Neovim"));
+
+                var candidateResp = await host1.Coordinator.HandleUserInputAsync("forget Neovim");
+                Assert.True(candidateResp.HandledLocally);
+                Assert.Contains(savedItem.Id, candidateResp.ReplyText);
                 Assert.Single(host1.CanonicalMemory.Search("Neovim"));
 
-                var forgot = await host1.Coordinator.HandleUserInputAsync("forget Neovim");
+                var forgot = await host1.Coordinator.HandleUserInputAsync($"forget {savedItem.Id}");
                 Assert.True(forgot.HandledLocally);
                 Assert.Empty(host1.CanonicalMemory.Search("Neovim"));
 

@@ -216,8 +216,9 @@ public sealed class AntigravityChatService : IChatService, IDisposable
                     continue;
                 var (safeContent, count) = ContextCaptureService.RedactSensitiveText(msg.Content);
                 totalRedacted += count;
+                var scrubbedHistory = ContextWindowManager.ScrubTextForCloudHistory(safeContent, isWorkMode: false);
                 var role = string.IsNullOrWhiteSpace(msg.Role) ? "user" : msg.Role.Trim().ToLowerInvariant();
-                ctx.AppendLine($"[{role}]: {ContextWindowManager.SanitizeUntrustedDelimiters(safeContent)}");
+                ctx.AppendLine($"[{role}]: {ContextWindowManager.SanitizeUntrustedDelimiters(scrubbedHistory)}");
                 historyCount++;
             }
             ctx.AppendLine();
@@ -226,9 +227,10 @@ public sealed class AntigravityChatService : IChatService, IDisposable
         ctx.AppendLine("</aemeath_context>");
 
         var contextDoc = ctx.ToString().Trim();
+        // V8.1.1 P0-02: ALWAYS scrub threadTitle before embedding into package.Title & CombinedPrompt!
         var cleanTitle = string.IsNullOrWhiteSpace(threadTitle)
             ? BuildConversationTitle(safeUserMessage)
-            : threadTitle.Trim();
+            : ScrubOutboundTitle(threadTitle);
 
         var combined = new StringBuilder();
         combined.AppendLine(cleanTitle);
@@ -1007,12 +1009,24 @@ public sealed class AntigravityChatService : IChatService, IDisposable
             ProjectId: projectId);
     }
 
+    private static string ScrubOutboundTitle(string rawTitle)
+    {
+        var trimmed = (rawTitle ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
+        if (string.IsNullOrEmpty(trimmed))
+            return "Aemeath Context Handoff";
+
+        var hasPrefix = trimmed.StartsWith("Aemeath:", StringComparison.OrdinalIgnoreCase);
+        var body = hasPrefix ? trimmed["Aemeath:".Length..].Trim() : trimmed;
+        var safeBody = ContextWindowManager.BuildSafeThreadTitle(body, isIncognito: false, maxChars: 48, fallback: "Context Handoff");
+        return hasPrefix ? $"Aemeath: {safeBody}" : safeBody;
+    }
+
     private static string BuildConversationTitle(string userMessage)
     {
-        var clean = (userMessage ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
-        if (string.IsNullOrEmpty(clean))
+        var safeBody = ContextWindowManager.BuildSafeThreadTitle(userMessage, isIncognito: false, maxChars: 48, fallback: "");
+        if (string.IsNullOrEmpty(safeBody))
             return "Aemeath Context Handoff";
-        return clean.Length <= 48 ? $"Aemeath: {clean}" : $"Aemeath: {clean[..48]}...";
+        return $"Aemeath: {safeBody}";
     }
 
     private static int ReadInt(JsonElement obj, string prop)

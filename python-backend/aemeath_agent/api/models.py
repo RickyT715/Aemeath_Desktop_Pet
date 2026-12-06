@@ -13,6 +13,7 @@ class AgentRequest(BaseModel):
     is_incognito: bool = False
     is_work_mode: bool = False
     destination: str = "cloud_llm"
+    tainted: bool = False
     context: dict[str, Any] = Field(default_factory=dict)
     screenshot: str | None = Field(default=None, max_length=20_000_000)
 
@@ -42,6 +43,8 @@ class HealthResponse(BaseModel):
     status: str = "ok"
     version: str = "0.1.0"
     uptime: float = 0.0
+    provider: str = "none"
+    llm_base_url: str = ""
 
 
 class ConfigSyncRequest(BaseModel):
@@ -56,6 +59,8 @@ class ConfigSyncRequest(BaseModel):
     vision_provider: str | None = None
     ollama_base_url: str | None = None
     ollama_model_name: str | None = None
+    ollama_chat_base_url: str | None = None
+    ollama_chat_model: str | None = None
     embedding_model: str | None = None
     proxy_base_url: str | None = None
     persona_prompt: str | None = None

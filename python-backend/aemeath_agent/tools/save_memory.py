@@ -46,9 +46,10 @@ _CN_ID_WEIGHTS = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
 _CN_ID_CHECK_CHARS = "10X98765432"
 
 _L2_PATTERN = re.compile(
-    r"(?i)(过敏|哮喘|糖尿病|高血压|医院|焦虑|抑郁|失眠|工资|月薪|年薪|存款|负债|房贷|"
-    r"月预算|家庭住址|住址|住在|手机号|我叫[\u4e00-\u9fffA-Za-z]{2,8}|allergic|allergy|"
-    r"medical|diagnosis|salary|income|mortgage|debt|home\s{1,3}address|phone\s{1,3}number|"
+    r"(?i)(过敏|哮喘|糖尿病|高血压|医院|焦虑|抑郁|失眠|工资|月薪|年薪|日薪|时薪|薪资|薪水|薪酬|"
+    r"收入|奖金|存款|负债|房贷|月预算|家庭住址|住址|住在|手机号|我叫[\u4e00-\u9fffA-Za-z]{2,8}|"
+    r"allergic|allergy|medical|diagnosis|salary|income|wages?|compensation|bonus(?:es)?|savings|"
+    r"mortgage|debt|home\s{1,3}address|phone\s{1,3}number|"
     r"my\s{1,3}(?:real\s{1,3})?name\s{1,3}is|\b1[3-9]\d{9}\b|"
     r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}"
     r"(?:\.[A-Za-z0-9-]{1,63}){0,5}\.[A-Za-z]{2,16}\b)"
@@ -74,8 +75,9 @@ _DINING_SCOPE_RE = re.compile(
     r"\bpeanut\b|\bcoffee\b|\bspicy\b|\bvegetarian\b)"
 )
 _FINANCE_SCOPE_RE = re.compile(
-    r"(?i)(工资|月薪|年薪|存款|负债|房贷|预算|账单|开销|理财|报销|税务|"
-    r"salary|income|mortgage|debt|budget|finance|expense|tax)"
+    r"(?i)(工资|月薪|年薪|日薪|时薪|薪资|薪水|薪酬|收入|奖金|存款|负债|房贷|预算|账单|开销|理财|报销|税务|"
+    r"\b(?:salar(?:y|ies)|income|wages?|compensation|bonus(?:es)?|savings|mortgage|debt|"
+    r"budget|finance|expense|tax)\b)"
 )
 _IDENTITY_SCOPE_RE = re.compile(
     r"(?i)(家庭住址|住址|住在|手机号|电话|邮箱|身份证|真名|本名|我叫|"
@@ -113,9 +115,33 @@ _EN_ADDR_RE = re.compile(
     r"(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Way|Court|Ct)\.?\b",
     re.IGNORECASE,
 )
+_AMOUNT_CURRENCY_OPT = r"(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|\$|¥|￥|€|£)[ \t]{0,3})?"
+_AMOUNT_NUMBER = r"(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?"
+_AMOUNT_SUFFIX_OPT = (
+    r"(?:[ \t]{0,2}(?:万元|万块|千元|块钱|人民币|美元|RMB|USD|CNY|EUR|HKD|"
+    r"万|千|元|块|(?:k|m|w)(?![A-Za-z])))?"
+)
+_KEYWORD_AMOUNT_RE = re.compile(
+    r"(?P<prefix>"
+    r"(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|预算|奖金|存款|"
+    r"\b(?:salar(?:y|ies)|income|budget|wages?|pay|compensation|bonus(?:es)?|savings)\b)"
+    r"(?:[ \t]{0,3}(?:[:：=~≈～]|大[约概]|是|为|约|有|达|"
+    r"\b(?:is|are|was|of|at|around|about|approx|roughly)\b\.?)){0,3}"
+    r"[ \t]{0,3})"
+    + _AMOUNT_CURRENCY_OPT
+    + _AMOUNT_NUMBER
+    + _AMOUNT_SUFFIX_OPT
+    + r"(?:[ \t]{0,2}[-~～至到][ \t]{0,2}"
+    + _AMOUNT_CURRENCY_OPT
+    + _AMOUNT_NUMBER
+    + _AMOUNT_SUFFIX_OPT
+    + r")?",
+    re.IGNORECASE,
+)
 _AMOUNT_RE = re.compile(
-    r"(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s{0,4}\d[\d,]{0,18}(?:\.\d{1,4})?|"
-    r"(?<![\d,])\d[\d,]{0,18}(?:\.\d{1,4})?\s{0,4}"
+    r"(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|\$|¥|￥|€|£)[ \t]{0,4}\d(?:,?\d){0,15}(?:\.\d{1,4})?"
+    r"(?:[ \t]{0,2}(?:万元|万块|千元|块钱|万|千|元|块|(?:k|m|w)(?![A-Za-z])))?|"
+    r"(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?[ \t]{0,4}"
     r"(?:万元|万块|千元|元|块钱|人民币|美元|RMB|USD|CNY))",
     re.IGNORECASE,
 )
@@ -157,6 +183,7 @@ def _mask_l2_pii_summary(content: str) -> str:
     text = _EN_NAME_RE.sub(r"\g<prefix>[PERSON_REDACTED]", text)
     text = _CN_ADDR_RE.sub("[ADDRESS_REDACTED]", text)
     text = _EN_ADDR_RE.sub("[ADDRESS_REDACTED]", text)
+    text = _KEYWORD_AMOUNT_RE.sub(r"\g<prefix>[AMOUNT_REDACTED]", text)
     text = _AMOUNT_RE.sub("[AMOUNT_REDACTED]", text)
     text = _CN_ORG_RE.sub("[ORG_REDACTED]", text)
     text = " ".join(text.split())
@@ -247,19 +274,185 @@ def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
     return bool(row and row[0] > 0)
 
 
+def _is_host_bridge_attached() -> tuple[bool, int, str]:
+    """Return (attached, port, token) when the sidecar is connected to the WPF host."""
+    from aemeath_agent.config import get_settings
+
+    settings = get_settings()
+    token = (settings.wpf_internal_token or "").strip()
+    port = int(settings.wpf_internal_port or 0)
+    return bool(token), port, token
+
+
+def _parse_host_proposal_response(data: object) -> SaveMemoryOutcome:
+    """Translate WPF /internal/memory/propose JSON response into a SaveMemoryOutcome."""
+    if not isinstance(data, dict):
+        return SaveMemoryOutcome(
+            outcome="error",
+            allowed_for_plain_cache=False,
+            message="Host memory proposal returned invalid payload; refusing direct SQLite write.",
+            tier="L2",
+        )
+    status = str(data.get("status", "")).strip().lower()
+    if status == "queued":
+        if data.get("is_encrypted") is False:
+            return SaveMemoryOutcome(
+                outcome="error",
+                allowed_for_plain_cache=False,
+                message="Host memory proposal was not encrypted; refusing direct SQLite write.",
+                tier="L2",
+            )
+        proposal_id = str(data.get("proposal_id") or "")
+        resp_tier = str(data.get("sensitivity_tier") or "L2")
+        return SaveMemoryOutcome(
+            outcome="queued",
+            allowed_for_plain_cache=False,
+            message=f"Queued encrypted L2 private memory via host ({proposal_id}).",
+            memory_id=proposal_id,
+            tier=resp_tier,
+        )
+    if status == "skipped":
+        return SaveMemoryOutcome(
+            outcome="blocked",
+            allowed_for_plain_cache=False,
+            message="Skipped by host memory policy (duplicate, tombstoned, or L3).",
+            tier="L2",
+        )
+    return SaveMemoryOutcome(
+        outcome="error",
+        allowed_for_plain_cache=False,
+        message=f"Unexpected host memory proposal status '{status}'; refusing direct SQLite write.",
+        tier="L2",
+    )
+
+
+def _delegate_l2_proposal_to_host_sync(
+    content: str,
+    category: str,
+    tags: list[str] | None = None,
+) -> SaveMemoryOutcome:
+    """Delegate an L2 proposal to WPF host over loopback HTTP (sync); fail closed on error."""
+    import httpx
+
+    from aemeath_agent.bridge.wpf_client import WpfBridgeClient
+
+    _attached, port, token = _is_host_bridge_attached()
+    if port <= 0:
+        return SaveMemoryOutcome(
+            outcome="error",
+            allowed_for_plain_cache=False,
+            message="Host bridge port is invalid; refusing direct SQLite L2 write.",
+            tier="L2",
+        )
+
+    cat_map = {"facts": "fact", "preferences": "preference", "episodes": "episode"}
+    canonical_cat = cat_map.get(category, category)
+    client = WpfBridgeClient(base_url=f"http://127.0.0.1:{port}", auth_token=token)
+    try:
+        data = client.propose_memory_sync(
+            content=content,
+            category=canonical_cat,
+            tags=tags or [],
+            source="sidecar",
+        )
+        return _parse_host_proposal_response(data)
+    except httpx.HTTPStatusError as exc:
+        logger.warning(
+            "Host L2 memory proposal rejected with HTTP %s [category=%s]",
+            exc.response.status_code,
+            canonical_cat,
+        )
+        return SaveMemoryOutcome(
+            outcome="error",
+            allowed_for_plain_cache=False,
+            message=(
+                f"Host encrypted L2 proposal failed (HTTP {exc.response.status_code}); "
+                "refusing direct SQLite fallback."
+            ),
+            tier="L2",
+        )
+    except Exception:
+        logger.warning("Host L2 memory proposal bridge call failed [category=%s]", canonical_cat)
+        return SaveMemoryOutcome(
+            outcome="error",
+            allowed_for_plain_cache=False,
+            message="Host encrypted L2 proposal unreachable; refusing direct SQLite fallback.",
+            tier="L2",
+        )
+
+
+async def _delegate_l2_proposal_to_host_async(
+    content: str,
+    category: str,
+    tags: list[str] | None = None,
+) -> SaveMemoryOutcome:
+    """Delegate an L2 proposal to WPF host over loopback HTTP (async); fail closed on error."""
+    import httpx
+
+    from aemeath_agent.bridge.wpf_client import WpfBridgeClient
+
+    _attached, port, token = _is_host_bridge_attached()
+    if port <= 0:
+        return SaveMemoryOutcome(
+            outcome="error",
+            allowed_for_plain_cache=False,
+            message="Host bridge port is invalid; refusing direct SQLite L2 write.",
+            tier="L2",
+        )
+
+    cat_map = {"facts": "fact", "preferences": "preference", "episodes": "episode"}
+    canonical_cat = cat_map.get(category, category)
+    client = WpfBridgeClient(base_url=f"http://127.0.0.1:{port}", auth_token=token)
+    try:
+        data = await client.propose_memory(
+            content=content,
+            category=canonical_cat,
+            tags=tags or [],
+            source="sidecar",
+        )
+        return _parse_host_proposal_response(data)
+    except httpx.HTTPStatusError as exc:
+        logger.warning(
+            "Host L2 memory proposal rejected with HTTP %s [category=%s]",
+            exc.response.status_code,
+            canonical_cat,
+        )
+        return SaveMemoryOutcome(
+            outcome="error",
+            allowed_for_plain_cache=False,
+            message=(
+                f"Host encrypted L2 proposal failed (HTTP {exc.response.status_code}); "
+                "refusing direct SQLite fallback."
+            ),
+            tier="L2",
+        )
+    except Exception:
+        logger.warning("Host L2 memory proposal bridge call failed [category=%s]", canonical_cat)
+        return SaveMemoryOutcome(
+            outcome="error",
+            allowed_for_plain_cache=False,
+            message="Host encrypted L2 proposal unreachable; refusing direct SQLite fallback.",
+            tier="L2",
+        )
+
+
 def _sync_to_canonical_db_detailed(
     content: str,
     category: str,
     source: str = "python_agent",
     *,
+    tags: list[str] | None = None,
     ctx: RequestSecurityContext | None = None,
 ) -> SaveMemoryOutcome:
     """Enforce V8.1 incognito/taint/privacy rules and sync fail-closed with assistant.db.
 
     - Incognito turns strictly block all writes.
     - L3 secrets are always blocked (Vault-only).
-    - L2 items NEVER fall back to plaintext memory_items, JSON memory_store, or ChromaDB
-      when assistant.db or pending_memory_proposals is missing or SQL fails.
+    - When attached to the WPF host (`wpf_internal_token` non-empty), L2 items are
+      delegated to `POST /internal/memory/propose` for encrypted host persistence
+      and NEVER fall back to direct SQLite writes.
+    - Standalone L2 items NEVER fall back to plaintext memory_items, JSON memory_store,
+      or ChromaDB when assistant.db or pending_memory_proposals is missing or SQL fails.
     - Standalone L0/L1 tests (without AEMEATH_DATA_DIR) continue to succeed cleanly.
     """
     active_ctx = ctx or get_request_context()
@@ -287,6 +480,10 @@ def _sync_to_canonical_db_detailed(
             message="Blocked: untrusted external context cannot write persistent memories.",
             tier=tier,
         )
+
+    host_attached, _port, _token = _is_host_bridge_attached()
+    if tier == "L2" and host_attached:
+        return _delegate_l2_proposal_to_host_sync(content, category, tags=tags)
 
     db_path = _resolve_assistant_db()
     if db_path is None:
@@ -517,6 +714,50 @@ def _sync_to_canonical_db_detailed(
             conn.close()
 
 
+async def _sync_to_canonical_db_detailed_async(
+    content: str,
+    category: str,
+    source: str = "python_agent",
+    *,
+    tags: list[str] | None = None,
+    ctx: RequestSecurityContext | None = None,
+) -> SaveMemoryOutcome:
+    """Async canonical sync that delegates L2 proposals to WPF host without blocking the loop."""
+    active_ctx = ctx or get_request_context()
+    if active_ctx.is_incognito:
+        return SaveMemoryOutcome(
+            outcome="blocked",
+            allowed_for_plain_cache=False,
+            message="Blocked: incognito mode disables persistent memory writes.",
+            tier="L0",
+        )
+
+    tier = _classify_sensitivity(content, category)
+    if tier == "L3":
+        return SaveMemoryOutcome(
+            outcome="blocked",
+            allowed_for_plain_cache=False,
+            message="Blocked: L3 secrets must be stored exclusively via local Knowledge Vault.",
+            tier="L3",
+        )
+
+    if active_ctx.tainted:
+        return SaveMemoryOutcome(
+            outcome="blocked",
+            allowed_for_plain_cache=False,
+            message="Blocked: untrusted external context cannot write persistent memories.",
+            tier=tier,
+        )
+
+    host_attached, _port, _token = _is_host_bridge_attached()
+    if tier == "L2" and host_attached:
+        return await _delegate_l2_proposal_to_host_async(content, category, tags=tags)
+
+    return _sync_to_canonical_db_detailed(
+        content, category, source=source, tags=tags, ctx=active_ctx
+    )
+
+
 def _sync_to_canonical_db(
     content: str,
     category: str,
@@ -540,7 +781,10 @@ def save_memory(content: str, category: str = "facts", tags: str = "") -> str:
         tags: Comma-separated topic tags for easier retrieval (e.g. "name,personal").
     """
     try:
-        res = _sync_to_canonical_db_detailed(content, category, source="python_agent")
+        tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else []
+        res = _sync_to_canonical_db_detailed(
+            content, category, source="python_agent", tags=tag_list
+        )
         if not res.allowed_for_plain_cache:
             status_map = {
                 "queued": "pending_confirmation",
@@ -559,6 +803,7 @@ def save_memory(content: str, category: str = "facts", tags: str = "") -> str:
                     "status": status,
                     "outcome": res.outcome,
                     "tier": res.tier,
+                    "memory_id": res.memory_id,
                     "message": res.message,
                 }
             )
@@ -572,7 +817,6 @@ def save_memory(content: str, category: str = "facts", tags: str = "") -> str:
                 "preferences": NAMESPACE_PREFERENCES,
             }
             namespace = namespace_map.get(category, NAMESPACE_FACTS)
-            tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else []
             store.put(
                 namespace,
                 str(uuid.uuid4()),

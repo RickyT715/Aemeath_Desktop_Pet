@@ -132,6 +132,40 @@ public sealed partial class CanonicalMemoryManager
     }
 
     /// <summary>
+    /// V8.1.1 P0-10: Returns true ONLY when <paramref name="target"/> is an exact memory ID match
+    /// or an exact normalized content match — NEVER a substring-only hit.
+    /// </summary>
+    public static bool IsExactForgetTargetMatch(CanonicalMemoryItem item, string target)
+    {
+        var trimmed = (target ?? "").Trim();
+        if (string.IsNullOrEmpty(trimmed) || item == null)
+            return false;
+
+        if (string.Equals(item.Id, trimmed, StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        var targetHash = MemoryCryptoService.ComputeNormalizedContentHash(trimmed);
+        if (!string.IsNullOrEmpty(targetHash)
+            && !string.IsNullOrEmpty(item.ContentHash)
+            && string.Equals(item.ContentHash, targetHash, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(item.Content))
+        {
+            var itemHash = MemoryCryptoService.ComputeNormalizedContentHash(item.Content);
+            if (!string.IsNullOrEmpty(targetHash)
+                && string.Equals(itemHash, targetHash, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// Ranked cognitive retrieval using Stanford/FSRS scoring + FTS5 + CRAG Abstention Gate
     /// + optional 1-hop Zettelkasten associative graph expansion with JIT Top-K L2 decryption.
     /// </summary>
@@ -913,15 +947,15 @@ public sealed partial class CanonicalMemoryManager
             diskItem = existing;
         }
 
-        var rev = _db.UpsertMemoryItem(diskItem);
+        // V8.1.1 P0-03: old vectors are deleted atomically INSIDE the same transaction as content/FTS update!
+        var rev = _db.UpsertMemoryItem(diskItem, invalidateVectors: true);
         if (rev < 0)
         {
             _db.AppendAudit("memory", "edit_blocked", "blocked", $"id={id} tier={tierCode}");
             return false;
         }
 
-        // Scrub old plaintext vectors immediately when upgrading/modifying before async reindex
-        _db.DeleteMemoryVectors(id);
+        diskItem.Revision = rev;
         if (_vectorIndex != null)
             _ = Task.Run(() => _vectorIndex.IndexMemoryAsync(diskItem));
 
@@ -1379,16 +1413,20 @@ public sealed partial class CanonicalMemoryManager
         var contentHash = !string.IsNullOrWhiteSpace(existing.ContentHash)
             ? existing.ContentHash
             : (!existing.IsEncrypted ? MemoryCryptoService.ComputeNormalizedContentHash(existing.Content) : "");
-        var plainQueryForOnlineForget = existing.IsEncrypted ? "" : existing.Content;
 
+        // V8.1.1 A3 Zero-Residue: ForgetMemoryItem atomically tombstones the row, purges FTS/vectors/proposals,
+        // AND enqueues (memory_id, content_hash) into `pending_sidecar_deletes` INSIDE the same SQLite transaction
+        // BEFORE any network call!
         var rev = _db.ForgetMemoryItem(id, preventRelearn);
-        _db.AppendAudit("memory", "forget", "completed", $"id={id}, preventRelearn={preventRelearn}, rev={rev}");
+        _db.AppendAudit("memory", "forget", "completed", $"memory_id={id} tier={existing.SensitivityTier}");
 
-        // A3 Durable Sidecar Delete Propagation: send online if sidecar is ready; otherwise persist
-        // ONLY (memory_id, content_hash) into `pending_sidecar_deletes` for guaranteed retry!
-        var propagated = await TrySendSidecarDeleteAsync(id, contentHash, plainQueryForOnlineForget, ct).ConfigureAwait(false);
-        if (!propagated)
-            _db.EnqueuePendingSidecarDelete(id, contentHash, "sidecar_offline_or_failed");
+        // Delete the queue row ONLY after a verified 2xx response from Sidecar /memory/forget.
+        // V8.1.1 P0-10: NEVER send plaintext content/query — send memory_id (and content_hash) ONLY!
+        var propagated = await TrySendSidecarDeleteAsync(id, contentHash, ct).ConfigureAwait(false);
+        if (propagated)
+            _db.CompletePendingSidecarDelete(id);
+        else
+            _db.FailPendingSidecarDelete(id, "sidecar_offline_or_failed");
 
         MemoriesChanged?.Invoke();
         return true;
@@ -1408,7 +1446,7 @@ public sealed partial class CanonicalMemoryManager
         foreach (var item in pending)
         {
             ct.ThrowIfCancellationRequested();
-            var ok = await TrySendSidecarDeleteAsync(item.MemoryId, item.ContentHash, query: "", ct).ConfigureAwait(false);
+            var ok = await TrySendSidecarDeleteAsync(item.MemoryId, item.ContentHash, ct).ConfigureAwait(false);
             if (ok)
             {
                 _db.CompletePendingSidecarDelete(item.MemoryId);
@@ -1425,7 +1463,6 @@ public sealed partial class CanonicalMemoryManager
     private async Task<bool> TrySendSidecarDeleteAsync(
         string memoryId,
         string contentHash,
-        string query,
         CancellationToken ct)
     {
         var backend = _getBackend();
@@ -1438,17 +1475,16 @@ public sealed partial class CanonicalMemoryManager
                 ? new HttpClient(_httpHandler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(5) }
                 : new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
 
+            // V8.1.1 P0-10: Host -> Sidecar delete NEVER sends plaintext content/query — memory_id (+ optional content_hash) only!
+            object body = string.IsNullOrWhiteSpace(contentHash)
+                ? new { memory_id = memoryId }
+                : new { memory_id = memoryId, content_hash = contentHash };
             using var req = new HttpRequestMessage(
                 HttpMethod.Delete,
                 $"http://127.0.0.1:{backend.Port}/memory/forget")
             {
                 Content = new StringContent(
-                    JsonSerializer.Serialize(new
-                    {
-                        memory_id = memoryId,
-                        content_hash = contentHash,
-                        query = string.IsNullOrWhiteSpace(query) ? null : query
-                    }),
+                    JsonSerializer.Serialize(body),
                     Encoding.UTF8,
                     "application/json")
             };

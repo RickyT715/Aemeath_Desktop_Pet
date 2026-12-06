@@ -49,6 +49,12 @@ public class BackendAgentService : IChatService, IDisposable
 
     public bool IsAvailable => _backend.IsReady && !_backend.IsDegraded;
 
+    /// <summary>
+    /// V8.1.1 NEW-1: True ONLY when the live Sidecar `/health` / `/v1/readiness` truthfully reported
+    /// `provider == "ollama"` with a loopback `llm_base_url`. Otherwise treated as CloudLlm!
+    /// </summary>
+    public bool IsVerifiedLocalOllama => _backend.IsVerifiedLocalOllama;
+
     public void Dispose()
     {
         if (_disposed)
@@ -77,7 +83,8 @@ public class BackendAgentService : IChatService, IDisposable
         bool isIncognito = false,
         bool? isWorkMode = null,
         string? destination = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool tainted = false)
     {
         if (!IsAvailable)
             return OfflineResponses.GetContextual(_getStats(), DateTime.Now);
@@ -88,6 +95,7 @@ public class BackendAgentService : IChatService, IDisposable
             var effectiveDest = !string.IsNullOrWhiteSpace(destination)
                 ? destination
                 : (_destinationProvider?.Invoke() ?? "cloud_llm");
+            var effectiveTainted = tainted || screenshot is { Length: > 0 };
             var payload = BuildPayload(
                 userMessage,
                 screenshot,
@@ -95,7 +103,8 @@ public class BackendAgentService : IChatService, IDisposable
                 threadIdOverride: threadId,
                 isIncognito: isIncognito,
                 isWorkMode: effectiveWorkMode,
-                destination: effectiveDest);
+                destination: effectiveDest,
+                tainted: effectiveTainted);
             using var request = new HttpRequestMessage(
                 HttpMethod.Post,
                 $"http://127.0.0.1:{_backend.Port}/agent/invoke")
@@ -154,7 +163,8 @@ public class BackendAgentService : IChatService, IDisposable
         string? threadId = null,
         bool isIncognito = false,
         bool? isWorkMode = null,
-        string? destination = null)
+        string? destination = null,
+        bool tainted = false)
     {
         if (!IsAvailable)
         {
@@ -166,6 +176,7 @@ public class BackendAgentService : IChatService, IDisposable
         var effectiveDest = !string.IsNullOrWhiteSpace(destination)
             ? destination
             : (_destinationProvider?.Invoke() ?? "cloud_llm");
+        var effectiveTainted = tainted || screenshot is { Length: > 0 };
         var channel = Channel.CreateUnbounded<string>();
 
         _ = Task.Run(async () =>
@@ -180,7 +191,8 @@ public class BackendAgentService : IChatService, IDisposable
                     threadIdOverride: threadId,
                     isIncognito: isIncognito,
                     isWorkMode: effectiveWorkMode,
-                    destination: effectiveDest);
+                    destination: effectiveDest,
+                    tainted: effectiveTainted);
                 using var request = new HttpRequestMessage(HttpMethod.Post,
                     $"http://127.0.0.1:{_backend.Port}/agent/stream")
                 {
@@ -292,7 +304,8 @@ public class BackendAgentService : IChatService, IDisposable
         string? threadIdOverride = null,
         bool isIncognito = false,
         bool isWorkMode = false,
-        string destination = "cloud_llm")
+        string destination = "cloud_llm",
+        bool tainted = false)
     {
         var effectiveThreadId = !string.IsNullOrWhiteSpace(threadIdOverride) ? threadIdOverride.Trim() : _threadId;
         var stats = _getStats();
@@ -304,7 +317,8 @@ public class BackendAgentService : IChatService, IDisposable
             ["days_together"] = stats.DaysTogether,
             ["is_incognito"] = isIncognito,
             ["is_work_mode"] = isWorkMode,
-            ["destination"] = destination
+            ["destination"] = destination,
+            ["tainted"] = tainted
         };
 
         if (memoryContext != null && !isWorkMode)
@@ -332,6 +346,7 @@ public class BackendAgentService : IChatService, IDisposable
                 is_incognito = isIncognito,
                 is_work_mode = isWorkMode,
                 destination,
+                tainted,
                 context,
                 screenshot = Convert.ToBase64String(screenshot)
             };
@@ -344,6 +359,7 @@ public class BackendAgentService : IChatService, IDisposable
             is_incognito = isIncognito,
             is_work_mode = isWorkMode,
             destination,
+            tainted,
             context
         };
     }

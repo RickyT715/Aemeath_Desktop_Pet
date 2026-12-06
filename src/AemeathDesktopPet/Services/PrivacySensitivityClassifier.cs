@@ -38,7 +38,7 @@ public static class PrivacySensitivityClassifier
         RegexOptions.Compiled);
 
     private static readonly Regex L2FinanceRegex = new(
-        @"(?i)(?:工资|月薪|年薪|薪资|收入|存款|积蓄|负债|欠款|房贷|车贷|信用卡账单|月预算|预算\s*(?:是|为|约)?\s*\d|资产|股票持仓|理财|报税|税前|税后|salary|income|net\s+worth|savings|debt|mortgage|loan|monthly\s+budget|budget\s+is\s+\$?\d|(?:RMB|USD|CNY|¥|￥|\$)\s*\d[\d,]*|\d+(?:\.\d+)?\s*(?:万元|万块|千元|美元))",
+        @"(?i)(?:工资|月薪|年薪|日薪|时薪|薪资|薪水|薪酬|收入|奖金|存款|积蓄|负债|欠款|房贷|车贷|信用卡账单|月预算|预算\s*(?:是|为|约|大约|大概|：|:|=)?\s*\d|资产|股票持仓|理财|报税|税前|税后|salary|income|wages?|compensation|bonus|net\s+worth|savings|debt|mortgage|loan|monthly\s+budget|budget\s*(?:is|of|around|about|at|:|=)?\s*\$?\d|(?:RMB|USD|CNY|¥|￥|\$)\s*\d[\d,]*|\d+(?:\.\d+)?\s*(?:万元|万块|千元|美元))",
         RegexOptions.Compiled);
 
     private static readonly Regex L2AddressContactRegex = new(

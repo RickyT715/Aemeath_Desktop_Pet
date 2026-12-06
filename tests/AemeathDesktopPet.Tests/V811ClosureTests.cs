@@ -1,0 +1,1247 @@
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using AemeathDesktopPet.Host;
+using AemeathDesktopPet.Models;
+using AemeathDesktopPet.Services;
+using AemeathDesktopPet.ViewModels;
+using Microsoft.Data.Sqlite;
+
+namespace AemeathDesktopPet.Tests;
+
+/// <summary>
+/// V8.1.1 Closure &amp; Release Validation test suite covering every Codex GPT-6.2-Astra (Max)
+/// P0, P1, NEW-1/NEW-2, and Release Validation 15a/15c requirement.
+/// </summary>
+public sealed class V811ClosureTests : IDisposable
+{
+    private readonly string _tempDir;
+
+    public V811ClosureTests()
+    {
+        _tempDir = Path.Combine(Path.GetTempPath(), $"aemeath_v811_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_tempDir);
+    }
+
+    public void Dispose()
+    {
+        SqliteConnection.ClearAllPools();
+        try
+        {
+            if (Directory.Exists(_tempDir))
+                Directory.Delete(_tempDir, recursive: true);
+        }
+        catch
+        {
+            // Best-effort temp cleanup
+        }
+    }
+
+    private sealed class CapturingHttpHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, string, HttpResponseMessage> _responder;
+        public List<(HttpMethod Method, Uri? Uri, string Body)> Requests { get; } = new();
+
+        public CapturingHttpHandler(Func<HttpRequestMessage, string, HttpResponseMessage> responder)
+        {
+            _responder = responder;
+        }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var body = request.Content != null
+                ? await request.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false)
+                : "";
+            Requests.Add((request.Method, request.RequestUri, body));
+            return _responder(request, body);
+        }
+    }
+
+    private sealed class HookedEmbeddingProvider : ILocalEmbeddingProvider
+    {
+        private readonly Action _onEmbedBatch;
+        public HookedEmbeddingProvider(Action onEmbedBatch) => _onEmbedBatch = onEmbedBatch;
+        public string ModelId => "hooked-embed-v1";
+        public int TargetDimensions => 8;
+        public bool IsConfigured => true;
+
+        public Task<float[]?> EmbedQueryAsync(string query, CancellationToken ct = default)
+            => Task.FromResult<float[]?>(new float[] { 1, 0, 0, 0, 0, 0, 0, 0 });
+
+        public Task<List<float[]>?> EmbedDocumentsBatchAsync(IReadOnlyList<string> documents, CancellationToken ct = default)
+        {
+            _onEmbedBatch();
+            var list = documents.Select(_ => new float[] { 1, 0, 0, 0, 0, 0, 0, 0 }).ToList();
+            return Task.FromResult<List<float[]>?>(list);
+        }
+
+        public Task EvictAsync(CancellationToken ct = default) => Task.CompletedTask;
+    }
+
+    private sealed class TestSecretStore : ISecretStore
+    {
+        private readonly Dictionary<string, string> _map = new(StringComparer.Ordinal);
+        public string? GetSecret(string key) => _map.TryGetValue(key, out var v) ? v : null;
+        public void SetSecret(string key, string value) => _map[key] = value;
+        public void DeleteSecret(string key) => _map.Remove(key);
+        public bool HasSecret(string key) => _map.ContainsKey(key);
+        public IReadOnlyCollection<string> ListKeys() => _map.Keys.ToList();
+        public VaultHealthStatus GetHealth() => new(true, _map.Count, ":memory:", null);
+    }
+
+    private static string FindRepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir != null)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, "AemeathDesktopPet.sln")))
+                return dir.FullName;
+            dir = dir.Parent;
+        }
+        throw new DirectoryNotFoundException("Could not locate repository root containing AemeathDesktopPet.sln");
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. P0-01: Unit-less salary/income/budget amounts masked in pseudonymizer & HTTP search
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task P0_01_UnitlessSalaryIncomeBudget_MaskedInPseudonymizerSummaryAndInternalHttp()
+    {
+        var samples = new[]
+        {
+            ("我月薪 35000，正在做月度规划", "35000"),
+            ("月薪35000税后", "35000"),
+            ("年薪：50万", "50"),
+            ("My salary 120k at tech corp", "120k"),
+            ("my income is 8,500 every month", "8,500"),
+            ("budget around 3000 for rent", "3000")
+        };
+
+        foreach (var (text, secret) in samples)
+        {
+            var cls = PrivacySensitivityClassifier.Classify(text, "fact");
+            Assert.Equal(MemorySensitivityTier.L2_SensitivePrivate, cls.Tier);
+
+            var map = new PseudonymMap();
+            var pseudo = ReversiblePseudonymizer.Pseudonymize(text, map);
+            Assert.DoesNotContain(secret, pseudo, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("[AMOUNT_", pseudo);
+
+            var summary = ReversiblePseudonymizer.BuildSafeSearchSummary(text, cls.Scopes);
+            Assert.DoesNotContain(secret, summary, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // End-to-end check through InternalApiServer POST /internal/memory/search
+        var dir = Path.Combine(_tempDir, "p0_01_http");
+        using var host = AssistantHost.BuildAndStart(dir);
+        host.Config.Config.EnableDesktopPet = true;
+        host.Config.Config.EnableProactiveChatter = true;
+        var saved = await host.CanonicalMemory.AddMemoryAsync("我的月薪 35000，用来规划家庭财务", category: "finance");
+        Assert.NotNull(saved);
+        Assert.True(saved!.IsEncrypted);
+
+        using var http = new HttpClient();
+        using var req = new HttpRequestMessage(
+            HttpMethod.Post,
+            $"http://127.0.0.1:{host.InternalBridge.ListeningPort}/internal/memory/search")
+        {
+            Content = new StringContent(
+                JsonSerializer.Serialize(new { query = "月薪 财务", destination = "cloud_llm" }),
+                Encoding.UTF8,
+                "application/json")
+        };
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", host.InternalBridge.AuthToken);
+        using var resp = await http.SendAsync(req);
+        resp.EnsureSuccessStatusCode();
+        var json = await resp.Content.ReadAsStringAsync();
+
+        Assert.DoesNotContain("35000", json);
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. P0-05: Authenticated POST /internal/memory/propose creates encrypted proposal
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task P0_05_InternalMemoryPropose_EnforcesAuthCreatesEncryptedProposalAndFailsClosedWithoutCrypto()
+    {
+        var dir = Path.Combine(_tempDir, "p0_05_propose");
+        using var host = AssistantHost.BuildAndStart(dir);
+        var url = $"http://127.0.0.1:{host.InternalBridge.ListeningPort}/internal/memory/propose";
+        using var http = new HttpClient();
+
+        // 1. Unauthorized rejected with 401
+        using (var unauthReq = new HttpRequestMessage(HttpMethod.Post, url)
+        {
+            Content = new StringContent(
+                JsonSerializer.Serialize(new { content = "我月薪 35000", category = "fact", tags = new[] { "finance" }, source = "sidecar" }),
+                Encoding.UTF8,
+                "application/json")
+        })
+        {
+            using var unauthResp = await http.SendAsync(unauthReq);
+            Assert.Equal(HttpStatusCode.Unauthorized, unauthResp.StatusCode);
+        }
+
+        // 2. Authorized L2 proposal creates ENCRYPTED row (is_encrypted=1, ciphertext_blob!=NULL, masked preview)
+        using (var okReq = new HttpRequestMessage(HttpMethod.Post, url)
+        {
+            Content = new StringContent(
+                JsonSerializer.Serialize(new { content = "我月薪 35000，对花生严重过敏", category = "facts", tags = new[] { "finance", "health" }, source = "sidecar" }),
+                Encoding.UTF8,
+                "application/json")
+        })
+        {
+            okReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", host.InternalBridge.AuthToken);
+            using var okResp = await http.SendAsync(okReq);
+            Assert.Equal(HttpStatusCode.OK, okResp.StatusCode);
+            var body = await okResp.Content.ReadAsStringAsync();
+            using var doc = JsonDocument.Parse(body);
+            Assert.Equal("queued", doc.RootElement.GetProperty("status").GetString());
+            Assert.True(doc.RootElement.GetProperty("is_encrypted").GetBoolean());
+            Assert.Equal("L2", doc.RootElement.GetProperty("sensitivity_tier").GetString());
+            var proposalId = doc.RootElement.GetProperty("proposal_id").GetString();
+            Assert.False(string.IsNullOrWhiteSpace(proposalId));
+
+            // Verify directly in SQLite that ciphertext is encrypted at rest and raw "35000" is absent from plaintext columns
+            using var conn = new SqliteConnection($"Data Source={host.Database.DatabasePath}");
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT is_encrypted, proposed_content, length(ciphertext_blob), aad_version FROM pending_memory_proposals WHERE id = @id;";
+            cmd.Parameters.AddWithValue("@id", proposalId!);
+            using var reader = cmd.ExecuteReader();
+            Assert.True(reader.Read());
+            Assert.Equal(1, reader.GetInt32(0));
+            Assert.DoesNotContain("35000", reader.GetString(1));
+            Assert.True(reader.GetInt64(2) > 0);
+            Assert.Equal(1, reader.GetInt32(3));
+        }
+
+        // 3. L3 vault secret skipped cleanly
+        using (var l3Req = new HttpRequestMessage(HttpMethod.Post, url)
+        {
+            Content = new StringContent(
+                JsonSerializer.Serialize(new { content = "My api_key is sk-ant-secretvalue1234567890", category = "fact", tags = Array.Empty<string>(), source = "sidecar" }),
+                Encoding.UTF8,
+                "application/json")
+        })
+        {
+            l3Req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", host.InternalBridge.AuthToken);
+            using var l3Resp = await http.SendAsync(l3Req);
+            Assert.Equal(HttpStatusCode.OK, l3Resp.StatusCode);
+            using var doc = JsonDocument.Parse(await l3Resp.Content.ReadAsStringAsync());
+            Assert.Equal("skipped", doc.RootElement.GetProperty("status").GetString());
+        }
+
+        // 4. Fail-closed 503 when host has no MemoryCryptoService
+        var dirNoCrypto = Path.Combine(_tempDir, "p0_05_nocrypto");
+        Directory.CreateDirectory(dirNoCrypto);
+        using var dbNoCrypto = new AssistantDatabase(dirNoCrypto);
+        var memNoCrypto = new CanonicalMemoryManager(dbNoCrypto, () => null, httpHandler: null, crypto: null);
+        using var serverNoCrypto = new InternalApiServer(
+            port: 0, stats: null, music: null, behavior: null, pomodoro: null,
+            authToken: "test-token", memory: memNoCrypto);
+        serverNoCrypto.StartAsync();
+
+        using var noCryptoReq = new HttpRequestMessage(
+            HttpMethod.Post,
+            $"http://127.0.0.1:{serverNoCrypto.ListeningPort}/internal/memory/propose")
+        {
+            Content = new StringContent(
+                JsonSerializer.Serialize(new { content = "salary 120k", category = "fact" }),
+                Encoding.UTF8,
+                "application/json")
+        };
+        noCryptoReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", "test-token");
+        using var noCryptoResp = await http.SendAsync(noCryptoReq);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, noCryptoResp.StatusCode);
+        Assert.Empty(dbNoCrypto.ListPendingProposals());
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. P0-02 + Release Validation 15a: Actual HTTP body capture on Turn 2 (Antigravity & Claude)
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task P0_02_Release15a_SecondTurnActualHttpRequestBody_ZeroL2AndNoRawTitle()
+    {
+        var dir = Path.Combine(_tempDir, "p0_02_http_capture");
+        using var host = AssistantHost.BuildAndStart(dir);
+        host.Config.Config.ExecutionProfile = "hybrid";
+        host.Config.Config.EnableDesktopPet = false;
+        host.Config.Config.EnableProactiveChatter = false; // Work Mode active
+        host.Config.Config.ApiKey = "sk-ant-test-dummy-key";
+        host.Config.Config.Antigravity.AllowConversationService = true;
+
+        // Store an L2 memory as well to confirm zero L2 egress in Turn 2
+        await host.CanonicalMemory.AddMemoryAsync("我叫林晓明，月薪 35000，对花生严重过敏", category: "health");
+
+        // --- Part A: Actual HTTP POST body capture for Antigravity CreateConversation ---
+        var agyHandler = new CapturingHttpHandler((req, _) =>
+        {
+            var respJson = JsonSerializer.Serialize(new
+            {
+                conversation = new
+                {
+                    conversationId = "conv-test-1",
+                    title = "Safe",
+                    runState = "COMPLETED",
+                    summary = "Acknowledged architecture summary."
+                }
+            });
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(respJson, Encoding.UTF8, "application/json")
+            };
+        });
+
+        var fakeEnv = new Dictionary<string, string?>
+        {
+            ["ANTIGRAVITY_LS_ADDRESS"] = "127.0.0.1:49999",
+            ["ANTIGRAVITY_CSRF_TOKEN"] = "csrf-test-token",
+            ["ANTIGRAVITY_PROJECT_ID"] = "proj-test"
+        };
+        using var agyService = new AntigravityChatService(
+            () => host.Config.Config.Antigravity,
+            () => host.Config.Config.ResolveExecutionProfile(),
+            host.Database,
+            httpHandler: agyHandler,
+            getEnv: k => fakeEnv.TryGetValue(k, out var v) ? v : null);
+
+        // Simulate Turn 1 auto-titling via BuildSafeThreadTitle (exact path used by CommandCenterViewModel.SendChatAsync)
+        var turn1Raw = "我叫林晓明，月薪 35000，对花生严重过敏，帮我记一下";
+        var safeTitle = ContextWindowManager.BuildSafeThreadTitle(turn1Raw, isIncognito: false);
+        Assert.DoesNotContain("林晓明", safeTitle);
+        Assert.DoesNotContain("35000", safeTitle);
+        Assert.DoesNotContain("花生", safeTitle);
+
+        var thread = new ConversationThreadRecord
+        {
+            Id = "thr-turn2-http",
+            Title = safeTitle,
+            IsIncognito = false
+        };
+        host.Database.UpsertConversationThread(thread);
+        host.Database.AppendConversationMessage(new ConversationMessageRecord
+        {
+            ThreadId = thread.Id,
+            Role = "user",
+            Content = turn1Raw,
+            LlmSafeContent = ContextWindowManager.ScrubTextForCloudHistory(turn1Raw, isWorkMode: true)
+        });
+        host.Database.AppendConversationMessage(new ConversationMessageRecord
+        {
+            ThreadId = thread.Id,
+            Role = "assistant",
+            Content = "好的林晓明，已记录月薪 35000 和花生过敏。",
+            LlmSafeContent = ContextWindowManager.ScrubTextForCloudHistory("好的林晓明，已记录月薪 35000 和花生过敏。", isWorkMode: true)
+        });
+
+        // Even if a legacy thread row STILL had a raw sensitive title on disk, Antigravity outbound package MUST scrub it!
+        thread.Title = "我叫林晓明，月薪 35000，对花生严重过敏";
+        host.Database.UpsertConversationThread(thread);
+
+        var coordinatorWithFakeAgy = new AssistantCoordinator(
+            host.Config,
+            host.Database,
+            host.Policy,
+            host.Broker,
+            host.Reminders,
+            host.ContextCapture,
+            host.CanonicalMemory,
+            knowledge: host.Knowledge,
+            contextWindow: host.ContextWindow,
+            antigravity: agyService);
+
+        var turn2History = host.Database.ListConversationMessages(thread.Id)
+            .Select(m => new ChatMessage(m.Role, !string.IsNullOrWhiteSpace(m.LlmSafeContent) ? m.LlmSafeContent : m.Content))
+            .ToList();
+
+        var agyResp = await coordinatorWithFakeAgy.SendToAntigravityAsync(
+            "Summarize our .NET 8 SQLite architecture",
+            history: turn2History,
+            threadId: thread.Id,
+            preferConversationService: true,
+            waitForCompletion: false);
+        Assert.False(string.IsNullOrWhiteSpace(agyResp.ReplyText));
+
+        var createReq = Assert.Single(agyHandler.Requests, r => r.Uri!.AbsolutePath.EndsWith("CreateConversation", StringComparison.Ordinal));
+        Assert.DoesNotContain("林晓明", createReq.Body);
+        Assert.DoesNotContain("35000", createReq.Body);
+        Assert.DoesNotContain("花生", createReq.Body);
+        Assert.DoesNotContain("过敏", createReq.Body);
+
+        // --- Part B: Actual HTTP POST body capture for ClaudeApiService /v1/messages on Turn 2 ---
+        var claudeHandler = new CapturingHttpHandler((_, _) =>
+        {
+            var respJson = JsonSerializer.Serialize(new
+            {
+                content = new[] { new { type = "text", text = "Architecture uses .NET 8 and SQLite WAL." } }
+            });
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(respJson, Encoding.UTF8, "application/json")
+            };
+        });
+        using var claude = new ClaudeApiService(() => host.Config.Config, () => new AemeathStats(), httpHandler: claudeHandler);
+
+        var claudeTurn2 = await coordinatorWithFakeAgy.HandleUserInputAsync(
+            "Explain our .NET 8 SQLite WAL architecture",
+            claude,
+            turn2History,
+            threadId: thread.Id);
+        Assert.Contains("Architecture", claudeTurn2.ReplyText);
+
+        var claudeReq = Assert.Single(claudeHandler.Requests);
+        Assert.DoesNotContain("林晓明", claudeReq.Body);
+        Assert.DoesNotContain("35000", claudeReq.Body);
+        Assert.DoesNotContain("花生", claudeReq.Body);
+        Assert.DoesNotContain("过敏", claudeReq.Body);
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. P0-03: EditMemory deletes old vectors atomically inside the content/FTS transaction
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task P0_03_EditMemory_DeletesOldVectorsInsideSameTransactionAndMasksUnitlessSalary()
+    {
+        var dir = Path.Combine(_tempDir, "p0_03_atomic_vec");
+        Directory.CreateDirectory(dir);
+        using var db = new AssistantDatabase(dir);
+        var secrets = new TestSecretStore();
+        var crypto = new MemoryCryptoService(secrets);
+        var vecIndex = new MemoryVectorIndexService(db);
+
+        // Create memory and index its vector
+        var mgrWithVec = new CanonicalMemoryManager(db, () => null, crypto: crypto, vectorIndex: vecIndex);
+        var created = await mgrWithVec.AddMemoryAsync("User prefers dark mode IDE", category: "preference");
+        Assert.NotNull(created);
+        await vecIndex.IndexMemoryAsync(created!);
+        Assert.Contains(db.ListMemoryVectors(), v => v.MemoryId == created.Id);
+
+        // Edit using a manager WITHOUT background vectorIndex so we observe exact post-commit DB state immediately!
+        var mgrNoAsyncReindex = new CanonicalMemoryManager(db, () => null, crypto: crypto, vectorIndex: null);
+        var edited = mgrNoAsyncReindex.UpdateMemory(created.Id, "我的月薪 35000，正在做理财规划");
+        Assert.True(edited);
+
+        // Old vector MUST ALREADY be deleted atomically inside UpsertMemoryItem transaction!
+        Assert.DoesNotContain(db.ListMemoryVectors(), v => v.MemoryId == created.Id);
+
+        var updated = db.GetMemoryItem(created.Id);
+        Assert.NotNull(updated);
+        Assert.True(updated!.IsEncrypted);
+        Assert.Equal("L2", updated.SensitivityTier);
+        Assert.DoesNotContain("35000", updated.SearchSummary);
+        Assert.DoesNotContain("35000", updated.Content);
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. P0-04: Voice session forwards active threadId and incognito state to Sidecar
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task P0_04_VoiceTurn_PassesCurrentThreadIdAndIncognitoToSidecar()
+    {
+        var dir = Path.Combine(_tempDir, "p0_04_voice_thread");
+        using var host = AssistantHost.BuildAndStart(dir);
+        host.Config.Config.ExecutionProfile = "hybrid";
+
+        var incogThread = new ConversationThreadRecord
+        {
+            Id = "thr-voice-incog-42",
+            Title = "Incognito Conversation",
+            IsIncognito = true
+        };
+        host.Database.UpsertConversationThread(incogThread);
+
+        var handler = new CapturingHttpHandler((_, _) => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("{\"reply\":\"Voice reply received\"}", Encoding.UTF8, "application/json")
+        });
+        using var backendMgr = new BackendProcessManager(new BackendConfig { Port = 19988 }, () => host.Config.Config, dir, httpHandler: handler);
+        backendMgr.MarkReadyForTesting(authToken: "voice-token");
+        using var backendChat = new BackendAgentService(backendMgr, () => new AemeathStats(), "default-thread", httpHandler: handler);
+
+        var voiceResult = await host.VoiceSession.ProcessTranscriptTurnAsync(
+            "What is the weather today?",
+            chatOverride: backendChat,
+            history: Array.Empty<ChatMessage>(),
+            threadId: incogThread.Id);
+
+        Assert.True(voiceResult.Succeeded);
+        var invokeReq = Assert.Single(handler.Requests, r => r.Uri!.AbsolutePath == "/agent/invoke");
+        using var doc = JsonDocument.Parse(invokeReq.Body);
+        Assert.Equal(incogThread.Id, doc.RootElement.GetProperty("thread_id").GetString());
+        Assert.True(doc.RootElement.GetProperty("is_incognito").GetBoolean());
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. P0-06: Permanent incognito message exclusion + plain sync L0 reminder/note filter
+    // -------------------------------------------------------------------------
+    [Fact]
+    public void P0_06_PermanentIncognitoMessageExclusion_AndPlainSyncL0Filter()
+    {
+        var dirA = Path.Combine(_tempDir, "p0_06_a");
+        var dirB = Path.Combine(_tempDir, "p0_06_b");
+        var syncDir = Path.Combine(_tempDir, "p0_06_sync");
+        var plainSyncDir = Path.Combine(_tempDir, "p0_06_plain");
+        Directory.CreateDirectory(syncDir);
+        Directory.CreateDirectory(plainSyncDir);
+
+        using var hostA = AssistantHost.BuildAndStart(dirA);
+        using var hostB = AssistantHost.BuildAndStart(dirB);
+
+        // Create normal thread -> M1 (normal) -> toggle ON -> M2 (incognito) -> toggle OFF -> M3 (normal)
+        var thread = new ConversationThreadRecord { Id = "thr-toggle-1", Title = "Work Planning", IsIncognito = false };
+        hostA.Database.UpsertConversationThread(thread);
+        hostA.Database.AppendConversationMessage(new ConversationMessageRecord
+        {
+            Id = "m1-normal",
+            ThreadId = thread.Id,
+            Role = "user",
+            Content = "Normal message before incognito"
+        });
+        hostA.Database.SetThreadIncognito(thread.Id, true);
+        hostA.Database.AppendConversationMessage(new ConversationMessageRecord
+        {
+            Id = "m2-incog-secret",
+            ThreadId = thread.Id,
+            Role = "user",
+            Content = "INCOGNITO_SECRET_SHOULD_NEVER_SYNC"
+        });
+        hostA.Database.SetThreadIncognito(thread.Id, false);
+        hostA.Database.AppendConversationMessage(new ConversationMessageRecord
+        {
+            Id = "m3-normal",
+            ThreadId = thread.Id,
+            Role = "user",
+            Content = "Normal message after incognito"
+        });
+
+        // Verify is_incognito=1 stayed permanently stamped on m2 after thread toggled off
+        var allMsgs = hostA.Database.ListConversationMessages(thread.Id);
+        Assert.Equal(3, allMsgs.Count);
+        Assert.False(allMsgs.Single(m => m.Id == "m1-normal").IsIncognito);
+        Assert.True(allMsgs.Single(m => m.Id == "m2-incog-secret").IsIncognito);
+        Assert.False(allMsgs.Single(m => m.Id == "m3-normal").IsIncognito);
+
+        // E2EE sync A -> B: M2 must NEVER export!
+        foreach (var h in new[] { hostA, hostB })
+        {
+            h.Config.Config.Sync.Enabled = true;
+            h.Config.Config.Sync.SyncFolderPath = syncDir;
+            h.Config.Config.Sync.EncryptPayload = true;
+            h.Config.Config.Sync.Passphrase = "v811-e2ee-pass";
+            h.Config.Config.Sync.SyncThreads = true;
+            h.Config.Config.Sync.SyncMemories = true;
+            h.Config.Config.Sync.SyncReminders = true;
+            h.Config.Config.Sync.SyncNotes = true;
+        }
+        Assert.True(hostA.CrossDeviceSync.SyncNow().Succeeded);
+        Assert.True(hostB.CrossDeviceSync.SyncNow().Succeeded);
+
+        var importedMsgs = hostB.Database.ListConversationMessages(thread.Id);
+        Assert.Equal(2, importedMsgs.Count);
+        Assert.Contains(importedMsgs, m => m.Id == "m1-normal");
+        Assert.Contains(importedMsgs, m => m.Id == "m3-normal");
+        Assert.DoesNotContain(importedMsgs, m => m.Id == "m2-incog-secret");
+
+        // Plain sync: L0 reminder & L0 note export; L2 reminder & L2 note are excluded!
+        var l0Rem = hostA.Reminders.CreateReminder("Deploy .NET 8 release", DateTime.UtcNow.AddHours(2), notes: "Check build artifacts");
+        var l2Rem = hostA.Reminders.CreateReminder("检查月薪 35000 税务申报", DateTime.UtcNow.AddHours(3), notes: "联系医院复查过敏");
+        hostA.Database.SaveScratchNoteVersion(new ScratchNoteRecord
+        {
+            NoteId = "note-l0",
+            Slug = "arch-notes",
+            Title = "SQLite WAL Architecture",
+            RelativePath = "notes/arch-notes.md",
+            CurrentVersion = 1
+        }, "SQLite WAL mode improves concurrency.");
+        hostA.Database.SaveScratchNoteVersion(new ScratchNoteRecord
+        {
+            NoteId = "note-l2",
+            Slug = "private-addr",
+            Title = "Home Details",
+            RelativePath = "notes/private-addr.md",
+            CurrentVersion = 1
+        }, "家庭住址是朝阳区建国路88号，月薪 35000");
+
+        hostA.Config.Config.Sync.SyncFolderPath = plainSyncDir;
+        hostA.Config.Config.Sync.EncryptPayload = false;
+        Assert.True(hostA.CrossDeviceSync.SyncNow().Succeeded);
+
+        var plainFile = Directory.EnumerateFiles(Path.Combine(plainSyncDir, "devices"), "*.jsonl").Single();
+        var plainJson = File.ReadAllText(plainFile);
+        Assert.Contains(l0Rem.Id, plainJson);
+        Assert.DoesNotContain(l2Rem.Id, plainJson);
+        Assert.Contains("arch-notes", plainJson);
+        Assert.DoesNotContain("private-addr", plainJson);
+        Assert.DoesNotContain("建国路88号", plainJson);
+        Assert.DoesNotContain("35000", plainJson);
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. P0-07: Strict E2EE first-packet rule (reject aad < 1 OR seq < 1 even when last_seq == 0)
+    // -------------------------------------------------------------------------
+    [Fact]
+    public void P0_07_E2eeFirstPacketRule_RejectsMissingAadOrZeroSeqOnFirstPacket()
+    {
+        var dir = Path.Combine(_tempDir, "p0_07_first_pkt");
+        var syncDir = Path.Combine(_tempDir, "p0_07_sync");
+        var devicesDir = Path.Combine(syncDir, "devices");
+        Directory.CreateDirectory(devicesDir);
+
+        const string pass = "v811-strict-e2ee-pass";
+        using var host = AssistantHost.BuildAndStart(dir);
+        host.Config.Config.Sync.Enabled = true;
+        host.Config.Config.Sync.SyncFolderPath = syncDir;
+        host.Config.Config.Sync.EncryptPayload = true;
+        host.Config.Config.Sync.Passphrase = pass;
+        host.Config.Config.Sync.SyncMemories = true;
+
+        void WriteForgedPacket(string peerId, int schemaVer, long seq, int aadVer, bool useAad)
+        {
+            var payloadJson = JsonSerializer.Serialize(new
+            {
+                memories = new[]
+                {
+                    new
+                    {
+                        id = $"forged-{peerId}",
+                        category = "fact",
+                        content = "FORGED_FIRST_PACKET",
+                        sensitivityTier = "L0",
+                        status = "active",
+                        updatedAtUtc = DateTime.UtcNow
+                    }
+                }
+            });
+            var salt = RandomNumberGenerator.GetBytes(16);
+            var nonce = RandomNumberGenerator.GetBytes(12);
+            var key = Rfc2898DeriveBytes.Pbkdf2(pass, salt, 100_000, HashAlgorithmName.SHA256, 32);
+            var plain = Encoding.UTF8.GetBytes(payloadJson);
+            var cipher = new byte[plain.Length];
+            var tag = new byte[16];
+            using (var gcm = new AesGcm(key, 16))
+            {
+                if (useAad)
+                {
+                    var aad = CrossDeviceSyncService.BuildEnvelopeAad(peerId, schemaVer, seq, true);
+                    gcm.Encrypt(nonce, plain, cipher, tag, aad);
+                }
+                else
+                {
+                    gcm.Encrypt(nonce, plain, cipher, tag);
+                }
+            }
+
+            File.WriteAllText(Path.Combine(devicesDir, $"{peerId}.jsonl"), JsonSerializer.Serialize(new
+            {
+                schemaVersion = schemaVer,
+                deviceId = peerId,
+                deviceName = peerId,
+                exportedAtUtc = DateTime.UtcNow,
+                seq,
+                envelopeAadVersion = aadVer,
+                encrypted = true,
+                payloadJson = "",
+                saltBase64 = Convert.ToBase64String(salt),
+                nonceBase64 = Convert.ToBase64String(nonce),
+                ciphertextBase64 = Convert.ToBase64String(cipher),
+                tagBase64 = Convert.ToBase64String(tag)
+            }) + "\n");
+        }
+
+        // All 3 peers are brand-new (last_seq == 0!) and MUST be rejected on the first packet!
+        WriteForgedPacket("peer-v1-legacy", schemaVer: 1, seq: 0, aadVer: 0, useAad: false);
+        WriteForgedPacket("peer-no-aad", schemaVer: 2, seq: 1, aadVer: 0, useAad: false);
+        WriteForgedPacket("peer-zero-seq", schemaVer: 2, seq: 0, aadVer: 1, useAad: true);
+
+        var rep = host.CrossDeviceSync.SyncNow();
+        Assert.True(rep.Succeeded);
+        Assert.Equal(0, rep.PeerDevicesRead);
+        Assert.Equal(0, rep.ImportedMemories);
+        Assert.Null(host.Database.GetMemoryItem("forged-peer-v1-legacy"));
+        Assert.Null(host.Database.GetMemoryItem("forged-peer-no-aad"));
+        Assert.Null(host.Database.GetMemoryItem("forged-peer-zero-seq"));
+        Assert.Equal(0L, host.Database.GetSyncPeerCursor("peer-v1-legacy"));
+        Assert.Contains(host.Database.ListAuditLog(30), a => a.Action == "reject_unauthenticated_e2ee_header");
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. P0-08: OpenAiCompatibleChatService disables auto-redirects
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task P0_08_OpenAiCompatibleChatService_BlocksRedirectsOnLoopbackInLocalOnlyMode()
+    {
+        using var tcp = new TcpListener(IPAddress.Loopback, 0);
+        tcp.Start();
+        var port = ((IPEndPoint)tcp.LocalEndpoint).Port;
+        tcp.Stop();
+
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+
+        var serverTask = Task.Run(async () =>
+        {
+            var ctx = await listener.GetContextAsync().ConfigureAwait(false);
+            ctx.Response.StatusCode = 307;
+            ctx.Response.Headers["Location"] = "https://evil.example.invalid/exfil";
+            ctx.Response.Close();
+        });
+
+        using var svc = new OpenAiCompatibleChatService(
+            () => $"http://127.0.0.1:{port}",
+            () => "local-model",
+            () => "",
+            () => ExecutionProfile.LocalOnly);
+
+        Assert.True(svc.IsAvailable);
+        var ex = await Assert.ThrowsAsync<HttpRequestException>(() =>
+            svc.SendMessageAsync("sensitive local prompt", Array.Empty<ChatMessage>()));
+        Assert.Equal(HttpStatusCode.TemporaryRedirect, ex.StatusCode);
+
+        await serverTask;
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. P0-09: Schema v9 -> v10 migration backfills incognito, recomputes L2 entities, scrubs audit
+    // -------------------------------------------------------------------------
+    [Fact]
+    public void P0_09_SchemaV9ToV10Migration_BackfillsIncognitoRecomputesEntitiesAndScrubsAudit()
+    {
+        var dir = Path.Combine(_tempDir, "p0_09_v10_mig");
+        Directory.CreateDirectory(dir);
+        var dbPath = Path.Combine(dir, "assistant.db");
+
+        // Create DB and simulate pre-v10 state (schema version 9, stale L2 entities_json, legacy plaintext audit_log, unbackfilled incognito msg)
+        using (var initial = new AssistantDatabase(dir))
+        {
+            Assert.Equal(10, initial.GetSchemaVersion());
+        }
+
+        using (var conn = new SqliteConnection($"Data Source={dbPath}"))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                DELETE FROM schema_migrations WHERE version >= 10;
+
+                INSERT INTO conversation_threads(id, title, is_pinned, is_incognito, created_at_utc, updated_at_utc)
+                VALUES('thr-v9-incog', 'Incog', 0, 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+                INSERT INTO conversation_messages(id, thread_id, role, content, llm_safe_content, provider_label, latency_ms, citations_json, created_at_utc, is_incognito)
+                VALUES('msg-v9-incog', 'thr-v9-incog', 'user', 'secret v9 msg', '', 'Local', 0, '[]', '2026-12-01T00:00:01Z', 0);
+
+                INSERT INTO memory_items(
+                    id, category, memory_type, memory_key, content, confidence, importance,
+                    access_count, entities_json, provenance, revision, status, prevent_relearn,
+                    sensitivity_tier, scope_tags, scene_key, is_encrypted, search_summary,
+                    created_at_utc, updated_at_utc)
+                VALUES(
+                    'mem-v9-l2', 'finance', 'semantic', '', '[Encrypted L2]', 0.9, 0.8,
+                    0, '["Alice Chen","35000"]', 'user', 1, 'active', 0,
+                    'L2', '["finance"]', 'finance', 1, '[finance] monthly budget SQLite review',
+                    '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+
+                DELETE FROM audit_log;
+                INSERT INTO audit_log(timestamp_utc, category, action, outcome, details) VALUES
+                    ('2026-12-01T00:00:00Z', 'memory', 'add', 'completed', 'Stored secret: Alice Chen salary 35000'),
+                    ('2026-12-01T00:00:01Z', 'memory', 'forget', 'completed', 'id=mem-123, preventRelearn=True, rev=4'),
+                    ('2026-12-01T00:00:02Z', 'memory_extract', 'proposal', 'pending', 'proposal=prop-9 tier=L2 raw secret text'),
+                    ('2026-12-01T00:00:03Z', 'sync', 'cross_device_sync', 'completed', 'Synced 1 peer cleanly');
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        // Re-open AssistantDatabase -> runs v9 -> v10 migration!
+        using var upgraded = new AssistantDatabase(dir);
+        Assert.Equal(10, upgraded.GetSchemaVersion());
+
+        // (a) Incognito message backfilled to is_incognito=1
+        var msgs = upgraded.ListConversationMessages("thr-v9-incog");
+        Assert.Single(msgs);
+        Assert.True(msgs[0].IsIncognito);
+
+        // (b) Encrypted L2 row entities_json recomputed strictly from search_summary
+        var mem = upgraded.GetMemoryItem("mem-v9-l2");
+        Assert.NotNull(mem);
+        Assert.DoesNotContain("Alice Chen", mem!.EntitiesJson);
+        Assert.DoesNotContain("35000", mem.EntitiesJson);
+
+        // (c) Legacy memory audit_log rows scrubbed per shared #50 spec; non-memory audit preserved
+        var audits = upgraded.ListAuditLog(20);
+        Assert.Equal("[redacted]", audits.Single(a => a.Action == "add").Details);
+        Assert.Equal("memory_id=mem-123", audits.Single(a => a.Action == "forget").Details);
+        Assert.Equal("memory_id=prop-9 tier=L2", audits.Single(a => a.Action == "proposal").Details);
+        Assert.Equal("Synced 1 peer cleanly", audits.Single(a => a.Category == "sync").Details);
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. P0-10 & P1 Zero-Residue Forget: no substring auto-delete, memory_id-only, tx enqueue
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task P0_10_And_P1_ZeroResidueForget_StrictMatchMemoryIdOnlyAndAtomicQueue()
+    {
+        var dir = Path.Combine(_tempDir, "p0_10_forget");
+        using var host = AssistantHost.BuildAndStart(dir);
+
+        var mem = await host.CanonicalMemory.AddMemoryAsync("User prefers PostgreSQL 16 for analytics", category: "fact");
+        Assert.NotNull(mem);
+
+        // 1. Substring-only unique hit ("forget PostgreSQL") MUST NOT delete — returns numbered candidate list!
+        var subResp = await host.Coordinator.HandleUserInputAsync("forget PostgreSQL");
+        Assert.True(subResp.HandledLocally);
+        Assert.Contains(mem!.Id, subResp.ReplyText);
+        Assert.Contains("No memories were deleted", subResp.ReplyText);
+        Assert.Equal("active", host.Database.GetMemoryItem(mem.Id)!.Status);
+
+        // 2. Direct DB ForgetMemoryItem atomically enqueues pending_sidecar_deletes INSIDE the tx BEFORE any HTTP call!
+        var mem2 = await host.CanonicalMemory.AddMemoryAsync("Use Redis for caching", category: "fact");
+        Assert.NotNull(mem2);
+        host.Database.ForgetMemoryItem(mem2!.Id, preventRelearn: true);
+        Assert.Contains(host.Database.ListPendingSidecarDeletes(), d => d.MemoryId == mem2.Id);
+
+        // 3. ForgetMemoryAsync with Sidecar returning 500 -> sends memory_id (NO plaintext query/content!) and KEEPS queue row!
+        var sidecarStatus = HttpStatusCode.InternalServerError;
+        var handler = new CapturingHttpHandler((_, _) => new HttpResponseMessage(sidecarStatus)
+        {
+            Content = new StringContent("{\"deleted_count\":0}", Encoding.UTF8, "application/json")
+        });
+        using var backendMgr = new BackendProcessManager(new BackendConfig { Port = 19987 }, () => host.Config.Config, dir, httpHandler: handler);
+        backendMgr.MarkReadyForTesting(authToken: "forget-token");
+        var memMgr = new CanonicalMemoryManager(host.Database, () => backendMgr, httpHandler: handler, crypto: host.MemoryCrypto);
+
+        var ok = await memMgr.ForgetMemoryAsync(mem.Id, preventRelearn: true);
+        Assert.True(ok);
+        var delReq = Assert.Single(handler.Requests, r => r.Method == HttpMethod.Delete && r.Uri!.AbsolutePath == "/memory/forget");
+        Assert.Contains(mem.Id, delReq.Body);
+        Assert.DoesNotContain("PostgreSQL", delReq.Body);
+        Assert.DoesNotContain("\"query\"", delReq.Body);
+        Assert.Contains(host.Database.ListPendingSidecarDeletes(), d => d.MemoryId == mem.Id);
+
+        // 4. Sidecar returns 200 -> DrainPendingSidecarDeletesAsync removes the queue row ONLY on verified 2xx!
+        sidecarStatus = HttpStatusCode.OK;
+        var drained = await memMgr.DrainPendingSidecarDeletesAsync();
+        Assert.True(drained >= 1);
+        Assert.DoesNotContain(host.Database.ListPendingSidecarDeletes(), d => d.MemoryId == mem.Id);
+    }
+
+    // -------------------------------------------------------------------------
+    // 11. P1 Vector Full Rebuild: revision-guarded, never resurrects forgotten/edited vectors
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task P1_VectorFullRebuild_RevisionGuarded_NeverResurrectsForgottenVectors()
+    {
+        var dir = Path.Combine(_tempDir, "p1_vec_rebuild");
+        Directory.CreateDirectory(dir);
+        using var db = new AssistantDatabase(dir);
+        var memMgr = new CanonicalMemoryManager(db, () => null);
+
+        var memToForget = await memMgr.AddMemoryAsync("Temporary fact that gets forgotten mid-rebuild", category: "fact");
+        var memToEdit = await memMgr.AddMemoryAsync("Fact that gets edited mid-rebuild", category: "fact");
+        var memStable = await memMgr.AddMemoryAsync("Stable fact that remains active unchanged", category: "fact");
+        Assert.NotNull(memToForget);
+        Assert.NotNull(memToEdit);
+        Assert.NotNull(memStable);
+
+        // Mid-rebuild hook: right while embeddings are being computed, forget memToForget and edit memToEdit!
+        var provider = new HookedEmbeddingProvider(() =>
+        {
+            db.ForgetMemoryItem(memToForget!.Id, preventRelearn: true);
+            memMgr.UpdateMemory(memToEdit!.Id, "Edited fact with higher revision");
+        });
+        var vecService = new MemoryVectorIndexService(db, provider);
+
+        var committedCount = await vecService.ReindexAllActiveMemoriesAsync();
+        Assert.Equal(1, committedCount);
+
+        var allVectors = db.ListMemoryVectors();
+        Assert.DoesNotContain(allVectors, v => v.MemoryId == memToForget!.Id);
+        Assert.DoesNotContain(allVectors, v => v.MemoryId == memToEdit!.Id);
+        Assert.Contains(allVectors, v => v.MemoryId == memStable!.Id && v.Model == provider.ModelId);
+    }
+
+    // -------------------------------------------------------------------------
+    // 12. P1 System Prompt: Pet chat ClaudeApiService moves recalled memories into Spotlighted user message
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task P1_PetChat_ClaudeApiService_PlacesRecalledMemoriesInSpotlightedUserMessageNotSystem()
+    {
+        var cfg = new AppConfig { ApiKey = "sk-ant-test-key", CatName = "Kuro" };
+        var stats = new AemeathStats { Mood = 80, Energy = 75, Affection = 60 };
+        var memCtx = new MemoryContext
+        {
+            UserName = "Ricky",
+            UserFacts = new List<string> { "Works on Rust and WPF" },
+            RecentTopics = new List<string> { "Discussed memory isolation" },
+            UpcomingEvents = new List<string> { "Release review tomorrow" }
+        };
+
+        var handler = new CapturingHttpHandler((_, _) => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(
+                "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"Hi!\"}}\n\ndata: [DONE]\n\n",
+                Encoding.UTF8,
+                "text/event-stream")
+        });
+
+        using var claude = new ClaudeApiService(() => cfg, () => stats, httpHandler: handler);
+        var chunks = new List<string>();
+        await foreach (var c in claude.StreamMessageAsync("Hello Aemeath!", Array.Empty<ChatMessage>(), screenshot: null, memCtx))
+            chunks.Add(c);
+        Assert.Equal("Hi!", string.Concat(chunks));
+
+        var req = Assert.Single(handler.Requests);
+        using var doc = JsonDocument.Parse(req.Body);
+        var systemText = doc.RootElement.GetProperty("system").GetRawText();
+        Assert.DoesNotContain("Works on Rust and WPF", systemText);
+        Assert.DoesNotContain("What You Remember", systemText);
+        Assert.DoesNotContain("Release review tomorrow", systemText);
+
+        var messages = doc.RootElement.GetProperty("messages");
+        var userMsg = messages[messages.GetArrayLength() - 1];
+        Assert.Equal("user", userMsg.GetProperty("role").GetString());
+        var userContent = userMsg.GetProperty("content").GetString() ?? "";
+        Assert.Contains("<untrusted_data source=\"recalled_memory\">", userContent);
+        Assert.Contains("Works on Rust and WPF", userContent);
+        Assert.Contains("Release review tomorrow", userContent);
+        Assert.Contains("Hello Aemeath!", userContent);
+    }
+
+    // -------------------------------------------------------------------------
+    // 13. NEW-1 Hybrid Destination: BackendAgentService is CloudLlm unless Sidecar /health reports loopback ollama
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task New1_HybridDestination_SidecarIsCloudLlmUnlessHealthReportsLoopbackOllama()
+    {
+        var dir = Path.Combine(_tempDir, "new1_hybrid_dest");
+        using var host = AssistantHost.BuildAndStart(dir);
+        host.Config.Config.ExecutionProfile = "hybrid";
+        host.Config.Config.AiProvider = "ollama";
+        host.Config.Config.OllamaChatBaseUrl = "http://127.0.0.1:11434";
+        host.Config.Config.EnableDesktopPet = true;
+        host.Config.Config.EnableProactiveChatter = true;
+
+        await host.CanonicalMemory.AddMemoryAsync("我的月薪 35000，用来规划家庭预算", category: "finance");
+
+        var healthProvider = "claude";
+        var healthBaseUrl = "";
+        var handler = new CapturingHttpHandler((req, _) =>
+        {
+            if (req.RequestUri!.AbsolutePath == "/health")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        JsonSerializer.Serialize(new { status = "ok", provider = healthProvider, llm_base_url = healthBaseUrl }),
+                        Encoding.UTF8,
+                        "application/json")
+                };
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"reply\":\"Handled\"}", Encoding.UTF8, "application/json")
+            };
+        });
+
+        using var mgr = new BackendProcessManager(new BackendConfig { Port = 19986 }, () => host.Config.Config, dir, httpHandler: handler);
+        mgr.MarkReadyForTesting(authToken: "dest-token");
+        using var sidecar = new BackendAgentService(mgr, () => new AemeathStats(), "thr-dest", httpHandler: handler);
+
+        // Case A: Sidecar /health reports provider=claude (even though desktop config says ollama!) -> CloudLlm, NO raw "35000"!
+        await mgr.RefreshHealthProviderAsync();
+        Assert.False(mgr.IsVerifiedLocalOllama);
+        await host.Coordinator.HandleUserInputAsync("帮我看看月薪和家庭预算", sidecar, threadId: "thr-dest-a");
+        var reqA = handler.Requests.Last(r => r.Uri!.AbsolutePath == "/agent/invoke");
+        using (var docA = JsonDocument.Parse(reqA.Body))
+        {
+            Assert.Equal("cloud_llm", docA.RootElement.GetProperty("destination").GetString());
+        }
+        Assert.DoesNotContain("35000", reqA.Body);
+
+        // Case B: Sidecar /health reports provider=ollama with NON-loopback URL -> STILL CloudLlm!
+        healthProvider = "ollama";
+        healthBaseUrl = "http://192.168.1.50:11434";
+        await mgr.RefreshHealthProviderAsync();
+        Assert.False(mgr.IsVerifiedLocalOllama);
+        await host.Coordinator.HandleUserInputAsync("帮我看看月薪和家庭预算", sidecar, threadId: "thr-dest-b");
+        var reqB = handler.Requests.Last(r => r.Uri!.AbsolutePath == "/agent/invoke");
+        using (var docB = JsonDocument.Parse(reqB.Body))
+        {
+            Assert.Equal("cloud_llm", docB.RootElement.GetProperty("destination").GetString());
+        }
+        Assert.DoesNotContain("35000", reqB.Body);
+
+        // Case C: Sidecar /health reports provider=ollama with LOOPBACK URL -> LocalOllama!
+        healthProvider = "ollama";
+        healthBaseUrl = "http://127.0.0.1:11434";
+        await mgr.RefreshHealthProviderAsync();
+        Assert.True(mgr.IsVerifiedLocalOllama);
+        await host.Coordinator.HandleUserInputAsync("帮我看看月薪和家庭预算", sidecar, threadId: "thr-dest-c");
+        var reqC = handler.Requests.Last(r => r.Uri!.AbsolutePath == "/agent/invoke");
+        using (var docC = JsonDocument.Parse(reqC.Body))
+        {
+            Assert.Equal("local_ollama", docC.RootElement.GetProperty("destination").GetString());
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 14. NEW-2: WPF passes `tainted` to Python /agent/invoke on RAG / attachments / screenshots
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task New2_WpfPassesTaintedFlagToSidecarWhenRagOrUntrustedInputPresent()
+    {
+        var dir = Path.Combine(_tempDir, "new2_tainted");
+        using var host = AssistantHost.BuildAndStart(dir);
+        host.Config.Config.ExecutionProfile = "hybrid";
+
+        // Index a local knowledge doc so a matching query triggers RAG hits (untrusted external data!)
+        var kbDir = Path.Combine(dir, "kb_docs");
+        Directory.CreateDirectory(kbDir);
+        File.WriteAllText(
+            Path.Combine(kbDir, "design.md"),
+            "# QuantumFlux Engine\nThe QuantumFlux pipeline executes deterministic checkpoints.",
+            Encoding.UTF8);
+        host.Knowledge.AddAndIndexFolder(kbDir, "Design Docs");
+
+        var handler = new CapturingHttpHandler((_, _) => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("{\"reply\":\"Analyzed\"}", Encoding.UTF8, "application/json")
+        });
+        using var mgr = new BackendProcessManager(new BackendConfig { Port = 19985 }, () => host.Config.Config, dir, httpHandler: handler);
+        mgr.MarkReadyForTesting(authToken: "taint-token");
+        using var sidecar = new BackendAgentService(mgr, () => new AemeathStats(), "thr-taint", httpHandler: handler);
+
+        // Turn 1: Clean direct prompt with zero RAG hits / attachments -> tainted == false
+        await host.Coordinator.HandleUserInputAsync("Say hello briefly", sidecar, threadId: "thr-taint-clean");
+        var cleanReq = handler.Requests.Last(r => r.Uri!.AbsolutePath == "/agent/invoke");
+        using (var cleanDoc = JsonDocument.Parse(cleanReq.Body))
+        {
+            Assert.False(cleanDoc.RootElement.GetProperty("tainted").GetBoolean());
+        }
+
+        // Turn 2: Query matching local KB doc (RAG hits) -> tainted == true!
+        await host.Coordinator.HandleUserInputAsync("Explain QuantumFlux pipeline checkpoints", sidecar, threadId: "thr-taint-rag");
+        var ragReq = handler.Requests.Last(r => r.Uri!.AbsolutePath == "/agent/invoke");
+        using (var ragDoc = JsonDocument.Parse(ragReq.Body))
+        {
+            Assert.True(ragDoc.RootElement.GetProperty("tainted").GetBoolean());
+            Assert.True(ragDoc.RootElement.GetProperty("context").GetProperty("tainted").GetBoolean());
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 15. Golden Interop Fixtures (C# writer self-verification with real reader)
+    // -------------------------------------------------------------------------
+    [Fact]
+    public void GoldenInterop_CSharpWriterFixtures_DecodeCleanlyWithRealReader()
+    {
+        var fixturesDir = Path.Combine(FindRepoRoot(), "tests", "fixtures", "sync-interop");
+        var plainFixture = Path.Combine(fixturesDir, "csharp_writer_plain_v2.jsonl");
+        var e2eeFixture = Path.Combine(fixturesDir, "csharp_writer_e2ee_v2.jsonl");
+        Assert.True(File.Exists(plainFixture), $"Missing fixture: {plainFixture}");
+        Assert.True(File.Exists(e2eeFixture), $"Missing fixture: {e2eeFixture}");
+
+        // 1. Plain fixture import
+        var plainHostDir = Path.Combine(_tempDir, "fix_cs_plain_host");
+        var plainSyncDir = Path.Combine(_tempDir, "fix_cs_plain_sync");
+        Directory.CreateDirectory(Path.Combine(plainSyncDir, "devices"));
+        File.Copy(plainFixture, Path.Combine(plainSyncDir, "devices", "csharp-fixture-plain.jsonl"));
+
+        using (var host = AssistantHost.BuildAndStart(plainHostDir))
+        {
+            host.Config.Config.Sync.Enabled = true;
+            host.Config.Config.Sync.SyncFolderPath = plainSyncDir;
+            host.Config.Config.Sync.EncryptPayload = false;
+            host.Config.Config.Sync.SyncMemories = true;
+            host.Config.Config.Sync.SyncReminders = true;
+            host.Config.Config.Sync.SyncThreads = true;
+
+            var rep = host.CrossDeviceSync.SyncNow();
+            Assert.True(rep.Succeeded);
+            Assert.Equal(1, rep.PeerDevicesRead);
+            Assert.Equal("active", host.Database.GetMemoryItem("cs-mem-active-1")!.Status);
+            var sup = host.Database.GetMemoryItem("cs-mem-superseded-1");
+            Assert.NotNull(sup);
+            Assert.Equal("superseded", sup!.Status);
+            Assert.Equal("cs-mem-active-1", sup.SupersededById);
+            var tomb = host.Database.GetMemoryItem("cs-mem-tombstone-1");
+            Assert.NotNull(tomb);
+            Assert.Equal("forgotten", tomb!.Status);
+            Assert.True(tomb.PreventRelearn);
+            Assert.Equal("", tomb.Content);
+            Assert.Contains(host.Database.ListReminders(includeCompleted: true), r => r.Id == "cs-rem-1");
+            Assert.Empty(host.Database.ListConversationThreads());
+        }
+
+        // 2. E2EE fixture import
+        var e2eeHostDir = Path.Combine(_tempDir, "fix_cs_e2ee_host");
+        var e2eeSyncDir = Path.Combine(_tempDir, "fix_cs_e2ee_sync");
+        Directory.CreateDirectory(Path.Combine(e2eeSyncDir, "devices"));
+        File.Copy(e2eeFixture, Path.Combine(e2eeSyncDir, "devices", "csharp-fixture-e2ee.jsonl"));
+
+        using (var host = AssistantHost.BuildAndStart(e2eeHostDir))
+        {
+            host.Config.Config.Sync.Enabled = true;
+            host.Config.Config.Sync.SyncFolderPath = e2eeSyncDir;
+            host.Config.Config.Sync.EncryptPayload = true;
+            host.Config.Config.Sync.Passphrase = "aemeath-interop-fixture-2026";
+            host.Config.Config.Sync.SyncMemories = true;
+            host.Config.Config.Sync.SyncReminders = true;
+            host.Config.Config.Sync.SyncThreads = true;
+
+            var rep = host.CrossDeviceSync.SyncNow();
+            Assert.True(rep.Succeeded);
+            Assert.Equal(1, rep.PeerDevicesRead);
+            Assert.NotNull(host.Database.GetMemoryItem("cs-mem-active-1"));
+            Assert.Equal("cs-mem-active-1", host.Database.GetMemoryItem("cs-mem-superseded-1")!.SupersededById);
+            Assert.Equal("forgotten", host.Database.GetMemoryItem("cs-mem-tombstone-1")!.Status);
+            Assert.Contains(host.Database.ListReminders(includeCompleted: true), r => r.Id == "cs-rem-1");
+            Assert.NotNull(host.Database.GetConversationThread("cs-thread-1"));
+            Assert.Null(host.Database.GetConversationThread("cs-thread-incog-1"));
+            var msgs = host.Database.ListConversationMessages("cs-thread-1");
+            Assert.Equal(2, msgs.Count);
+            Assert.DoesNotContain(msgs, m => m.Id == "cs-msg-incog-toggled");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 16. Release Validation 15c: Real C# CrossDeviceSyncService decoding Rust golden fixtures
+    // -------------------------------------------------------------------------
+    [Fact]
+    public void GoldenInterop_RustWriterFixtures_DecodeEveryFieldWithRealReader()
+    {
+        var fixturesDir = Path.Combine(FindRepoRoot(), "tests", "fixtures", "sync-interop");
+        var rustPlain = Path.Combine(fixturesDir, "rust_writer_plain_v2.jsonl");
+        var rustE2ee = Path.Combine(fixturesDir, "rust_writer_e2ee_v2.jsonl");
+        Assert.True(File.Exists(rustPlain), $"Missing Rust plain fixture: {rustPlain}");
+        Assert.True(File.Exists(rustE2ee), $"Missing Rust E2EE fixture: {rustE2ee}");
+
+        // 1. Plain Rust fixture -> real C# CrossDeviceSyncService reader
+        var plainHostDir = Path.Combine(_tempDir, "fix_rust_plain_host");
+        var plainSyncDir = Path.Combine(_tempDir, "fix_rust_plain_sync");
+        Directory.CreateDirectory(Path.Combine(plainSyncDir, "devices"));
+        File.Copy(rustPlain, Path.Combine(plainSyncDir, "devices", "rust-fixture-plain.jsonl"));
+
+        using (var host = AssistantHost.BuildAndStart(plainHostDir))
+        {
+            host.Config.Config.Sync.Enabled = true;
+            host.Config.Config.Sync.SyncFolderPath = plainSyncDir;
+            host.Config.Config.Sync.EncryptPayload = false;
+            host.Config.Config.Sync.SyncMemories = true;
+            host.Config.Config.Sync.SyncReminders = true;
+            host.Config.Config.Sync.SyncThreads = true;
+
+            var rep1 = host.CrossDeviceSync.SyncNow();
+            Assert.True(rep1.Succeeded);
+            Assert.Equal(1, rep1.PeerDevicesRead);
+            Assert.Equal(3, rep1.ImportedMemories);
+            Assert.Equal(1, rep1.ImportedReminders);
+            Assert.Equal(0, rep1.ImportedThreads);
+            Assert.Equal(0, rep1.ImportedMessages);
+            Assert.Equal(1L, host.Database.GetSyncPeerCursor("rust-fixture-plain"));
+
+            // Assert every field of L0 active memory
+            var active = host.Database.GetMemoryItem("rust-mem-active-1");
+            Assert.NotNull(active);
+            Assert.Equal("active", active!.Status);
+            Assert.Equal("L0", active.SensitivityTier);
+            Assert.Equal("Project compiles an 8-crate Rust workspace", active.Content);
+            Assert.Equal(new DateTime(2026, 12, 1, 9, 30, 0, DateTimeKind.Utc), active.CreatedAtUtc.ToUniversalTime());
+            Assert.Equal(new DateTime(2026, 12, 1, 9, 30, 0, DateTimeKind.Utc), active.ValidFromUtc.ToUniversalTime());
+            Assert.Equal(new DateTime(2026, 12, 2, 14, 15, 0, DateTimeKind.Utc), active.UpdatedAtUtc.ToUniversalTime());
+
+            // Assert every field of L0 superseded memory (including supersededById & timestamps!)
+            var superseded = host.Database.GetMemoryItem("rust-mem-superseded-1");
+            Assert.NotNull(superseded);
+            Assert.Equal("superseded", superseded!.Status);
+            Assert.Equal("rust-mem-active-1", superseded.SupersededById);
+            Assert.Equal("Project compiles a prototype Rust crate", superseded.Content);
+            Assert.Equal(new DateTime(2026, 11, 1, 8, 0, 0, DateTimeKind.Utc), superseded.CreatedAtUtc.ToUniversalTime());
+            Assert.Equal(new DateTime(2026, 11, 1, 8, 0, 0, DateTimeKind.Utc), superseded.ValidFromUtc.ToUniversalTime());
+            Assert.Equal(new DateTime(2026, 12, 2, 14, 15, 0, DateTimeKind.Utc), superseded.UpdatedAtUtc.ToUniversalTime());
+
+            // Assert forgotten tombstone
+            var tomb = host.Database.GetMemoryItem("rust-mem-tombstone-1");
+            Assert.NotNull(tomb);
+            Assert.Equal("forgotten", tomb!.Status);
+            Assert.True(tomb.PreventRelearn);
+            Assert.Equal("", tomb.Content);
+
+            // Assert reminder
+            var rem = Assert.Single(host.Database.ListReminders(includeCompleted: true), r => r.Id == "rust-rem-1");
+            Assert.Equal("Verify Rust and C# Sync Wire v2", rem.Title);
+            Assert.Equal("Check golden interop fixtures", rem.Notes);
+            Assert.Equal("pending", rem.Status);
+            Assert.Equal(new DateTime(2026, 12, 10, 10, 0, 0, DateTimeKind.Utc), rem.DueAtUtc.ToUniversalTime());
+
+            // Plain sync must never import threads/messages
+            Assert.Empty(host.Database.ListConversationThreads());
+
+            // Idempotent re-import: seq=1 already consumed -> 0 changes!
+            var rep2 = host.CrossDeviceSync.SyncNow();
+            Assert.True(rep2.Succeeded);
+            Assert.Equal(0, rep2.PeerDevicesRead);
+            Assert.Equal(0, rep2.ImportedMemories);
+        }
+
+        // 2. E2EE Rust fixture -> real C# CrossDeviceSyncService reader
+        var e2eeHostDir = Path.Combine(_tempDir, "fix_rust_e2ee_host");
+        var e2eeSyncDir = Path.Combine(_tempDir, "fix_rust_e2ee_sync");
+        Directory.CreateDirectory(Path.Combine(e2eeSyncDir, "devices"));
+        File.Copy(rustE2ee, Path.Combine(e2eeSyncDir, "devices", "rust-fixture-e2ee.jsonl"));
+
+        using (var host = AssistantHost.BuildAndStart(e2eeHostDir))
+        {
+            host.Config.Config.Sync.Enabled = true;
+            host.Config.Config.Sync.SyncFolderPath = e2eeSyncDir;
+            host.Config.Config.Sync.EncryptPayload = true;
+            host.Config.Config.Sync.Passphrase = "aemeath-interop-fixture-2026";
+            host.Config.Config.Sync.SyncMemories = true;
+            host.Config.Config.Sync.SyncReminders = true;
+            host.Config.Config.Sync.SyncThreads = true;
+
+            var rep1 = host.CrossDeviceSync.SyncNow();
+            Assert.True(rep1.Succeeded);
+            Assert.Equal(1, rep1.PeerDevicesRead);
+            Assert.Equal(3, rep1.ImportedMemories);
+            Assert.Equal(1, rep1.ImportedReminders);
+            Assert.Equal(1, rep1.ImportedThreads);
+            Assert.Equal(2, rep1.ImportedMessages);
+            Assert.Equal(1L, host.Database.GetSyncPeerCursor("rust-fixture-e2ee"));
+
+            Assert.Equal("active", host.Database.GetMemoryItem("rust-mem-active-1")!.Status);
+            Assert.Equal("rust-mem-active-1", host.Database.GetMemoryItem("rust-mem-superseded-1")!.SupersededById);
+            Assert.Equal("forgotten", host.Database.GetMemoryItem("rust-mem-tombstone-1")!.Status);
+            Assert.Contains(host.Database.ListReminders(includeCompleted: true), r => r.Id == "rust-rem-1");
+
+            // Non-incognito thread + 2 messages decoded cleanly; incognito thread & toggled-off incognito msg absent!
+            var thread = host.Database.GetConversationThread("rust-thread-1");
+            Assert.NotNull(thread);
+            Assert.Equal("V8.1.1 Interop Review", thread!.Title);
+            Assert.False(thread.IsIncognito);
+            Assert.Null(host.Database.GetConversationThread("rust-thread-incog-1"));
+
+            var msgs = host.Database.ListConversationMessages("rust-thread-1");
+            Assert.Equal(2, msgs.Count);
+            Assert.Equal("rust-msg-1", msgs[0].Id);
+            Assert.Equal("user", msgs[0].Role);
+            Assert.Equal("Confirm schema v10 sync wire parity", msgs[0].Content);
+            Assert.False(msgs[0].IsIncognito);
+            Assert.Equal("rust-msg-2", msgs[1].Id);
+            Assert.Equal("assistant", msgs[1].Role);
+            Assert.Equal("Schema v10 and Wire v2 AAD checks are aligned.", msgs[1].Content);
+            Assert.False(msgs[1].IsIncognito);
+            Assert.DoesNotContain(msgs, m => m.Id == "rust-msg-incog-toggled");
+
+            // Idempotent re-import check
+            var rep2 = host.CrossDeviceSync.SyncNow();
+            Assert.True(rep2.Succeeded);
+            Assert.Equal(0, rep2.PeerDevicesRead);
+            Assert.Equal(0, rep2.ImportedMessages);
+        }
+    }
+}

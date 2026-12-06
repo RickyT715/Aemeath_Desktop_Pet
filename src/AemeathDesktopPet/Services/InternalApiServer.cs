@@ -151,23 +151,24 @@ public class InternalApiServer : IDisposable
             var path = request.Url?.AbsolutePath ?? "";
             var method = request.HttpMethod;
 
-            string json = path switch
+            var (statusCode, json) = path switch
             {
-                "/internal/health" when method == "GET" => "{\"status\":\"ok\"}",
-                "/internal/stats" when method == "GET" => HandleGetStats(),
-                "/internal/screen" when method == "GET" => HandleGetScreen(),
-                "/internal/music/control" when method == "POST" => await HandleMusicControlAsync(request).ConfigureAwait(false),
-                "/internal/pet/state" when method == "GET" => HandleGetPetState(),
-                "/internal/rag/search" when method == "POST" => await HandleRagSearchAsync(request).ConfigureAwait(false),
-                "/internal/memory/search" when method == "POST" => await HandleMemorySearchAsync(request).ConfigureAwait(false),
-                "/api/v1/memory/search" when method == "POST" => await HandleMemorySearchAsync(request).ConfigureAwait(false),
-                "/internal/mcp" when method == "POST" => await HandleMcpRpcAsync(request).ConfigureAwait(false),
+                "/internal/health" when method == "GET" => (200, "{\"status\":\"ok\"}"),
+                "/internal/stats" when method == "GET" => (200, HandleGetStats()),
+                "/internal/screen" when method == "GET" => (200, HandleGetScreen()),
+                "/internal/music/control" when method == "POST" => (200, await HandleMusicControlAsync(request).ConfigureAwait(false)),
+                "/internal/pet/state" when method == "GET" => (200, HandleGetPetState()),
+                "/internal/rag/search" when method == "POST" => (200, await HandleRagSearchAsync(request).ConfigureAwait(false)),
+                "/internal/memory/search" when method == "POST" => (200, await HandleMemorySearchAsync(request).ConfigureAwait(false)),
+                "/api/v1/memory/search" when method == "POST" => (200, await HandleMemorySearchAsync(request).ConfigureAwait(false)),
+                "/internal/memory/propose" when method == "POST" => await HandleMemoryProposeAsync(request).ConfigureAwait(false),
+                "/internal/mcp" when method == "POST" => (200, await HandleMcpRpcAsync(request).ConfigureAwait(false)),
                 _ => throw new InvalidOperationException("Not found")
             };
 
             var bytes = Encoding.UTF8.GetBytes(json);
             response.ContentType = "application/json";
-            response.StatusCode = 200;
+            response.StatusCode = statusCode;
             response.ContentLength64 = bytes.Length;
             await response.OutputStream.WriteAsync(bytes).ConfigureAwait(false);
         }
@@ -379,6 +380,118 @@ public class InternalApiServer : IDisposable
         {
             memories = results.ToArray()
         }, JsonOpts);
+    }
+
+    /// <summary>
+    /// V8.1.1 P0-05: Authenticated host endpoint for Sidecar L2 memory proposals.
+    /// Fail-closed: requires host MemoryCryptoService so every queued L2 proposal is stored
+    /// encrypted at rest (`is_encrypted=1`, AES-256-GCM + AAD) — NEVER plaintext SQLite fallback!
+    /// </summary>
+    private async Task<(int StatusCode, string Json)> HandleMemoryProposeAsync(HttpListenerRequest request)
+    {
+        if (_memory == null || _memory.Crypto == null)
+        {
+            return (503, JsonSerializer.Serialize(new
+            {
+                error = "host_memory_encryption_unavailable"
+            }, JsonOpts));
+        }
+
+        using var reader = new StreamReader(request.InputStream, Encoding.UTF8);
+        var body = await reader.ReadToEndAsync().ConfigureAwait(false);
+        JsonDocument doc;
+        try
+        {
+            doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "{}" : body);
+        }
+        catch
+        {
+            return (400, JsonSerializer.Serialize(new { error = "invalid_json" }, JsonOpts));
+        }
+
+        using (doc)
+        {
+            var rawContent = doc.RootElement.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String
+                ? (c.GetString() ?? "").Trim()
+                : "";
+            if (string.IsNullOrWhiteSpace(rawContent))
+            {
+                return (400, JsonSerializer.Serialize(new { error = "content_required" }, JsonOpts));
+            }
+
+            var rawCat = doc.RootElement.TryGetProperty("category", out var catProp) && catProp.ValueKind == JsonValueKind.String
+                ? (catProp.GetString() ?? "fact").Trim().ToLowerInvariant()
+                : "fact";
+            var category = rawCat switch
+            {
+                "facts" => "fact",
+                "preferences" => "preference",
+                "episodes" => "episode",
+                "" => "fact",
+                _ => rawCat
+            };
+
+            var scopes = new List<string>();
+            if (doc.RootElement.TryGetProperty("tags", out var tagsProp) && tagsProp.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var el in tagsProp.EnumerateArray())
+                {
+                    if (el.ValueKind == JsonValueKind.String)
+                    {
+                        var tag = (el.GetString() ?? "").Trim();
+                        if (!string.IsNullOrEmpty(tag) && !scopes.Contains(tag, StringComparer.OrdinalIgnoreCase))
+                            scopes.Add(tag);
+                    }
+                }
+            }
+
+            // Re-classify on the authoritative host before queuing; L3 vault secrets are never queued
+            var cls = PrivacySensitivityClassifier.Classify(rawContent, category, explicitTier: null);
+            if (cls.Tier == Models.MemorySensitivityTier.L3_VaultSecret)
+            {
+                return (200, JsonSerializer.Serialize(new
+                {
+                    status = "skipped",
+                    reason = "l3_vault_secret"
+                }, JsonOpts));
+            }
+
+            var effectiveScopes = scopes.Count > 0 ? scopes : cls.Scopes;
+            var proposal = _memory.QueuePendingProposal(
+                proposedContent: rawContent,
+                category: category,
+                memoryType: cls.SuggestedMemoryType,
+                sensitivityTier: "L2",
+                scopes: effectiveScopes,
+                sceneKey: cls.SceneKey,
+                confidence: 0.74,
+                evidenceQuote: "",
+                proposalKind: "sensitive_l2");
+
+            if (proposal == null)
+            {
+                return (200, JsonSerializer.Serialize(new
+                {
+                    status = "skipped"
+                }, JsonOpts));
+            }
+
+            if (!proposal.IsEncrypted)
+            {
+                return (503, JsonSerializer.Serialize(new
+                {
+                    error = "proposal_encryption_failed"
+                }, JsonOpts));
+            }
+
+            return (200, JsonSerializer.Serialize(new
+            {
+                status = "queued",
+                proposal_id = proposal.Id,
+                sensitivity_tier = proposal.SensitivityTier,
+                is_encrypted = true
+            }, JsonOpts));
+        }
     }
 
     private static Models.MemoryEgressDestination ParseEgressDestination(string raw)

@@ -102,7 +102,7 @@ class JsonPersistentStore(InMemoryStore):
         except Exception:
             logger.exception("Failed to load memory store from %s", self._json_path)
 
-    def _flush(self) -> None:
+    def _flush(self, *, strict: bool = False) -> None:
         """Write the full in-memory state to the JSON file."""
         try:
             serializable: dict[str, dict[str, Any]] = {}
@@ -118,6 +118,8 @@ class JsonPersistentStore(InMemoryStore):
             _atomic_write_json(self._json_path, serializable)
         except Exception:
             logger.exception("Failed to flush memory store to %s", self._json_path)
+            if strict:
+                raise
 
     # -- override mutation methods to auto-flush ----------------------------
 
@@ -134,7 +136,7 @@ class JsonPersistentStore(InMemoryStore):
 
     def delete(self, namespace: tuple[str, ...], key: str) -> None:
         super().delete(namespace, key)
-        self._flush()
+        self._flush(strict=True)
 
 
 # ---------------------------------------------------------------------------

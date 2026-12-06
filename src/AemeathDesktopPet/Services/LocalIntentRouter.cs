@@ -209,8 +209,9 @@ public sealed partial class AssistantCoordinator
         string userInput,
         IChatService? chatService = null,
         IReadOnlyList<ChatMessage>? history = null,
-        CancellationToken ct = default)
-        => HandleUserInputStreamAsync(userInput, chatService, history, onToken: null, threadId: null, ct);
+        CancellationToken ct = default,
+        string? threadId = null)
+        => HandleUserInputStreamAsync(userInput, chatService, history, onToken: null, threadId: threadId, ct);
 
     public async Task<AssistantTurnResponse> HandleUserInputStreamAsync(
         string userInput,
@@ -422,7 +423,9 @@ public sealed partial class AssistantCoordinator
                     Citations: Array.Empty<string>());
             }
 
-            if (candidates.Count == 1)
+            // V8.1.1 P0-10: Execute directly ONLY on exact memory ID or exact normalized content match;
+            // NEVER write a tombstone from a substring-only unique hit!
+            if (candidates.Count == 1 && CanonicalMemoryManager.IsExactForgetTargetMatch(candidates[0], target))
             {
                 var single = candidates[0];
                 var ok = await _memory.ForgetMemoryAsync(single.Id, preventRelearn: true, ct).ConfigureAwait(false);
@@ -433,7 +436,7 @@ public sealed partial class AssistantCoordinator
             }
 
             var sb = new StringBuilder();
-            sb.AppendLine($"Found {candidates.Count} candidate memories matching \"{target}\". No memories were deleted yet — confirm by specifying the exact ID (e.g. `forget <id>` or `忘记 <id>`):");
+            sb.AppendLine($"Found {candidates.Count} candidate memory(ies) matching \"{target}\". No memories were deleted yet — confirm by specifying the exact ID (e.g. `forget <id>` or `忘记 <id>`):");
             for (var i = 0; i < Math.Min(candidates.Count, 10); i++)
             {
                 var c = candidates[i];
@@ -830,11 +833,19 @@ public sealed partial class AssistantCoordinator
 
         var workingBrief = _consolidation?.BuildWorkingBrief(maxMemories: 0, includePinnedMemories: false);
         var skillsBlock = _skills?.BuildActiveSkillPromptBlock(text);
-        string? threadTitle = null;
+        string? safeThreadTitle = null;
         if (!string.IsNullOrWhiteSpace(threadId))
         {
-            threadTitle = _db.ListConversationThreads(limit: 50)
-                .FirstOrDefault(t => t.Id == threadId)?.Title;
+            var threadRec = _db.GetConversationThread(threadId);
+            if (threadRec != null && !string.IsNullOrWhiteSpace(threadRec.Title))
+            {
+                var scrubbedTitle = ContextWindowManager.BuildSafeThreadTitle(
+                    threadRec.Title,
+                    isIncognito: threadRec.IsIncognito,
+                    maxChars: 48,
+                    fallback: "Context Handoff");
+                safeThreadTitle = $"Aemeath: {scrubbedTitle}";
+            }
         }
 
         var package = AntigravityChatService.BuildContextPackage(
@@ -845,7 +856,7 @@ public sealed partial class AssistantCoordinator
             windowedHistory: effectiveHistory,
             attachments: attachments,
             ragHits: kbHits,
-            threadTitle: string.IsNullOrWhiteSpace(threadTitle) ? null : $"Aemeath: {threadTitle}",
+            threadTitle: safeThreadTitle,
             preparedCurrentTurnPrompt: preparedTurnPrompt);
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -897,10 +908,14 @@ public sealed partial class AssistantCoordinator
         if (chatService is OpenAiCompatibleChatService { IsAvailable: true } &&
             OllamaChatService.IsLoopbackEndpoint(_config.Config.OpenAiCompatBaseUrl))
             return MemoryEgressDestination.LocalOllama;
-        if (chatService is BackendAgentService &&
-            string.Equals(_config.Config.AiProvider, "ollama", StringComparison.OrdinalIgnoreCase) &&
-            OllamaChatService.IsLoopbackEndpoint(_config.Config.OllamaChatBaseUrl))
-            return MemoryEgressDestination.LocalOllama;
+        if (chatService is BackendAgentService backendAgent)
+        {
+            // V8.1.1 NEW-1: Sidecar is CloudLlm UNLESS its live /health / /v1/readiness truthfully
+            // reported provider == "ollama" with a verified loopback llm_base_url!
+            return backendAgent.IsVerifiedLocalOllama
+                ? MemoryEgressDestination.LocalOllama
+                : MemoryEgressDestination.CloudLlm;
+        }
         if (chatService is AntigravityChatService)
             return MemoryEgressDestination.Antigravity;
         return MemoryEgressDestination.CloudLlm;
@@ -1033,7 +1048,12 @@ public sealed partial class AssistantCoordinator
         string promptToSend;
         string? stablePrefix = null;
         ContextBudgetSnapshot? budget = null;
-        var turnContainsUntrusted = (attachments is { Count: > 0 }) || (ragHits is { Count: > 0 });
+        var turnContainsUntrusted = (attachments is { Count: > 0 })
+            || (ragHits is { Count: > 0 })
+            || (screenshotBytes is { Length: > 0 })
+            || userQuestion.Contains("<untrusted_data", StringComparison.OrdinalIgnoreCase)
+            || userQuestion.Contains("[Source: MCP", StringComparison.OrdinalIgnoreCase)
+            || userQuestion.Contains("[Source: Web", StringComparison.OrdinalIgnoreCase);
 
         if (_contextWindow != null)
         {
@@ -1051,7 +1071,7 @@ public sealed partial class AssistantCoordinator
             promptToSend = prepared.CurrentTurnPrompt;
             stablePrefix = prepared.StableSystemPrefix;
             budget = prepared.Budget;
-            turnContainsUntrusted = prepared.TurnContainsUntrustedData;
+            turnContainsUntrusted = turnContainsUntrusted || prepared.TurnContainsUntrustedData;
         }
         else
         {
@@ -1096,7 +1116,8 @@ public sealed partial class AssistantCoordinator
                     threadId: effectiveSidecarThreadId,
                     isIncognito: isIncognito,
                     isWorkMode: isWorkMode,
-                    destination: sidecarDest),
+                    destination: sidecarDest,
+                    tainted: turnContainsUntrusted),
                 OllamaChatService ollama => ollama.StreamMessageCoreAsync(promptToSend, effectiveHistory, screenshotBytes, stablePrefix, ct),
                 OpenAiCompatibleChatService oai => oai.StreamMessageAsync(promptToSend, effectiveHistory, stablePrefix, screenshotBytes, ct),
                 AntigravityChatService agy => agy.StreamMessageCoreAsync(promptToSend, effectiveHistory, stablePrefix, ct),
@@ -1138,7 +1159,8 @@ public sealed partial class AssistantCoordinator
                     isIncognito: isIncognito,
                     isWorkMode: isWorkMode,
                     destination: sidecarDest,
-                    ct: ct).ConfigureAwait(false),
+                    ct: ct,
+                    tainted: turnContainsUntrusted).ConfigureAwait(false),
                 OllamaChatService ollama => await ollama.SendMessageCoreAsync(promptToSend, effectiveHistory, screenshotBytes, stablePrefix).ConfigureAwait(false),
                 OpenAiCompatibleChatService oai => await oai.SendMessageAsync(promptToSend, effectiveHistory, stablePrefix, screenshotBytes).ConfigureAwait(false),
                 AntigravityChatService agy => await agy.SendMessageCoreAsync(promptToSend, effectiveHistory, stablePrefix, ct).ConfigureAwait(false),
