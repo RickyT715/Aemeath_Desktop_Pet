@@ -950,7 +950,7 @@ impl AemeathGuiApp {
                     if !self.speech_bubble.is_empty() {
                         egui::Frame::none()
                             .fill(palette.surface_card)
-                            .stroke(Stroke::new(1.0, palette.accent_cyan_text))
+                            .stroke(Stroke::new(1.0_f32, palette.accent_cyan_text))
                             .rounding(Rounding::same(10.0))
                             .inner_margin(Margin::symmetric(8.0, 6.0))
                             .show(ui, |ui| {
@@ -1030,7 +1030,7 @@ impl AemeathGuiApp {
             .frame(
                 egui::Frame::none()
                     .fill(p.surface_canvas)
-                    .stroke(Stroke::new(1.0, p.border_subtle))
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
                     .inner_margin(Margin::symmetric(14.0, 8.0)),
             )
             .show(ctx, |ui| {
@@ -1097,7 +1097,7 @@ impl AemeathGuiApp {
             .frame(
                 egui::Frame::none()
                     .fill(p.surface_status)
-                    .stroke(Stroke::new(1.0, p.border_subtle))
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
                     .inner_margin(Margin::symmetric(10.0, 4.0)),
             )
             .show(ctx, |ui| {
@@ -1248,7 +1248,7 @@ impl AemeathGuiApp {
             .frame(
                 egui::Frame::none()
                     .fill(p.surface_rail)
-                    .stroke(Stroke::new(1.0, p.border_subtle))
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
                     .inner_margin(Margin::symmetric(10.0, 10.0)),
             )
             .show(ctx, |ui| {
@@ -1269,7 +1269,7 @@ impl AemeathGuiApp {
                         Color32::TRANSPARENT
                     };
                     let row_stroke = if selected {
-                        Stroke::new(1.0, p.border_focus)
+                        Stroke::new(1.0_f32, p.border_focus)
                     } else {
                         Stroke::NONE
                     };
@@ -2126,7 +2126,7 @@ impl AemeathGuiApp {
                     for chip in &self.attached_contexts {
                         egui::Frame::none()
                             .fill(p.pill_pink_bg)
-                            .stroke(Stroke::new(1.0, p.accent_pink_text))
+                            .stroke(Stroke::new(1.0_f32, p.accent_pink_text))
                             .rounding(Rounding::same(12.0))
                             .inner_margin(Margin::symmetric(8.0, 2.0))
                             .show(ui, |ui| {
@@ -2223,7 +2223,7 @@ impl AemeathGuiApp {
                         };
                         egui::Frame::none()
                             .fill(bg)
-                            .stroke(Stroke::new(1.0, border))
+                            .stroke(Stroke::new(1.0_f32, border))
                             .rounding(Rounding::same(10.0))
                             .inner_margin(Margin::symmetric(12.0, 8.0))
                             .show(ui, |ui| {
@@ -2310,7 +2310,7 @@ impl AemeathGuiApp {
             let mut input_frame = egui::Frame::none();
             if is_incog {
                 input_frame = input_frame
-                    .stroke(Stroke::new(1.5, p.accent_incognito_text))
+                    .stroke(Stroke::new(1.5_f32, p.accent_incognito_text))
                     .rounding(Rounding::same(8.0))
                     .inner_margin(Margin::same(1.0));
             }
@@ -2391,7 +2391,7 @@ impl AemeathGuiApp {
                 for h in &self.cache.kb_search_hits {
                     egui::Frame::none()
                         .fill(p.surface_elevated)
-                        .stroke(Stroke::new(1.0, p.border_subtle))
+                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
                         .rounding(Rounding::same(8.0))
                         .inner_margin(Margin::same(10.0))
                         .show(ui, |ui| {
@@ -2715,7 +2715,7 @@ impl AemeathGuiApp {
                     };
                     egui::Frame::none()
                         .fill(p.surface_elevated)
-                        .stroke(Stroke::new(1.0, risk_color))
+                        .stroke(Stroke::new(1.0_f32, risk_color))
                         .rounding(Rounding::same(8.0))
                         .inner_margin(Margin::same(10.0))
                         .show(ui, |ui| {
@@ -3022,7 +3022,7 @@ impl AemeathGuiApp {
                 for prop in proposals {
                     egui::Frame::none()
                         .fill(p.surface_elevated)
-                        .stroke(Stroke::new(1.0, p.accent_amber_text))
+                        .stroke(Stroke::new(1.0_f32, p.accent_amber_text))
                         .rounding(Rounding::same(8.0))
                         .inner_margin(Margin::same(10.0))
                         .show(ui, |ui| {

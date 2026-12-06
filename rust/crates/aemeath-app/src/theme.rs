@@ -302,45 +302,45 @@ pub fn apply_aemeath_theme(ctx: &egui::Context, mode: ThemeMode) {
     visuals.error_fg_color = p.accent_danger_text;
     visuals.window_rounding = Rounding::same(12.0);
     visuals.menu_rounding = Rounding::same(8.0);
-    visuals.window_stroke = Stroke::new(1.0, p.border_subtle);
+    visuals.window_stroke = Stroke::new(1.0_f32, p.border_subtle);
 
     visuals.widgets.noninteractive.bg_fill = p.surface_card;
     visuals.widgets.noninteractive.weak_bg_fill = p.surface_card;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border_subtle);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text_primary);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border_subtle);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.noninteractive.rounding = Rounding::same(8.0);
     visuals.widgets.noninteractive.expansion = 0.0;
 
     visuals.widgets.inactive.bg_fill = p.surface_elevated;
     visuals.widgets.inactive.weak_bg_fill = p.surface_elevated;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border_interactive);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text_primary);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border_interactive);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.inactive.rounding = Rounding::same(8.0);
     visuals.widgets.inactive.expansion = 0.0;
 
     visuals.widgets.hovered.bg_fill = p.surface_hover;
     visuals.widgets.hovered.weak_bg_fill = p.surface_hover;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.border_focus);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text_primary);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.border_focus);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.hovered.rounding = Rounding::same(8.0);
     visuals.widgets.hovered.expansion = 0.0;
 
     visuals.widgets.active.bg_fill = p.surface_selected;
     visuals.widgets.active.weak_bg_fill = p.surface_selected;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.5, p.border_focus);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, p.text_primary);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, p.border_focus);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.active.rounding = Rounding::same(8.0);
     visuals.widgets.active.expansion = 0.0;
 
     visuals.widgets.open.bg_fill = p.surface_selected;
     visuals.widgets.open.weak_bg_fill = p.surface_selected;
-    visuals.widgets.open.bg_stroke = Stroke::new(1.0, p.border_focus);
-    visuals.widgets.open.fg_stroke = Stroke::new(1.0, p.text_primary);
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.border_focus);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.open.rounding = Rounding::same(8.0);
     visuals.widgets.open.expansion = 0.0;
 
     visuals.selection.bg_fill = p.accent_primary_fill;
-    visuals.selection.stroke = Stroke::new(1.0, p.text_on_primary);
+    visuals.selection.stroke = Stroke::new(1.0_f32, p.text_on_primary);
 
     style.visuals = visuals;
     ctx.set_style(style);
@@ -489,7 +489,7 @@ pub fn icon_text(glyph: &str, fallback: &str, size: f32, color: Color32) -> Rich
 pub fn card_frame(p: &ThemePalette) -> egui::Frame {
     egui::Frame::none()
         .fill(p.surface_card)
-        .stroke(Stroke::new(1.0, p.border_subtle))
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
         .rounding(Rounding::same(12.0))
         .inner_margin(Margin::same(14.0))
 }
@@ -497,7 +497,7 @@ pub fn card_frame(p: &ThemePalette) -> egui::Frame {
 pub fn accent_card_frame(p: &ThemePalette, accent_border: Color32) -> egui::Frame {
     egui::Frame::none()
         .fill(p.surface_card)
-        .stroke(Stroke::new(1.0, accent_border))
+        .stroke(Stroke::new(1.0_f32, accent_border))
         .rounding(Rounding::same(12.0))
         .inner_margin(Margin::same(14.0))
 }
@@ -505,7 +505,7 @@ pub fn accent_card_frame(p: &ThemePalette, accent_border: Color32) -> egui::Fram
 pub fn empty_state_frame(p: &ThemePalette) -> egui::Frame {
     egui::Frame::none()
         .fill(p.surface_elevated)
-        .stroke(Stroke::new(1.0, p.border_subtle))
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
         .rounding(Rounding::same(8.0))
         .inner_margin(Margin::symmetric(12.0, 10.0))
 }
@@ -513,7 +513,7 @@ pub fn empty_state_frame(p: &ThemePalette) -> egui::Frame {
 pub fn banner_frame(bg: Color32, border: Color32) -> egui::Frame {
     egui::Frame::none()
         .fill(bg)
-        .stroke(Stroke::new(1.0, border))
+        .stroke(Stroke::new(1.0_f32, border))
         .rounding(Rounding::same(8.0))
         .inner_margin(Margin::symmetric(10.0, 6.0))
 }
@@ -525,7 +525,7 @@ pub fn primary_button(label: impl Into<String>, p: &ThemePalette) -> egui::Butto
             .strong(),
     )
     .fill(p.accent_primary_fill)
-    .stroke(Stroke::new(1.0, p.accent_primary_fill))
+    .stroke(Stroke::new(1.0_f32, p.accent_primary_fill))
     .rounding(Rounding::same(8.0))
 }
 
@@ -536,14 +536,14 @@ pub fn danger_button(label: impl Into<String>, p: &ThemePalette) -> egui::Button
             .strong(),
     )
     .fill(p.pill_danger_bg)
-    .stroke(Stroke::new(1.0, p.accent_danger_text))
+    .stroke(Stroke::new(1.0_f32, p.accent_danger_text))
     .rounding(Rounding::same(8.0))
 }
 
 pub fn subtle_danger_button(label: impl Into<String>, p: &ThemePalette) -> egui::Button<'static> {
     egui::Button::new(RichText::new(label.into()).color(p.text_secondary))
         .fill(p.surface_elevated)
-        .stroke(Stroke::new(1.0, p.border_subtle))
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
         .rounding(Rounding::same(8.0))
 }
 
@@ -555,7 +555,7 @@ pub fn pill_button(
 ) -> egui::Button<'static> {
     egui::Button::new(RichText::new(label.into()).size(11.5).color(fg).strong())
         .fill(bg)
-        .stroke(Stroke::new(1.0, border))
+        .stroke(Stroke::new(1.0_f32, border))
         .rounding(Rounding::same(12.0))
 }
 
