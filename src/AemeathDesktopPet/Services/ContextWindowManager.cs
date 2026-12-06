@@ -95,11 +95,11 @@ public sealed class ContextWindowManager
         return Math.Max(1, (int)Math.Ceiling(tokens));
     }
 
+    public static bool IsWorkModeActive(AppConfig? cfg)
+        => cfg != null && !cfg.EnableDesktopPet && !cfg.EnableProactiveChatter;
+
     public bool IsWorkModeActive()
-    {
-        var cfg = _getConfig?.Invoke();
-        return cfg != null && !cfg.EnableDesktopPet && !cfg.EnableProactiveChatter;
-    }
+        => IsWorkModeActive(_getConfig?.Invoke());
 
     /// <summary>
     /// Builds a byte-stable KV-cache prefix (ZERO live wall-clock timestamps!) so Gemini Implicit Caching,

@@ -761,15 +761,43 @@ public sealed class AssistantDatabase : IDisposable
         @"\s{2,}",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
+    private static readonly Regex V10LeadingScopeBracketRegex = new(
+        @"^(?:\s*\[(?<tags>[^\]\r\n]{1,200})\]){1,8}",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant,
+        TimeSpan.FromMilliseconds(250));
+
     internal static string RescrubLegacyEncryptedSummary(string rawSummary)
     {
         if (string.IsNullOrWhiteSpace(rawSummary))
             return "";
-        var (redacted, _) = ContextCaptureService.RedactSensitiveText(rawSummary);
+        var text = rawSummary.Trim();
+
+        // V8.1.1 Round 6 P0-09: Strip and re-filter any leading bracketed scope-tag prefixes
+        // (e.g. "[finance,orchidmarker] ...") through the canonical domain scope allowlist so
+        // legacy free-text tags can never survive Schema v10 migration into search_summary or memory_fts.
+        var preservedScopes = new List<string>();
+        var leadingMatch = V10LeadingScopeBracketRegex.Match(text);
+        if (leadingMatch.Success)
+        {
+            foreach (Capture cap in leadingMatch.Groups["tags"].Captures)
+            {
+                var rawTags = cap.Value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                foreach (var valid in PrivacySensitivityClassifier.FilterCanonicalScopes(rawTags))
+                {
+                    if (!preservedScopes.Contains(valid, StringComparer.OrdinalIgnoreCase))
+                        preservedScopes.Add(valid);
+                }
+            }
+            text = text[leadingMatch.Length..].TrimStart();
+        }
+
+        var (redacted, _) = ContextCaptureService.RedactSensitiveText(text);
         var scrubbed = ReversiblePseudonymizer.Pseudonymize(redacted, new PseudonymMap());
         scrubbed = V10PlaceholderStripRegex.Replace(scrubbed, " ");
         scrubbed = V10MultiSpaceRegex.Replace(scrubbed, " ").Trim();
-        return scrubbed.Length > 260 ? scrubbed[..260] : scrubbed;
+        var scopePrefix = preservedScopes.Count > 0 ? $"[{string.Join(",", preservedScopes)}] " : "";
+        var result = $"{scopePrefix}{scrubbed}".Trim();
+        return result.Length > 260 ? result[..260] : result;
     }
 
     /// <summary>
@@ -1669,7 +1697,7 @@ public sealed class AssistantDatabase : IDisposable
                     tag_b64 = ''
                 WHERE conflicting_memory_id = @id
                    OR (@mkey != '' AND LOWER(TRIM(memory_key)) = LOWER(TRIM(@mkey)))
-                   OR (@content != '' AND LOWER(TRIM(proposed_content)) = LOWER(TRIM(@content)));
+                   OR (is_encrypted = 0 AND @content != '' AND LOWER(TRIM(proposed_content)) = LOWER(TRIM(@content)));
                 """;
             wipeProps.Parameters.AddWithValue("@now", nowIso);
             wipeProps.Parameters.AddWithValue("@id", id);
@@ -1678,19 +1706,18 @@ public sealed class AssistantDatabase : IDisposable
             wipeProps.ExecuteNonQuery();
         }
 
-        if (effectivePreventRelearn)
+        // V8.1.1 Round 6 P1-04: ALWAYS preserve a cryptographically erased `forgotten` tombstone row
+        // for BOTH strong (prevent_relearn=1) and weak (prevent_relearn=0) forgets — never physically
+        // DELETE a known row so an older active snapshot from another peer cannot resurrect that ID!
         {
             using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
-            // V8.1 & Round 5 Zero-Residue Cryptographic Erasure: wipe ALL sensitive text, ciphertext,
-            // scene_key & scope_tags, keeping ONLY SHA-256 content_hash for tombstone prevent_relearn matching!
-            // If unknown-ID remote tombstone arrived via sync (insertIfMissing && !found), INSERT it cleanly!
             if (found)
             {
                 cmd.CommandText = """
                     UPDATE memory_items
                     SET status = 'forgotten',
-                        prevent_relearn = 1,
+                        prevent_relearn = @prevent,
                         memory_key = '',
                         content = '',
                         search_summary = '',
@@ -1698,6 +1725,7 @@ public sealed class AssistantDatabase : IDisposable
                         entities_json = '[]',
                         scene_key = '',
                         scope_tags = '[]',
+                        is_encrypted = 0,
                         ciphertext_blob = NULL,
                         nonce_b64 = '',
                         tag_b64 = '',
@@ -1717,42 +1745,12 @@ public sealed class AssistantDatabase : IDisposable
                         evidence_quote, content_hash, created_at_utc, updated_at_utc)
                     VALUES(
                         @id, 'fact', 'semantic', '', '', 0.0, 0.05,
-                        0, '[]', 'sync', @rev, 'forgotten', 1,
+                        0, '[]', 'sync', @rev, 'forgotten', @prevent,
                         'L0', '[]', '', 0, '',
                         '', @hash, @now, @now);
                     """;
             }
-            cmd.Parameters.AddWithValue("@hash", existingHash);
-            cmd.Parameters.AddWithValue("@rev", nextRev);
-            cmd.Parameters.AddWithValue("@now", nowIso);
-            cmd.Parameters.AddWithValue("@id", id);
-            cmd.ExecuteNonQuery();
-        }
-        else if (found)
-        {
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = tx;
-            cmd.CommandText = "DELETE FROM memory_items WHERE id = @id;";
-            cmd.Parameters.AddWithValue("@id", id);
-            cmd.ExecuteNonQuery();
-        }
-        else if (insertIfMissing)
-        {
-            // Unknown-ID weak remote tombstone (status='forgotten', prevent_relearn=0): persist tombstone row
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = tx;
-            cmd.CommandText = """
-                INSERT INTO memory_items(
-                    id, category, memory_type, memory_key, content, confidence, importance,
-                    access_count, entities_json, provenance, revision, status, prevent_relearn,
-                    sensitivity_tier, scope_tags, scene_key, is_encrypted, search_summary,
-                    evidence_quote, content_hash, created_at_utc, updated_at_utc)
-                VALUES(
-                    @id, 'fact', 'semantic', '', '', 0.0, 0.05,
-                    0, '[]', 'sync', @rev, 'forgotten', 0,
-                    'L0', '[]', '', 0, '',
-                    '', @hash, @now, @now);
-                """;
+            cmd.Parameters.AddWithValue("@prevent", effectivePreventRelearn ? 1 : 0);
             cmd.Parameters.AddWithValue("@hash", existingHash);
             cmd.Parameters.AddWithValue("@rev", nextRev);
             cmd.Parameters.AddWithValue("@now", nowIso);
@@ -3292,56 +3290,85 @@ public sealed class AssistantDatabase : IDisposable
                 return -1;
             }
 
-            // 3. Retire old row atomically in the same transaction
-            var nowIso = FormatIso(DateTime.UtcNow);
-            using (var retire = conn.CreateCommand())
+            // 3. Retire oldMemoryId AND any additional rival active rows sharing the same non-empty slot key
+            // (V8.1.1 Round 6 P1-02: ensures upgraded DBs with dual active A+B converge to single active C!)
+            var retiredIds = new List<string> { oldMemoryId };
+            if (!string.IsNullOrWhiteSpace(newDiskItem.MemoryKey))
             {
-                retire.Transaction = tx;
-                retire.CommandText = """
-                    UPDATE memory_items
-                    SET status = 'superseded',
-                        valid_until_utc = @now,
-                        invalidated_at_utc = @now,
-                        superseded_by_id = @newId,
-                        updated_at_utc = @now
-                    WHERE id = @oldId AND status = 'active';
+                using var rivalSel = conn.CreateCommand();
+                rivalSel.Transaction = tx;
+                rivalSel.CommandText = """
+                    SELECT id FROM memory_items
+                    WHERE status = 'active'
+                      AND id != @newId
+                      AND id != @oldId
+                      AND LOWER(TRIM(memory_key)) = LOWER(TRIM(@slotKey));
                     """;
-                retire.Parameters.AddWithValue("@oldId", oldMemoryId);
-                retire.Parameters.AddWithValue("@newId", newDiskItem.Id);
-                retire.Parameters.AddWithValue("@now", nowIso);
-                if (retire.ExecuteNonQuery() == 0)
+                rivalSel.Parameters.AddWithValue("@newId", newDiskItem.Id);
+                rivalSel.Parameters.AddWithValue("@oldId", oldMemoryId);
+                rivalSel.Parameters.AddWithValue("@slotKey", newDiskItem.MemoryKey);
+                using var rivalReader = rivalSel.ExecuteReader();
+                while (rivalReader.Read())
                 {
-                    tx.Rollback();
-                    return -1;
+                    var rid = rivalReader.IsDBNull(0) ? "" : rivalReader.GetString(0);
+                    if (!string.IsNullOrWhiteSpace(rid))
+                        retiredIds.Add(rid);
                 }
             }
 
-            // 4. Clean old FTS, vectors, and stale queue entries
-            foreach (var sql in new[]
+            var nowIso = FormatIso(DateTime.UtcNow);
+            foreach (var retiredId in retiredIds)
             {
-                "DELETE FROM memory_fts WHERE memory_id = @oldId;",
-                "DELETE FROM memory_vectors WHERE memory_id = @oldId;",
-                "DELETE FROM vector_index_queue WHERE target_kind = 'memory' AND target_id = @oldId;"
-            })
-            {
-                using var del = conn.CreateCommand();
-                del.Transaction = tx;
-                del.CommandText = sql;
-                del.Parameters.AddWithValue("@oldId", oldMemoryId);
-                del.ExecuteNonQuery();
+                using (var retire = conn.CreateCommand())
+                {
+                    retire.Transaction = tx;
+                    retire.CommandText = """
+                        UPDATE memory_items
+                        SET status = 'superseded',
+                            valid_until_utc = @now,
+                            invalidated_at_utc = @now,
+                            superseded_by_id = @newId,
+                            updated_at_utc = @now
+                        WHERE id = @oldId AND status = 'active';
+                        """;
+                    retire.Parameters.AddWithValue("@oldId", retiredId);
+                    retire.Parameters.AddWithValue("@newId", newDiskItem.Id);
+                    retire.Parameters.AddWithValue("@now", nowIso);
+                    if (retire.ExecuteNonQuery() == 0 && string.Equals(retiredId, oldMemoryId, StringComparison.Ordinal))
+                    {
+                        tx.Rollback();
+                        return -1;
+                    }
+                }
+
+                // 4. Clean old FTS, vectors, and stale queue entries
+                foreach (var sql in new[]
+                {
+                    "DELETE FROM memory_fts WHERE memory_id = @oldId;",
+                    "DELETE FROM memory_vectors WHERE memory_id = @oldId;",
+                    "DELETE FROM vector_index_queue WHERE target_kind = 'memory' AND target_id = @oldId;"
+                })
+                {
+                    using var del = conn.CreateCommand();
+                    del.Transaction = tx;
+                    del.CommandText = sql;
+                    del.Parameters.AddWithValue("@oldId", retiredId);
+                    del.ExecuteNonQuery();
+                }
             }
 
-            // 5. Record supersedes relation + optional entity links
-            var links = new List<MemoryLinkRecord>
+            // 5. Record supersedes relation for every retired row + optional entity links
+            var links = new List<MemoryLinkRecord>();
+            foreach (var retiredId in retiredIds)
             {
-                new()
+                links.Add(new MemoryLinkRecord
                 {
                     SourceMemoryId = newDiskItem.Id,
-                    TargetMemoryId = oldMemoryId,
+                    TargetMemoryId = retiredId,
                     RelationType = "supersedes",
                     Weight = 1.0
-                }
-            };
+                });
+            }
             if (extraLinks != null)
                 links.AddRange(extraLinks);
 

@@ -3194,6 +3194,12 @@ def test_r5_finance_approximately_bonuses_earnings_and_chinese_variants() -> Non
         ("In 2026 EUR 500 to 700", ["500", "700"], ["2026"]),
         ("Room 500 £250", ["250"], ["Room 500"]),
         ("Salary 35000 USD 42000 EUR 500 £250", ["35000", "42000", "500", "250"], ["Salary"]),
+        ("本次到账12500元", ["12500"], ["本次到账"]),
+        ("报销250块钱", ["250"], ["报销"]),
+        ("My salary:\n42000", ["42000"], ["salary"]),
+        ("My salary:\r\n  42000", ["42000"], ["salary"]),
+        ("My budget:\n5000", ["5000"], ["budget"]),
+        ("月薪：\n35000", ["35000"], ["月薪"]),
     ]
     for raw_text, forbidden_tokens, preserved_tokens in l2_cases:
         assert _classify_sensitivity(raw_text, "facts") == "L2", raw_text
@@ -3396,3 +3402,40 @@ async def test_r5_versioned_checkpointer_db_isolates_legacy_literal_cloud_prefix
             llm_base_url=orig_url,
             incognito_agent=orig_incog,
         )
+
+
+def test_r6_standalone_l2_multiline_salary_and_bare_yuan_never_leak_plaintext_proposal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 6 P0-05/P0-01: Standalone L2 proposals mask multiline salary and bare 元 amounts."""
+    db_path = tmp_path / "assistant.db"
+    _init_canonical_db(db_path)
+    monkeypatch.setenv("AEMEATH_DATA_DIR", str(tmp_path))
+
+    settings = get_settings()
+    orig_token = settings.wpf_internal_token
+    settings.wpf_internal_token = ""  # standalone mode (no attached WPF host)
+    try:
+        for raw_content, leaked_token in [
+            ("My salary:\n42000", "42000"),
+            ("本次到账12500元", "12500"),
+        ]:
+            res = json.loads(save_memory.invoke({"content": raw_content, "category": "fact"}))
+            assert res["status"] == "pending_confirmation", (raw_content, res)
+            assert res["tier"] == "L2", (raw_content, res)
+            assert leaked_token not in json.dumps(res, ensure_ascii=False)
+
+        conn = sqlite3.connect(str(db_path))
+        rows = conn.execute(
+            "SELECT proposed_content, sensitivity_tier, status FROM pending_memory_proposals"
+        ).fetchall()
+        conn.close()
+        assert len(rows) == 2
+        for proposed_content, tier, status in rows:
+            assert tier == "L2"
+            assert status == "pending"
+            assert "42000" not in proposed_content
+            assert "12500" not in proposed_content
+            assert "[AMOUNT_REDACTED]" in proposed_content
+    finally:
+        settings.wpf_internal_token = orig_token

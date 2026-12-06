@@ -214,9 +214,10 @@ public class ChatViewModel : INotifyPropertyChanged
         try
         {
             var rawHistory = _memory.GetContextWindow();
+            var isWorkMode = ContextWindowManager.IsWorkModeActive(_getConfig?.Invoke());
             var isLocalLoopbackChat = _chat is OllamaChatService
                 || (_chat is BackendAgentService baLocal && baLocal.IsVerifiedLocalOllama);
-            // V8.1.1 Round 5 P0-02: Scrub Pet Chat history before sending to any cloud chat provider!
+            // V8.1.1 Round 5/6 P0-02: Scrub Pet Chat history with live Work Mode state before sending to any cloud chat provider!
             IReadOnlyList<ChatMessage> history;
             if (!isLocalLoopbackChat && rawHistory.Count > 0)
             {
@@ -224,7 +225,7 @@ public class ChatViewModel : INotifyPropertyChanged
                 history = rawHistory
                     .Select(m => new ChatMessage(
                         m.Role,
-                        ContextWindowManager.ScrubTextForCloudHistory(m.Content, isWorkMode: false, histMap)))
+                        ContextWindowManager.ScrubTextForCloudHistory(m.Content, isWorkMode, histMap)))
                     .ToList();
             }
             else
@@ -258,6 +259,7 @@ public class ChatViewModel : INotifyPropertyChanged
                     history,
                     screenshot,
                     memoryContext,
+                    isWorkMode: _getConfig != null ? isWorkMode : null,
                     tainted: turnHadUntrusted,
                     onTaintedObserved: t =>
                     {

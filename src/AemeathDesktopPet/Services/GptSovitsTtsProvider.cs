@@ -24,7 +24,7 @@ internal class GptSovitsTtsProvider : ITtsProvider
         get
         {
             var url = _getConfig().GptsovitsUrl;
-            return !string.IsNullOrWhiteSpace(url);
+            return OllamaChatService.IsLoopbackEndpoint(url);
         }
     }
 
@@ -46,7 +46,9 @@ internal class GptSovitsTtsProvider : ITtsProvider
             return null;
 
         var config = _getConfig();
-        var baseUrl = config.GptsovitsUrl.TrimEnd('/');
+        var baseUrl = (config.GptsovitsUrl ?? "").Trim().TrimEnd('/');
+        if (!OllamaChatService.IsLoopbackEndpoint(baseUrl))
+            throw new InvalidOperationException("GptSovitsTtsProvider only permits loopback endpoints (127.0.0.1 / localhost / ::1).");
         var profile = ResolveActiveProfile(config);
 
         if (profile != null)

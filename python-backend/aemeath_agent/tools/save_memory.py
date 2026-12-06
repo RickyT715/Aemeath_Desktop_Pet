@@ -51,7 +51,7 @@ _POSTFIX_SYMBOL_OR_ISO = (
     r"(?:(?:\$|¥|￥|€|£|" + _ISO_CURRENCY_CODE + r")(?![ \t]{0,3}\d))"
 )
 _POSTFIX_L2_CURRENCY = (
-    r"(?:万元|万块|千元|美元|欧元|英镑|日元|港币|人民币|" + _POSTFIX_SYMBOL_OR_ISO + r")"
+    r"(?:万元|万块|千元|元|块钱|美元|欧元|英镑|日元|港币|人民币|" + _POSTFIX_SYMBOL_OR_ISO + r")"
 )
 _CN_FINANCE_KEYWORDS_STRICT = (
     r"月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|奖金|补贴|年终奖|分红|结余|"
@@ -86,7 +86,7 @@ _L2_PATTERN = re.compile(
     + _CN_FINANCE_KEYWORDS_STRICT
     + r"|预算(?:[ \t]{0,3}"
     + _CN_FINANCE_FILLER
-    + r"){0,3}[ \t]{0,3}"
+    + r"){0,3}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?"
     + _AMOUNT_CURRENCY_OPT
     + r"\d|"
     r"家庭住址|住址|住在|手机号|我叫[\u4e00-\u9fffA-Za-z]{2,8}|"
@@ -94,7 +94,7 @@ _L2_PATTERN = re.compile(
     + _EN_FINANCE_KEYWORDS_STRICT
     + r"|(?<![A-Za-z])budgets?(?![A-Za-z])(?:[ \t]{0,3}(?:"
     + _EN_FINANCE_FILLER
-    + r"|[:：=~≈～\-–—])){0,3}[ \t]{0,3}"
+    + r"|[:：=~≈～\-–—])){0,3}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?"
     + _AMOUNT_CURRENCY_OPT
     + r"\d|"
     + _PREFIX_CURRENCY
@@ -188,7 +188,7 @@ _KEYWORD_AMOUNT_RE = re.compile(
     + r"|"
     + _EN_FINANCE_FILLER
     + r")){0,3}"
-    r"[ \t]{0,3})"
+    r"[ \t]{0,3}(?:\r?\n[ \t]{0,3})?)"
     + _AMOUNT_CURRENCY_OPT
     + _AMOUNT_NUMBER
     + _AMOUNT_SUFFIX_OPT

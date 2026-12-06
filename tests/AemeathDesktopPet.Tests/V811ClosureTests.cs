@@ -3318,12 +3318,12 @@ public sealed class V811ClosureTests : IDisposable
         Assert.True(afterTouch.IsEncrypted);
         Assert.True(afterTouch.AccessCount >= 1);
 
-        // 3. P1-02: Command Center explicit "remember" atomically supersedes same slot (never leaves 2 active!)
-        await host.Coordinator.HandleUserInputAsync("记住我住在北京");
-        await host.Coordinator.HandleUserInputAsync("记住我住在上海");
+        // 3. P1-02: Command Center explicit "remember" atomically supersedes same slot (strictly Count == 1!)
+        await host.Coordinator.HandleUserInputAsync("记住我住在北京朝阳区");
+        await host.Coordinator.HandleUserInputAsync("记住我住在上海浦东区");
         var activeAll = host.Database.ListMemoryItems("active", null);
-        var residenceActive = activeAll.Where(m => !string.IsNullOrWhiteSpace(m.MemoryKey) && m.MemoryKey.Contains("city", StringComparison.OrdinalIgnoreCase) || m.MemoryKey.Contains("location", StringComparison.OrdinalIgnoreCase) || m.MemoryKey.Contains("residence", StringComparison.OrdinalIgnoreCase)).ToList();
-        Assert.True(residenceActive.Count <= 1, $"Expected <=1 active residence slot memory, found {residenceActive.Count}");
+        var residenceActive = activeAll.Where(m => string.Equals(m.MemoryKey, "location.home", StringComparison.OrdinalIgnoreCase)).ToList();
+        Assert.Single(residenceActive);
         var activeWithSameKey = activeAll
             .Where(m => !string.IsNullOrWhiteSpace(m.MemoryKey))
             .GroupBy(m => m.MemoryKey.Trim().ToLowerInvariant())
@@ -3353,5 +3353,365 @@ public sealed class V811ClosureTests : IDisposable
             destination: MemoryEgressDestination.CloudLlm);
         var snapshotMsg = Assert.Single(prepared.WindowedHistory, m => m.Content.Contains("[Anchored Thread Context Snapshot"));
         Assert.Equal("user", snapshotMsg.Role);
+    }
+
+    // -------------------------------------------------------------------------
+    // 39. Astra R6 P0-10/P1-04/P0-09/P1-02: Proposal guard, known-ID weak tombstone, v10 scope prefix scrub & dual-slot convergence
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task R6_P0_10_P1_04_P0_09_P1_02_ForgetProposalGuardWeakTombstoneV10ScopeScrubAndDualSlotConvergence()
+    {
+        var dir = Path.Combine(_tempDir, "r6_db_invariants");
+        using var host = AssistantHost.BuildAndStart(dir);
+
+        // 1. P0-10: Forgetting a plain fact "[finance]" MUST NOT wipe an unrelated encrypted proposal whose redacted preview is "[finance]"
+        var plainFact = await host.CanonicalMemory.AddMemoryAsync("[finance]", category: "fact", sensitivityTier: "L0");
+        Assert.NotNull(plainFact);
+        var secretPayload = "My annual bonus is 98000 USD";
+        var encProp = host.CanonicalMemory.QueuePendingProposal(
+            proposedContent: secretPayload,
+            category: "fact",
+            sensitivityTier: "L2");
+        Assert.NotNull(encProp);
+        // Force the unrelated encrypted proposal's preview to match the exact plaintext "[finance]"
+        using (var conn = new SqliteConnection($"Data Source={host.Database.DatabasePath}"))
+        {
+            conn.Open();
+            using var upd = conn.CreateCommand();
+            upd.CommandText = "UPDATE pending_memory_proposals SET proposed_content = '[finance]', memory_key = 'unrelated.slot' WHERE id = @id;";
+            upd.Parameters.AddWithValue("@id", encProp!.Id);
+            upd.ExecuteNonQuery();
+        }
+        Assert.True(await host.CanonicalMemory.ForgetMemoryAsync(plainFact!.Id, preventRelearn: true));
+        var keptProp = host.Database.GetPendingProposal(encProp.Id);
+        Assert.NotNull(keptProp);
+        Assert.Equal("pending", keptProp!.Status);
+        Assert.NotNull(keptProp.CiphertextBlob);
+        Assert.Equal(secretPayload, host.MemoryCrypto.TryDecryptProposalPlaintext(keptProp));
+
+        // 2. P1-04: Known-ID weak tombstone (preventRelearn=false) persists as a forgotten row and blocks resurrection by older peer snapshot
+        var knownMem = await host.CanonicalMemory.AddMemoryAsync("Deploy checklist alpha", category: "fact", sensitivityTier: "L0");
+        Assert.NotNull(knownMem);
+        var syncDir = Path.Combine(_tempDir, "r6_weak_tomb_sync");
+        Directory.CreateDirectory(Path.Combine(syncDir, "devices"));
+        host.Config.Config.Sync.Enabled = true;
+        host.Config.Config.Sync.SyncFolderPath = syncDir;
+        host.Config.Config.Sync.EncryptPayload = false;
+
+        var peerWeakEnv = CrossDeviceSyncService.WrapEnvelope(
+            deviceId: "peer-forgetter",
+            deviceName: "PeerForgetter",
+            payload: new SyncSnapshotPayload
+            {
+                Memories =
+                [
+                    new CanonicalMemoryItem
+                    {
+                        Id = knownMem!.Id,
+                        Category = "fact",
+                        Status = "forgotten",
+                        PreventRelearn = false,
+                        Revision = knownMem.Revision + 1,
+                        ContentHash = knownMem.ContentHash,
+                        CreatedAtUtc = knownMem.CreatedAtUtc,
+                        UpdatedAtUtc = DateTime.UtcNow.AddMinutes(5)
+                    }
+                ]
+            },
+            encrypt: false,
+            passphrase: "",
+            seq: 1);
+        File.WriteAllText(
+            Path.Combine(syncDir, "devices", "peer-forgetter.jsonl"),
+            JsonSerializer.Serialize(peerWeakEnv, CamelJsonOpts) + "\n",
+            Encoding.UTF8);
+        Assert.True(host.CrossDeviceSync.SyncNow().Succeeded);
+
+        var afterWeak = host.Database.GetMemoryItem(knownMem.Id);
+        Assert.NotNull(afterWeak);
+        Assert.Equal("forgotten", afterWeak!.Status);
+        Assert.False(afterWeak.PreventRelearn);
+        Assert.Equal("", afterWeak.Content);
+        Assert.Null(afterWeak.CiphertextBlob);
+
+        // Older active snapshot from a third peer MUST NOT resurrect the forgotten ID!
+        var peerStaleEnv = CrossDeviceSyncService.WrapEnvelope(
+            deviceId: "peer-stale",
+            deviceName: "PeerStale",
+            payload: new SyncSnapshotPayload
+            {
+                Memories =
+                [
+                    new CanonicalMemoryItem
+                    {
+                        Id = knownMem.Id,
+                        Category = "fact",
+                        Content = "Deploy checklist alpha",
+                        SensitivityTier = "L0",
+                        Status = "active",
+                        PreventRelearn = false,
+                        Revision = knownMem.Revision + 10,
+                        CreatedAtUtc = knownMem.CreatedAtUtc,
+                        UpdatedAtUtc = DateTime.UtcNow.AddMinutes(10)
+                    }
+                ]
+            },
+            encrypt: false,
+            passphrase: "",
+            seq: 1);
+        File.WriteAllText(
+            Path.Combine(syncDir, "devices", "peer-stale.jsonl"),
+            JsonSerializer.Serialize(peerStaleEnv, CamelJsonOpts) + "\n",
+            Encoding.UTF8);
+        Assert.True(host.CrossDeviceSync.SyncNow().Succeeded);
+
+        var afterStale = host.Database.GetMemoryItem(knownMem.Id);
+        Assert.NotNull(afterStale);
+        Assert.Equal("forgotten", afterStale!.Status);
+        Assert.Equal("", afterStale.Content);
+
+        // 3. P0-09: Schema v10 migration strips non-canonical free-text scope tags from legacy encrypted summary prefixes AND FTS
+        var v9Dir = Path.Combine(_tempDir, "r6_v10_scope_prefix");
+        Directory.CreateDirectory(v9Dir);
+        string v9DbPath;
+        using (var initDb = new AssistantDatabase(v9Dir))
+        {
+            v9DbPath = initDb.DatabasePath;
+        }
+        using (var rawConn = new SqliteConnection($"Data Source={v9DbPath}"))
+        {
+            rawConn.Open();
+            using var cmd = rawConn.CreateCommand();
+            cmd.CommandText = """
+                DELETE FROM schema_migrations WHERE version >= 10;
+                INSERT INTO memory_items(
+                    id, category, memory_type, memory_key, content, confidence, importance,
+                    access_count, entities_json, provenance, revision, status, prevent_relearn,
+                    sensitivity_tier, scope_tags, scene_key, is_encrypted, search_summary,
+                    evidence_quote, content_hash, created_at_utc, updated_at_utc)
+                VALUES(
+                    'legacy-v9-orchid', 'fact', 'semantic', 'finance.salary', '', 0.9, 0.8,
+                    0, '["orchidmarker","35000"]', 'user', 1, 'active', 0,
+                    'L2', '["finance","orchidmarker"]', 'finance', 1, '[finance,orchidmarker] 月薪 35000',
+                    '', 'hash-v9-orchid', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                INSERT INTO memory_fts(memory_id, content_text)
+                VALUES('legacy-v9-orchid', 'fact ["finance","orchidmarker"] [finance,orchidmarker] 月薪 35000');
+                """;
+            cmd.ExecuteNonQuery();
+        }
+        using (var migratedDb = new AssistantDatabase(v9Dir))
+        {
+            var migRow = migratedDb.GetMemoryItem("legacy-v9-orchid");
+            Assert.NotNull(migRow);
+            Assert.DoesNotContain("orchidmarker", migRow!.SearchSummary, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("35000", migRow.SearchSummary);
+            Assert.DoesNotContain("orchidmarker", migRow.ScopeTagsJson, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("orchidmarker", migRow.EntitiesJson, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("finance", migRow.SearchSummary, StringComparison.OrdinalIgnoreCase);
+
+            using var checkConn = new SqliteConnection($"Data Source={v9DbPath}");
+            checkConn.Open();
+            using var ftsCmd = checkConn.CreateCommand();
+            ftsCmd.CommandText = "SELECT content_text FROM memory_fts WHERE memory_id = 'legacy-v9-orchid';";
+            var ftsText = Convert.ToString(ftsCmd.ExecuteScalar()) ?? "";
+            Assert.DoesNotContain("orchidmarker", ftsText, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("35000", ftsText);
+        }
+
+        // 4. P1-02: Pre-upgrade DB with dual active same-slot rows A + B converges to single active C on remember
+        var slotA = new CanonicalMemoryItem
+        {
+            Id = "legacy-slot-a",
+            Category = "fact",
+            MemoryKey = "location.home",
+            Content = "我住在朝阳区建国路1号",
+            SensitivityTier = "L2",
+            Status = "active"
+        };
+        var slotB = new CanonicalMemoryItem
+        {
+            Id = "legacy-slot-b",
+            Category = "fact",
+            MemoryKey = "location.home",
+            Content = "我住在海淀区中关村2号",
+            SensitivityTier = "L2",
+            Status = "active"
+        };
+        host.Database.UpsertMemoryItem(slotA, preserveMetadata: true);
+        host.Database.UpsertMemoryItem(slotB, preserveMetadata: true);
+        Assert.Equal(2, host.Database.ListMemoryItems("active", null)
+            .Count(m => string.Equals(m.MemoryKey, "location.home", StringComparison.OrdinalIgnoreCase)));
+
+        await host.Coordinator.HandleUserInputAsync("记住我住在西城区金融街9号");
+        var converged = host.Database.ListMemoryItems("active", null)
+            .Where(m => string.Equals(m.MemoryKey, "location.home", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        Assert.Single(converged);
+        Assert.Equal("superseded", host.Database.GetMemoryItem("legacy-slot-a")!.Status);
+        Assert.Equal("superseded", host.Database.GetMemoryItem("legacy-slot-b")!.Status);
+    }
+
+    // -------------------------------------------------------------------------
+    // 40. Astra R6 P0-08/NEW-2/P0-02/P0-01/P0-04: GPT-SoVITS TOCTOU, EOF/invoke fail-closed taint, Work Mode Pet Chat, bare 元 & newline salary
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task R6_P0_08_NEW_2_P0_02_P0_01_P0_04_GptSovitsToctouEofInvokeTaintWorkModePetChatAndFinanceNewline()
+    {
+        // 1. P0-08: GPT-SoVITS enforces loopback on the exact URL used inside SynthesizeAsync (no TOCTOU!)
+        var sovitsHits = 0;
+        var sovitsCfg = new TtsConfig { Provider = "gptsovits", GptsovitsUrl = "http://127.0.0.1:9880" };
+        using var sovitsHttp = new HttpClient(new CapturingHttpHandler((_, _) =>
+        {
+            sovitsHits++;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(new byte[] { 1, 2, 3 }) };
+        }));
+        using var sovitsProvider = new GptSovitsTtsProvider(() => sovitsCfg, sovitsHttp);
+        Assert.True(sovitsProvider.IsAvailable);
+        // Simulate SettingsWindow mutating URL to non-loopback right before synthesis
+        sovitsCfg.GptsovitsUrl = "https://remote-tts.example.invalid";
+        Assert.False(sovitsProvider.IsAvailable);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sovitsProvider.SynthesizeAsync("LocalOnly secret text", CancellationToken.None));
+        Assert.Equal(0, sovitsHits);
+
+        // 2. NEW-2: SSE premature EOF (tool_call + token, NO `done` event) AND /agent/invoke HTTP 500 both fail-closed as tainted!
+        var dir = Path.Combine(_tempDir, "r6_taint_workmode");
+        using var host = AssistantHost.BuildAndStart(dir);
+        var eofHandler = new CapturingHttpHandler((req, _) =>
+        {
+            if (req.RequestUri!.AbsolutePath == "/agent/stream")
+            {
+                const string sseNoDone =
+                    "data: {\"type\":\"tool_call\",\"content\":\"web_search\"}\n\n" +
+                    "data: {\"type\":\"token\",\"content\":\"partial output\"}\n\n";
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(sseNoDone, Encoding.UTF8, "text/event-stream")
+                };
+            }
+            return new HttpResponseMessage(HttpStatusCode.InternalServerError)
+            {
+                Content = new StringContent("{\"detail\":\"crash\"}", Encoding.UTF8, "application/json")
+            };
+        });
+        using var mgr = new BackendProcessManager(new BackendConfig { Port = 19996 }, () => host.Config.Config, dir, httpHandler: eofHandler);
+        mgr.MarkReadyForTesting(authToken: "r6-tok");
+        using var sidecar = new BackendAgentService(mgr, () => new AemeathStats(), "default", httpHandler: eofHandler);
+
+        var eofTaint = false;
+        await foreach (var _ in sidecar.StreamMessageWithOptionsAsync("hi", Array.Empty<ChatMessage>(), onTaintedObserved: t => eofTaint |= t))
+        {
+        }
+        Assert.True(eofTaint, "Premature SSE EOF without application-level `done` MUST fail-closed as tainted");
+
+        var invokeErrTaint = false;
+        _ = await sidecar.SendMessageWithOptionsAsync("hi", Array.Empty<ChatMessage>(), onTaintedObserved: t => invokeErrTaint |= t);
+        Assert.True(invokeErrTaint, "/agent/invoke HTTP 500 / exception fallback MUST fail-closed as tainted");
+
+        // 3. P0-02: Work PC Mode scrubs personal health history ("我有哮喘") in Pet Chat (ChatViewModel + Claude/Gemini/Proxy)
+        host.Config.Config.EnableDesktopPet = false;
+        host.Config.Config.EnableProactiveChatter = false;
+        host.Config.Config.ApiKey = "sk-ant-workmode-test";
+        host.Config.Config.GeminiApiKey = "gem-workmode-test";
+        host.Config.Config.ProxyBaseUrl = "https://proxy.example.invalid";
+
+        var cloudCapture = new CapturingHttpHandler((req, _) =>
+        {
+            var respJson = req.RequestUri!.AbsoluteUri.Contains("generativelanguage", StringComparison.OrdinalIgnoreCase)
+                ? JsonSerializer.Serialize(new { candidates = new[] { new { content = new { parts = new[] { new { text = "ok" } } } } } })
+                : JsonSerializer.Serialize(new { content = new[] { new { type = "text", text = "ok" } } });
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(respJson, Encoding.UTF8, "application/json")
+            };
+        });
+        using var claudeWork = new ClaudeApiService(() => host.Config.Config, () => new AemeathStats(), httpHandler: cloudCapture);
+        using var geminiWork = new GeminiApiService(() => host.Config.Config, () => new AemeathStats(), httpHandler: cloudCapture);
+        using var proxyWork = new ProxyApiService(() => host.Config.Config, () => new AemeathStats(), httpHandler: cloudCapture);
+
+        var petHistory = new[] { new ChatMessage("user", "我有哮喘，随身带吸入器") };
+        await claudeWork.SendMessageAsync("总结今天的项目进度", petHistory);
+        await geminiWork.SendMessageAsync("总结今天的项目进度", petHistory);
+        await proxyWork.SendMessageAsync("总结今天的项目进度", petHistory);
+
+        Assert.Equal(3, cloudCapture.Requests.Count);
+        foreach (var capReq in cloudCapture.Requests)
+        {
+            var decoded = DecodeAllJsonStrings(capReq.Body);
+            Assert.DoesNotContain("哮喘", capReq.Body);
+            Assert.DoesNotContain("哮喘", decoded);
+        }
+
+        // Also exercise ChatViewModel directly in Work Mode
+        var vmCapture = new CapturingHttpHandler((_, _) => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(
+                "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"收到\"}}\n\n" +
+                "data: {\"type\":\"message_stop\"}\n\n",
+                Encoding.UTF8,
+                "text/event-stream")
+        });
+        using var vmClaude = new ClaudeApiService(() => host.Config.Config, () => new AemeathStats(), httpHandler: vmCapture);
+        var persistence = new JsonPersistenceService(dir);
+        var memSvc = new MemoryService(persistence);
+        memSvc.AddMessage(new ChatMessage("user", "我有哮喘，换季要注意"));
+        var statsSvc = new StatsService(persistence);
+        var chatVm = new ChatViewModel(vmClaude, memSvc, statsSvc, getConfig: () => host.Config.Config);
+        chatVm.InputText = "今天安排什么工作？";
+        await chatVm.SendMessageAsync();
+        var vmReq = Assert.Single(vmCapture.Requests);
+        Assert.DoesNotContain("哮喘", vmReq.Body);
+        Assert.DoesNotContain("哮喘", DecodeAllJsonStrings(vmReq.Body));
+
+        // 4. P0-01 / P0-06: Bare 元 / 块钱 classifies L2 and stays out of plain sync; newline after salary/budget masks amount
+        Assert.Equal(MemorySensitivityTier.L2_SensitivePrivate, PrivacySensitivityClassifier.Classify("本次到账12500元").Tier);
+        Assert.Equal(MemorySensitivityTier.L2_SensitivePrivate, PrivacySensitivityClassifier.Classify("报销250块钱").Tier);
+        Assert.DoesNotContain("12500", ReversiblePseudonymizer.Pseudonymize("本次到账12500元", new PseudonymMap()));
+        Assert.DoesNotContain("42000", ReversiblePseudonymizer.Pseudonymize("My salary:\n42000", new PseudonymMap()));
+        Assert.DoesNotContain("42000", ReversiblePseudonymizer.Pseudonymize("My salary:\r\n  42000", new PseudonymMap()));
+        Assert.DoesNotContain("35000", ReversiblePseudonymizer.Pseudonymize("月薪：\n35000", new PseudonymMap()));
+        Assert.Equal(MemorySensitivityTier.L2_SensitivePrivate, PrivacySensitivityClassifier.Classify("My budget:\n5000").Tier);
+        Assert.DoesNotContain("5000", ReversiblePseudonymizer.Pseudonymize("My budget:\n5000", new PseudonymMap()));
+
+        var yuanItem = await host.CanonicalMemory.AddMemoryAsync("本次到账12500元", category: "fact");
+        Assert.NotNull(yuanItem);
+        Assert.Equal("L2", yuanItem!.SensitivityTier);
+        var plainSyncDir = Path.Combine(_tempDir, "r6_yuan_plain_sync");
+        Directory.CreateDirectory(plainSyncDir);
+        host.Config.Config.Sync.Enabled = true;
+        host.Config.Config.Sync.SyncFolderPath = plainSyncDir;
+        host.Config.Config.Sync.EncryptPayload = false;
+        Assert.True(host.CrossDeviceSync.SyncNow().Succeeded);
+        var exportedFiles = Directory.GetFiles(Path.Combine(plainSyncDir, "devices"), "*.jsonl");
+        Assert.NotEmpty(exportedFiles);
+        foreach (var exportedFile in exportedFiles)
+        {
+            Assert.DoesNotContain("12500", File.ReadAllText(exportedFile, Encoding.UTF8));
+        }
+
+        // 5. P0-04 polish: whitespace ProcessTranscriptTurnAsync clears LastTranscript, and cancellation returns empty Transcript
+        using var voice = new VoiceAssistantSessionService(
+            host.Coordinator,
+            host.Database,
+            host.Policy,
+            host.Config,
+            audioCapture: new FakeVoiceCaptureSource(),
+            getStt: () => null,
+            getTts: () => null,
+            getChat: () => null);
+        voice.AutoSpeakReplies = false;
+        var okTurn = await voice.ProcessTranscriptTurnAsync("Hello Aemeath");
+        Assert.True(okTurn.Succeeded);
+        Assert.Equal("Hello Aemeath", voice.LastTranscript);
+
+        var blankTurn = await voice.ProcessTranscriptTurnAsync("   ");
+        Assert.False(blankTurn.Succeeded);
+        Assert.Equal("", voice.LastTranscript);
+
+        using var cancelCts = new CancellationTokenSource();
+        cancelCts.Cancel();
+        var cancelledTurn = await voice.ProcessTranscriptTurnAsync("Secret cancelled turn", ct: cancelCts.Token);
+        Assert.False(cancelledTurn.Succeeded);
+        Assert.Equal("", cancelledTurn.Transcript);
+        Assert.Equal("", voice.LastTranscript);
     }
 }

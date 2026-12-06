@@ -69,7 +69,7 @@ public static class ReversiblePseudonymizer
     private static readonly Regex KeywordAmountRegex = new(
         @"(?<prefix>(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|预算|奖金|补贴|年终奖|分红|结余|存款|积蓄|房贷|车贷|负债|欠款|信用卡账单|资产|股票持仓|理财|报税|税前|税后|银行账户|"
         + @"\bnet[ \t]{1,3}worth\b|\bsalar(?:y|ies)\b|\bincomes?\b|\bbudgets?\b|\bwages?\b|\bearnings?\b|\bpay\b|\bcompensation\b|\bbonus(?:es)?\b|\bsavings?\b|\bmortgages?\b|\bdebts?\b|\bloans?\b)"
-        + @"(?:[ \t]{0,3}(?:大约是|大概是|约为|大约|大概|左右|是|为|约|有|达|：|:|=|≈|~|[-–—~～至到]|\b(?:is|are|was|were|of|around|about|approx|approximately|roughly|nearly|at|to)\b\.?)){0,4}[ \t]{0,3})"
+        + @"(?:[ \t]{0,3}(?:大约是|大概是|约为|大约|大概|左右|是|为|约|有|达|：|:|=|≈|~|[-–—~～至到]|\b(?:is|are|was|were|of|around|about|approx|approximately|roughly|nearly|at|to)\b\.?)){0,4}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?)"
         + @"(?<amount>"
         + AmountCurrencyPrefixOpt + AmountNumberCore + AmountUnitSuffixOpt
         + AmountRangeTailOpt

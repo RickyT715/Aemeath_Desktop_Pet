@@ -25,15 +25,21 @@ public class GeminiApiService : IChatService, IDisposable
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
     };
 
-    public GeminiApiService(Func<AppConfig> getConfig, Func<AemeathStats> getStats)
+    public GeminiApiService(Func<AppConfig> getConfig, Func<AemeathStats> getStats, HttpMessageHandler? httpHandler = null)
     {
         _getConfig = getConfig;
         _getStats = getStats;
-        _http = new HttpClient
-        {
-            BaseAddress = new Uri(BaseUrl),
-            Timeout = TimeSpan.FromSeconds(30)
-        };
+        _http = httpHandler != null
+            ? new HttpClient(httpHandler, disposeHandler: false)
+            {
+                BaseAddress = new Uri(BaseUrl),
+                Timeout = TimeSpan.FromSeconds(30)
+            }
+            : new HttpClient
+            {
+                BaseAddress = new Uri(BaseUrl),
+                Timeout = TimeSpan.FromSeconds(30)
+            };
     }
 
     public bool IsAvailable => !string.IsNullOrWhiteSpace(_getConfig().GeminiApiKey);
@@ -191,10 +197,13 @@ public class GeminiApiService : IChatService, IDisposable
 
         // Build contents array (Gemini format: role "user" / "model")
         var contents = new List<object>();
+        var isWorkMode = ContextWindowManager.IsWorkModeActive(config);
+        var historyMap = new PseudonymMap();
         foreach (var msg in history)
         {
             var role = msg.Role == "assistant" ? "model" : "user";
-            contents.Add(new { role, parts = new object[] { new { text = msg.Content } } });
+            var safeHist = ContextWindowManager.ScrubTextForCloudHistory(msg.Content, isWorkMode, historyMap);
+            contents.Add(new { role, parts = new object[] { new { text = safeHist } } });
         }
 
         // Build user message parts (with optional screenshot)

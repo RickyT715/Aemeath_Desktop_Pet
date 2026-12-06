@@ -133,6 +133,9 @@ public class BackendAgentService : IChatService, IDisposable
         }
         catch
         {
+            // V8.1.1 Round 6 NEW-2: Fail-closed when /agent/invoke fails (non-2xx, read error, or corrupt JSON)
+            // so WPF never runs unguarded extraction after a failed/unknown-taint Sidecar turn.
+            onTaintedObserved?.Invoke(true);
             return OfflineResponses.GetContextual(_getStats(), DateTime.Now);
         }
     }
@@ -213,7 +216,6 @@ public class BackendAgentService : IChatService, IDisposable
 
                 using var stream = await httpResponse.Content.ReadAsStreamAsync();
                 using var reader = new StreamReader(stream);
-                var sawStreamError = false;
                 var sawDoneEvent = false;
 
                 while (!reader.EndOfStream)
@@ -264,9 +266,8 @@ public class BackendAgentService : IChatService, IDisposable
                                 var errText = root.TryGetProperty("content", out var errProp)
                                     ? errProp.GetString() ?? "Sidecar agent error."
                                     : "Sidecar agent error.";
-                                // V8.1.1 Round 5 NEW-2: Do NOT exit early on `error` before draining
+                                // V8.1.1 Round 5/6 NEW-2: Do NOT exit early on `error` before draining
                                 // the trailing `done` event carrying `data.tainted=true`!
-                                sawStreamError = true;
                                 await channel.Writer.WriteAsync($"[Sidecar Error] {errText}");
                                 break;
                             case "done":
@@ -287,9 +288,9 @@ public class BackendAgentService : IChatService, IDisposable
                     }
                 }
             done:
-                // Fail-closed: if an error occurred without a clean trailing `done` event confirming taint=false,
-                // mark the turn tainted so WPF never extracts memories from an aborted tool turn.
-                if (sawStreamError && !sawDoneEvent)
+                // V8.1.1 Round 6 NEW-2: Fail-closed whenever the SSE stream ends (premature EOF, [DONE],
+                // or error) without an explicit application-level `done` event confirming taint=false!
+                if (!sawDoneEvent)
                     onTaintedObserved?.Invoke(true);
             }
             catch

@@ -269,11 +269,11 @@ public sealed class VoiceAssistantSessionService : IDisposable
         string? threadId = null,
         bool? forceIncognito = null)
     {
+        LastTranscript = "";
         if (string.IsNullOrWhiteSpace(transcript))
             return new VoiceTurnResult(false, "", "", Array.Empty<string>(), false, "Empty transcript.");
 
         Interrupt(logAudit: false);
-        LastTranscript = "";
         var linked = CreateLinkedTurnCts(ct);
         try
         {
@@ -360,8 +360,9 @@ public sealed class VoiceAssistantSessionService : IDisposable
         }
         catch (OperationCanceledException)
         {
+            LastTranscript = "";
             SetStateIfOwner(ownerCts, VoiceSessionState.Idle);
-            return new VoiceTurnResult(false, transcript, "", Array.Empty<string>(), false, "Voice turn cancelled.");
+            return new VoiceTurnResult(false, "", "", Array.Empty<string>(), false, "Voice turn cancelled.");
         }
         catch (Exception ex)
         {
