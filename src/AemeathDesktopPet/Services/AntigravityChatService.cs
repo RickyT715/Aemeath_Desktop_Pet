@@ -1109,7 +1109,7 @@ public sealed class AntigravityChatService : IChatService, IDisposable
                             $"{curPseudo} {nextPseudo.TrimStart()}",
                             StringComparison.Ordinal);
                     var droppedCueWithDirectPiiNext = dropLine[i]
-                        && cur.TrimEnd().EndsWith(':')
+                        && (cur.EndsWith(':') || cur.EndsWith('：'))
                         && !string.Equals(nextPseudo, next, StringComparison.Ordinal);
 
                     if (crossLineL2 || crossLineMaskedNewline || crossLineMaskedSpace || droppedCueWithDirectPiiNext)

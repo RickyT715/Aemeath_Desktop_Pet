@@ -37,10 +37,10 @@ public static class ReversiblePseudonymizer
         RegexOptions.Compiled,
         RegexMatchTimeout);
 
-    // English name introduced by explicit cue: My name is Alice Chen / Dr. John Smith
+    // English name introduced by explicit cue: My name is Alice Chen / My name is: Alice Chen / Dr. John Smith
     // Uses horizontal whitespace [ \t] so multi-line blocks never collapse lines across \n.
     private static readonly Regex EnIntroducedNameRegex = new(
-        @"(?<prefix>(?i:(?:my[ \t]{1,3}(?:real[ \t]{1,3})?name[ \t]{1,3}is|called|wife[ \t]{1,3}is|husband[ \t]{1,3}is|doctor[ \t]{1,3}is|dr\.?))[ \t]{1,3})(?<name>[A-Z][a-z]{1,32}(?:[ \t][A-Z][a-z]{1,32})?)",
+        @"(?<prefix>(?i:(?:my[ \t]{1,3}(?:real[ \t]{1,3})?name[ \t]{1,3}is|called|wife[ \t]{1,3}is|husband[ \t]{1,3}is|doctor[ \t]{1,3}is|dr\.?))[:：]?[ \t]{1,3})(?<name>[A-Z][a-z]{1,32}(?:[ \t][A-Z][a-z]{1,32})?)",
         RegexOptions.Compiled,
         RegexMatchTimeout);
 
@@ -147,7 +147,7 @@ public static class ReversiblePseudonymizer
             return "";
 
         var normalizedPlaintext = PrivacySensitivityClassifier.CollapseHorizontalWhitespace(plaintext);
-        var text = plaintext;
+        var text = normalizedPlaintext;
 
         text = EmailRegex.Replace(text, m => map.GetOrCreatePlaceholder("CONTACT", m.Value));
         text = CnPhoneRegex.Replace(text, m => map.GetOrCreatePlaceholder("CONTACT", m.Value));

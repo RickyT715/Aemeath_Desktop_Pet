@@ -3658,9 +3658,12 @@ def test_r10_four_spaces_fullwidth_10digit_and_runtime_exception_tainted(
     headers = {"Authorization": "Bearer r10-exc-tok"}
 
     try:
-        # 1. 4+ ASCII spaces, 10-digit USD, and fullwidth digits all classify L2 + finance & scrub
+        # 1. 4+ ASCII spaces, fullwidth space, 10-digit USD & fullwidth digits all classify L2
         cases = [
             ("My pay    ～ 9500 (previously 8200)", ("9500", "8200")),
+            ("My pay\u3000～ 9500 (previously 8200)", ("9500", "8200")),
+            ("USD    42000", ("42000",)),
+            ("USD\u300042000", ("42000",)),
             ("My pay is USD 1000000000 (previously 8200)", ("1000000000", "8200")),
             ("My pay ～ ９５００ (previously ８２００)", ("９５００", "８２００")),
         ]
@@ -3680,13 +3683,15 @@ def test_r10_four_spaces_fullwidth_10digit_and_runtime_exception_tainted(
         mem_rows = conn.execute("SELECT id FROM memory_items").fetchall()
         fts_rows = conn.execute("SELECT memory_id FROM memory_fts").fetchall()
         conn.close()
-        assert len(prop_rows) == 3
+        assert len(prop_rows) == 6
         assert len(mem_rows) == 0
         assert len(fts_rows) == 0
         for proposed_content, tier in prop_rows:
             assert tier == "L2"
-            for tok in ("9500", "8200", "1000000000", "９５００", "８２００"):
+            for tok in ("9500", "8200", "42000", "1000000000", "９５００", "８２００"):
                 assert tok not in proposed_content
+
+        assert "Alice" not in _mask_l2_pii_summary("My name is: Alice Smith")
 
         # Standalone "健康" stays L0 with ["health"] scope (3-way parity)
         assert _classify_sensitivity("健康", "facts") == "L0"

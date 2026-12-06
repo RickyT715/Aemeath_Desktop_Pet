@@ -182,7 +182,8 @@ _CN_NAME_RE = re.compile(
     r"(?P<name>[\u4e00-\u9fff]{2,4})"
 )
 _EN_NAME_RE = re.compile(
-    r"(?P<prefix>(?:my\s{1,3}(?:real\s{1,3})?name\s{1,3}is|called|wife\s{1,3}is|husband\s{1,3}is|doctor\s{1,3}is|dr\.?)\s{1,3})"
+    r"(?P<prefix>(?:my\s{1,3}(?:real\s{1,3})?name\s{1,3}is|called|wife\s{1,3}is|"
+    r"husband\s{1,3}is|doctor\s{1,3}is|dr\.?)[:：]?\s{1,3})"
     r"(?P<name>[A-Z][a-z]{1,32}(?:\s[A-Z][a-z]{1,32})?)",
     re.IGNORECASE,
 )

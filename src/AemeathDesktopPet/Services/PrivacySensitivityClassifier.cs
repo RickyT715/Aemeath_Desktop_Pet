@@ -68,11 +68,9 @@ public static class PrivacySensitivityClassifier
         var prevSpace = false;
         foreach (var ch in text)
         {
-            if (ch == '\r')
-                continue;
-            if (ch == '\n')
+            if (ch == '\r' || ch == '\n')
             {
-                sb.Append('\n');
+                sb.Append(ch);
                 prevSpace = false;
                 continue;
             }

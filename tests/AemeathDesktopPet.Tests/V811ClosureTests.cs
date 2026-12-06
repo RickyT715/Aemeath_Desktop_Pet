@@ -4328,23 +4328,43 @@ public sealed class V811ClosureTests : IDisposable
             userMessage: "Review my build script",
             activeSkillsBlock:
                 "My name is\nAlice Smith\n\n" +
+                "My name is:\nBob Jones\n\n" +
                 "My name is Alice\nSmith\n\n" +
                 "My address is:\n123 Main St\n\n" +
                 "My salary:\n42000\n(previously 8200)\nNormal coding tip: use async/await.");
         Assert.DoesNotContain("Alice", pkg.CombinedPrompt);
+        Assert.DoesNotContain("Bob", pkg.CombinedPrompt);
+        Assert.DoesNotContain("Jones", pkg.CombinedPrompt);
         Assert.DoesNotContain("Smith", pkg.CombinedPrompt);
         Assert.DoesNotContain("123 Main St", pkg.CombinedPrompt);
         Assert.DoesNotContain("42000", pkg.CombinedPrompt);
         Assert.DoesNotContain("8200", pkg.CombinedPrompt);
         Assert.Contains("Normal coding tip: use async/await.", pkg.CombinedPrompt);
 
-        // 3. P0-05/P0-06/P0-01: 4+ spaces, 10-digit USD, fullwidth digits, and non-L2 health scope parity!
+        // 3. P0-05/P0-06/P0-01: 4+ spaces, fullwidth spaces, 10-digit USD, fullwidth digits, and non-L2 health scope parity!
         var fourSpacePay = PrivacySensitivityClassifier.Classify("My pay    ～ 9500 (previously 8200)");
         Assert.Equal(MemorySensitivityTier.L2_SensitivePrivate, fourSpacePay.Tier);
         Assert.Contains("finance", fourSpacePay.Scopes);
         var fourSpaceScrubbed = ReversiblePseudonymizer.Pseudonymize("My pay    ～ 9500 (previously 8200)", new PseudonymMap());
         Assert.DoesNotContain("9500", fourSpaceScrubbed);
         Assert.DoesNotContain("8200", fourSpaceScrubbed);
+
+        foreach (var spacedInput in new[]
+                 {
+                     "USD    42000",
+                     "42000    元",
+                     "USD\u300042000",
+                     "My name    is    Alice Chen"
+                 })
+        {
+            Assert.Equal(MemorySensitivityTier.L2_SensitivePrivate, PrivacySensitivityClassifier.Classify(spacedInput).Tier);
+            var pseudoSpaced = ReversiblePseudonymizer.Pseudonymize(spacedInput, new PseudonymMap());
+            var sumSpaced = ReversiblePseudonymizer.BuildSafeSearchSummary(spacedInput, new[] { "finance" });
+            Assert.DoesNotContain("42000", pseudoSpaced);
+            Assert.DoesNotContain("42000", sumSpaced);
+            Assert.DoesNotContain("Alice", pseudoSpaced);
+            Assert.DoesNotContain("Alice", sumSpaced);
+        }
 
         var tenDigitPay = ReversiblePseudonymizer.Pseudonymize("My pay is USD 1000000000 (previously 8200)", new PseudonymMap());
         Assert.DoesNotContain("1000000000", tenDigitPay);
