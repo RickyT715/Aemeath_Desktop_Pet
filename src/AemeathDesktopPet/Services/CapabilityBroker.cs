@@ -39,6 +39,7 @@ public sealed class CapabilityBroker
     private readonly Dictionary<string, ICapabilityHandler> _handlers = new(StringComparer.OrdinalIgnoreCase);
 
     public event Action? StateChanged;
+    public event Action<AssistantTaskRecord>? TaskCompleted;
 
     public CapabilityBroker(
         AssistantDatabase db,
@@ -248,6 +249,7 @@ public sealed class CapabilityBroker
                 CanUndo = result.CanUndo
             };
             _db.UpsertReceipt(receipt);
+            TaskCompleted?.Invoke(task);
             _db.AppendAudit("execution", task.CapabilityId, "completed", result.Summary);
             return receipt;
         }

@@ -58,6 +58,43 @@ public class EnvironmentDetector
             && rect.Width >= screenW - 2 && rect.Height >= screenH - 2;
     }
 
+    /// <summary>
+    /// Re-asserts HWND_TOPMOST Z-order above borderless fullscreen games and fullscreen videos
+    /// without activating or stealing keyboard/mouse focus. Never hides the pet window.
+    /// </summary>
+    public bool ReassertTopmostOverFullscreen(IntPtr petHwnd)
+    {
+        if (petHwnd == IntPtr.Zero)
+            return false;
+
+        return Win32Api.SetWindowPos(
+            petHwnd,
+            Win32Api.HWND_TOPMOST,
+            0, 0, 0, 0,
+            Win32Api.SWP_NOMOVE | Win32Api.SWP_NOSIZE | Win32Api.SWP_NOACTIVATE | Win32Api.SWP_NOOWNERZORDER);
+    }
+
+    private static readonly HashSet<string> CodingProcessNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "code", "devenv", "rider64", "rustrover64", "idea64", "pycharm64",
+        "cursor", "windsurf", "wezterm-gui", "windowsterminal", "nvim", "zed"
+    };
+
+    /// <summary>
+    /// Returns true if the given foreground process name is an IDE or developer terminal.
+    /// </summary>
+    public static bool IsCodingProcess(string? processName)
+    {
+        if (string.IsNullOrWhiteSpace(processName))
+            return false;
+
+        var normalized = processName.Trim();
+        if (normalized.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            normalized = normalized[..^4];
+
+        return CodingProcessNames.Contains(normalized);
+    }
+
     private static (double ScaleX, double ScaleY) GetPrimaryDpiScale()
     {
         // Thread-safe Win32 DPI query (safe to call from background threads without touching WPF MainWindow)
@@ -141,6 +178,7 @@ public class EnvironmentDetector
         var results = new List<(IntPtr, Rect, string)>();
         var shellWnd = Win32Api.GetShellWindow();
         var desktopWnd = Win32Api.GetDesktopWindow();
+        var (scaleX, scaleY) = GetPrimaryDpiScale();
 
         Win32Api.EnumWindows((hwnd, _) =>
         {
@@ -151,8 +189,12 @@ public class EnvironmentDetector
             if (Win32Api.IsWindowCloaked(hwnd))
                 return true;
 
-            if (Win32Api.TryGetExtendedFrameBounds(hwnd, out var bounds))
+            if (Win32Api.TryGetExtendedFrameBounds(hwnd, out var rawBounds))
             {
+                var bounds = scaleX > 0 && scaleY > 0
+                    ? new Rect(rawBounds.Left / scaleX, rawBounds.Top / scaleY, rawBounds.Width / scaleX, rawBounds.Height / scaleY)
+                    : rawBounds;
+
                 // Filter out tiny windows (toolbars, popups)
                 if (bounds.Width > 100 && bounds.Height > 50)
                 {

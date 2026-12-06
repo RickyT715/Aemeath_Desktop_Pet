@@ -343,6 +343,7 @@ public sealed partial class AgenticToolOrchestrator
     private readonly SkillEngineService _skills;
 
     public int MaxSteps { get; set; } = 6;
+    public event Action<string>? ToolExecutionStarted;
 
     public AgenticToolOrchestrator(
         AssistantDatabase db,
@@ -569,6 +570,8 @@ public sealed partial class AgenticToolOrchestrator
                     messages.Add(("user", $"[Tool Result: {call.ToolName}] {denyMsg}"));
                     continue;
                 }
+
+                ToolExecutionStarted?.Invoke(call.ToolName);
 
                 var (output, newlyTainted, taintTag, blockedByTaint, createdTask, newCites, turnPseudonymMap, turnRecalled) =
                     await ExecuteToolCallWithCamelGuardAsync(

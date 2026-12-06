@@ -59,13 +59,13 @@ public static class AemeathPetTools
         new
         {
             name = "play_animation",
-            description = "Make the pet perform a specific animation: wave, laugh, sing, fly, sleep, happy",
+            description = "Make the pet perform any of the 41 PetState animations (or aliases like wave, laugh, sing, fly, sleep, happy, dance, code, type, drink, tea, coffee, hack, bye, blush, shy, read, yawn, stretch, celebrate)",
             inputSchema = new
             {
                 type = "object",
                 properties = new
                 {
-                    animation = new { type = "string", description = "Animation name" }
+                    animation = new { type = "string", description = "PetState name (41 states) or friendly alias" }
                 },
                 required = new[] { "animation" }
             }
@@ -410,6 +410,63 @@ public static class AemeathPetTools
         });
     }
 
+    public static bool TryResolveAnimationState(string? animation, out PetState state)
+    {
+        state = default;
+        if (string.IsNullOrWhiteSpace(animation))
+            return false;
+
+        var trimmed = animation.Trim();
+        if (!int.TryParse(trimmed, out _)
+            && Enum.TryParse<PetState>(trimmed, ignoreCase: true, out var parsed)
+            && Enum.IsDefined(parsed))
+        {
+            state = parsed;
+            return true;
+        }
+
+        var normalized = trimmed.ToLowerInvariant().Replace("_", "").Replace("-", "").Replace(" ", "");
+        if (!int.TryParse(normalized, out _)
+            && Enum.TryParse<PetState>(normalized, ignoreCase: true, out var normalizedParsed)
+            && Enum.IsDefined(normalizedParsed))
+        {
+            state = normalizedParsed;
+            return true;
+        }
+
+        PetState? alias = normalized switch
+        {
+            "fly" or "flyright" => PetState.FlyRight,
+            "flyleft" => PetState.FlyLeft,
+            "happy" => PetState.PetHappy,
+            "dance" => PetState.IdolDance,
+            "code" or "type" => PetState.TypeOnLaptop,
+            "drink" or "tea" or "coffee" => PetState.SipDrink,
+            "hack" => PetState.HologramHack,
+            "bye" or "goodbye" => PetState.WaveGoodbye,
+            "blush" or "shy" => PetState.ShyBlush,
+            "read" or "book" => PetState.ReadBook,
+            "yawn" or "stretch" => PetState.StretchYawn,
+            "focus" => PetState.PomodoroFocus,
+            "break" => PetState.PomodoroBreak,
+            "weather" or "rain" or "snow" => PetState.WeatherReact,
+            "nod" or "sleepy" => PetState.SleepyNod,
+            "sit" or "perch" => PetState.SitWindowBar,
+            "notify" or "alert" => PetState.ReactNotification,
+            "game" => PetState.PlayGame,
+            "peek" => PetState.HideTaskbar,
+            _ => null
+        };
+
+        if (alias.HasValue)
+        {
+            state = alias.Value;
+            return true;
+        }
+
+        return false;
+    }
+
     private static string PlayAnimation(JsonElement? arguments)
     {
         if (_behavior == null)
@@ -419,24 +476,12 @@ public static class AemeathPetTools
             ? animProp.GetString() ?? ""
             : "";
 
-        var state = animation.ToLowerInvariant() switch
-        {
-            "wave" => PetState.Wave,
-            "laugh" => PetState.Laugh,
-            "sing" => PetState.Sing,
-            "fly" or "flyright" => PetState.FlyRight,
-            "flyleft" => PetState.FlyLeft,
-            "sleep" => PetState.Sleep,
-            "happy" => PetState.PetHappy,
-            "sigh" => PetState.Sigh,
-            _ => (PetState?)null
-        };
-
-        if (state == null)
+        if (!TryResolveAnimationState(animation, out var state))
             return JsonSerializer.Serialize(new { error = $"Unknown animation: {animation}" });
 
-        _behavior.ForceState(state.Value, 3.0);
-        return JsonSerializer.Serialize(new { status = "ok", animation, state = state.Value.ToString() });
+        var allowOverride = _behavior.CurrentState != PetState.WaveGoodbye;
+        _behavior.ForceState(state, 3.0, forceOverride: allowOverride);
+        return JsonSerializer.Serialize(new { status = "ok", animation, state = state.ToString() });
     }
 
     private static string SendMessage(JsonElement? arguments)

@@ -30,9 +30,9 @@ public class AnimationEngine
 
     public bool IsPlaying { get; private set; }
 
-    public AnimationEngine()
+    public AnimationEngine(string? spritesDir = null)
     {
-        _spritesDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Resources", "Sprites");
+        _spritesDir = spritesDir ?? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Resources", "Sprites");
 
         _timer = new DispatcherTimer(DispatcherPriority.Render)
         {
@@ -41,24 +41,39 @@ public class AnimationEngine
         _timer.Tick += OnTimerTick;
     }
 
+    public bool HasAnimation(string key)
+    {
+        return _frameCache.ContainsKey(Path.GetFileNameWithoutExtension(key));
+    }
+
+    public BitmapSource[]? GetFrames(string key)
+    {
+        return _frameCache.TryGetValue(Path.GetFileNameWithoutExtension(key), out var frames)
+            ? frames
+            : null;
+    }
+
     /// <summary>
-    /// Pre-loads all GIF animations from disk into memory.
+    /// Pre-loads all GIF animations from disk into memory (Aemeath, Seal, Effects).
     /// Call once at startup.
     /// </summary>
     public void PreloadAll()
     {
-        var ameathDir = Path.Combine(_spritesDir, "Aemeath");
-        if (!Directory.Exists(ameathDir))
-            return;
-
-        foreach (var gif in Directory.EnumerateFiles(ameathDir, "*.gif"))
+        foreach (var subDir in new[] { "Aemeath", "Seal", "Effects" })
         {
-            var key = Path.GetFileNameWithoutExtension(gif);
-            if (!_frameCache.ContainsKey(key))
+            var dir = Path.Combine(_spritesDir, subDir);
+            if (!Directory.Exists(dir))
+                continue;
+
+            foreach (var gif in Directory.EnumerateFiles(dir, "*.gif"))
             {
-                var frames = DecodeGif(gif);
-                if (frames.Length > 0)
-                    _frameCache[key] = frames;
+                var key = Path.GetFileNameWithoutExtension(gif);
+                if (!_frameCache.ContainsKey(key))
+                {
+                    var frames = DecodeGif(gif);
+                    if (frames.Length > 0)
+                        _frameCache[key] = frames;
+                }
             }
         }
     }
@@ -115,6 +130,11 @@ public class AnimationEngine
     }
 
     private void OnTimerTick(object? sender, EventArgs e)
+    {
+        SimulateTick();
+    }
+
+    internal void SimulateTick()
     {
         if (_currentFrames is null)
             return;

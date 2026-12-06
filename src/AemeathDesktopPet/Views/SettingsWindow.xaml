@@ -315,6 +315,38 @@
                 </StackPanel>
               </StackPanel>
             </Border>
+
+            <Border Style="{StaticResource CardBorderStyle}" Margin="0,12,0,0">
+              <StackPanel>
+                <TextBlock Text="Companion Reactions &amp; Fullscreen Behavior" FontWeight="SemiBold" FontSize="14"
+                           Foreground="{DynamicResource AccentCyanTextBrush}" Margin="0,0,0,8"/>
+
+                <CheckBox x:Name="KeepPetAboveFullscreenCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Keep Aemeath visible above borderless fullscreen games &amp; videos" Margin="0,0,0,6"
+                          ToolTip="Works automatically with borderless fullscreen games &amp; fullscreen video; use Borderless Windowed mode in games to see Aemeath on top."
+                          AutomationProperties.AutomationId="SettingsKeepPetAboveFullscreenCheck"/>
+
+                <CheckBox x:Name="AutoClickThroughInFullscreenCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Auto pass-through mouse clicks during fullscreen games" Margin="0,0,0,6"
+                          AutomationProperties.AutomationId="SettingsAutoClickThroughFullscreenCheck"/>
+
+                <CheckBox x:Name="EnableWindowPerchingCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Perch on window title bars &amp; peek above taskbar" Margin="0,0,0,6"
+                          AutomationProperties.AutomationId="SettingsEnableWindowPerchingCheck"/>
+
+                <CheckBox x:Name="EnableCodingCompanionReactionsCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="React with coding animations while IDE / terminal is active" Margin="0,0,0,6"
+                          AutomationProperties.AutomationId="SettingsEnableCodingReactionsCheck"/>
+
+                <CheckBox x:Name="EnableShutdownWaveCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Play goodbye wave animation before hiding or quitting" Margin="0,0,0,6"
+                          AutomationProperties.AutomationId="SettingsEnableShutdownWaveCheck"/>
+
+                <CheckBox x:Name="EnableWeatherReactionsCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Enable ambient weather umbrella reactions (opt-in)"
+                          AutomationProperties.AutomationId="SettingsEnableWeatherReactionsCheck"/>
+              </StackPanel>
+            </Border>
           </StackPanel>
         </ScrollViewer>
       </TabItem>

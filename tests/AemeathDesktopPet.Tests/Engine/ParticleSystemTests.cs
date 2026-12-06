@@ -60,6 +60,11 @@ public class ParticleSystemTests
     [InlineData(ParticleType.Sparkle, "\u2726")]
     [InlineData(ParticleType.SleepZ, "Z")]
     [InlineData(ParticleType.FurPuff, "\u2022")]
+    [InlineData(ParticleType.Steam, "\u2668")]
+    [InlineData(ParticleType.Confetti, "\u2605")]
+    [InlineData(ParticleType.Snowflake, "\u2744")]
+    [InlineData(ParticleType.Raindrop, "\uD83D\uDCA7")]
+    [InlineData(ParticleType.AlertPing, "!")]
     public void Emit_CorrectGlyphForType(ParticleType type, string expectedGlyph)
     {
         var ps = new ParticleSystem();
@@ -106,9 +111,27 @@ public class ParticleSystemTests
         ps.Stop();
     }
 
-    [Fact]
-    public void ParticleType_Has6Values()
+    [Theory]
+    [InlineData(ParticleType.Snowflake)]
+    [InlineData(ParticleType.Raindrop)]
+    public void Emit_WeatherParticles_HaveDownwardGravity(ParticleType weatherType)
     {
-        Assert.Equal(6, Enum.GetValues<ParticleType>().Length);
+        var ps = new ParticleSystem();
+        ps.Emit(weatherType, 100, 100, 1);
+
+        var initialY = ps.Particles[0].Y;
+        var initialVy = ps.Particles[0].VelocityY;
+        Assert.True(initialVy > 0, $"{weatherType} should fall downward (VelocityY > 0)");
+
+        ps.SimulateTick();
+
+        Assert.True(ps.Particles[0].Y > initialY, $"{weatherType} Y should increase on tick");
+        Assert.True(ps.Particles[0].VelocityY > initialVy, $"{weatherType} should accelerate downward");
+    }
+
+    [Fact]
+    public void ParticleType_Has11Values()
+    {
+        Assert.Equal(11, Enum.GetValues<ParticleType>().Length);
     }
 }
