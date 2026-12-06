@@ -20,6 +20,14 @@ public enum CommandCenterSection
     Privacy
 }
 
+public enum NoticeSeverity
+{
+    Info,
+    Success,
+    Warning,
+    Error
+}
+
 public sealed class ConversationMessageVm : INotifyPropertyChanged
 {
     private string _content = "";
@@ -106,6 +114,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
     private readonly Func<IChatService?> _getChatService;
     private readonly Func<BackendProcessManager?> _getBackend;
     private readonly MemoryService? _legacyChatMemory;
+    private readonly Action? _onWorkModeOrPetChanged;
     private readonly System.Windows.Threading.Dispatcher? _uiDispatcher;
     private readonly ReminderAndBriefService _reminders;
     private readonly CapabilityBroker _broker;
@@ -117,10 +126,12 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
     private readonly SidecarIntegrationService _sidecar;
     private readonly object _refreshSync = new();
     private readonly List<System.Windows.Threading.DispatcherOperation> _pendingOps = new();
+    private readonly List<AuditLogEntry> _allAuditEntries = new();
     private int _refreshAllQueued;
 
     private volatile bool _disposed;
     private bool _suppressHostRefresh;
+    private CancellationTokenSource? _activeChatCts;
     private string? _editingMemoryId;
     private string _editingMemoryText = "";
     private string? _editingTaskId;
@@ -130,6 +141,10 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
     private AssistantStatusSnapshot _statusSnapshot;
     private string _briefGreeting = "";
     private string _briefSummary = "";
+    private int _overdueCount;
+    private int _dueTodayCount;
+    private int _meetingsCount;
+    private bool _isPlanningBusy;
     private string _quickReminderInput = "";
     private string _chatInput = "";
     private string _memorySearchQuery = "";
@@ -143,12 +158,14 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
     private string _scratchNoteTitle = "";
     private string _scratchNoteContent = "";
     private string _statusNotice = "";
+    private NoticeSeverity _noticeSeverity = NoticeSeverity.Success;
     private bool _isBusy;
     private string _selectedProfileTag = "local";
     private string _vaultSummary = "";
     private string _sidecarSummary = "";
     private string _knowledgeFolderInput = "";
     private string _knowledgeQuery = "";
+    private string _lastKnowledgeQuery = "";
     private string _connectorPathInput = "";
     private string _contextBudgetLabel = "Context: 0/12k (0%)";
     private string _usageLedgerSummary = "30d LLM: 0 calls";
@@ -156,6 +173,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
     private string _syncSummary = "";
     private string _newAutomationName = "";
     private string _newAutomationSchedule = "60m";
+    private string _auditFilterCategory = "All";
     private VoiceSessionState _voiceState = VoiceSessionState.Idle;
 
     public ObservableCollection<ReminderItem> Reminders { get; } = new();
@@ -185,8 +203,12 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
                 return;
             _selectedThread = value;
             OnPropertyChanged();
+            NotifyIncognitoChanged();
             if (value != null)
+            {
                 LoadThreadMessages(value.Id);
+                RefreshContextBudget();
+            }
         }
     }
 
@@ -197,7 +219,17 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         {
             if (_selectedSection == value)
                 return;
+            var previous = _selectedSection;
             _selectedSection = value;
+
+            // Auto-lock decrypted L3 vault preview when leaving Memory tab
+            if (previous == CommandCenterSection.Memory && HasUnlockedVaultPreview)
+                LockVaultSecrets(silent: true);
+
+            // Auto-clear transient informational notices when navigating to another tab
+            if (_noticeSeverity == NoticeSeverity.Info && !string.IsNullOrEmpty(_statusNotice))
+                DismissNotice();
+
             OnPropertyChanged();
             OnPropertyChanged(nameof(SectionTitle));
             OnPropertyChanged(nameof(SectionSubtitle));
@@ -207,6 +239,12 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
             OnPropertyChanged(nameof(IsApprovalsSelected));
             OnPropertyChanged(nameof(IsMemorySelected));
             OnPropertyChanged(nameof(IsPrivacySelected));
+            OnPropertyChanged(nameof(TodayNavTag));
+            OnPropertyChanged(nameof(ConversationNavTag));
+            OnPropertyChanged(nameof(KnowledgeNavTag));
+            OnPropertyChanged(nameof(ApprovalsNavTag));
+            OnPropertyChanged(nameof(MemoryNavTag));
+            OnPropertyChanged(nameof(PrivacyNavTag));
         }
     }
 
@@ -216,6 +254,17 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
     public bool IsApprovalsSelected => _selectedSection == CommandCenterSection.Approvals;
     public bool IsMemorySelected => _selectedSection == CommandCenterSection.Memory;
     public bool IsPrivacySelected => _selectedSection == CommandCenterSection.Privacy;
+
+    public string TodayNavTag => IsTodaySelected ? "Selected" : "";
+    public string ConversationNavTag => IsConversationSelected ? "Selected" : "";
+    public string KnowledgeNavTag => IsKnowledgeSelected ? "Selected" : "";
+    public string ApprovalsNavTag => IsApprovalsSelected ? "Selected" : "";
+    public string MemoryNavTag => IsMemorySelected ? "Selected" : "";
+    public string PrivacyNavTag => IsPrivacySelected ? "Selected" : "";
+
+    public string ProfileLocalTag => string.Equals(_selectedProfileTag, "local", StringComparison.OrdinalIgnoreCase) ? "Selected" : "";
+    public string ProfileHybridTag => string.Equals(_selectedProfileTag, "hybrid", StringComparison.OrdinalIgnoreCase) ? "Selected" : "";
+    public string ProfileCloudTag => string.Equals(_selectedProfileTag, "cloud", StringComparison.OrdinalIgnoreCase) ? "Selected" : "";
 
     public string SectionTitle => _selectedSection switch
     {
@@ -255,9 +304,164 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
 
     public bool HasActiveContext => ActiveAttachments.Count > 0;
     public bool HasDueReminders => StatusSnapshot.DueRemindersCount > 0;
+    public bool HasPendingApprovals => PendingApprovals.Count > 0;
     public string PendingApprovalsBadge => PendingApprovals.Count > 0 ? PendingApprovals.Count.ToString() : "";
     public string DueRemindersBadge => StatusSnapshot.DueRemindersCount > 0 ? StatusSnapshot.DueRemindersCount.ToString() : "";
     public long MemoryRevision => _host.CanonicalMemory.CurrentRevision;
+
+    // Empty-state computed indicators across all 6 tabs
+    public bool HasNoReminders => Reminders.Count == 0;
+    public bool HasNoConversation => Conversation.Count == 0;
+    public bool HasNoKnowledgeRoots => KnowledgeRoots.Count == 0;
+    public bool HasNoKnowledgeHits => KnowledgeSearchResults.Count == 0 && !string.IsNullOrWhiteSpace(_lastKnowledgeQuery);
+    public string KnowledgeZeroHitText => $"No passages matched \"{_lastKnowledgeQuery}\" in indexed folders.";
+    public bool HasNoConnectors => ConnectorSources.Count == 0 && CalendarEvents.Count == 0 && MailMessages.Count == 0;
+    public bool HasNoApprovals => PendingApprovals.Count == 0;
+    public bool HasNoReceipts => Receipts.Count == 0;
+    public bool HasNoAutomations => AutomationRules.Count == 0;
+    public bool HasNoMemories => Memories.Count == 0;
+    public bool HasNoVaultEntries => VaultEntries.Count == 0;
+
+    // Today structured brief stat pills
+    public int OverdueCount => _overdueCount;
+    public int DueTodayCount => _dueTodayCount;
+    public int MeetingsCount => _meetingsCount;
+    public string OverdueStatLabel => $"Overdue: {_overdueCount}";
+    public string DueTodayStatLabel => $"Today: {_dueTodayCount}";
+    public string MeetingsStatLabel => $"Meetings: {_meetingsCount}";
+    public string ApprovalsStatLabel => $"Approvals: {PendingApprovals.Count}";
+
+    public bool IsPlanningBusy
+    {
+        get => _isPlanningBusy;
+        private set { _isPlanningBusy = value; OnPropertyChanged(); }
+    }
+
+    // Persistent Bottom Status Bar & Theme state
+    public bool IsWorkMode => !_host.Config.Config.EnableDesktopPet && !_host.Config.Config.EnableProactiveChatter;
+    public bool IsPetVisible => _host.Config.Config.EnableDesktopPet;
+    public string WorkModePillLabel => IsWorkMode ? "Work Mode" : "Companion";
+    public string WorkModePillTag => IsWorkMode ? "Amber" : "Cyan";
+    public string PetTogglePillLabel => IsPetVisible ? "Pet On" : "Pet Off";
+    public string PetTogglePillTag => IsPetVisible ? "Cyan" : "Neutral";
+
+    public bool IsActiveThreadIncognito => _selectedThread != null
+        && (_selectedThread.IsIncognito || _host.Coordinator.IsThreadIncognito(_selectedThread.Id));
+    public string IncognitoPillLabel => IsActiveThreadIncognito ? "Incognito ON" : "Incognito";
+    public string IncognitoPillTag => IsActiveThreadIncognito ? "Incognito" : "Neutral";
+    public string IncognitoButtonTag => IsActiveThreadIncognito ? "IncognitoActive" : "";
+
+    public string ActiveProviderSummary
+    {
+        get
+        {
+            var cfg = _host.Config.Config;
+            var profile = cfg.ResolveExecutionProfile();
+            var profilePrefix = profile switch
+            {
+                ExecutionProfile.LocalOnly => "Local-Only",
+                ExecutionProfile.Hybrid => "Hybrid",
+                ExecutionProfile.Cloud => "Cloud",
+                _ => "Local-Only"
+            };
+
+            if (profile == ExecutionProfile.LocalOnly)
+            {
+                if (string.Equals(cfg.AiProvider, "ollama", StringComparison.OrdinalIgnoreCase) &&
+                    OllamaChatService.IsLoopbackEndpoint(cfg.OllamaChatBaseUrl))
+                {
+                    return $"{profilePrefix} · Ollama";
+                }
+                if (string.Equals(cfg.AiProvider, "openai_compat", StringComparison.OrdinalIgnoreCase) &&
+                    OllamaChatService.IsLoopbackEndpoint(cfg.OpenAiCompatBaseUrl))
+                {
+                    return $"{profilePrefix} · Local LLM";
+                }
+                return $"{profilePrefix} · Rule/FTS5";
+            }
+
+            var backend = _host.Sidecar.Manager ?? _getBackend();
+            if (backend is { IsReady: true, IsDegraded: false })
+                return $"{profilePrefix} · Sidecar";
+
+            var providerName = cfg.AiProvider.ToLowerInvariant() switch
+            {
+                "antigravity" => "Antigravity",
+                "ollama" => "Ollama",
+                "openai_compat" => "OpenAI-Compat",
+                "gemini" => "Gemini",
+                "proxy" => "Proxy",
+                _ => "Claude"
+            };
+            return $"{profilePrefix} · {providerName}";
+        }
+    }
+
+    public string ActiveProviderTooltip => $"{ExecutionProfileDisplay} — active provider: {_host.Config.Config.AiProvider}. Click to inspect Privacy & Egress controls.";
+
+    public string SyncStateSummary
+    {
+        get
+        {
+            if (!_host.CrossDeviceSync.IsConfigured)
+                return "Sync: Off";
+            var summary = _host.CrossDeviceSync.LastSyncSummary ?? "";
+            if (summary.Contains("error", StringComparison.OrdinalIgnoreCase) ||
+                summary.Contains("fail", StringComparison.OrdinalIgnoreCase))
+            {
+                return "Sync: Error";
+            }
+            return _host.Config.Config.Sync.EncryptPayload ? "Sync: E2EE" : "Sync: L0-Plain";
+        }
+    }
+
+    public string SyncStateTag
+    {
+        get
+        {
+            if (!_host.CrossDeviceSync.IsConfigured)
+                return "Neutral";
+            var summary = _host.CrossDeviceSync.LastSyncSummary ?? "";
+            if (summary.Contains("error", StringComparison.OrdinalIgnoreCase) ||
+                summary.Contains("fail", StringComparison.OrdinalIgnoreCase))
+            {
+                return "Danger";
+            }
+            return _host.Config.Config.Sync.EncryptPayload ? "Success" : "Amber";
+        }
+    }
+
+    public ResolvedTheme ActiveTheme => ThemeService.CurrentTheme;
+    public string ThemeToggleGlyph => ActiveTheme == ResolvedTheme.Dark ? "\uE706" : "\uE708";
+    public string ThemeToggleLabel => ActiveTheme == ResolvedTheme.Dark ? "Light" : "Dark";
+    public string ThemeToggleTooltip => ActiveTheme == ResolvedTheme.Dark
+        ? "Switch to Holo Daylight (Light theme)"
+        : "Switch to Starlight Night (Dark theme)";
+
+    public string AuditFilterCategory
+    {
+        get => _auditFilterCategory;
+        set
+        {
+            var normalized = string.IsNullOrWhiteSpace(value) ? "All" : value.Trim();
+            if (string.Equals(_auditFilterCategory, normalized, StringComparison.OrdinalIgnoreCase))
+                return;
+            _auditFilterCategory = normalized;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(AuditFilterAllTag));
+            OnPropertyChanged(nameof(AuditFilterPrivacyTag));
+            OnPropertyChanged(nameof(AuditFilterMemoryTag));
+            OnPropertyChanged(nameof(AuditFilterBrokerTag));
+            OnPropertyChanged(nameof(AuditFilterSyncTag));
+            ApplyAuditFilter();
+        }
+    }
+
+    public string AuditFilterAllTag => string.Equals(_auditFilterCategory, "All", StringComparison.OrdinalIgnoreCase) ? "Selected" : "";
+    public string AuditFilterPrivacyTag => string.Equals(_auditFilterCategory, "Privacy", StringComparison.OrdinalIgnoreCase) ? "Selected" : "";
+    public string AuditFilterMemoryTag => string.Equals(_auditFilterCategory, "Memory", StringComparison.OrdinalIgnoreCase) ? "Selected" : "";
+    public string AuditFilterBrokerTag => string.Equals(_auditFilterCategory, "Broker", StringComparison.OrdinalIgnoreCase) ? "Selected" : "";
+    public string AuditFilterSyncTag => string.Equals(_auditFilterCategory, "Sync", StringComparison.OrdinalIgnoreCase) ? "Selected" : "";
 
     public string BriefGreeting
     {
@@ -329,8 +533,28 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
     public string StatusNotice
     {
         get => _statusNotice;
-        private set { _statusNotice = value; OnPropertyChanged(); OnPropertyChanged(nameof(HasStatusNotice)); }
+        private set
+        {
+            _statusNotice = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(HasStatusNotice));
+        }
     }
+
+    public NoticeSeverity NoticeSeverity
+    {
+        get => _noticeSeverity;
+        private set
+        {
+            if (_noticeSeverity == value)
+                return;
+            _noticeSeverity = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(NoticeSeverityTag));
+        }
+    }
+
+    public string NoticeSeverityTag => _noticeSeverity.ToString();
 
     public bool HasStatusNotice => !string.IsNullOrWhiteSpace(_statusNotice);
 
@@ -348,6 +572,11 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
             _ = _host.Sidecar.EnforceExecutionProfileAsync(_host.Config.Config.ResolveExecutionProfile());
             OnPropertyChanged();
             OnPropertyChanged(nameof(ExecutionProfileDisplay));
+            OnPropertyChanged(nameof(ProfileLocalTag));
+            OnPropertyChanged(nameof(ProfileHybridTag));
+            OnPropertyChanged(nameof(ProfileCloudTag));
+            OnPropertyChanged(nameof(ActiveProviderSummary));
+            OnPropertyChanged(nameof(ActiveProviderTooltip));
             RefreshDiagnostics();
             RefreshStatus();
             RefreshAudit();
@@ -545,12 +774,14 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         Func<IChatService?>? getChatService = null,
         Func<BackendProcessManager?>? getBackend = null,
         MemoryService? legacyChatMemory = null,
-        VoiceAssistantSessionService? voiceSessionOverride = null)
+        VoiceAssistantSessionService? voiceSessionOverride = null,
+        Action? onWorkModeOrPetChanged = null)
     {
         _host = host;
         _getChatService = getChatService ?? (() => null);
         _getBackend = getBackend ?? (() => null);
         _legacyChatMemory = legacyChatMemory;
+        _onWorkModeOrPetChanged = onWorkModeOrPetChanged;
         // Bind ONLY to a genuine STA WPF UI thread dispatcher (never a stray MTA ThreadPool dispatcher).
         _uiDispatcher = Thread.CurrentThread.GetApartmentState() == ApartmentState.STA
             ? System.Windows.Threading.Dispatcher.FromThread(Thread.CurrentThread)
@@ -580,6 +811,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         _contextCapture.AttachmentsChanged += OnHostRefreshContext;
         _voiceSession.StateChanged += OnVoiceStateChanged;
         _sidecar.HealthChanged += OnSidecarHealthChanged;
+        ThemeService.ThemeChanged += OnThemeChanged;
     }
 
     private void DispatchUi(Action action)
@@ -690,11 +922,22 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         RefreshStatus();
     });
 
+    private void OnThemeChanged(ResolvedTheme _) => DispatchUi(() =>
+    {
+        OnPropertyChanged(nameof(ActiveTheme));
+        OnPropertyChanged(nameof(ThemeToggleGlyph));
+        OnPropertyChanged(nameof(ThemeToggleLabel));
+        OnPropertyChanged(nameof(ThemeToggleTooltip));
+    });
+
     public void Dispose()
     {
         if (_disposed)
             return;
         _disposed = true;
+        _activeChatCts?.Cancel();
+        _activeChatCts?.Dispose();
+        _activeChatCts = null;
         _reminders.RemindersChanged -= OnHostRefreshAll;
         _broker.StateChanged -= OnHostRefreshAll;
         _canonicalMemory.MemoriesChanged -= OnHostRefreshAll;
@@ -703,6 +946,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         _contextCapture.AttachmentsChanged -= OnHostRefreshContext;
         _voiceSession.StateChanged -= OnVoiceStateChanged;
         _sidecar.HealthChanged -= OnSidecarHealthChanged;
+        ThemeService.ThemeChanged -= OnThemeChanged;
 
         lock (_pendingOps)
         {
@@ -755,6 +999,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         AutomationRules.Clear();
         foreach (var rule in _host.Database.ListAutomationRules())
             AutomationRules.Add(rule);
+        OnPropertyChanged(nameof(HasNoAutomations));
     }
 
     public void RefreshContextBudget(ContextBudgetSnapshot? overrideSnapshot = null)
@@ -892,22 +1137,134 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         {
             _selectedThread = ConversationThreads.FirstOrDefault(t => t.Id == currentId) ?? ConversationThreads.FirstOrDefault();
             OnPropertyChanged(nameof(SelectedThread));
+            NotifyIncognitoChanged();
         }
     }
 
-    public ConversationThreadRecord StartNewConversation(string? title = null)
+    public ConversationThreadRecord StartNewConversation(string? title = null, bool isIncognito = false)
     {
         var thread = new ConversationThreadRecord
         {
-            Title = string.IsNullOrWhiteSpace(title) ? $"Session {DateTime.Now:MM-dd HH:mm}" : title.Trim()
+            Title = string.IsNullOrWhiteSpace(title)
+                ? (isIncognito ? $"Incognito {DateTime.Now:MM-dd HH:mm}" : $"Session {DateTime.Now:MM-dd HH:mm}")
+                : title.Trim(),
+            IsIncognito = isIncognito
         };
         _host.Database.UpsertConversationThread(thread);
+        if (isIncognito)
+            _host.Coordinator.SetThreadIncognitoState(thread.Id, true);
         RefreshConversationThreads();
         _selectedThread = ConversationThreads.FirstOrDefault(t => t.Id == thread.Id) ?? thread;
         OnPropertyChanged(nameof(SelectedThread));
+        NotifyIncognitoChanged();
         LoadThreadMessages(_selectedThread.Id);
-        StatusNotice = $"Started new conversation \"{thread.Title}\".";
+        RefreshContextBudget();
+        SetStatusNotice(
+            isIncognito
+                ? $"Started incognito conversation \"{thread.Title}\" — new messages won't save memories or sync."
+                : $"Started new conversation \"{thread.Title}\".",
+            NoticeSeverity.Info);
         return thread;
+    }
+
+    public ConversationThreadRecord StartNewIncognitoConversation()
+    {
+        var thread = StartNewConversation(isIncognito: true);
+        SelectedSection = CommandCenterSection.Conversation;
+        return thread;
+    }
+
+    public bool ToggleActiveThreadIncognito()
+    {
+        if (_selectedThread == null)
+            StartNewConversation("General Assistant");
+
+        var active = _selectedThread!;
+        var next = !IsActiveThreadIncognito;
+        _host.Coordinator.SetThreadIncognitoState(active.Id, next);
+        active.IsIncognito = next;
+        RefreshConversationThreads();
+        NotifyIncognitoChanged();
+        SetStatusNotice(
+            next
+                ? "Incognito active for new messages — memory extraction, \"remember\", Sidecar writes, and sync are blocked."
+                : "Incognito disabled for new messages — normal memory learning resumed.",
+            NoticeSeverity.Info);
+        RefreshAudit();
+        return next;
+    }
+
+    public void ToggleWorkMode()
+    {
+        var targetMode = IsWorkMode ? "home" : "work";
+        _host.Plugins.ApplyDeviceMode(targetMode, _host.Config.Config);
+        _host.Config.Save();
+        _onWorkModeOrPetChanged?.Invoke();
+
+        SetStatusNotice(
+            targetMode == "work"
+                ? "Work PC Mode enabled — desktop pet, cat, screen awareness, and chatter disabled."
+                : "Home Companion Mode restored — desktop pet and companion persona enabled.",
+            NoticeSeverity.Info);
+        NotifyModeAndStatusProperties();
+        RefreshDiagnostics();
+        RefreshAudit();
+        RefreshStatus();
+    }
+
+    public void TogglePetVisibility()
+    {
+        _host.Config.Config.EnableDesktopPet = !_host.Config.Config.EnableDesktopPet;
+        _host.Config.Save();
+        _onWorkModeOrPetChanged?.Invoke();
+
+        SetStatusNotice(
+            _host.Config.Config.EnableDesktopPet
+                ? "Desktop pet overlay shown."
+                : "Desktop pet overlay hidden.",
+            NoticeSeverity.Info);
+        NotifyModeAndStatusProperties();
+        RefreshDiagnostics();
+        RefreshStatus();
+    }
+
+    public void ToggleTheme()
+    {
+        var next = ThemeService.ToggleDarkLightSetting(ThemeService.CurrentTheme);
+        _host.Config.Config.Theme = next;
+        _host.Config.Save();
+        ThemeService.ApplyTheme(next, _host.Config.Config.ReduceMotion);
+        OnPropertyChanged(nameof(ActiveTheme));
+        OnPropertyChanged(nameof(ThemeToggleGlyph));
+        OnPropertyChanged(nameof(ThemeToggleLabel));
+        OnPropertyChanged(nameof(ThemeToggleTooltip));
+    }
+
+    public void DismissNotice()
+    {
+        StatusNotice = "";
+    }
+
+    private void NotifyIncognitoChanged()
+    {
+        OnPropertyChanged(nameof(IsActiveThreadIncognito));
+        OnPropertyChanged(nameof(IncognitoPillLabel));
+        OnPropertyChanged(nameof(IncognitoPillTag));
+        OnPropertyChanged(nameof(IncognitoButtonTag));
+    }
+
+    private void NotifyModeAndStatusProperties()
+    {
+        OnPropertyChanged(nameof(IsWorkMode));
+        OnPropertyChanged(nameof(IsPetVisible));
+        OnPropertyChanged(nameof(WorkModePillLabel));
+        OnPropertyChanged(nameof(WorkModePillTag));
+        OnPropertyChanged(nameof(PetTogglePillLabel));
+        OnPropertyChanged(nameof(PetTogglePillTag));
+        OnPropertyChanged(nameof(ActiveProviderSummary));
+        OnPropertyChanged(nameof(ActiveProviderTooltip));
+        OnPropertyChanged(nameof(SyncStateSummary));
+        OnPropertyChanged(nameof(SyncStateTag));
     }
 
     public bool DeleteCurrentConversation()
@@ -956,15 +1313,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
             });
         }
 
-        if (Conversation.Count == 0)
-        {
-            Conversation.Add(new ConversationMessageVm
-            {
-                Role = "assistant",
-                ProviderLabel = "Local",
-                Content = "Welcome to Aemeath Command Center~ Ask for your daily brief, schedule a reminder (e.g. 'remind me in 20m to stretch'), attach explicit desktop context, or draft a reversible scratch note."
-            });
-        }
+        OnPropertyChanged(nameof(HasNoConversation));
     }
 
     public void AddQuickReminder()
@@ -1048,6 +1397,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         }
 
         Conversation.Add(new ConversationMessageVm { Role = "user", Content = text });
+        OnPropertyChanged(nameof(HasNoConversation));
         _host.Database.AppendConversationMessage(new ConversationMessageRecord
         {
             ThreadId = activeThread.Id,
@@ -1062,6 +1412,10 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
             _legacyChatMemory?.AddMessage(new ChatMessage("user", llmSafeUserText));
 
         IsBusy = true;
+        _activeChatCts?.Cancel();
+        _activeChatCts?.Dispose();
+        _activeChatCts = new CancellationTokenSource();
+        var turnCt = _activeChatCts.Token;
         RefreshStatus(isThinking: true);
         _suppressHostRefresh = true;
         var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -1087,11 +1441,13 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
                         {
                             Conversation.Add(assistantVm);
                             placeholderAdded = true;
+                            OnPropertyChanged(nameof(HasNoConversation));
                         }
                         assistantVm.Content += chunk;
                     });
                 },
                 threadId: activeThread.Id,
+                ct: turnCt,
                 forceIncognito: turnIsIncognito);
             sw.Stop();
 
@@ -1101,7 +1457,10 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
 
             var isStillSelected = _selectedThread?.Id == activeThread.Id;
             if (isStillSelected && !placeholderAdded)
+            {
                 Conversation.Add(assistantVm);
+                OnPropertyChanged(nameof(HasNoConversation));
+            }
 
             assistantVm.Content = resp.ReplyText;
             assistantVm.ProviderLabel = providerLabel;
@@ -1137,11 +1496,11 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
 
             if (resp.CreatedApprovalTask != null)
             {
-                StatusNotice = $"Action \"{resp.CreatedApprovalTask.Title}\" queued for approval.";
+                SetStatusNotice($"Action \"{resp.CreatedApprovalTask.Title}\" queued for approval.", NoticeSeverity.Warning);
             }
             else if (resp.CreatedReminder != null)
             {
-                StatusNotice = $"Reminder \"{resp.CreatedReminder.Title}\" scheduled.";
+                SetStatusNotice($"Reminder \"{resp.CreatedReminder.Title}\" scheduled.", NoticeSeverity.Success);
             }
 
             if (_host.Config.Config.SpeakCommandCenterReplies &&
@@ -1151,12 +1510,28 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
                 _ = _host.VoiceSession.SpeakTextIfEnabledAsync(resp.ReplyText);
             }
         }
+        catch (OperationCanceledException)
+        {
+            if (placeholderAdded && string.IsNullOrWhiteSpace(assistantVm.Content))
+                Conversation.Remove(assistantVm);
+            SetStatusNotice("Assistant response cancelled.", NoticeSeverity.Info);
+        }
         finally
         {
+            _activeChatCts?.Dispose();
+            _activeChatCts = null;
             _suppressHostRefresh = false;
             IsBusy = false;
+            OnPropertyChanged(nameof(HasNoConversation));
+            NotifyIncognitoChanged();
             RefreshAll();
         }
+    }
+
+    public void CancelActiveChat()
+    {
+        if (_activeChatCts != null && !_activeChatCts.IsCancellationRequested)
+            _activeChatCts.Cancel();
     }
 
     public async Task SendToAntigravityAsync(string? overrideMessage = null)
@@ -1212,7 +1587,11 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         };
     }
 
-    public void SetStatusNotice(string message) => StatusNotice = message;
+    public void SetStatusNotice(string message, NoticeSeverity severity = NoticeSeverity.Success)
+    {
+        NoticeSeverity = severity;
+        StatusNotice = message;
+    }
 
     public void CaptureActiveWindow(IntPtr excludeHwnd)
     {
@@ -1267,7 +1646,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         var body = ScratchNoteContent.Trim();
         if (string.IsNullOrEmpty(title) || string.IsNullOrEmpty(body))
         {
-            StatusNotice = "Enter both a note title and content before proposing.";
+            SetStatusNotice("Enter both a note title and content before proposing.", NoticeSeverity.Warning);
             return;
         }
 
@@ -1279,30 +1658,33 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
 
         ScratchNoteTitle = "";
         ScratchNoteContent = "";
-        StatusNotice = $"Queued reversible note action ({res.Task.Id}) for your approval.";
+        SetStatusNotice($"Queued reversible note action ({res.Task.Id}) for your approval.", NoticeSeverity.Success);
         RefreshAll();
     }
 
     public async Task ApproveTaskAsync(string taskId, string? editedPayload = null)
     {
         var receipt = await _host.Broker.ApproveAndExecuteAsync(taskId, editedPayload);
-        StatusNotice = receipt != null
-            ? $"Executed: {receipt.Summary}"
-            : "Unable to execute task (check Tasks & Approvals).";
+        if (receipt != null)
+            SetStatusNotice($"Executed: {receipt.Summary}", NoticeSeverity.Success);
+        else
+            SetStatusNotice("Unable to execute task (check Tasks & Approvals).", NoticeSeverity.Warning);
         RefreshAll();
     }
 
     public void RejectTask(string taskId)
     {
         if (_host.Broker.Reject(taskId))
-            StatusNotice = "Action rejected and cancelled.";
+            SetStatusNotice("Action rejected and cancelled.", NoticeSeverity.Info);
         RefreshAll();
     }
 
     public async Task UndoReceiptAsync(string receiptId)
     {
         var ok = await _host.Broker.UndoReceiptAsync(receiptId);
-        StatusNotice = ok ? "Action undone and previous state restored." : "Undo unavailable for this receipt.";
+        SetStatusNotice(
+            ok ? "Action undone and previous state restored." : "Undo unavailable for this receipt.",
+            ok ? NoticeSeverity.Success : NoticeSeverity.Warning);
         RefreshAll();
     }
 
@@ -1369,16 +1751,18 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         var secret = NewVaultSecret.Trim();
         if (string.IsNullOrEmpty(title) || string.IsNullOrEmpty(secret))
         {
-            StatusNotice = "Enter both a title and secret content for the L3 Knowledge Vault.";
+            SetStatusNotice("Enter both a title and secret content for the L3 Knowledge Vault.", NoticeSeverity.Warning);
             return;
         }
 
         var entry = _host.CanonicalMemory.AddVaultEntry(title, "private_note", secret);
         NewVaultTitle = "";
         NewVaultSecret = "";
-        StatusNotice = entry != null
-            ? $"Encrypted & stored \"{entry.Title}\" in L3 Knowledge Vault (zero vector, zero auto-recall)."
-            : "Unable to store L3 Vault entry.";
+        SetStatusNotice(
+            entry != null
+                ? $"Encrypted & stored \"{entry.Title}\" in L3 Knowledge Vault (zero vector, zero auto-recall)."
+                : "Unable to store L3 Vault entry.",
+            entry != null ? NoticeSeverity.Success : NoticeSeverity.Error);
         RefreshMemories();
         RefreshAudit();
     }
@@ -1390,16 +1774,19 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         UnlockedVaultPreview = plain != null
             ? $"[{entry?.Title ?? id}] {plain}"
             : "";
-        StatusNotice = plain != null
-            ? $"Unlocked L3 Vault entry \"{entry?.Title ?? id}\" locally in RAM."
-            : "Failed to decrypt L3 Vault entry.";
+        SetStatusNotice(
+            plain != null
+                ? $"Unlocked L3 Vault entry \"{entry?.Title ?? id}\" locally in RAM."
+                : "Failed to decrypt L3 Vault entry.",
+            plain != null ? NoticeSeverity.Info : NoticeSeverity.Error);
         RefreshAudit();
     }
 
-    public void LockVaultSecrets()
+    public void LockVaultSecrets(bool silent = false)
     {
         UnlockedVaultPreview = "";
-        StatusNotice = "Locked L3 Knowledge Vault preview.";
+        if (!silent)
+            SetStatusNotice("Locked L3 Knowledge Vault preview.", NoticeSeverity.Info);
     }
 
     public void DeleteVaultSecret(string id)
@@ -1618,35 +2005,53 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
     public void SearchKnowledge(string? explicitQuery = null)
     {
         var q = (explicitQuery ?? KnowledgeQuery).Trim();
+        _lastKnowledgeQuery = q;
         KnowledgeSearchResults.Clear();
         if (string.IsNullOrEmpty(q))
+        {
+            OnPropertyChanged(nameof(HasNoKnowledgeHits));
+            OnPropertyChanged(nameof(KnowledgeZeroHitText));
             return;
+        }
 
         foreach (var hit in _host.Knowledge.Search(q, limit: 8))
             KnowledgeSearchResults.Add(hit);
 
-        StatusNotice = KnowledgeSearchResults.Count > 0
-            ? $"Found {KnowledgeSearchResults.Count} local document match(es) for \"{q}\"."
-            : $"No indexed documents matched \"{q}\".";
+        OnPropertyChanged(nameof(HasNoKnowledgeHits));
+        OnPropertyChanged(nameof(KnowledgeZeroHitText));
+        SetStatusNotice(
+            KnowledgeSearchResults.Count > 0
+                ? $"Found {KnowledgeSearchResults.Count} local document match(es) for \"{q}\"."
+                : $"No indexed documents matched \"{q}\".",
+            NoticeSeverity.Info);
         RefreshAudit();
     }
 
     public async Task SearchKnowledgeAsync(string? explicitQuery = null)
     {
         var q = (explicitQuery ?? KnowledgeQuery).Trim();
+        _lastKnowledgeQuery = q;
         KnowledgeSearchResults.Clear();
         if (string.IsNullOrEmpty(q))
+        {
+            OnPropertyChanged(nameof(HasNoKnowledgeHits));
+            OnPropertyChanged(nameof(KnowledgeZeroHitText));
             return;
+        }
 
         var hits = await _host.Knowledge.SearchAsync(q, limit: 8);
         foreach (var hit in hits)
             KnowledgeSearchResults.Add(hit);
 
+        OnPropertyChanged(nameof(HasNoKnowledgeHits));
+        OnPropertyChanged(nameof(KnowledgeZeroHitText));
         var telemetry = _host.Knowledge.LastTelemetry;
         var suffix = telemetry != null ? $" ({telemetry.SummaryLabel})" : "";
-        StatusNotice = KnowledgeSearchResults.Count > 0
-            ? $"Found {KnowledgeSearchResults.Count} local document match(es) for \"{q}\"{suffix}."
-            : $"No indexed documents matched \"{q}\".";
+        SetStatusNotice(
+            KnowledgeSearchResults.Count > 0
+                ? $"Found {KnowledgeSearchResults.Count} local document match(es) for \"{q}\"{suffix}."
+                : $"No indexed documents matched \"{q}\".",
+            NoticeSeverity.Info);
         RefreshAudit();
     }
 
@@ -1873,21 +2278,31 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
 
     public async Task GenerateDailySchedulePlanAsync()
     {
-        var activeChat = _host.Sidecar.CreateLiveChatService() ?? _getChatService();
-        var (plan, narrative) = await _host.DailyPlanner.BuildAiEnhancedPlanAsync(activeChat).ConfigureAwait(false);
-        DispatchUi(() =>
+        IsPlanningBusy = true;
+        try
         {
-            BriefSummary = narrative;
-            StatusNotice = $"Daily schedule ready: {plan.Blocks.Count} block(s), {plan.FreeSlots.Count} focus slot(s).";
-        });
+            var activeChat = _host.Sidecar.CreateLiveChatService() ?? _getChatService();
+            var (plan, narrative) = await _host.DailyPlanner.BuildAiEnhancedPlanAsync(activeChat).ConfigureAwait(false);
+            DispatchUi(() =>
+            {
+                BriefSummary = narrative;
+                SetStatusNotice($"Daily schedule ready: {plan.Blocks.Count} block(s), {plan.FreeSlots.Count} focus slot(s).", NoticeSeverity.Success);
+            });
+        }
+        finally
+        {
+            DispatchUi(() => IsPlanningBusy = false);
+        }
     }
 
     public void RolloverOverdueReminders()
     {
         var rolled = _host.DailyPlanner.RolloverOverdueReminders();
-        StatusNotice = rolled.Count > 0
-            ? $"Rolled over {rolled.Count} overdue reminder(s) onto today."
-            : "No overdue reminders from prior days to roll over.";
+        SetStatusNotice(
+            rolled.Count > 0
+                ? $"Rolled over {rolled.Count} overdue reminder(s) onto today."
+                : "No overdue reminders from prior days to roll over.",
+            NoticeSeverity.Info);
         RefreshAll();
     }
 
@@ -1897,9 +2312,11 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         var submitted = await _host.DailyPlanner.ProposePlanScratchNoteAsync(plan).ConfigureAwait(false);
         DispatchUi(() =>
         {
-            StatusNotice = submitted.Task != null
-                ? $"Queued reversible R1 Daily Plan note \"{submitted.Task.Title}\" in Tasks & Approvals."
-                : "Daily Plan note was already queued.";
+            SetStatusNotice(
+                submitted.Task != null
+                    ? $"Queued reversible R1 Daily Plan note \"{submitted.Task.Title}\" in Tasks & Approvals."
+                    : "Daily Plan note was already queued.",
+                NoticeSeverity.Success);
             RefreshApprovalsAndReceipts();
             RefreshStatus();
             SelectedSection = CommandCenterSection.Approvals;
@@ -1908,13 +2325,21 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
 
     public async Task SyncFeishuCalendarAsync()
     {
-        var result = await _host.Feishu.SyncCalendarReadOnlyAsync().ConfigureAwait(false);
-        DispatchUi(() =>
+        IsPlanningBusy = true;
+        try
         {
-            StatusNotice = result.Message;
-            RefreshConnectorsAndToday();
-            RefreshDiagnostics();
-        });
+            var result = await _host.Feishu.SyncCalendarReadOnlyAsync().ConfigureAwait(false);
+            DispatchUi(() =>
+            {
+                SetStatusNotice(result.Message, result.Succeeded ? NoticeSeverity.Success : NoticeSeverity.Warning);
+                RefreshConnectorsAndToday();
+                RefreshDiagnostics();
+            });
+        }
+        finally
+        {
+            DispatchUi(() => IsPlanningBusy = false);
+        }
     }
 
     public async Task SendDailyPlanToFeishuAsync()
@@ -1925,11 +2350,11 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         {
             if (submitted.Task.State == AssistantTaskState.Cancelled)
             {
-                StatusNotice = $"Blocked by Execution Profile: {submitted.Policy.Reason}";
+                SetStatusNotice($"Blocked by Execution Profile: {submitted.Policy.Reason}", NoticeSeverity.Warning);
                 RefreshAudit();
                 return;
             }
-            StatusNotice = $"Queued R3 Feishu Daily Plan card \"{submitted.Task.Title}\" in Tasks & Approvals.";
+            SetStatusNotice($"Queued R3 Feishu Daily Plan card \"{submitted.Task.Title}\" in Tasks & Approvals.", NoticeSeverity.Warning);
             RefreshApprovalsAndReceipts();
             RefreshStatus();
             SelectedSection = CommandCenterSection.Approvals;
@@ -1939,7 +2364,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
     public void SyncDevicesNow()
     {
         var report = _host.CrossDeviceSync.SyncNow();
-        StatusNotice = report.Message;
+        SetStatusNotice(report.Message, report.Succeeded ? NoticeSeverity.Success : NoticeSeverity.Warning);
         RefreshAll();
     }
 
@@ -1977,6 +2402,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         foreach (var r in _host.Knowledge.ListRoots())
             KnowledgeRoots.Add(r);
         OnPropertyChanged(nameof(TotalKnowledgeDocs));
+        OnPropertyChanged(nameof(HasNoKnowledgeRoots));
     }
 
     private void RefreshKnowledgeAndToday()
@@ -1999,6 +2425,8 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         MailMessages.Clear();
         foreach (var m in _host.Connectors.ListMailMessages(limit: 15))
             MailMessages.Add(m);
+
+        OnPropertyChanged(nameof(HasNoConnectors));
     }
 
     private void RefreshConnectorsAndToday()
@@ -2017,9 +2445,21 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
             ? string.Join('\n', lines.Skip(1)).Trim()
             : brief.ToMarkdownSummary();
 
+        _overdueCount = brief.OverdueReminders.Count;
+        _dueTodayCount = brief.TodayReminders.Count;
+        _meetingsCount = brief.UpcomingCalendarEvents?.Count ?? 0;
+        OnPropertyChanged(nameof(OverdueCount));
+        OnPropertyChanged(nameof(DueTodayCount));
+        OnPropertyChanged(nameof(MeetingsCount));
+        OnPropertyChanged(nameof(OverdueStatLabel));
+        OnPropertyChanged(nameof(DueTodayStatLabel));
+        OnPropertyChanged(nameof(MeetingsStatLabel));
+        OnPropertyChanged(nameof(ApprovalsStatLabel));
+
         Reminders.Clear();
         foreach (var item in _host.Reminders.ListActiveReminders())
             Reminders.Add(item);
+        OnPropertyChanged(nameof(HasNoReminders));
     }
 
     private void RefreshContext()
@@ -2048,6 +2488,10 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
             Receipts.Add(receipt);
 
         OnPropertyChanged(nameof(PendingApprovalsBadge));
+        OnPropertyChanged(nameof(HasPendingApprovals));
+        OnPropertyChanged(nameof(ApprovalsStatLabel));
+        OnPropertyChanged(nameof(HasNoApprovals));
+        OnPropertyChanged(nameof(HasNoReceipts));
     }
 
     private void RefreshMemories()
@@ -2070,6 +2514,8 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
 
         OnPropertyChanged(nameof(MemoryRevision));
         OnPropertyChanged(nameof(HasPendingMemoryProposals));
+        OnPropertyChanged(nameof(HasNoMemories));
+        OnPropertyChanged(nameof(HasNoVaultEntries));
     }
 
     private void RefreshDiagnostics()
@@ -2105,13 +2551,54 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
             SidecarSummary = $"Python Sidecar: Degraded on 127.0.0.1:{backend.Port} ({backend.LastError})";
         else
             SidecarSummary = $"Python Sidecar: Unavailable ({backend.LastError ?? "starting"})";
+
+        NotifyModeAndStatusProperties();
     }
 
     private void RefreshAudit()
     {
+        _allAuditEntries.Clear();
+        foreach (var entry in _host.Database.ListAuditLog(80))
+            _allAuditEntries.Add(entry);
+        ApplyAuditFilter();
+    }
+
+    private void ApplyAuditFilter()
+    {
         AuditEntries.Clear();
-        foreach (var entry in _host.Database.ListAuditLog(40))
-            AuditEntries.Add(entry);
+        var filter = _auditFilterCategory;
+        foreach (var entry in _allAuditEntries)
+        {
+            if (string.Equals(filter, "All", StringComparison.OrdinalIgnoreCase) ||
+                MatchesAuditCategory(entry.Category, filter))
+            {
+                AuditEntries.Add(entry);
+            }
+        }
+    }
+
+    private static bool MatchesAuditCategory(string? entryCategory, string filter)
+    {
+        var cat = (entryCategory ?? "").Trim();
+        if (string.Equals(cat, filter, StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        return filter.ToLowerInvariant() switch
+        {
+            "privacy" => cat.Contains("privacy", StringComparison.OrdinalIgnoreCase)
+                || cat.Contains("vault", StringComparison.OrdinalIgnoreCase)
+                || cat.Contains("security", StringComparison.OrdinalIgnoreCase)
+                || cat.Contains("context", StringComparison.OrdinalIgnoreCase),
+            "memory" => cat.Contains("memory", StringComparison.OrdinalIgnoreCase),
+            "broker" => cat.Contains("broker", StringComparison.OrdinalIgnoreCase)
+                || cat.Contains("task", StringComparison.OrdinalIgnoreCase)
+                || cat.Contains("approval", StringComparison.OrdinalIgnoreCase)
+                || cat.Contains("capability", StringComparison.OrdinalIgnoreCase),
+            "sync" => cat.Contains("sync", StringComparison.OrdinalIgnoreCase)
+                || cat.Contains("backup", StringComparison.OrdinalIgnoreCase)
+                || cat.Contains("plugin", StringComparison.OrdinalIgnoreCase),
+            _ => false
+        };
     }
 
     private void RefreshStatus(bool isThinking = false)

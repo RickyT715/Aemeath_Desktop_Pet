@@ -2,1221 +2,1170 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Aemeath Settings"
-        Width="520" Height="580"
+        Width="740" Height="600"
+        MinWidth="680" MinHeight="500"
         WindowStartupLocation="CenterScreen"
-        ResizeMode="NoResize"
-        Background="{StaticResource DarkSlateBrush}">
+        ResizeMode="CanResize"
+        Background="{DynamicResource SurfaceCanvasBrush}"
+        Foreground="{DynamicResource TextPrimaryBrush}"
+        FontFamily="{StaticResource UiFontFamily}"
+        TextOptions.TextFormattingMode="Ideal"
+        AutomationProperties.AutomationId="SettingsWindow"
+        AutomationProperties.Name="Aemeath Settings">
 
-    <Grid>
-        <Grid.RowDefinitions>
-            <RowDefinition Height="*"/>
-            <RowDefinition Height="Auto"/>
-        </Grid.RowDefinitions>
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
 
-        <TabControl Grid.Row="0" Margin="10,10,10,0">
+    <TabControl Grid.Row="0" x:Name="SettingsTabs" Style="{StaticResource ModernTabControlStyle}">
 
-            <!-- General Tab -->
-            <TabItem Header="General">
-                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="16">
-                    <StackPanel>
-                        <TextBlock Text="General" FontWeight="Bold" FontSize="16"
-                                   Foreground="{StaticResource PrimaryPinkBrush}" Margin="0,0,0,12"/>
+      <!-- General Tab -->
+      <TabItem Header="General">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="20,16">
+          <StackPanel>
+            <TextBlock Text="General" FontWeight="Bold" FontSize="18"
+                       Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,12"/>
 
-                        <CheckBox x:Name="StartWithWindowsCheck"
-                                  Content="Start with Windows"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,8"/>
+            <CheckBox x:Name="StartWithWindowsCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                      Content="Start with Windows" Margin="0,0,0,8"/>
 
-                        <CheckBox x:Name="CloseToTrayCheck"
-                                  Content="Close to system tray instead of quitting"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,8"/>
+            <CheckBox x:Name="CloseToTrayCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                      Content="Close to system tray instead of quitting" Margin="0,0,0,10"/>
 
-                        <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,4,0,12"/>
-                        <TextBlock Text="Work PC &amp; Companion Mode (工作电脑 / 桌宠开关)" FontWeight="SemiBold" FontSize="13"
-                                   Foreground="{StaticResource DigitalBlueBrush}" Margin="0,0,0,6"/>
-                        <TextBlock Text="Turn off desktop pet, screenshots, activity tracking, and chatter on work PCs while keeping Schedule Planner, Reminders, Knowledge, and Feishu Assistant active."
-                                   Foreground="#888" FontSize="11" Margin="0,0,0,8" TextWrapping="Wrap"/>
+            <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,12">
+              <StackPanel>
+                <TextBlock Text="Work PC &amp; Companion Mode (工作电脑 / 桌宠开关)" FontWeight="SemiBold" FontSize="14"
+                           Foreground="{DynamicResource AccentCyanTextBrush}" Margin="0,0,0,4"/>
+                <TextBlock Text="Turn off desktop pet, black cat, screenshots, activity tracking, and chatter on work PCs while keeping Schedule Planner, Reminders, Knowledge, and Feishu Assistant active."
+                           Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,0,0,10" TextWrapping="Wrap"/>
 
-                        <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
-                            <Button Content="Apply Work PC Mode" Click="ApplyWorkMode_Click" Padding="10,4" Margin="0,0,8,0"/>
-                            <Button Content="Apply Home Companion Mode" Click="ApplyHomeMode_Click" Padding="10,4"/>
+                <WrapPanel Margin="0,0,0,10">
+                  <Button x:Name="ApplyWorkModeButton" Style="{StaticResource SecondaryButtonStyle}"
+                          Content="Apply Work PC Mode" Click="ApplyWorkMode_Click" Margin="0,0,8,4"
+                          AutomationProperties.AutomationId="ApplyWorkModeButton"/>
+                  <Button x:Name="ApplyHomeModeButton" Style="{StaticResource SecondaryButtonStyle}"
+                          Content="Apply Home Companion Mode" Click="ApplyHomeMode_Click" Margin="0,0,0,4"
+                          AutomationProperties.AutomationId="ApplyHomeModeButton"/>
+                </WrapPanel>
+
+                <CheckBox x:Name="EnableDesktopPetCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Show Desktop Pet &amp; Black Cat overlay (uncheck for Work Mode)" Margin="0,0,0,6"/>
+                <CheckBox x:Name="EnableProactiveChatterCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Enable proactive idle chatter &amp; screen/activity bubbles" Margin="0,0,0,6"/>
+                <CheckBox x:Name="DeferRemindersInFullscreenCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Defer reminder popups during fullscreen apps (never hides pet)"/>
+              </StackPanel>
+            </Border>
+
+            <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,12">
+              <StackPanel>
+                <TextBlock Text="Companion Apps &amp; Behavior" FontWeight="SemiBold" FontSize="14"
+                           Foreground="{DynamicResource AccentCyanTextBrush}" Margin="0,0,0,4"/>
+                <TextBlock Text="Automatically launch companion programs when Aemeath starts."
+                           Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,0,0,10" TextWrapping="Wrap"/>
+
+                <CheckBox x:Name="LaunchMonitorCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Launch Computer &amp; Chrome Monitor on startup" Margin="0,0,0,6"/>
+                <DockPanel Margin="20,0,0,10">
+                  <Button DockPanel.Dock="Right" Style="{StaticResource SecondaryButtonStyle}"
+                          Content="Browse..." Click="BrowseMonitorPath_Click" Margin="8,0,0,0"/>
+                  <TextBox x:Name="MonitorPathBox" Style="{StaticResource ModernTextBoxStyle}"
+                           AutomationProperties.Name="Monitor Launcher Path"/>
+                </DockPanel>
+
+                <CheckBox x:Name="LaunchTodoCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Launch To-Do List / Pomodoro Timer on startup" Margin="0,0,0,6"/>
+                <DockPanel Margin="20,0,0,10">
+                  <Button DockPanel.Dock="Right" Style="{StaticResource SecondaryButtonStyle}"
+                          Content="Browse..." Click="BrowseTodoPath_Click" Margin="8,0,0,0"/>
+                  <TextBox x:Name="TodoPathBox" Style="{StaticResource ModernTextBoxStyle}"
+                           AutomationProperties.Name="To-Do List Launcher Path"/>
+                </DockPanel>
+
+                <TextBlock Text="Behavior Frequency" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="13" Margin="0,4,0,4"/>
+                <ComboBox x:Name="BehaviorFreqCombo" Style="{StaticResource ModernComboBoxStyle}"
+                          Width="160" HorizontalAlignment="Left"
+                          AutomationProperties.Name="Behavior Frequency">
+                  <ComboBoxItem Content="Calm" Tag="calm"/>
+                  <ComboBoxItem Content="Normal" Tag="normal"/>
+                  <ComboBoxItem Content="Active" Tag="active"/>
+                </ComboBox>
+              </StackPanel>
+            </Border>
+
+            <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,12">
+              <StackPanel>
+                <TextBlock Text="Pomodoro &amp; Activity Monitor" FontWeight="SemiBold" FontSize="14"
+                           Foreground="{DynamicResource AccentCyanTextBrush}" Margin="0,0,0,8"/>
+
+                <CheckBox x:Name="EnablePomodoroIntegrationCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Connect to To-Do List / Pomodoro Timer" Margin="0,0,0,4"/>
+                <TextBlock Text="Aemeath reacts to pomodoro timer events and new tasks (restart to reconnect pipe)."
+                           Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="24,0,0,8" TextWrapping="Wrap"/>
+
+                <StackPanel x:Name="PomodoroPromptsPanel" Margin="20,4,0,12">
+                  <TextBlock Text="LLM Prompt Templates (placeholders: {taskTitle}, {duration}, {breakType})"
+                             Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,0,0,8" TextWrapping="Wrap"/>
+
+                  <TextBlock Text="Work Started" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="12" Margin="0,0,0,3"/>
+                  <TextBox x:Name="PomoWorkStartedPromptBox" Style="{StaticResource ModernTextBoxStyle}"
+                           AcceptsReturn="True" TextWrapping="Wrap" Height="56" VerticalContentAlignment="Top" Margin="0,0,0,8"
+                           AutomationProperties.Name="Pomodoro Work Started Prompt"/>
+
+                  <TextBlock Text="Work Finished" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="12" Margin="0,0,0,3"/>
+                  <TextBox x:Name="PomoWorkFinishedPromptBox" Style="{StaticResource ModernTextBoxStyle}"
+                           AcceptsReturn="True" TextWrapping="Wrap" Height="56" VerticalContentAlignment="Top" Margin="0,0,0,8"
+                           AutomationProperties.Name="Pomodoro Work Finished Prompt"/>
+
+                  <TextBlock Text="Break Started" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="12" Margin="0,0,0,3"/>
+                  <TextBox x:Name="PomoBreakStartedPromptBox" Style="{StaticResource ModernTextBoxStyle}"
+                           AcceptsReturn="True" TextWrapping="Wrap" Height="56" VerticalContentAlignment="Top" Margin="0,0,0,8"
+                           AutomationProperties.Name="Pomodoro Break Started Prompt"/>
+
+                  <TextBlock Text="Break Finished" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="12" Margin="0,0,0,3"/>
+                  <TextBox x:Name="PomoBreakFinishedPromptBox" Style="{StaticResource ModernTextBoxStyle}"
+                           AcceptsReturn="True" TextWrapping="Wrap" Height="56" VerticalContentAlignment="Top" Margin="0,0,0,8"
+                           AutomationProperties.Name="Pomodoro Break Finished Prompt"/>
+
+                  <TextBlock Text="Task Added" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="12" Margin="0,0,0,3"/>
+                  <TextBox x:Name="PomoTaskAddedPromptBox" Style="{StaticResource ModernTextBoxStyle}"
+                           AcceptsReturn="True" TextWrapping="Wrap" Height="56" VerticalContentAlignment="Top" Margin="0,0,0,8"
+                           AutomationProperties.Name="Pomodoro Task Added Prompt"/>
+
+                  <Button Style="{StaticResource SecondaryButtonStyle}" Content="Reset to Defaults"
+                          Click="ResetPomoPrompts_Click" HorizontalAlignment="Left"/>
+                </StackPanel>
+
+                <Rectangle Height="1" Fill="{DynamicResource BorderSubtleBrush}" Margin="0,4,0,12"/>
+
+                <CheckBox x:Name="EnableActivityMonitorCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Include recent activity in Aemeath's speech" Margin="0,0,0,4"
+                          Checked="ActivityMonitorToggled" Unchecked="ActivityMonitorToggled"/>
+                <TextBlock Text="When enabled and an AI provider is configured, idle chatter and pomodoro reactions reference recent activity."
+                           Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="24,0,0,8" TextWrapping="Wrap"/>
+
+                <StackPanel x:Name="ActivityMonitorPanel" Margin="20,0,0,12">
+                  <TextBlock Text="Monitor SQLite Database Path" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="12" Margin="0,0,0,4"/>
+                  <DockPanel>
+                    <Button DockPanel.Dock="Right" Style="{StaticResource SecondaryButtonStyle}"
+                            Content="Browse..." Click="BrowseActivityDb_Click" Margin="8,0,0,0"/>
+                    <TextBox x:Name="ActivityDbPathBox" Style="{StaticResource ModernTextBoxStyle}"
+                             AutomationProperties.Name="Activity Monitor Database Path"/>
+                  </DockPanel>
+                </StackPanel>
+
+                <TextBlock Text="Speech Frequency" FontWeight="SemiBold" FontSize="13.5"
+                           Foreground="{DynamicResource AccentCyanTextBrush}" Margin="0,4,0,4"/>
+                <TextBlock Text="Control how often Aemeath speaks during different activities."
+                           Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,0,0,8" TextWrapping="Wrap"/>
+
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="160"/>
+                    <ColumnDefinition Width="*"/>
+                  </Grid.ColumnDefinitions>
+                  <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                  </Grid.RowDefinitions>
+
+                  <TextBlock Grid.Row="0" Grid.Column="0" Text="Pomodoro Work" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" Margin="0,0,0,6"/>
+                  <ComboBox Grid.Row="0" Grid.Column="1" x:Name="FreqPomodoroWorkCombo" Style="{StaticResource ModernComboBoxStyle}" Width="140" HorizontalAlignment="Left" Margin="0,0,0,6">
+                    <ComboBoxItem Content="Silent" Tag="Silent"/>
+                    <ComboBoxItem Content="Rare" Tag="Rare"/>
+                    <ComboBoxItem Content="Normal" Tag="Normal"/>
+                    <ComboBoxItem Content="Chatty" Tag="Chatty"/>
+                  </ComboBox>
+
+                  <TextBlock Grid.Row="1" Grid.Column="0" Text="Pomodoro Break" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" Margin="0,0,0,6"/>
+                  <ComboBox Grid.Row="1" Grid.Column="1" x:Name="FreqPomodoroBreakCombo" Style="{StaticResource ModernComboBoxStyle}" Width="140" HorizontalAlignment="Left" Margin="0,0,0,6">
+                    <ComboBoxItem Content="Silent" Tag="Silent"/>
+                    <ComboBoxItem Content="Rare" Tag="Rare"/>
+                    <ComboBoxItem Content="Normal" Tag="Normal"/>
+                    <ComboBoxItem Content="Chatty" Tag="Chatty"/>
+                  </ComboBox>
+
+                  <TextBlock Grid.Row="2" Grid.Column="0" Text="Gaming" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" Margin="0,0,0,6"/>
+                  <ComboBox Grid.Row="2" Grid.Column="1" x:Name="FreqGamingCombo" Style="{StaticResource ModernComboBoxStyle}" Width="140" HorizontalAlignment="Left" Margin="0,0,0,6">
+                    <ComboBoxItem Content="Silent" Tag="Silent"/>
+                    <ComboBoxItem Content="Rare" Tag="Rare"/>
+                    <ComboBoxItem Content="Normal" Tag="Normal"/>
+                    <ComboBoxItem Content="Chatty" Tag="Chatty"/>
+                  </ComboBox>
+
+                  <TextBlock Grid.Row="3" Grid.Column="0" Text="Watching Videos" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" Margin="0,0,0,6"/>
+                  <ComboBox Grid.Row="3" Grid.Column="1" x:Name="FreqWatchingVideosCombo" Style="{StaticResource ModernComboBoxStyle}" Width="140" HorizontalAlignment="Left" Margin="0,0,0,6">
+                    <ComboBoxItem Content="Silent" Tag="Silent"/>
+                    <ComboBoxItem Content="Rare" Tag="Rare"/>
+                    <ComboBoxItem Content="Normal" Tag="Normal"/>
+                    <ComboBoxItem Content="Chatty" Tag="Chatty"/>
+                  </ComboBox>
+
+                  <TextBlock Grid.Row="4" Grid.Column="0" Text="Studying / Coding" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" Margin="0,0,0,6"/>
+                  <ComboBox Grid.Row="4" Grid.Column="1" x:Name="FreqStudyCodingCombo" Style="{StaticResource ModernComboBoxStyle}" Width="140" HorizontalAlignment="Left" Margin="0,0,0,6">
+                    <ComboBoxItem Content="Silent" Tag="Silent"/>
+                    <ComboBoxItem Content="Rare" Tag="Rare"/>
+                    <ComboBoxItem Content="Normal" Tag="Normal"/>
+                    <ComboBoxItem Content="Chatty" Tag="Chatty"/>
+                  </ComboBox>
+
+                  <TextBlock Grid.Row="5" Grid.Column="0" Text="Default / Idle" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" Margin="0,0,0,6"/>
+                  <ComboBox Grid.Row="5" Grid.Column="1" x:Name="FreqDefaultCombo" Style="{StaticResource ModernComboBoxStyle}" Width="140" HorizontalAlignment="Left" Margin="0,0,0,6">
+                    <ComboBoxItem Content="Silent" Tag="Silent"/>
+                    <ComboBoxItem Content="Rare" Tag="Rare"/>
+                    <ComboBoxItem Content="Normal" Tag="Normal"/>
+                    <ComboBoxItem Content="Chatty" Tag="Chatty"/>
+                  </ComboBox>
+                </Grid>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </ScrollViewer>
+      </TabItem>
+
+      <!-- Appearance Tab (Theme + Reduce Motion + Pet Visuals) -->
+      <TabItem Header="Appearance">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="20,16">
+          <StackPanel>
+            <TextBlock Text="Appearance" FontWeight="Bold" FontSize="18"
+                       Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,12"/>
+
+            <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,12">
+              <StackPanel>
+                <TextBlock Text="Starlight Holo Theme &amp; Accessibility" FontWeight="SemiBold" FontSize="14"
+                           Foreground="{DynamicResource AccentCyanTextBrush}" Margin="0,0,0,8"/>
+
+                <TextBlock Text="Color Theme" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="13" Margin="0,0,0,4"/>
+                <ComboBox x:Name="ThemeCombo" Style="{StaticResource ModernComboBoxStyle}"
+                          Width="260" HorizontalAlignment="Left" Margin="0,0,0,6"
+                          SelectionChanged="ThemeCombo_SelectionChanged"
+                          AutomationProperties.AutomationId="SettingsThemeCombo"
+                          AutomationProperties.Name="Application Color Theme">
+                  <ComboBoxItem Content="Dark — Starlight Night" Tag="dark"/>
+                  <ComboBoxItem Content="Light — Holo Daylight" Tag="light"/>
+                  <ComboBoxItem Content="Follow Windows System" Tag="system"/>
+                </ComboBox>
+                <TextBlock Text="Switches all windows live with WCAG 2.2 AA contrast verified across Light and Dark surfaces."
+                           Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,0,0,10" TextWrapping="Wrap"/>
+
+                <CheckBox x:Name="ReduceMotionCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Reduce motion and UI animations"
+                          AutomationProperties.AutomationId="SettingsReduceMotionCheck"/>
+              </StackPanel>
+            </Border>
+
+            <Border Style="{StaticResource CardBorderStyle}">
+              <StackPanel>
+                <TextBlock Text="Desktop Companion Visuals" FontWeight="SemiBold" FontSize="14"
+                           Foreground="{DynamicResource AccentCyanTextBrush}" Margin="0,0,0,10"/>
+
+                <TextBlock Text="Pet Size" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                <ComboBox x:Name="SizeCombo" Style="{StaticResource ModernComboBoxStyle}"
+                          Width="160" HorizontalAlignment="Left" Margin="0,0,0,10"
+                          AutomationProperties.Name="Pet Sprite Size">
+                  <ComboBoxItem Content="Small (150)" Tag="150"/>
+                  <ComboBoxItem Content="Normal (200)" Tag="200"/>
+                  <ComboBoxItem Content="Large (250)" Tag="250"/>
+                </ComboBox>
+
+                <TextBlock Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4">
+                  <Run Text="Opacity: "/><Run x:Name="OpacityLabel" Text="100%"/>
+                </TextBlock>
+                <Slider x:Name="OpacitySlider" Minimum="30" Maximum="100" Value="100"
+                        TickFrequency="5" IsSnapToTickEnabled="True" Margin="0,0,0,10"
+                        ValueChanged="OpacitySlider_ValueChanged"
+                        AutomationProperties.Name="Pet Window Opacity"/>
+
+                <CheckBox x:Name="EnableGlitchCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Enable digital glitch effect" Margin="0,0,0,10"/>
+
+                <Rectangle Height="1" Fill="{DynamicResource BorderSubtleBrush}" Margin="0,2,0,12"/>
+
+                <CheckBox x:Name="EnableCatCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Enable black cat companion" Margin="0,0,0,8"/>
+
+                <StackPanel Margin="20,0,0,12">
+                  <TextBlock Text="Cat Name" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                  <TextBox x:Name="CatNameBox" Style="{StaticResource ModernTextBoxStyle}"
+                           Width="180" HorizontalAlignment="Left"
+                           AutomationProperties.Name="Black Cat Name"/>
+                </StackPanel>
+
+                <Rectangle Height="1" Fill="{DynamicResource BorderSubtleBrush}" Margin="0,2,0,12"/>
+
+                <CheckBox x:Name="EnableAmbientPlanesCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Enable ambient paper planes" Margin="0,0,0,8"/>
+
+                <StackPanel Margin="20,0,0,0">
+                  <TextBlock Text="Plane frequency (minutes)" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                  <ComboBox x:Name="PlaneFreqCombo" Style="{StaticResource ModernComboBoxStyle}"
+                            Width="120" HorizontalAlignment="Left"
+                            AutomationProperties.Name="Paper Plane Frequency">
+                    <ComboBoxItem Content="3" Tag="3"/>
+                    <ComboBoxItem Content="5" Tag="5"/>
+                    <ComboBoxItem Content="8" Tag="8"/>
+                    <ComboBoxItem Content="10" Tag="10"/>
+                  </ComboBox>
+                </StackPanel>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </ScrollViewer>
+      </TabItem>
+
+      <!-- Music Tab -->
+      <TabItem Header="Music">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="20,16">
+          <StackPanel>
+            <TextBlock Text="Music" FontWeight="Bold" FontSize="18"
+                       Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,12"/>
+
+            <Border Style="{StaticResource CardBorderStyle}">
+              <StackPanel>
+                <TextBlock Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,6">
+                  <Run Text="Music Folder "/><Run x:Name="SongCountLabel" Text="" Foreground="{DynamicResource AccentCyanTextBrush}"/>
+                </TextBlock>
+                <DockPanel>
+                  <Button DockPanel.Dock="Right" Style="{StaticResource SecondaryButtonStyle}"
+                          Content="Browse..." Click="BrowseFolder_Click" Margin="8,0,0,0"/>
+                  <TextBox x:Name="MusicFolderBox" Style="{StaticResource ModernTextBoxStyle}"
+                           IsReadOnly="True" AutomationProperties.Name="Music Folder Path"/>
+                </DockPanel>
+                <TextBlock Text="Aemeath plays random songs from this folder when she sings."
+                           Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,6,0,0" TextWrapping="Wrap"/>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </ScrollViewer>
+      </TabItem>
+
+      <!-- AI Tab -->
+      <TabItem Header="AI">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="20,16">
+          <StackPanel>
+            <TextBlock Text="AI Chat &amp; Unified Persona" FontWeight="Bold" FontSize="18"
+                       Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,12"/>
+
+            <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,12">
+              <StackPanel>
+                <TextBlock Text="Execution Profile (Explicit Egress Control)" Foreground="{DynamicResource TextPrimaryBrush}" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                <ComboBox x:Name="ExecutionProfileCombo" Style="{StaticResource ModernComboBoxStyle}"
+                          Width="280" HorizontalAlignment="Left" Margin="0,0,0,6"
+                          AutomationProperties.Name="Execution Profile">
+                  <ComboBoxItem Content="Local-Only (Zero Cloud Egress)" Tag="local"/>
+                  <ComboBoxItem Content="Hybrid (Local + Opt-in Cloud)" Tag="hybrid"/>
+                  <ComboBoxItem Content="Cloud (Full Cloud + Sidecar)" Tag="cloud"/>
+                </ComboBox>
+                <TextBlock x:Name="VaultStatusLabel" Text="Secrets encrypted via Windows DPAPI Vault"
+                           Foreground="{DynamicResource AccentSuccessTextBrush}" FontSize="12" Margin="0,0,0,12" TextWrapping="Wrap"/>
+
+                <TextBlock Text="AI Provider" Foreground="{DynamicResource TextPrimaryBrush}" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                <ComboBox x:Name="AiProviderCombo" Style="{StaticResource ModernComboBoxStyle}"
+                          Width="300" HorizontalAlignment="Left"
+                          SelectionChanged="AiProviderCombo_SelectionChanged"
+                          AutomationProperties.Name="AI Provider">
+                  <ComboBoxItem Content="Antigravity (agy CLI / App)" Tag="antigravity"/>
+                  <ComboBoxItem Content="Ollama (Local Loopback)" Tag="ollama"/>
+                  <ComboBoxItem Content="OpenAI-Compatible (OpenAI/DeepSeek/LM Studio)" Tag="openai_compat"/>
+                  <ComboBoxItem Content="Claude (Anthropic)" Tag="claude"/>
+                  <ComboBoxItem Content="Gemini (Google)" Tag="gemini"/>
+                  <ComboBoxItem Content="Claude Code Proxy" Tag="proxy"/>
+                </ComboBox>
+              </StackPanel>
+            </Border>
+
+            <!-- Provider Config Card -->
+            <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,12">
+              <StackPanel>
+                <StackPanel x:Name="AntigravityPanel" Margin="0,0,0,12">
+                  <TextBlock Text="Antigravity (Official agy CLI &amp; Local ConversationService)" Foreground="{DynamicResource AccentCyanTextBrush}" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                  <TextBlock Text="Model Tier / ID" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                  <ComboBox x:Name="AntigravityModelCombo" Style="{StaticResource ModernComboBoxStyle}" Width="260" HorizontalAlignment="Left" Margin="0,0,0,8">
+                    <ComboBoxItem Content="Auto (Flash Lite / Flash)" Tag="auto"/>
+                    <ComboBoxItem Content="Flash (Default)" Tag="flash"/>
+                    <ComboBoxItem Content="Flash Lite (Fast)" Tag="flash_lite"/>
+                    <ComboBoxItem Content="Pro (Deep Reasoning)" Tag="pro"/>
+                  </ComboBox>
+                  <TextBlock Text="agy CLI Executable Path" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                  <TextBox x:Name="AntigravityCliPathBox" Style="{StaticResource ModernTextBoxStyle}" Margin="0,0,0,8"
+                           AutomationProperties.Name="Antigravity CLI Path"/>
+                  <CheckBox x:Name="AntigravityAllowConvServiceCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                            Content="Allow local ConversationService dispatch into Antigravity App" Margin="0,0,0,4"/>
+                  <TextBlock x:Name="AntigravityStatusLabel"
+                             Text="Requires Hybrid/Cloud Execution Profile. Sends full Aemeath context + message via official agy CLI or ConversationService."
+                             Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                </StackPanel>
+
+                <Rectangle Height="1" Fill="{DynamicResource BorderSubtleBrush}" Margin="0,0,0,12"/>
+
+                <StackPanel x:Name="OllamaChatPanel" Margin="0,0,0,12">
+                  <TextBlock Text="Ollama Local Endpoint (Permitted in Local-Only)" Foreground="{DynamicResource AccentCyanTextBrush}" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                  <TextBox x:Name="OllamaChatBaseUrlBox" Style="{StaticResource ModernTextBoxStyle}" Margin="0,0,0,8"
+                           AutomationProperties.Name="Ollama Base URL"/>
+                  <TextBlock Text="Ollama Chat Model" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                  <TextBox x:Name="OllamaChatModelBox" Style="{StaticResource ModernTextBoxStyle}"
+                           AutomationProperties.Name="Ollama Chat Model"/>
+                  <TextBlock Text="Default: http://127.0.0.1:11434 · e.g. qwen2.5:7b, llama3.1:8b (strictly loopback-only)."
+                             Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                </StackPanel>
+
+                <Rectangle Height="1" Fill="{DynamicResource BorderSubtleBrush}" Margin="0,0,0,12"/>
+
+                <StackPanel x:Name="OpenAiCompatPanel" Margin="0,0,0,12">
+                  <TextBlock Text="OpenAI-Compatible Base URL" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                  <TextBox x:Name="OpenAiCompatBaseUrlBox" Style="{StaticResource ModernTextBoxStyle}" Margin="0,0,0,8"
+                           AutomationProperties.Name="OpenAI Compatible Base URL"/>
+                  <TextBlock Text="Model Name" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                  <TextBox x:Name="OpenAiCompatModelBox" Style="{StaticResource ModernTextBoxStyle}" Margin="0,0,0,8"
+                           AutomationProperties.Name="OpenAI Compatible Model Name"/>
+                  <TextBlock Text="API Key (DPAPI encrypted, optional for local LM Studio/vLLM)" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                  <PasswordBox x:Name="OpenAiCompatApiKeyBox" Style="{StaticResource ModernPasswordBoxStyle}"
+                               AutomationProperties.Name="OpenAI Compatible API Key"/>
+                </StackPanel>
+
+                <Rectangle Height="1" Fill="{DynamicResource BorderSubtleBrush}" Margin="0,0,0,12"/>
+
+                <StackPanel x:Name="ClaudeKeyPanel" Margin="0,0,0,12">
+                  <TextBlock Text="Claude API Key" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                  <DockPanel>
+                    <Button DockPanel.Dock="Right" x:Name="ToggleKeyBtn" Style="{StaticResource SecondaryButtonStyle}"
+                            Content="Show" Click="ToggleApiKey_Click" Margin="8,0,0,0"/>
+                    <Grid>
+                      <PasswordBox x:Name="ApiKeyBox" Style="{StaticResource ModernPasswordBoxStyle}"
+                                   AutomationProperties.Name="Claude API Key"/>
+                      <TextBox x:Name="ApiKeyPlainBox" Style="{StaticResource ModernTextBoxStyle}" Visibility="Collapsed"
+                               AutomationProperties.Name="Claude API Key Plain"/>
+                    </Grid>
+                  </DockPanel>
+                  <TextBlock Text="Get your key at console.anthropic.com. Leave empty for offline mode."
+                             Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                </StackPanel>
+
+                <StackPanel x:Name="GeminiKeyPanel" Margin="0,0,0,12">
+                  <TextBlock Text="Gemini API Key" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                  <DockPanel>
+                    <Button DockPanel.Dock="Right" x:Name="ToggleGeminiKeyBtn" Style="{StaticResource SecondaryButtonStyle}"
+                            Content="Show" Click="ToggleGeminiApiKey_Click" Margin="8,0,0,0"/>
+                    <Grid>
+                      <PasswordBox x:Name="GeminiApiKeyBox" Style="{StaticResource ModernPasswordBoxStyle}"
+                                   AutomationProperties.Name="Gemini API Key"/>
+                      <TextBox x:Name="GeminiApiKeyPlainBox" Style="{StaticResource ModernTextBoxStyle}" Visibility="Collapsed"
+                               AutomationProperties.Name="Gemini API Key Plain"/>
+                    </Grid>
+                  </DockPanel>
+                  <TextBlock Text="Get your key at aistudio.google.com. Leave empty for offline mode."
+                             Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                </StackPanel>
+
+                <StackPanel x:Name="ProxyPanel">
+                  <TextBlock Text="Proxy Base URL" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                  <TextBox x:Name="ProxyBaseUrlBox" Style="{StaticResource ModernTextBoxStyle}"
+                           AutomationProperties.Name="Claude Proxy Base URL"/>
+                  <TextBlock Text="Default: http://localhost:42069. The proxy must be running."
+                             Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,4,0,8" TextWrapping="Wrap"/>
+
+                  <TextBlock Text="Proxy Model" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                  <ComboBox x:Name="ProxyModelCombo" Style="{StaticResource ModernComboBoxStyle}" Width="260" HorizontalAlignment="Left">
+                    <ComboBoxItem Content="Claude Sonnet 4.5" Tag="claude-sonnet-4-5-20250929"/>
+                    <ComboBoxItem Content="Claude Sonnet 4" Tag="claude-sonnet-4-20250514"/>
+                    <ComboBoxItem Content="Claude Opus 4" Tag="claude-opus-4-20250514"/>
+                    <ComboBoxItem Content="Claude Haiku 3.5" Tag="claude-3-5-haiku-20241022"/>
+                  </ComboBox>
+                </StackPanel>
+              </StackPanel>
+            </Border>
+
+            <!-- Unified Persona Card -->
+            <Border Style="{StaticResource CardBorderStyle}">
+              <StackPanel>
+                <CheckBox x:Name="EnableSingingBubblesCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Show singing speech bubbles" Margin="0,0,0,12"/>
+
+                <TextBlock Text="Unified Persona (统一角色人格)" FontWeight="SemiBold" FontSize="14"
+                           Foreground="{DynamicResource AccentPinkTextBrush}" Margin="0,0,0,4"/>
+                <TextBlock Text="Shared across Pet Chat, Command Center, Antigravity handoff, Python sidecar, and Cross-Device Sync."
+                           Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,0,0,10" TextWrapping="Wrap"/>
+
+                <TextBlock Text="Persona Preset" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                <ComboBox x:Name="PersonaPresetCombo" Style="{StaticResource ModernComboBoxStyle}" Width="300" HorizontalAlignment="Left" Margin="0,0,0,8">
+                  <ComboBoxItem Content="Aemeath Companion (爱弥斯·伴侣默认)" Tag="aemeath_companion"/>
+                  <ComboBoxItem Content="Aemeath Work Focus (爱弥斯·办公专注)" Tag="aemeath_work"/>
+                  <ComboBoxItem Content="Custom Persona (自定义人设)" Tag="custom"/>
+                </ComboBox>
+
+                <TextBlock Text="Assistant Display Name" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                <TextBox x:Name="PersonaDisplayNameBox" Style="{StaticResource ModernTextBoxStyle}"
+                         Width="280" HorizontalAlignment="Left" Margin="0,0,0,10"
+                         AutomationProperties.Name="Assistant Display Name"/>
+
+                <CheckBox x:Name="PersonaUseEmotesCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Use *action emotes* in character replies" Margin="0,0,0,6"/>
+                <CheckBox x:Name="PersonaIncludeStatsCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Include mood / energy / affection stats in prompt" Margin="0,0,0,10"/>
+
+                <TextBlock Text="Custom System Prompt (used when Preset = Custom)" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                <TextBox x:Name="PersonaCustomPromptBox" Style="{StaticResource ModernTextBoxStyle}"
+                         Height="96" TextWrapping="Wrap" AcceptsReturn="True" VerticalContentAlignment="Top"
+                         VerticalScrollBarVisibility="Auto"
+                         AutomationProperties.Name="Custom System Prompt"/>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </ScrollViewer>
+      </TabItem>
+
+      <!-- Voice Tab -->
+      <TabItem Header="Voice">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="20,16">
+          <StackPanel>
+            <TextBlock Text="Voice (STT &amp; TTS)" FontWeight="Bold" FontSize="18"
+                       Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,12"/>
+
+            <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,12">
+              <StackPanel>
+                <TextBlock Text="Voice Input (Speech-to-Text)" FontWeight="SemiBold" FontSize="14.5"
+                           Foreground="{DynamicResource AccentCyanTextBrush}" Margin="0,0,0,8"/>
+
+                <CheckBox x:Name="EnableVoiceInputCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Enable voice input (push-to-talk)" Margin="0,0,0,8"
+                          Checked="VoiceInputToggled" Unchecked="VoiceInputToggled"/>
+
+                <StackPanel x:Name="VoiceInputPanel" Margin="20,0,0,0">
+                  <TextBlock Text="STT Provider" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                  <ComboBox x:Name="SttProviderCombo" Style="{StaticResource ModernComboBoxStyle}" Width="260" HorizontalAlignment="Left"
+                            SelectionChanged="SttProviderCombo_SelectionChanged">
+                    <ComboBoxItem Content="Local Whisper (whisper.cpp — Offline)" Tag="local_whisper"/>
+                    <ComboBoxItem Content="Whisper (OpenAI)" Tag="whisper"/>
+                    <ComboBoxItem Content="Gemini (Google)" Tag="gemini"/>
+                  </ComboBox>
+
+                  <StackPanel x:Name="LocalWhisperPanel" Margin="0,8,0,0" Visibility="Collapsed">
+                    <TextBlock Text="Local Whisper Loopback URL (Permitted in Local-Only)" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                    <TextBox x:Name="LocalWhisperUrlBox" Style="{StaticResource ModernTextBoxStyle}"
+                             AutomationProperties.Name="Local Whisper URL"/>
+                    <TextBlock Text="Compatible with whisper.cpp server or faster-whisper-server (e.g. http://127.0.0.1:8178)."
+                               Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                  </StackPanel>
+
+                  <StackPanel x:Name="WhisperKeyPanel" Margin="0,8,0,0">
+                    <TextBlock Text="Whisper (OpenAI) API Key" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                    <PasswordBox x:Name="WhisperApiKeyBox" Style="{StaticResource ModernPasswordBoxStyle}"
+                                 AutomationProperties.Name="Whisper API Key"/>
+                    <TextBlock Text="Uses OpenAI Whisper API for transcription."
+                               Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                  </StackPanel>
+
+                  <TextBlock Text="When using Gemini STT, your Gemini API key from the AI tab is used."
+                             x:Name="GeminiSttNote" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,8,0,0"
+                             TextWrapping="Wrap" Visibility="Collapsed"/>
+
+                  <TextBlock Text="Language" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,10,0,4"/>
+                  <ComboBox x:Name="SttLanguageCombo" Style="{StaticResource ModernComboBoxStyle}" Width="160" HorizontalAlignment="Left">
+                    <ComboBoxItem Content="English" Tag="en"/>
+                    <ComboBoxItem Content="Chinese" Tag="zh"/>
+                    <ComboBoxItem Content="Japanese" Tag="ja"/>
+                    <ComboBoxItem Content="Korean" Tag="ko"/>
+                    <ComboBoxItem Content="Spanish" Tag="es"/>
+                    <ComboBoxItem Content="French" Tag="fr"/>
+                    <ComboBoxItem Content="German" Tag="de"/>
+                  </ComboBox>
+
+                  <CheckBox x:Name="VoiceIncludeScreenshotCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                            Content="Include screenshot with voice messages" Margin="0,10,0,4"/>
+                  <TextBlock Text="Captures a screenshot and sends it along with the transcribed text to the AI."
+                             Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="24,0,0,0" TextWrapping="Wrap"/>
+
+                  <TextBlock Text="Push-to-Talk Hotkey" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,10,0,4"/>
+                  <TextBox x:Name="HotkeyBox" Style="{StaticResource ModernTextBoxStyle}" Width="180" HorizontalAlignment="Left"
+                           IsReadOnly="True" Cursor="Hand"
+                           PreviewKeyDown="HotkeyBox_PreviewKeyDown"
+                           GotFocus="HotkeyBox_GotFocus"
+                           LostFocus="HotkeyBox_LostFocus"
+                           AutomationProperties.Name="Push to Talk Hotkey"/>
+                  <TextBlock Text="Click and press a key combo to set the hotkey."
+                             Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                </StackPanel>
+              </StackPanel>
+            </Border>
+
+            <!-- TTS Section -->
+            <Border Style="{StaticResource CardBorderStyle}">
+              <StackPanel>
+                <TextBlock Text="Text-to-Speech" FontWeight="SemiBold" FontSize="14.5"
+                           Foreground="{DynamicResource AccentAmberTextBrush}" Margin="0,0,0,8"/>
+
+                <CheckBox x:Name="EnableTtsCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Enable text-to-speech" Margin="0,0,0,8"
+                          Checked="TtsToggled" Unchecked="TtsToggled"/>
+
+                <StackPanel x:Name="TtsPanel" Margin="20,0,0,0">
+                  <TextBlock Text="Provider" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                  <ComboBox x:Name="TtsProviderCombo" Style="{StaticResource ModernComboBoxStyle}" Width="260" HorizontalAlignment="Left"
+                            SelectionChanged="TtsProviderCombo_SelectionChanged">
+                    <ComboBoxItem Content="Local Neural TTS (Kokoro — Offline)" Tag="local_tts"/>
+                    <ComboBoxItem Content="Edge TTS (Free)" Tag="edgetts"/>
+                    <ComboBoxItem Content="GPT-SoVITS (Local)" Tag="gptsovits"/>
+                    <ComboBoxItem Content="ElevenLabs (Cloud)" Tag="elevenlabs"/>
+                    <ComboBoxItem Content="Fish Audio (Cloud)" Tag="fishaudio"/>
+                    <ComboBoxItem Content="OpenAI TTS (Cloud)" Tag="openaitts"/>
+                  </ComboBox>
+
+                  <StackPanel x:Name="LocalTtsPanel" Margin="0,8,0,0" Visibility="Collapsed">
+                    <TextBlock Text="Local TTS Engine" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                    <ComboBox x:Name="LocalTtsEngineCombo" Style="{StaticResource ModernComboBoxStyle}" Width="280" HorizontalAlignment="Left" Margin="0,0,0,6">
+                      <ComboBoxItem Content="OpenAI-Compat / Kokoro / Sherpa" Tag="openai_compat"/>
+                      <ComboBoxItem Content="CosyVoice 2 (Low-Latency Zero-Shot)" Tag="cosyvoice2"/>
+                      <ComboBoxItem Content="IndexTTS2 (Dynamic Emotion Control)" Tag="indextts2"/>
+                    </ComboBox>
+                    <TextBlock Text="Local TTS Loopback URL (Permitted in Local-Only)" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                    <TextBox x:Name="LocalTtsUrlBox" Style="{StaticResource ModernTextBoxStyle}" Margin="0,0,0,6" AutomationProperties.Name="Local TTS URL"/>
+                    <TextBlock Text="Model Name (e.g. kokoro)" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                    <TextBox x:Name="LocalTtsModelBox" Style="{StaticResource ModernTextBoxStyle}" Margin="0,0,0,6" AutomationProperties.Name="Local TTS Model"/>
+                    <TextBlock Text="Voice ID / Speaker (e.g. af_bella, zf_xiaobei, aemeath)" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                    <TextBox x:Name="LocalTtsVoiceBox" Style="{StaticResource ModernTextBoxStyle}" Margin="0,0,0,6" AutomationProperties.Name="Local TTS Voice"/>
+                    <TextBlock Text="Reference Audio Path (for CosyVoice 2 / IndexTTS2)" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                    <TextBox x:Name="LocalTtsRefAudioBox" Style="{StaticResource ModernTextBoxStyle}" Margin="0,0,0,6" AutomationProperties.Name="Local TTS Reference Audio Path"/>
+                    <TextBlock Text="Reference Prompt Text (for CosyVoice 2 zero-shot)" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                    <TextBox x:Name="LocalTtsPromptTextBox" Style="{StaticResource ModernTextBoxStyle}" AutomationProperties.Name="Local TTS Reference Prompt"/>
+                  </StackPanel>
+
+                  <StackPanel x:Name="EdgeTtsPanel" Margin="0,8,0,0">
+                    <TextBlock Text="Voice Name" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                    <TextBox x:Name="EdgeTtsVoiceBox" Style="{StaticResource ModernTextBoxStyle}" AutomationProperties.Name="Edge TTS Voice Name"/>
+                    <TextBlock Text="e.g. en-US-AvaMultilingualNeural, zh-CN-XiaoxiaoNeural"
+                               Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                  </StackPanel>
+
+                  <StackPanel x:Name="SovitsPanel" Margin="0,8,0,0">
+                    <TextBlock Text="GPT-SoVITS Server URL" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                    <TextBox x:Name="SovitsUrlBox" Style="{StaticResource ModernTextBoxStyle}" AutomationProperties.Name="GPT SoVITS URL"/>
+                    <TextBlock Text="URL of your local GPT-SoVITS server (e.g. http://localhost:9880)"
+                               Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"/>
+
+                    <Rectangle Height="1" Fill="{DynamicResource BorderSubtleBrush}" Margin="0,12,0,8"/>
+                    <TextBlock Text="Model Profiles" FontWeight="SemiBold" FontSize="13"
+                               Foreground="{DynamicResource AccentAmberTextBrush}" Margin="0,0,0,6"/>
+
+                    <DockPanel Margin="0,0,0,8">
+                      <Button DockPanel.Dock="Right" Style="{StaticResource SubtleDangerButtonStyle}"
+                              Content="Delete" Click="SovitsDeleteProfile_Click" Margin="6,0,0,0"/>
+                      <Button DockPanel.Dock="Right" Style="{StaticResource SecondaryButtonStyle}"
+                              Content="Add" Click="SovitsAddProfile_Click" Margin="6,0,0,0"/>
+                      <ComboBox x:Name="SovitsProfileCombo" Style="{StaticResource ModernComboBoxStyle}"
+                                SelectionChanged="SovitsProfileCombo_SelectionChanged"/>
+                    </DockPanel>
+
+                    <StackPanel x:Name="SovitsProfileEditor">
+                      <TextBlock Text="Profile Name" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                      <TextBox x:Name="SovitsProfileNameBox" Style="{StaticResource ModernTextBoxStyle}" Margin="0,0,0,8" AutomationProperties.Name="SoVITS Profile Name"/>
+
+                      <TextBlock Text="GPT Weights Path (.ckpt)" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                      <DockPanel Margin="0,0,0,8">
+                        <Button DockPanel.Dock="Right" Style="{StaticResource SecondaryButtonStyle}" Content="..." Click="BrowseGptWeights_Click" Margin="6,0,0,0"/>
+                        <TextBox x:Name="SovitsGptWeightsBox" Style="{StaticResource ModernTextBoxStyle}" AutomationProperties.Name="GPT Weights Path"/>
+                      </DockPanel>
+
+                      <TextBlock Text="SoVITS Weights Path (.pth)" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                      <DockPanel Margin="0,0,0,8">
+                        <Button DockPanel.Dock="Right" Style="{StaticResource SecondaryButtonStyle}" Content="..." Click="BrowseSovitsWeights_Click" Margin="6,0,0,0"/>
+                        <TextBox x:Name="SovitsSovitsWeightsBox" Style="{StaticResource ModernTextBoxStyle}" AutomationProperties.Name="SoVITS Weights Path"/>
+                      </DockPanel>
+
+                      <TextBlock Text="Reference Audio Path" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                      <DockPanel Margin="0,0,0,8">
+                        <Button DockPanel.Dock="Right" Style="{StaticResource SecondaryButtonStyle}" Content="..." Click="BrowseRefAudio_Click" Margin="6,0,0,0"/>
+                        <TextBox x:Name="SovitsRefAudioBox" Style="{StaticResource ModernTextBoxStyle}" AutomationProperties.Name="SoVITS Reference Audio Path"/>
+                      </DockPanel>
+
+                      <TextBlock Text="Prompt Text (transcription of reference audio)" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                      <TextBox x:Name="SovitsPromptTextBox" Style="{StaticResource ModernTextBoxStyle}" Margin="0,0,0,8" AutomationProperties.Name="SoVITS Prompt Text"/>
+
+                      <WrapPanel Margin="0,0,0,8">
+                        <StackPanel Margin="0,0,16,4">
+                          <TextBlock Text="Prompt Language" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                          <ComboBox x:Name="SovitsPromptLangCombo" Style="{StaticResource ModernComboBoxStyle}" Width="140">
+                            <ComboBoxItem Content="Auto" Tag="auto"/>
+                            <ComboBoxItem Content="Chinese" Tag="zh"/>
+                            <ComboBoxItem Content="English" Tag="en"/>
+                            <ComboBoxItem Content="Japanese" Tag="ja"/>
+                            <ComboBoxItem Content="Korean" Tag="ko"/>
+                          </ComboBox>
                         </StackPanel>
-
-                        <CheckBox x:Name="EnableDesktopPetCheck"
-                                  Content="Show Desktop Pet &amp; Black Cat overlay (uncheck for Assistant-Only Work Mode)"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,6"/>
-                        <CheckBox x:Name="EnableProactiveChatterCheck"
-                                  Content="Enable proactive idle chatter &amp; screen/activity bubbles"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,6"/>
-                        <CheckBox x:Name="DeferRemindersInFullscreenCheck"
-                                  Content="Defer reminder popups during fullscreen games/videos (default off)"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,8"/>
-
-                        <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,4,0,12"/>
-                        <TextBlock Text="Companion Apps" FontWeight="SemiBold" FontSize="13"
-                                   Foreground="{StaticResource DigitalBlueBrush}" Margin="0,0,0,6"/>
-                        <TextBlock Text="Automatically launch companion programs when the pet starts."
-                                   Foreground="#888" FontSize="11" Margin="0,0,0,8" TextWrapping="Wrap"/>
-
-                        <CheckBox x:Name="LaunchMonitorCheck"
-                                  Content="Launch Computer &amp; Chrome Monitor on startup"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                        <DockPanel Margin="20,0,0,8">
-                            <Button DockPanel.Dock="Right" Content="Browse..." Click="BrowseMonitorPath_Click"
-                                    Padding="12,4" Margin="8,0,0,0"/>
-                            <TextBox x:Name="MonitorPathBox"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                        </DockPanel>
-
-                        <CheckBox x:Name="LaunchTodoCheck"
-                                  Content="Launch To-Do List / Pomodoro Timer on startup"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                        <DockPanel Margin="20,0,0,8">
-                            <Button DockPanel.Dock="Right" Content="Browse..." Click="BrowseTodoPath_Click"
-                                    Padding="12,4" Margin="8,0,0,0"/>
-                            <TextBox x:Name="TodoPathBox"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                        </DockPanel>
-
-                        <StackPanel Margin="0,0,0,0">
-                            <TextBlock Text="Behavior Frequency" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <ComboBox x:Name="BehaviorFreqCombo" Width="140" HorizontalAlignment="Left">
-                                <ComboBoxItem Content="Calm" Tag="calm"/>
-                                <ComboBoxItem Content="Normal" Tag="normal"/>
-                                <ComboBoxItem Content="Active" Tag="active"/>
-                            </ComboBox>
+                        <StackPanel Margin="0,0,0,4">
+                          <TextBlock Text="Text Language" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                          <ComboBox x:Name="SovitsTextLangCombo" Style="{StaticResource ModernComboBoxStyle}" Width="140">
+                            <ComboBoxItem Content="Auto" Tag="auto"/>
+                            <ComboBoxItem Content="Chinese" Tag="zh"/>
+                            <ComboBoxItem Content="English" Tag="en"/>
+                            <ComboBoxItem Content="Japanese" Tag="ja"/>
+                            <ComboBoxItem Content="Korean" Tag="ko"/>
+                          </ComboBox>
                         </StackPanel>
+                      </WrapPanel>
 
-                        <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,12,0,12"/>
-                        <TextBlock Text="Integrations" FontWeight="SemiBold" FontSize="13"
-                                   Foreground="{StaticResource DigitalBlueBrush}" Margin="0,0,0,6"/>
-                        <CheckBox x:Name="EnablePomodoroIntegrationCheck"
-                                  Content="Connect to To-Do List / Pomodoro Timer"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                        <TextBlock Text="Aemeath will react to pomodoro timer events and new tasks. Requires app restart."
-                                   Foreground="#888" FontSize="11" Margin="20,0,0,0" TextWrapping="Wrap"/>
-
-                        <StackPanel x:Name="PomodoroPromptsPanel" Margin="20,8,0,0">
-                            <TextBlock Text="LLM Prompt Templates" FontWeight="SemiBold" FontSize="13"
-                                       Foreground="{StaticResource DigitalBlueBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="Customize what Aemeath says for each event. Placeholders: {taskTitle}, {duration}, {breakType}"
-                                       Foreground="#888" FontSize="11" Margin="0,0,0,8" TextWrapping="Wrap"/>
-
-                            <TextBlock Text="Work Started" Foreground="{StaticResource TextBrush}" FontSize="12" Margin="0,0,0,2"/>
-                            <TextBox x:Name="PomoWorkStartedPromptBox" AcceptsReturn="True" TextWrapping="Wrap" Height="52"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,8"/>
-
-                            <TextBlock Text="Work Finished" Foreground="{StaticResource TextBrush}" FontSize="12" Margin="0,0,0,2"/>
-                            <TextBox x:Name="PomoWorkFinishedPromptBox" AcceptsReturn="True" TextWrapping="Wrap" Height="52"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,8"/>
-
-                            <TextBlock Text="Break Started" Foreground="{StaticResource TextBrush}" FontSize="12" Margin="0,0,0,2"/>
-                            <TextBox x:Name="PomoBreakStartedPromptBox" AcceptsReturn="True" TextWrapping="Wrap" Height="52"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,8"/>
-
-                            <TextBlock Text="Break Finished" Foreground="{StaticResource TextBrush}" FontSize="12" Margin="0,0,0,2"/>
-                            <TextBox x:Name="PomoBreakFinishedPromptBox" AcceptsReturn="True" TextWrapping="Wrap" Height="52"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,8"/>
-
-                            <TextBlock Text="Task Added" Foreground="{StaticResource TextBrush}" FontSize="12" Margin="0,0,0,2"/>
-                            <TextBox x:Name="PomoTaskAddedPromptBox" AcceptsReturn="True" TextWrapping="Wrap" Height="52"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,8"/>
-
-                            <Button Content="Reset to Defaults" Click="ResetPomoPrompts_Click"
-                                    HorizontalAlignment="Left" Padding="12,4"/>
-                        </StackPanel>
-
-                        <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,12,0,12"/>
-                        <TextBlock Text="Activity Monitor" FontWeight="SemiBold" FontSize="13"
-                                   Foreground="{StaticResource DigitalBlueBrush}" Margin="0,0,0,6"/>
-                        <CheckBox x:Name="EnableActivityMonitorCheck"
-                                  Content="Include recent activity in Aemeath's speech"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"
-                                  Checked="ActivityMonitorToggled" Unchecked="ActivityMonitorToggled"/>
-                        <TextBlock Text="When enabled and an AI provider is configured, Aemeath's idle chatter and pomodoro reactions will reference your recent computer activity."
-                                   Foreground="#888" FontSize="11" Margin="20,0,0,8" TextWrapping="Wrap"/>
-
-                        <StackPanel x:Name="ActivityMonitorPanel" Margin="20,0,0,0">
-                            <TextBlock Text="Database Path" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <DockPanel>
-                                <Button DockPanel.Dock="Right" Content="Browse..." Click="BrowseActivityDb_Click"
-                                        Padding="12,4" Margin="8,0,0,0"/>
-                                <TextBox x:Name="ActivityDbPathBox"
-                                         Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                         BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                            </DockPanel>
-                            <TextBlock Text="Path to the SQLite database from Computer &amp; Chrome Monitor."
-                                       Foreground="#888" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap"/>
-                        </StackPanel>
-
-                        <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,12,0,12"/>
-                        <TextBlock Text="Speech Frequency" FontWeight="SemiBold" FontSize="13"
-                                   Foreground="{StaticResource DigitalBlueBrush}" Margin="0,0,0,4"/>
-                        <TextBlock Text="Control how often Aemeath speaks during different activities. Gaming/Videos/Study detection requires Activity Monitor enabled."
-                                   Foreground="#888" FontSize="11" Margin="0,0,0,8" TextWrapping="Wrap"/>
-
-                        <Grid Margin="0,0,0,0">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="160"/>
-                                <ColumnDefinition Width="*"/>
-                            </Grid.ColumnDefinitions>
-                            <Grid.RowDefinitions>
-                                <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="Auto"/>
-                            </Grid.RowDefinitions>
-
-                            <TextBlock Grid.Row="0" Grid.Column="0" Text="Pomodoro Work" Foreground="{StaticResource TextBrush}" VerticalAlignment="Center" Margin="0,0,0,6"/>
-                            <ComboBox Grid.Row="0" Grid.Column="1" x:Name="FreqPomodoroWorkCombo" Width="120" HorizontalAlignment="Left" Margin="0,0,0,6">
-                                <ComboBoxItem Content="Silent" Tag="Silent"/>
-                                <ComboBoxItem Content="Rare" Tag="Rare"/>
-                                <ComboBoxItem Content="Normal" Tag="Normal"/>
-                                <ComboBoxItem Content="Chatty" Tag="Chatty"/>
-                            </ComboBox>
-
-                            <TextBlock Grid.Row="1" Grid.Column="0" Text="Pomodoro Break" Foreground="{StaticResource TextBrush}" VerticalAlignment="Center" Margin="0,0,0,6"/>
-                            <ComboBox Grid.Row="1" Grid.Column="1" x:Name="FreqPomodoroBreakCombo" Width="120" HorizontalAlignment="Left" Margin="0,0,0,6">
-                                <ComboBoxItem Content="Silent" Tag="Silent"/>
-                                <ComboBoxItem Content="Rare" Tag="Rare"/>
-                                <ComboBoxItem Content="Normal" Tag="Normal"/>
-                                <ComboBoxItem Content="Chatty" Tag="Chatty"/>
-                            </ComboBox>
-
-                            <TextBlock Grid.Row="2" Grid.Column="0" Text="Gaming" Foreground="{StaticResource TextBrush}" VerticalAlignment="Center" Margin="0,0,0,6"/>
-                            <ComboBox Grid.Row="2" Grid.Column="1" x:Name="FreqGamingCombo" Width="120" HorizontalAlignment="Left" Margin="0,0,0,6">
-                                <ComboBoxItem Content="Silent" Tag="Silent"/>
-                                <ComboBoxItem Content="Rare" Tag="Rare"/>
-                                <ComboBoxItem Content="Normal" Tag="Normal"/>
-                                <ComboBoxItem Content="Chatty" Tag="Chatty"/>
-                            </ComboBox>
-
-                            <TextBlock Grid.Row="3" Grid.Column="0" Text="Watching Videos" Foreground="{StaticResource TextBrush}" VerticalAlignment="Center" Margin="0,0,0,6"/>
-                            <ComboBox Grid.Row="3" Grid.Column="1" x:Name="FreqWatchingVideosCombo" Width="120" HorizontalAlignment="Left" Margin="0,0,0,6">
-                                <ComboBoxItem Content="Silent" Tag="Silent"/>
-                                <ComboBoxItem Content="Rare" Tag="Rare"/>
-                                <ComboBoxItem Content="Normal" Tag="Normal"/>
-                                <ComboBoxItem Content="Chatty" Tag="Chatty"/>
-                            </ComboBox>
-
-                            <TextBlock Grid.Row="4" Grid.Column="0" Text="Studying / Coding" Foreground="{StaticResource TextBrush}" VerticalAlignment="Center" Margin="0,0,0,6"/>
-                            <ComboBox Grid.Row="4" Grid.Column="1" x:Name="FreqStudyCodingCombo" Width="120" HorizontalAlignment="Left" Margin="0,0,0,6">
-                                <ComboBoxItem Content="Silent" Tag="Silent"/>
-                                <ComboBoxItem Content="Rare" Tag="Rare"/>
-                                <ComboBoxItem Content="Normal" Tag="Normal"/>
-                                <ComboBoxItem Content="Chatty" Tag="Chatty"/>
-                            </ComboBox>
-
-                            <TextBlock Grid.Row="5" Grid.Column="0" Text="Default / Idle" Foreground="{StaticResource TextBrush}" VerticalAlignment="Center" Margin="0,0,0,6"/>
-                            <ComboBox Grid.Row="5" Grid.Column="1" x:Name="FreqDefaultCombo" Width="120" HorizontalAlignment="Left" Margin="0,0,0,6">
-                                <ComboBoxItem Content="Silent" Tag="Silent"/>
-                                <ComboBoxItem Content="Rare" Tag="Rare"/>
-                                <ComboBoxItem Content="Normal" Tag="Normal"/>
-                                <ComboBoxItem Content="Chatty" Tag="Chatty"/>
-                            </ComboBox>
-                        </Grid>
+                      <TextBlock Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4">
+                        <Run Text="Speed: "/><Run x:Name="SovitsSpeedLabel" Text="1.0x"/>
+                      </TextBlock>
+                      <Slider x:Name="SovitsSpeedSlider" Minimum="50" Maximum="200" Value="100"
+                              TickFrequency="5" IsSnapToTickEnabled="True"
+                              ValueChanged="SovitsSpeedSlider_ValueChanged"/>
+                      <TextBlock Text="Paths must be accessible from the GPT-SoVITS server machine."
+                                 Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,6,0,0" TextWrapping="Wrap"/>
                     </StackPanel>
-                </ScrollViewer>
-            </TabItem>
+                  </StackPanel>
 
-            <!-- Appearance Tab -->
-            <TabItem Header="Appearance">
-                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="16">
-                    <StackPanel>
-                        <TextBlock Text="Appearance" FontWeight="Bold" FontSize="16"
-                                   Foreground="{StaticResource PrimaryPinkBrush}" Margin="0,0,0,12"/>
+                  <StackPanel x:Name="ElevenLabsPanel" Margin="0,8,0,0">
+                    <TextBlock Text="ElevenLabs API Key" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                    <PasswordBox x:Name="ElevenLabsApiKeyBox" Style="{StaticResource ModernPasswordBoxStyle}" AutomationProperties.Name="ElevenLabs API Key"/>
+                    <TextBlock Text="Voice ID" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,8,0,4"/>
+                    <TextBox x:Name="ElevenLabsVoiceIdBox" Style="{StaticResource ModernTextBoxStyle}" AutomationProperties.Name="ElevenLabs Voice ID"/>
+                    <TextBlock Text="Get your API key and voice IDs from elevenlabs.io"
+                               Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                  </StackPanel>
 
-                        <StackPanel Margin="0,0,0,10">
-                            <TextBlock Text="Pet Size" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <ComboBox x:Name="SizeCombo" Width="140" HorizontalAlignment="Left">
-                                <ComboBoxItem Content="Small (150)" Tag="150"/>
-                                <ComboBoxItem Content="Normal (200)" Tag="200"/>
-                                <ComboBoxItem Content="Large (250)" Tag="250"/>
-                            </ComboBox>
-                        </StackPanel>
+                  <StackPanel x:Name="FishAudioPanel" Margin="0,8,0,0">
+                    <TextBlock Text="Fish Audio API Key" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                    <PasswordBox x:Name="FishAudioApiKeyBox" Style="{StaticResource ModernPasswordBoxStyle}" AutomationProperties.Name="Fish Audio API Key"/>
+                    <TextBlock Text="Model / Voice ID (Aemeath reference_id)" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,8,0,4"/>
+                    <TextBox x:Name="FishAudioModelIdBox" Style="{StaticResource ModernTextBoxStyle}" AutomationProperties.Name="Fish Audio Model ID"/>
+                    <TextBlock Text="Engine Model" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,8,0,4"/>
+                    <ComboBox x:Name="FishAudioEngineModelCombo" Style="{StaticResource ModernComboBoxStyle}" Width="240" HorizontalAlignment="Left">
+                      <ComboBoxItem Content="s1 (Fish Audio S1 - Recommended)" Tag="s1"/>
+                      <ComboBoxItem Content="speech-1.6" Tag="speech-1.6"/>
+                      <ComboBoxItem Content="speech-1.5" Tag="speech-1.5"/>
+                    </ComboBox>
+                    <TextBlock Text="API Base URL" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,8,0,4"/>
+                    <TextBox x:Name="FishAudioBaseUrlBox" Style="{StaticResource ModernTextBoxStyle}" AutomationProperties.Name="Fish Audio Base URL"/>
+                    <TextBlock Text="Get your API key and create voice models at fish.audio"
+                               Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                  </StackPanel>
 
-                        <StackPanel Margin="0,0,0,10">
-                            <TextBlock Foreground="{StaticResource TextBrush}" Margin="0,0,0,4">
-                                <Run Text="Opacity: "/><Run x:Name="OpacityLabel" Text="100%"/>
-                            </TextBlock>
-                            <Slider x:Name="OpacitySlider" Minimum="30" Maximum="100" Value="100"
-                                    TickFrequency="5" IsSnapToTickEnabled="True"
-                                    ValueChanged="OpacitySlider_ValueChanged"/>
-                        </StackPanel>
+                  <StackPanel x:Name="OpenAiTtsPanel" Margin="0,8,0,0">
+                    <TextBlock Text="OpenAI API Key" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                    <PasswordBox x:Name="OpenAiTtsApiKeyBox" Style="{StaticResource ModernPasswordBoxStyle}" AutomationProperties.Name="OpenAI TTS API Key"/>
+                    <TextBlock Text="Model" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,8,0,4"/>
+                    <ComboBox x:Name="OpenAiTtsModelCombo" Style="{StaticResource ModernComboBoxStyle}" Width="200" HorizontalAlignment="Left">
+                      <ComboBoxItem Content="tts-1 (Standard)" Tag="tts-1"/>
+                      <ComboBoxItem Content="tts-1-hd (HD)" Tag="tts-1-hd"/>
+                      <ComboBoxItem Content="gpt-4o-mini-tts" Tag="gpt-4o-mini-tts"/>
+                    </ComboBox>
+                    <TextBlock Text="Voice" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,8,0,4"/>
+                    <ComboBox x:Name="OpenAiTtsVoiceCombo" Style="{StaticResource ModernComboBoxStyle}" Width="180" HorizontalAlignment="Left">
+                      <ComboBoxItem Content="alloy" Tag="alloy"/>
+                      <ComboBoxItem Content="ash" Tag="ash"/>
+                      <ComboBoxItem Content="coral" Tag="coral"/>
+                      <ComboBoxItem Content="echo" Tag="echo"/>
+                      <ComboBoxItem Content="fable" Tag="fable"/>
+                      <ComboBoxItem Content="onyx" Tag="onyx"/>
+                      <ComboBoxItem Content="nova" Tag="nova"/>
+                      <ComboBoxItem Content="sage" Tag="sage"/>
+                      <ComboBoxItem Content="shimmer" Tag="shimmer"/>
+                    </ComboBox>
+                    <TextBlock Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,8,0,4">
+                      <Run Text="Speed: "/><Run x:Name="OpenAiTtsSpeedLabel" Text="1.0x"/>
+                    </TextBlock>
+                    <Slider x:Name="OpenAiTtsSpeedSlider" Minimum="25" Maximum="400" Value="100"
+                            TickFrequency="25" IsSnapToTickEnabled="True"
+                            ValueChanged="OpenAiTtsSpeedSlider_ValueChanged"/>
+                    <TextBlock Text="Get your API key from platform.openai.com"
+                               Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                  </StackPanel>
 
-                        <CheckBox x:Name="EnableGlitchCheck"
-                                  Content="Enable digital glitch effect"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,8"/>
+                  <TextBlock Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,12,0,4">
+                    <Run Text="Volume: "/><Run x:Name="TtsVolumeLabel" Text="70%"/>
+                  </TextBlock>
+                  <Slider x:Name="TtsVolumeSlider" Minimum="0" Maximum="100" Value="70"
+                          TickFrequency="5" IsSnapToTickEnabled="True"
+                          ValueChanged="TtsVolumeSlider_ValueChanged"/>
 
-                        <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,8,0,12"/>
+                  <CheckBox x:Name="SpeakChatResponsesCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                            Content="Speak chat responses" Margin="0,10,0,6"/>
+                  <CheckBox x:Name="SpeakCommandCenterRepliesCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                            Content="Also speak Command Center replies" Margin="0,0,0,6"/>
+                  <CheckBox x:Name="SpeakIdleChatterCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                            Content="Speak idle chatter" Margin="0,0,0,6"/>
+                  <CheckBox x:Name="AutoMuteFullscreenCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                            Content="Auto-mute TTS during fullscreen games/videos (default off)"/>
+                </StackPanel>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </ScrollViewer>
+      </TabItem>
 
-                        <CheckBox x:Name="EnableCatCheck"
-                                  Content="Enable black cat companion"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,8"/>
+      <!-- Screen Awareness Tab -->
+      <TabItem Header="Screen">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="20,16">
+          <StackPanel>
+            <TextBlock Text="Screen Awareness" FontWeight="Bold" FontSize="18"
+                       Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,8"/>
 
-                        <StackPanel Margin="20,0,0,10">
-                            <TextBlock Text="Cat Name" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <TextBox x:Name="CatNameBox" Width="150" HorizontalAlignment="Left"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                        </StackPanel>
+            <Border Background="{DynamicResource PillDangerBgBrush}"
+                    BorderBrush="{DynamicResource AccentDangerTextBrush}" BorderThickness="1"
+                    CornerRadius="8" Padding="12,8" Margin="0,0,0,12">
+              <TextBlock Text="This optional feature captures screenshots of your screen. Off by default and disabled in Work Mode; all processing respects your privacy layers below."
+                         Foreground="{DynamicResource AccentDangerTextBrush}" FontSize="12" TextWrapping="Wrap"/>
+            </Border>
 
-                        <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,4,0,12"/>
+            <Border Style="{StaticResource CardBorderStyle}">
+              <StackPanel>
+                <CheckBox x:Name="EnableScreenCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Enable screen awareness" Margin="0,0,0,10"
+                          Checked="ScreenAwarenessToggled" Unchecked="ScreenAwarenessToggled"/>
 
-                        <CheckBox x:Name="EnableAmbientPlanesCheck"
-                                  Content="Enable ambient paper planes"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,8"/>
+                <StackPanel x:Name="ScreenAwarenessPanel">
+                  <CheckBox x:Name="ShowScreenIndicatorCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                            Content="Show 'Capturing • Stop' indicator on PetWindow" Margin="0,0,0,10" IsChecked="True"/>
 
-                        <StackPanel Margin="20,0,0,0">
-                            <TextBlock Text="Plane frequency (minutes)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <ComboBox x:Name="PlaneFreqCombo" Width="100" HorizontalAlignment="Left">
-                                <ComboBoxItem Content="3" Tag="3"/>
-                                <ComboBoxItem Content="5" Tag="5"/>
-                                <ComboBoxItem Content="8" Tag="8"/>
-                                <ComboBoxItem Content="10" Tag="10"/>
-                            </ComboBox>
-                        </StackPanel>
+                  <Rectangle Height="1" Fill="{DynamicResource BorderSubtleBrush}" Margin="0,0,0,10"/>
+                  <TextBlock Text="Privacy Layers" FontWeight="SemiBold" FontSize="13.5"
+                             Foreground="{DynamicResource AccentCyanTextBrush}" Margin="0,0,0,6"/>
+                  <CheckBox x:Name="EnableProtectedWindowCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                            Content="Block when DRM-protected windows are visible" Margin="0,0,0,6" IsChecked="True"/>
+                  <CheckBox x:Name="EnablePrivacyDownscaleCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                            Content="Downscale screenshots to destroy text legibility" Margin="0,0,0,6" IsChecked="True"
+                            Checked="PrivacyDownscaleToggled" Unchecked="PrivacyDownscaleToggled"/>
+                  <StackPanel x:Name="DownscaleResolutionPanel" Orientation="Horizontal" Margin="24,0,0,6">
+                    <TextBlock Text="Max width:" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                    <ComboBox x:Name="DownscaleResolutionCombo" Style="{StaticResource ModernComboBoxStyle}" Width="110" HorizontalAlignment="Left">
+                      <ComboBoxItem Content="320px" Tag="320"/>
+                      <ComboBoxItem Content="480px" Tag="480"/>
+                      <ComboBoxItem Content="640px" Tag="640"/>
+                    </ComboBox>
+                  </StackPanel>
+                  <CheckBox x:Name="EnableResponsePiiScanCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                            Content="Scan AI responses for PII and discard if found" Margin="0,4,0,6" IsChecked="True"/>
+                  <CheckBox x:Name="SkipFullscreenAppsCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                            Content="Skip screenshots during fullscreen games/videos (never hides pet; default off)" Margin="0,0,0,10"/>
+
+                  <Rectangle Height="1" Fill="{DynamicResource BorderSubtleBrush}" Margin="0,0,0,10"/>
+
+                  <TextBlock Text="Vision provider" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                  <ComboBox x:Name="VisionProviderCombo" Style="{StaticResource ModernComboBoxStyle}" Width="220" HorizontalAlignment="Left" Margin="0,0,0,10"
+                            SelectionChanged="VisionProviderCombo_SelectionChanged">
+                    <ComboBoxItem Content="Gemini Flash" Tag="gemini"/>
+                    <ComboBoxItem Content="Claude" Tag="claude"/>
+                    <ComboBoxItem Content="Ollama (Local)" Tag="ollama"/>
+                    <ComboBoxItem Content="Local + Cloud Hybrid" Tag="local_hybrid"/>
+                  </ComboBox>
+
+                  <StackPanel x:Name="VisionApiKeyPanel" Margin="0,0,0,8">
+                    <TextBlock Text="Vision API key" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                    <DockPanel>
+                      <Button DockPanel.Dock="Right" x:Name="ToggleVisionKeyBtn" Style="{StaticResource SecondaryButtonStyle}"
+                              Content="Show" Margin="8,0,0,0" Click="ToggleVisionApiKey_Click"/>
+                      <Grid>
+                        <PasswordBox x:Name="VisionApiKeyBox" Style="{StaticResource ModernPasswordBoxStyle}" AutomationProperties.Name="Vision API Key"/>
+                        <TextBox x:Name="VisionApiKeyPlainBox" Style="{StaticResource ModernTextBoxStyle}" Visibility="Collapsed" AutomationProperties.Name="Vision API Key Plain"/>
+                      </Grid>
+                    </DockPanel>
+                  </StackPanel>
+
+                  <StackPanel x:Name="OllamaPanel" Visibility="Collapsed" Margin="0,0,0,8">
+                    <TextBlock Text="Ollama base URL" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                    <TextBox x:Name="OllamaBaseUrlBox" Style="{StaticResource ModernTextBoxStyle}" Width="300" HorizontalAlignment="Left" Margin="0,0,0,8" AutomationProperties.Name="Vision Ollama Base URL"/>
+                    <TextBlock Text="Ollama model name" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                    <TextBox x:Name="OllamaModelNameBox" Style="{StaticResource ModernTextBoxStyle}" Width="220" HorizontalAlignment="Left" AutomationProperties.Name="Vision Ollama Model Name"/>
+                  </StackPanel>
+
+                  <StackPanel x:Name="HybridCloudPanel" Visibility="Collapsed" Margin="0,0,0,8">
+                    <TextBlock Text="Hybrid cloud provider" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                    <ComboBox x:Name="HybridCloudProviderCombo" Style="{StaticResource ModernComboBoxStyle}" Width="180" HorizontalAlignment="Left" Margin="0,0,0,8">
+                      <ComboBoxItem Content="Gemini Flash" Tag="gemini"/>
+                      <ComboBoxItem Content="Claude" Tag="claude"/>
+                    </ComboBox>
+                    <TextBlock Text="Hybrid cloud API key" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                    <PasswordBox x:Name="HybridCloudApiKeyBox" Style="{StaticResource ModernPasswordBoxStyle}" Width="260" HorizontalAlignment="Left" AutomationProperties.Name="Hybrid Cloud Vision API Key"/>
+                  </StackPanel>
+
+                  <WrapPanel Margin="0,4,0,8">
+                    <StackPanel Margin="0,0,20,4">
+                      <TextBlock Text="Check interval (seconds)" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                      <ComboBox x:Name="ScreenIntervalCombo" Style="{StaticResource ModernComboBoxStyle}" Width="120" HorizontalAlignment="Left">
+                        <ComboBoxItem Content="30" Tag="30"/>
+                        <ComboBoxItem Content="60" Tag="60"/>
+                        <ComboBoxItem Content="120" Tag="120"/>
+                      </ComboBox>
                     </StackPanel>
-                </ScrollViewer>
-            </TabItem>
-
-            <!-- Music Tab -->
-            <TabItem Header="Music">
-                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="16">
-                    <StackPanel>
-                        <TextBlock Text="Music" FontWeight="Bold" FontSize="16"
-                                   Foreground="{StaticResource DigitalBlueBrush}" Margin="0,0,0,12"/>
-
-                        <StackPanel Margin="0,0,0,10">
-                            <TextBlock Foreground="{StaticResource TextBrush}" Margin="0,0,0,4">
-                                <Run Text="Music Folder "/><Run x:Name="SongCountLabel" Text="" Foreground="{StaticResource HolographicBlueBrush}"/>
-                            </TextBlock>
-                            <DockPanel>
-                                <Button DockPanel.Dock="Right" Content="Browse..." Click="BrowseFolder_Click"
-                                        Padding="12,4" Margin="8,0,0,0"/>
-                                <TextBox x:Name="MusicFolderBox" IsReadOnly="True"
-                                         Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                         BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                            </DockPanel>
-                            <TextBlock Text="Aemeath will play random songs from this folder when she sings."
-                                       Foreground="#888" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap"/>
-                        </StackPanel>
+                    <StackPanel Margin="0,0,0,4">
+                      <TextBlock Text="Monthly budget cap ($)" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                      <TextBox x:Name="ScreenBudgetBox" Style="{StaticResource ModernTextBoxStyle}" Width="100" HorizontalAlignment="Left" Text="5.00" AutomationProperties.Name="Monthly Screen Budget Cap"/>
                     </StackPanel>
-                </ScrollViewer>
-            </TabItem>
+                  </WrapPanel>
 
-            <!-- AI Tab -->
-            <TabItem Header="AI">
-                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="16">
-                    <StackPanel>
-                        <TextBlock Text="AI Chat" FontWeight="Bold" FontSize="16"
-                                   Foreground="{StaticResource LemonYellowBrush}" Margin="0,0,0,12"/>
+                  <TextBlock Text="Analysis prompt" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,4,0,4"/>
+                  <TextBox x:Name="ScreenPromptBox" Style="{StaticResource ModernTextBoxStyle}" Height="80" TextWrapping="Wrap" AcceptsReturn="True"
+                           VerticalContentAlignment="Top" VerticalScrollBarVisibility="Auto" Margin="0,0,0,6" AutomationProperties.Name="Screen Analysis Prompt"/>
+                  <Button Style="{StaticResource SecondaryButtonStyle}" Content="Reset to default prompt" HorizontalAlignment="Left"
+                          Click="ResetScreenPrompt_Click" Margin="0,0,0,10"/>
 
-                        <!-- Execution Profile & Vault Status -->
-                        <StackPanel Margin="0,0,0,12">
-                            <TextBlock Text="Execution Profile (Explicit Egress Control)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <ComboBox x:Name="ExecutionProfileCombo" Width="220" HorizontalAlignment="Left">
-                                <ComboBoxItem Content="Local-Only (Zero Cloud Egress)" Tag="local"/>
-                                <ComboBoxItem Content="Hybrid (Local + Opt-in Cloud)" Tag="hybrid"/>
-                                <ComboBoxItem Content="Cloud (Full Cloud + Sidecar)" Tag="cloud"/>
-                            </ComboBox>
-                            <TextBlock x:Name="VaultStatusLabel" Text="Secrets encrypted via Windows DPAPI Vault"
-                                       Foreground="#7AD99E" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap"/>
-                        </StackPanel>
+                  <TextBlock Text="Blacklisted apps (one per line)" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                  <TextBox x:Name="ScreenBlacklistBox" Style="{StaticResource ModernTextBoxStyle}" Height="80" TextWrapping="Wrap" AcceptsReturn="True"
+                           VerticalContentAlignment="Top" VerticalScrollBarVisibility="Auto" Margin="0,0,0,4" AutomationProperties.Name="Screen Blacklisted Apps"/>
+                  <TextBlock Text="Format: process.exe or process.exe:*title pattern*"
+                             Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12"/>
+                </StackPanel>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </ScrollViewer>
+      </TabItem>
 
-                        <!-- Provider selector -->
-                        <StackPanel Margin="0,0,0,12">
-                            <TextBlock Text="AI Provider" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <ComboBox x:Name="AiProviderCombo" Width="260" HorizontalAlignment="Left"
-                                      SelectionChanged="AiProviderCombo_SelectionChanged">
-                                <ComboBoxItem Content="Antigravity (agy CLI / App)" Tag="antigravity"/>
-                                <ComboBoxItem Content="Ollama (Local Loopback)" Tag="ollama"/>
-                                <ComboBoxItem Content="OpenAI-Compatible (OpenAI/DeepSeek/LM Studio)" Tag="openai_compat"/>
-                                <ComboBoxItem Content="Claude (Anthropic)" Tag="claude"/>
-                                <ComboBoxItem Content="Gemini (Google)" Tag="gemini"/>
-                                <ComboBoxItem Content="Claude Code Proxy" Tag="proxy"/>
-                            </ComboBox>
-                        </StackPanel>
+      <!-- Backend Tab -->
+      <TabItem Header="Backend">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="20,16">
+          <StackPanel>
+            <TextBlock Text="Python AI Backend" FontWeight="Bold" FontSize="18"
+                       Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+            <TextBlock Text="Optional FastAPI/LangGraph sidecar providing agentic tools and advanced workflows (inactive under Local-Only)."
+                       Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,0,0,12" TextWrapping="Wrap"/>
 
-                        <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,0,0,12"/>
+            <Border Style="{StaticResource CardBorderStyle}">
+              <StackPanel>
+                <CheckBox x:Name="EnableBackendCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Enable AI Backend" Margin="0,0,0,10"
+                          Checked="BackendToggled" Unchecked="BackendToggled"/>
 
-                        <!-- Official Antigravity Integration (agy CLI + Local ConversationService) -->
-                        <StackPanel x:Name="AntigravityPanel" Margin="0,0,0,10">
-                            <TextBlock Text="Antigravity (Official agy CLI &amp; Local ConversationService)" Foreground="{StaticResource DigitalBlueBrush}" FontWeight="SemiBold" Margin="0,0,0,4"/>
-                            <TextBlock Text="Model Tier / ID" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <ComboBox x:Name="AntigravityModelCombo" Width="240" HorizontalAlignment="Left" Margin="0,0,0,6">
-                                <ComboBoxItem Content="Auto (Flash Lite / Flash)" Tag="auto"/>
-                                <ComboBoxItem Content="Flash (Default)" Tag="flash"/>
-                                <ComboBoxItem Content="Flash Lite (Fast)" Tag="flash_lite"/>
-                                <ComboBoxItem Content="Pro (Deep Reasoning)" Tag="pro"/>
-                            </ComboBox>
-                            <TextBlock Text="agy CLI Executable Path" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <TextBox x:Name="AntigravityCliPathBox"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
-                            <CheckBox x:Name="AntigravityAllowConvServiceCheck"
-                                      Content="Allow local ConversationService dispatch into Antigravity App"
-                                      Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <TextBlock x:Name="AntigravityStatusLabel"
-                                       Text="Requires Hybrid/Cloud Execution Profile. Sends full Aemeath context + message via official agy CLI or ConversationService."
-                                       Foreground="#9A9AB2" FontSize="11" Margin="0,2,0,0" TextWrapping="Wrap"/>
-                        </StackPanel>
+                <StackPanel x:Name="BackendPanel">
+                  <TextBlock Text="Mode" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                  <ComboBox x:Name="BackendModeCombo" Style="{StaticResource ModernComboBoxStyle}" Width="180" HorizontalAlignment="Left" Margin="0,0,0,10">
+                    <ComboBoxItem Content="Auto-detect" Tag="auto"/>
+                    <ComboBoxItem Content="Bundled (exe)" Tag="bundled"/>
+                    <ComboBoxItem Content="Developer (python)" Tag="dev"/>
+                  </ComboBox>
 
-                        <!-- Ollama Local Loopback LLM -->
-                        <StackPanel x:Name="OllamaChatPanel" Margin="0,0,0,10">
-                            <TextBlock Text="Ollama Local Endpoint (Permitted in Local-Only)" Foreground="{StaticResource DigitalBlueBrush}" FontWeight="SemiBold" Margin="0,0,0,4"/>
-                            <TextBox x:Name="OllamaChatBaseUrlBox"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
-                            <TextBlock Text="Ollama Chat Model" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <TextBox x:Name="OllamaChatModelBox"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                            <TextBlock Text="Default: http://127.0.0.1:11434 · e.g. qwen2.5:7b, llama3.1:8b (strictly loopback-only)."
-                                       Foreground="#9A9AB2" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap"/>
-                        </StackPanel>
-
-                        <!-- OpenAI-Compatible Provider -->
-                        <StackPanel x:Name="OpenAiCompatPanel" Margin="0,0,0,10">
-                            <TextBlock Text="OpenAI-Compatible Base URL" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <TextBox x:Name="OpenAiCompatBaseUrlBox"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
-                            <TextBlock Text="Model Name" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <TextBox x:Name="OpenAiCompatModelBox"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
-                            <TextBlock Text="API Key (DPAPI encrypted, optional for local LM Studio/vLLM)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <PasswordBox x:Name="OpenAiCompatApiKeyBox"
-                                         Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                         BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                        </StackPanel>
-
-                        <!-- Claude API Key -->
-                        <StackPanel x:Name="ClaudeKeyPanel" Margin="0,0,0,10">
-                            <TextBlock Text="Claude API Key" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <DockPanel>
-                                <Button DockPanel.Dock="Right" x:Name="ToggleKeyBtn"
-                                        Content="Show" Click="ToggleApiKey_Click"
-                                        Padding="8,4" Margin="8,0,0,0"/>
-                                <Grid>
-                                    <PasswordBox x:Name="ApiKeyBox"
-                                                 Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                                 BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                                    <TextBox x:Name="ApiKeyPlainBox" Visibility="Collapsed"
-                                             Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                             BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                                </Grid>
-                            </DockPanel>
-                            <TextBlock Text="Get your key at console.anthropic.com. Leave empty for offline mode."
-                                       Foreground="#9A9AB2" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap"/>
-                        </StackPanel>
-
-                        <!-- Gemini API Key -->
-                        <StackPanel x:Name="GeminiKeyPanel" Margin="0,0,0,10">
-                            <TextBlock Text="Gemini API Key" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <DockPanel>
-                                <Button DockPanel.Dock="Right" x:Name="ToggleGeminiKeyBtn"
-                                        Content="Show" Click="ToggleGeminiApiKey_Click"
-                                        Padding="8,4" Margin="8,0,0,0"/>
-                                <Grid>
-                                    <PasswordBox x:Name="GeminiApiKeyBox"
-                                                 Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                                 BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                                    <TextBox x:Name="GeminiApiKeyPlainBox" Visibility="Collapsed"
-                                             Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                             BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                                </Grid>
-                            </DockPanel>
-                            <TextBlock Text="Get your key at aistudio.google.com. Leave empty for offline mode."
-                                       Foreground="#9A9AB2" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap"/>
-                        </StackPanel>
-
-                        <!-- Claude Code Proxy -->
-                        <StackPanel x:Name="ProxyPanel" Margin="0,0,0,10">
-                            <TextBlock Text="Proxy Base URL" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <TextBox x:Name="ProxyBaseUrlBox"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                            <TextBlock Text="Default: http://localhost:42069. The proxy must be running."
-                                       Foreground="#888" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap"/>
-
-                            <TextBlock Text="Model" Foreground="{StaticResource TextBrush}" Margin="0,8,0,4"/>
-                            <ComboBox x:Name="ProxyModelCombo" Width="240" HorizontalAlignment="Left">
-                                <ComboBoxItem Content="Claude Sonnet 4.5" Tag="claude-sonnet-4-5-20250929"/>
-                                <ComboBoxItem Content="Claude Sonnet 4" Tag="claude-sonnet-4-20250514"/>
-                                <ComboBoxItem Content="Claude Opus 4" Tag="claude-opus-4-20250514"/>
-                                <ComboBoxItem Content="Claude Haiku 3.5" Tag="claude-3-5-haiku-20241022"/>
-                            </ComboBox>
-                        </StackPanel>
-
-                        <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,4,0,12"/>
-
-                        <CheckBox x:Name="EnableSingingBubblesCheck"
-                                  Content="Show singing speech bubbles"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,8,0,12"/>
-
-                        <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,4,0,12"/>
-                        <TextBlock Text="Unified Persona (统一角色人格)" FontWeight="SemiBold" FontSize="13"
-                                   Foreground="{StaticResource PrimaryPinkBrush}" Margin="0,0,0,6"/>
-                        <TextBlock Text="Shared across Pet Chat, Command Center, Antigravity handoff, Python sidecar, and Cross-Device Sync."
-                                   Foreground="#888" FontSize="11" Margin="0,0,0,8" TextWrapping="Wrap"/>
-
-                        <TextBlock Text="Persona Preset" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                        <ComboBox x:Name="PersonaPresetCombo" Width="280" HorizontalAlignment="Left" Margin="0,0,0,8">
-                            <ComboBoxItem Content="Aemeath Companion (爱弥斯·伴侣默认)" Tag="aemeath_companion"/>
-                            <ComboBoxItem Content="Aemeath Work Focus (爱弥斯·办公专注)" Tag="aemeath_work"/>
-                            <ComboBoxItem Content="Custom Persona (自定义人设)" Tag="custom"/>
-                        </ComboBox>
-
-                        <TextBlock Text="Assistant Display Name" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                        <TextBox x:Name="PersonaDisplayNameBox" Width="260" HorizontalAlignment="Left"
-                                 Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                 BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,8"/>
-
-                        <CheckBox x:Name="PersonaUseEmotesCheck"
-                                  Content="Use *action emotes* in character replies"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,6"/>
-                        <CheckBox x:Name="PersonaIncludeStatsCheck"
-                                  Content="Include mood / energy / affection stats in prompt"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,8"/>
-
-                        <TextBlock Text="Custom System Prompt (used when Preset = Custom)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                        <TextBox x:Name="PersonaCustomPromptBox" Height="96" TextWrapping="Wrap" AcceptsReturn="True"
-                                 VerticalScrollBarVisibility="Auto"
-                                 Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                 BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
+                  <WrapPanel Margin="0,0,0,10">
+                    <StackPanel Margin="0,0,16,4">
+                      <TextBlock Text="Backend port" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                      <TextBox x:Name="BackendPortBox" Style="{StaticResource ModernTextBoxStyle}" Width="96" HorizontalAlignment="Left" AutomationProperties.Name="Backend Port"/>
                     </StackPanel>
-                </ScrollViewer>
-            </TabItem>
-
-            <!-- Voice Tab -->
-            <TabItem Header="Voice">
-                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="16">
-                    <StackPanel>
-                        <!-- Voice Input (STT) Section -->
-                        <TextBlock Text="Voice Input (Speech-to-Text)" FontWeight="Bold" FontSize="16"
-                                   Foreground="{StaticResource DigitalBlueBrush}" Margin="0,0,0,8"/>
-
-                        <CheckBox x:Name="EnableVoiceInputCheck"
-                                  Content="Enable voice input (push-to-talk)"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,8"
-                                  Checked="VoiceInputToggled" Unchecked="VoiceInputToggled"/>
-
-                        <StackPanel x:Name="VoiceInputPanel" Margin="20,0,0,0">
-                            <TextBlock Text="STT Provider" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <ComboBox x:Name="SttProviderCombo" Width="230" HorizontalAlignment="Left"
-                                      SelectionChanged="SttProviderCombo_SelectionChanged">
-                                <ComboBoxItem Content="Local Whisper (whisper.cpp — Offline)" Tag="local_whisper"/>
-                                <ComboBoxItem Content="Whisper (OpenAI)" Tag="whisper"/>
-                                <ComboBoxItem Content="Gemini (Google)" Tag="gemini"/>
-                            </ComboBox>
-
-                            <StackPanel x:Name="LocalWhisperPanel" Margin="0,8,0,0" Visibility="Collapsed">
-                                <TextBlock Text="Local Whisper Loopback URL (Permitted in Local-Only)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                                <TextBox x:Name="LocalWhisperUrlBox"
-                                         Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                         BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                                <TextBlock Text="Compatible with whisper.cpp server or faster-whisper-server (e.g. http://127.0.0.1:8178)."
-                                           Foreground="#888" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap"/>
-                            </StackPanel>
-
-                            <StackPanel x:Name="WhisperKeyPanel" Margin="0,8,0,0">
-                                <TextBlock Text="Whisper (OpenAI) API Key" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                                <PasswordBox x:Name="WhisperApiKeyBox"
-                                             Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                             BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                                <TextBlock Text="Uses OpenAI Whisper API for transcription."
-                                           Foreground="#888" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap"/>
-                            </StackPanel>
-
-                            <TextBlock Text="When using Gemini STT, your Gemini API key from the AI tab is used."
-                                       x:Name="GeminiSttNote" Foreground="#888" FontSize="11" Margin="0,8,0,0"
-                                       TextWrapping="Wrap" Visibility="Collapsed"/>
-
-                            <TextBlock Text="Language" Foreground="{StaticResource TextBrush}" Margin="0,12,0,4"/>
-                            <ComboBox x:Name="SttLanguageCombo" Width="160" HorizontalAlignment="Left">
-                                <ComboBoxItem Content="English" Tag="en"/>
-                                <ComboBoxItem Content="Chinese" Tag="zh"/>
-                                <ComboBoxItem Content="Japanese" Tag="ja"/>
-                                <ComboBoxItem Content="Korean" Tag="ko"/>
-                                <ComboBoxItem Content="Spanish" Tag="es"/>
-                                <ComboBoxItem Content="French" Tag="fr"/>
-                                <ComboBoxItem Content="German" Tag="de"/>
-                            </ComboBox>
-
-                            <CheckBox x:Name="VoiceIncludeScreenshotCheck"
-                                      Content="Include screenshot with voice messages"
-                                      Foreground="{StaticResource TextBrush}" Margin="0,12,0,4"/>
-                            <TextBlock Text="Captures a screenshot and sends it along with the transcribed text to the AI."
-                                       Foreground="#888" FontSize="11" Margin="20,0,0,0" TextWrapping="Wrap"/>
-
-                            <TextBlock Text="Push-to-Talk Hotkey" Foreground="{StaticResource TextBrush}" Margin="0,12,0,4"/>
-                            <TextBox x:Name="HotkeyBox" Width="160" HorizontalAlignment="Left"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"
-                                     IsReadOnly="True" Cursor="Hand"
-                                     PreviewKeyDown="HotkeyBox_PreviewKeyDown"
-                                     GotFocus="HotkeyBox_GotFocus"
-                                     LostFocus="HotkeyBox_LostFocus"/>
-                            <TextBlock Text="Click and press a key combo to set the hotkey."
-                                       Foreground="#888" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap"/>
-                        </StackPanel>
-
-                        <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,16,0,12"/>
-
-                        <!-- TTS Section -->
-                        <TextBlock Text="Text-to-Speech" FontWeight="Bold" FontSize="16"
-                                   Foreground="{StaticResource GoldenAmberBrush}" Margin="0,0,0,8"/>
-
-                        <CheckBox x:Name="EnableTtsCheck"
-                                  Content="Enable text-to-speech"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,8"
-                                  Checked="TtsToggled" Unchecked="TtsToggled"/>
-
-                        <StackPanel x:Name="TtsPanel" Margin="20,0,0,10">
-                            <TextBlock Text="Provider" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <ComboBox x:Name="TtsProviderCombo" Width="230" HorizontalAlignment="Left"
-                                      SelectionChanged="TtsProviderCombo_SelectionChanged">
-                                <ComboBoxItem Content="Local Neural TTS (Kokoro — Offline)" Tag="local_tts"/>
-                                <ComboBoxItem Content="Edge TTS (Free)" Tag="edgetts"/>
-                                <ComboBoxItem Content="GPT-SoVITS (Local)" Tag="gptsovits"/>
-                                <ComboBoxItem Content="ElevenLabs (Cloud)" Tag="elevenlabs"/>
-                                <ComboBoxItem Content="Fish Audio (Cloud)" Tag="fishaudio"/>
-                                <ComboBoxItem Content="OpenAI TTS (Cloud)" Tag="openaitts"/>
-                            </ComboBox>
-
-                            <!-- Local Neural TTS (Kokoro / CosyVoice 2 / IndexTTS2 / sherpa-onnx) -->
-                            <StackPanel x:Name="LocalTtsPanel" Margin="0,8,0,0" Visibility="Collapsed">
-                                <TextBlock Text="Local TTS Engine" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                                <ComboBox x:Name="LocalTtsEngineCombo" Width="260" HorizontalAlignment="Left" Margin="0,0,0,6">
-                                    <ComboBoxItem Content="OpenAI-Compat / Kokoro / Sherpa" Tag="openai_compat"/>
-                                    <ComboBoxItem Content="CosyVoice 2 (Low-Latency Zero-Shot)" Tag="cosyvoice2"/>
-                                    <ComboBoxItem Content="IndexTTS2 (Dynamic Emotion Control)" Tag="indextts2"/>
-                                </ComboBox>
-                                <TextBlock Text="Local TTS Loopback URL (Permitted in Local-Only)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                                <TextBox x:Name="LocalTtsUrlBox"
-                                         Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                         BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
-                                <TextBlock Text="Model Name (e.g. kokoro)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                                <TextBox x:Name="LocalTtsModelBox"
-                                         Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                         BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
-                                <TextBlock Text="Voice ID / Speaker (e.g. af_bella, zf_xiaobei, aemeath)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                                <TextBox x:Name="LocalTtsVoiceBox"
-                                         Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                         BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
-                                <TextBlock Text="Reference Audio Path (for CosyVoice 2 / IndexTTS2)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                                <TextBox x:Name="LocalTtsRefAudioBox"
-                                         Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                         BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
-                                <TextBlock Text="Reference Prompt Text (for CosyVoice 2 zero-shot)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                                <TextBox x:Name="LocalTtsPromptTextBox"
-                                         Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                         BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                            </StackPanel>
-
-                            <!-- Edge TTS settings -->
-                            <StackPanel x:Name="EdgeTtsPanel" Margin="0,8,0,0">
-                                <TextBlock Text="Voice Name" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                                <TextBox x:Name="EdgeTtsVoiceBox"
-                                         Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                         BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                                <TextBlock Text="e.g. en-US-AvaMultilingualNeural, zh-CN-XiaoxiaoNeural"
-                                           Foreground="#888" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap"/>
-                            </StackPanel>
-
-                            <!-- GPT-SoVITS settings -->
-                            <StackPanel x:Name="SovitsPanel" Margin="0,8,0,0">
-                                <TextBlock Text="GPT-SoVITS Server URL" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                                <TextBox x:Name="SovitsUrlBox"
-                                         Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                         BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                                <TextBlock Text="URL of your local GPT-SoVITS server (e.g. http://localhost:9880)"
-                                           Foreground="#888" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap"/>
-
-                                <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,12,0,8"/>
-                                <TextBlock Text="Model Profiles" FontWeight="SemiBold" FontSize="13"
-                                           Foreground="{StaticResource GoldenAmberBrush}" Margin="0,0,0,6"/>
-
-                                <!-- Profile selector row -->
-                                <DockPanel Margin="0,0,0,8">
-                                    <Button DockPanel.Dock="Right" Content="Delete" Click="SovitsDeleteProfile_Click"
-                                            Padding="8,4" Margin="4,0,0,0"/>
-                                    <Button DockPanel.Dock="Right" Content="Add" Click="SovitsAddProfile_Click"
-                                            Padding="8,4" Margin="4,0,0,0"/>
-                                    <ComboBox x:Name="SovitsProfileCombo"
-                                              SelectionChanged="SovitsProfileCombo_SelectionChanged"/>
-                                </DockPanel>
-
-                                <!-- Profile editor (hidden when no profile selected) -->
-                                <StackPanel x:Name="SovitsProfileEditor" Margin="0,0,0,0">
-                                    <TextBlock Text="Profile Name" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                                    <TextBox x:Name="SovitsProfileNameBox"
-                                             Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                             BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,8"/>
-
-                                    <TextBlock Text="GPT Weights Path (.ckpt)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                                    <DockPanel Margin="0,0,0,8">
-                                        <Button DockPanel.Dock="Right" Content="..." Click="BrowseGptWeights_Click"
-                                                Padding="8,4" Margin="4,0,0,0"/>
-                                        <TextBox x:Name="SovitsGptWeightsBox"
-                                                 Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                                 BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                                    </DockPanel>
-
-                                    <TextBlock Text="SoVITS Weights Path (.pth)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                                    <DockPanel Margin="0,0,0,8">
-                                        <Button DockPanel.Dock="Right" Content="..." Click="BrowseSovitsWeights_Click"
-                                                Padding="8,4" Margin="4,0,0,0"/>
-                                        <TextBox x:Name="SovitsSovitsWeightsBox"
-                                                 Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                                 BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                                    </DockPanel>
-
-                                    <TextBlock Text="Reference Audio Path" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                                    <DockPanel Margin="0,0,0,8">
-                                        <Button DockPanel.Dock="Right" Content="..." Click="BrowseRefAudio_Click"
-                                                Padding="8,4" Margin="4,0,0,0"/>
-                                        <TextBox x:Name="SovitsRefAudioBox"
-                                                 Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                                 BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                                    </DockPanel>
-
-                                    <TextBlock Text="Prompt Text (transcription of reference audio)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                                    <TextBox x:Name="SovitsPromptTextBox"
-                                             Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                             BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,8"/>
-
-                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
-                                        <StackPanel Margin="0,0,16,0">
-                                            <TextBlock Text="Prompt Language" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                                            <ComboBox x:Name="SovitsPromptLangCombo" Width="130">
-                                                <ComboBoxItem Content="Auto" Tag="auto"/>
-                                                <ComboBoxItem Content="Chinese" Tag="zh"/>
-                                                <ComboBoxItem Content="English" Tag="en"/>
-                                                <ComboBoxItem Content="Japanese" Tag="ja"/>
-                                                <ComboBoxItem Content="Korean" Tag="ko"/>
-                                            </ComboBox>
-                                        </StackPanel>
-                                        <StackPanel>
-                                            <TextBlock Text="Text Language" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                                            <ComboBox x:Name="SovitsTextLangCombo" Width="130">
-                                                <ComboBoxItem Content="Auto" Tag="auto"/>
-                                                <ComboBoxItem Content="Chinese" Tag="zh"/>
-                                                <ComboBoxItem Content="English" Tag="en"/>
-                                                <ComboBoxItem Content="Japanese" Tag="ja"/>
-                                                <ComboBoxItem Content="Korean" Tag="ko"/>
-                                            </ComboBox>
-                                        </StackPanel>
-                                    </StackPanel>
-
-                                    <TextBlock Foreground="{StaticResource TextBrush}" Margin="0,0,0,4">
-                                        <Run Text="Speed: "/><Run x:Name="SovitsSpeedLabel" Text="1.0x"/>
-                                    </TextBlock>
-                                    <Slider x:Name="SovitsSpeedSlider" Minimum="50" Maximum="200" Value="100"
-                                            TickFrequency="5" IsSnapToTickEnabled="True"
-                                            ValueChanged="SovitsSpeedSlider_ValueChanged"/>
-
-                                    <TextBlock Text="Paths must be accessible from the GPT-SoVITS server machine."
-                                               Foreground="#888" FontSize="11" Margin="0,8,0,0" TextWrapping="Wrap"/>
-                                </StackPanel>
-                            </StackPanel>
-
-                            <!-- ElevenLabs settings -->
-                            <StackPanel x:Name="ElevenLabsPanel" Margin="0,8,0,0">
-                                <TextBlock Text="ElevenLabs API Key" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                                <PasswordBox x:Name="ElevenLabsApiKeyBox"
-                                             Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                             BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                                <TextBlock Text="Voice ID" Foreground="{StaticResource TextBrush}" Margin="0,8,0,4"/>
-                                <TextBox x:Name="ElevenLabsVoiceIdBox"
-                                         Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                         BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                                <TextBlock Text="Get your API key and voice IDs from elevenlabs.io"
-                                           Foreground="#888" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap"/>
-                            </StackPanel>
-
-                            <!-- Fish Audio settings -->
-                            <StackPanel x:Name="FishAudioPanel" Margin="0,8,0,0">
-                                <TextBlock Text="Fish Audio API Key" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                                <PasswordBox x:Name="FishAudioApiKeyBox"
-                                             Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                             BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                                <TextBlock Text="Model / Voice ID (Aemeath reference_id)" Foreground="{StaticResource TextBrush}" Margin="0,8,0,4"/>
-                                <TextBox x:Name="FishAudioModelIdBox"
-                                         Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                         BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                                <TextBlock Text="Engine Model" Foreground="{StaticResource TextBrush}" Margin="0,8,0,4"/>
-                                <ComboBox x:Name="FishAudioEngineModelCombo" Width="220" HorizontalAlignment="Left">
-                                    <ComboBoxItem Content="s1 (Fish Audio S1 - Recommended)" Tag="s1"/>
-                                    <ComboBoxItem Content="speech-1.6" Tag="speech-1.6"/>
-                                    <ComboBoxItem Content="speech-1.5" Tag="speech-1.5"/>
-                                </ComboBox>
-                                <TextBlock Text="API Base URL" Foreground="{StaticResource TextBrush}" Margin="0,8,0,4"/>
-                                <TextBox x:Name="FishAudioBaseUrlBox"
-                                         Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                         BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                                <TextBlock Text="Get your API key and create voice models at fish.audio"
-                                           Foreground="#888" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap"/>
-                            </StackPanel>
-
-                            <!-- OpenAI TTS settings -->
-                            <StackPanel x:Name="OpenAiTtsPanel" Margin="0,8,0,0">
-                                <TextBlock Text="OpenAI API Key" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                                <PasswordBox x:Name="OpenAiTtsApiKeyBox"
-                                             Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                             BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                                <TextBlock Text="Model" Foreground="{StaticResource TextBrush}" Margin="0,8,0,4"/>
-                                <ComboBox x:Name="OpenAiTtsModelCombo" Width="180" HorizontalAlignment="Left">
-                                    <ComboBoxItem Content="tts-1 (Standard)" Tag="tts-1"/>
-                                    <ComboBoxItem Content="tts-1-hd (HD)" Tag="tts-1-hd"/>
-                                    <ComboBoxItem Content="gpt-4o-mini-tts" Tag="gpt-4o-mini-tts"/>
-                                </ComboBox>
-                                <TextBlock Text="Voice" Foreground="{StaticResource TextBrush}" Margin="0,8,0,4"/>
-                                <ComboBox x:Name="OpenAiTtsVoiceCombo" Width="160" HorizontalAlignment="Left">
-                                    <ComboBoxItem Content="alloy" Tag="alloy"/>
-                                    <ComboBoxItem Content="ash" Tag="ash"/>
-                                    <ComboBoxItem Content="coral" Tag="coral"/>
-                                    <ComboBoxItem Content="echo" Tag="echo"/>
-                                    <ComboBoxItem Content="fable" Tag="fable"/>
-                                    <ComboBoxItem Content="onyx" Tag="onyx"/>
-                                    <ComboBoxItem Content="nova" Tag="nova"/>
-                                    <ComboBoxItem Content="sage" Tag="sage"/>
-                                    <ComboBoxItem Content="shimmer" Tag="shimmer"/>
-                                </ComboBox>
-                                <TextBlock Foreground="{StaticResource TextBrush}" Margin="0,8,0,4">
-                                    <Run Text="Speed: "/><Run x:Name="OpenAiTtsSpeedLabel" Text="1.0x"/>
-                                </TextBlock>
-                                <Slider x:Name="OpenAiTtsSpeedSlider" Minimum="25" Maximum="400" Value="100"
-                                        TickFrequency="25" IsSnapToTickEnabled="True"
-                                        ValueChanged="OpenAiTtsSpeedSlider_ValueChanged"/>
-                                <TextBlock Text="Get your API key from platform.openai.com"
-                                           Foreground="#888" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap"/>
-                            </StackPanel>
-
-                            <TextBlock Foreground="{StaticResource TextBrush}" Margin="0,12,0,4">
-                                <Run Text="Volume: "/><Run x:Name="TtsVolumeLabel" Text="70%"/>
-                            </TextBlock>
-                            <Slider x:Name="TtsVolumeSlider" Minimum="0" Maximum="100" Value="70"
-                                    TickFrequency="5" IsSnapToTickEnabled="True"
-                                    ValueChanged="TtsVolumeSlider_ValueChanged"/>
-
-                            <CheckBox x:Name="SpeakChatResponsesCheck"
-                                      Content="Speak chat responses"
-                                      Foreground="{StaticResource TextBrush}" Margin="0,8,0,4"/>
-                            <CheckBox x:Name="SpeakCommandCenterRepliesCheck"
-                                      Content="Also speak Command Center replies"
-                                      Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <CheckBox x:Name="SpeakIdleChatterCheck"
-                                      Content="Speak idle chatter"
-                                      Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <CheckBox x:Name="AutoMuteFullscreenCheck"
-                                      Content="Auto-mute TTS during fullscreen games/videos (default off)"
-                                      Foreground="{StaticResource TextBrush}"/>
-                        </StackPanel>
+                    <StackPanel Margin="0,0,16,4">
+                      <TextBlock Text="Internal API port" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                      <TextBox x:Name="InternalPortBox" Style="{StaticResource ModernTextBoxStyle}" Width="96" HorizontalAlignment="Left" AutomationProperties.Name="Internal API Port"/>
                     </StackPanel>
-                </ScrollViewer>
-            </TabItem>
-
-            <!-- Screen Awareness Tab -->
-            <TabItem Header="Screen">
-                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="16">
-                    <StackPanel>
-                        <TextBlock Text="Screen Awareness" FontWeight="Bold" FontSize="16"
-                                   Foreground="{StaticResource FusionFlameBrush}" Margin="0,0,0,4"/>
-                        <Border Background="#3D2D2D" CornerRadius="6" Padding="10,6" Margin="0,0,0,12">
-                            <TextBlock Text="&#x26A0; This feature captures screenshots of your screen. Use at your own discretion. All processing respects your privacy settings below."
-                                       Foreground="#FFB0A0" FontSize="11" TextWrapping="Wrap"/>
-                        </Border>
-
-                        <CheckBox x:Name="EnableScreenCheck"
-                                  Content="Enable screen awareness"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,8"
-                                  Checked="ScreenAwarenessToggled" Unchecked="ScreenAwarenessToggled"/>
-
-                        <StackPanel x:Name="ScreenAwarenessPanel" Margin="0,0,0,10">
-                            <CheckBox x:Name="ShowScreenIndicatorCheck"
-                                      Content="Show 'Aemeath can see' indicator"
-                                      Foreground="{StaticResource TextBrush}" Margin="0,0,0,8" IsChecked="True"/>
-
-                            <!-- Privacy Layers -->
-                            <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,0,0,8"/>
-                            <TextBlock Text="Privacy Layers" FontWeight="SemiBold" FontSize="13"
-                                       Foreground="{StaticResource DigitalBlueBrush}" Margin="0,0,0,6"/>
-                            <CheckBox x:Name="EnableProtectedWindowCheck"
-                                      Content="Block when DRM-protected windows are visible"
-                                      Foreground="{StaticResource TextBrush}" Margin="0,0,0,4" IsChecked="True"/>
-                            <CheckBox x:Name="EnablePrivacyDownscaleCheck"
-                                      Content="Downscale screenshots to destroy text legibility"
-                                      Foreground="{StaticResource TextBrush}" Margin="0,0,0,4" IsChecked="True"
-                                      Checked="PrivacyDownscaleToggled" Unchecked="PrivacyDownscaleToggled"/>
-                            <StackPanel x:Name="DownscaleResolutionPanel" Orientation="Horizontal" Margin="20,0,0,4">
-                                <TextBlock Text="Max width:" Foreground="{StaticResource TextBrush}" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                                <ComboBox x:Name="DownscaleResolutionCombo" Width="100" HorizontalAlignment="Left">
-                                    <ComboBoxItem Content="320px" Tag="320"/>
-                                    <ComboBoxItem Content="480px" Tag="480"/>
-                                    <ComboBoxItem Content="640px" Tag="640"/>
-                                </ComboBox>
-                            </StackPanel>
-                            <CheckBox x:Name="EnableResponsePiiScanCheck"
-                                      Content="Scan AI responses for PII and discard if found"
-                                      Foreground="{StaticResource TextBrush}" Margin="0,4,0,4" IsChecked="True"/>
-                            <CheckBox x:Name="SkipFullscreenAppsCheck"
-                                      Content="Skip screenshots during fullscreen games/videos (default off)"
-                                      Foreground="{StaticResource TextBrush}" Margin="0,0,0,8"/>
-
-                            <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,0,0,8"/>
-
-                            <TextBlock Text="Vision provider" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <ComboBox x:Name="VisionProviderCombo" Width="200" HorizontalAlignment="Left" Margin="0,0,0,8"
-                                      SelectionChanged="VisionProviderCombo_SelectionChanged">
-                                <ComboBoxItem Content="Gemini Flash" Tag="gemini"/>
-                                <ComboBoxItem Content="Claude" Tag="claude"/>
-                                <ComboBoxItem Content="Ollama (Local)" Tag="ollama"/>
-                                <ComboBoxItem Content="Local + Cloud Hybrid" Tag="local_hybrid"/>
-                            </ComboBox>
-
-                            <!-- Cloud API key (gemini/claude) -->
-                            <StackPanel x:Name="VisionApiKeyPanel">
-                                <TextBlock Text="Vision API key" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                                <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
-                                    <Grid Width="240">
-                                        <PasswordBox x:Name="VisionApiKeyBox" Padding="4,3"
-                                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                                     BorderBrush="{StaticResource SeparatorBrush}"/>
-                                        <TextBox x:Name="VisionApiKeyPlainBox" Visibility="Collapsed" Padding="4,3"
-                                                 Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                                 BorderBrush="{StaticResource SeparatorBrush}"/>
-                                    </Grid>
-                                    <Button x:Name="ToggleVisionKeyBtn" Content="Show" Width="50" Margin="4,0,0,0"
-                                            Click="ToggleVisionApiKey_Click"/>
-                                </StackPanel>
-                            </StackPanel>
-
-                            <!-- Ollama settings (ollama / local_hybrid) -->
-                            <StackPanel x:Name="OllamaPanel" Visibility="Collapsed">
-                                <TextBlock Text="Ollama base URL" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                                <TextBox x:Name="OllamaBaseUrlBox" Width="280" HorizontalAlignment="Left"
-                                         Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                         BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,8"/>
-                                <TextBlock Text="Ollama model name" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                                <TextBox x:Name="OllamaModelNameBox" Width="200" HorizontalAlignment="Left"
-                                         Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                         BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,8"/>
-                            </StackPanel>
-
-                            <!-- Hybrid cloud settings (local_hybrid only) -->
-                            <StackPanel x:Name="HybridCloudPanel" Visibility="Collapsed">
-                                <TextBlock Text="Hybrid cloud provider" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                                <ComboBox x:Name="HybridCloudProviderCombo" Width="160" HorizontalAlignment="Left" Margin="0,0,0,8">
-                                    <ComboBoxItem Content="Gemini Flash" Tag="gemini"/>
-                                    <ComboBoxItem Content="Claude" Tag="claude"/>
-                                </ComboBox>
-                                <TextBlock Text="Hybrid cloud API key" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                                <PasswordBox x:Name="HybridCloudApiKeyBox" Width="240" Padding="4,3"
-                                             Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                             BorderBrush="{StaticResource SeparatorBrush}" Margin="0,0,0,8"/>
-                            </StackPanel>
-
-                            <TextBlock Text="Check interval (seconds)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <ComboBox x:Name="ScreenIntervalCombo" Width="100" HorizontalAlignment="Left" Margin="0,0,0,8">
-                                <ComboBoxItem Content="30" Tag="30"/>
-                                <ComboBoxItem Content="60" Tag="60"/>
-                                <ComboBoxItem Content="120" Tag="120"/>
-                            </ComboBox>
-
-                            <TextBlock Text="Monthly budget cap ($)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <TextBox x:Name="ScreenBudgetBox" Width="80" HorizontalAlignment="Left" Text="5.00"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,8"/>
-
-                            <TextBlock Text="Analysis prompt" Foreground="{StaticResource TextBrush}" Margin="0,4,0,4"/>
-                            <TextBox x:Name="ScreenPromptBox" Height="80" TextWrapping="Wrap" AcceptsReturn="True"
-                                     VerticalScrollBarVisibility="Auto"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,4"/>
-                            <Button Content="Reset to default prompt" HorizontalAlignment="Left" Padding="8,3"
-                                    Click="ResetScreenPrompt_Click" Margin="0,0,0,8"/>
-
-                            <TextBlock Text="Blacklisted apps (one per line)" Foreground="{StaticResource TextBrush}" Margin="0,4,0,4"/>
-                            <TextBox x:Name="ScreenBlacklistBox" Height="80" TextWrapping="Wrap" AcceptsReturn="True"
-                                     VerticalScrollBarVisibility="Auto"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,4"/>
-                            <TextBlock Text="Format: process.exe or process.exe:*title pattern*"
-                                       Foreground="#777" FontSize="10" Margin="0,0,0,8"/>
-                        </StackPanel>
+                    <StackPanel Margin="0,0,0,4">
+                      <TextBlock Text="Max crash retries" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                      <TextBox x:Name="MaxRetriesBox" Style="{StaticResource ModernTextBoxStyle}" Width="80" HorizontalAlignment="Left" AutomationProperties.Name="Max Crash Retries"/>
                     </StackPanel>
-                </ScrollViewer>
-            </TabItem>
+                  </WrapPanel>
 
-            <!-- Backend Tab -->
-            <TabItem Header="Backend">
-                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="16">
-                    <StackPanel>
-                        <TextBlock Text="AI Backend" FontWeight="Bold" FontSize="16"
-                                   Foreground="{StaticResource PrimaryPinkBrush}" Margin="0,0,0,12"/>
-                        <TextBlock Text="The Python backend provides agentic AI with tools, RAG memory, and advanced capabilities."
-                                   Foreground="#888" FontSize="11" Margin="0,0,0,12" TextWrapping="Wrap"/>
+                  <TextBlock Text="Python path (dev mode)" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                  <DockPanel Margin="0,0,0,12">
+                    <Button DockPanel.Dock="Right" Style="{StaticResource SecondaryButtonStyle}"
+                            Content="Browse..." Click="BrowsePythonPath_Click" Margin="8,0,0,0"/>
+                    <TextBox x:Name="PythonPathBox" Style="{StaticResource ModernTextBoxStyle}" AutomationProperties.Name="Python Executable Path"/>
+                  </DockPanel>
 
-                        <CheckBox x:Name="EnableBackendCheck"
-                                  Content="Enable AI Backend"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,8"
-                                  Checked="BackendToggled" Unchecked="BackendToggled"/>
+                  <Rectangle Height="1" Fill="{DynamicResource BorderSubtleBrush}" Margin="0,0,0,12"/>
+                  <TextBlock Text="API Keys (DPAPI Encrypted)" FontWeight="SemiBold" FontSize="13.5"
+                             Foreground="{DynamicResource AccentCyanTextBrush}" Margin="0,0,0,8"/>
 
-                        <StackPanel x:Name="BackendPanel">
-                            <TextBlock Text="Mode" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <ComboBox x:Name="BackendModeCombo" Width="160" HorizontalAlignment="Left" Margin="0,0,0,8">
-                                <ComboBoxItem Content="Auto-detect" Tag="auto"/>
-                                <ComboBoxItem Content="Bundled (exe)" Tag="bundled"/>
-                                <ComboBoxItem Content="Developer (python)" Tag="dev"/>
-                            </ComboBox>
+                  <TextBlock Text="Tavily API key (web search)" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                  <PasswordBox x:Name="TavilyApiKeyBox" Style="{StaticResource ModernPasswordBoxStyle}" Width="320" HorizontalAlignment="Left" Margin="0,0,0,8" AutomationProperties.Name="Tavily API Key"/>
 
-                            <TextBlock Text="Backend port" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <TextBox x:Name="BackendPortBox" Width="80" HorizontalAlignment="Left"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,8"/>
+                  <TextBlock Text="OpenWeatherMap API key" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                  <PasswordBox x:Name="WeatherApiKeyBox" Style="{StaticResource ModernPasswordBoxStyle}" Width="320" HorizontalAlignment="Left" Margin="0,0,0,12" AutomationProperties.Name="OpenWeatherMap API Key"/>
 
-                            <TextBlock Text="Internal API port" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <TextBox x:Name="InternalPortBox" Width="80" HorizontalAlignment="Left"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,8"/>
+                  <Rectangle Height="1" Fill="{DynamicResource BorderSubtleBrush}" Margin="0,0,0,12"/>
+                  <TextBlock Text="Status" FontWeight="SemiBold" FontSize="13.5"
+                             Foreground="{DynamicResource AccentCyanTextBrush}" Margin="0,0,0,4"/>
+                  <TextBlock x:Name="BackendStatusLabel" Text="Not started"
+                             Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12.5"/>
+                </StackPanel>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </ScrollViewer>
+      </TabItem>
 
-                            <TextBlock Text="Python path (dev mode)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <DockPanel Margin="0,0,0,8">
-                                <Button DockPanel.Dock="Right" Content="Browse..." Click="BrowsePythonPath_Click"
-                                        Padding="12,4" Margin="8,0,0,0"/>
-                                <TextBox x:Name="PythonPathBox"
-                                         Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                         BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                            </DockPanel>
+      <!-- MCP Tab -->
+      <TabItem Header="MCP">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="20,16">
+          <StackPanel>
+            <TextBlock Text="MCP (Model Context Protocol)" FontWeight="Bold" FontSize="18"
+                       Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,6"/>
+            <TextBlock Text="Host-governed MCP: external tool calls route through CapabilityBroker approvals, static tool-poisoning scans, and SHA-256 schema pinning."
+                       Foreground="{DynamicResource AccentSuccessTextBrush}" FontSize="12" Margin="0,0,0,12" TextWrapping="Wrap"/>
 
-                            <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,4,0,12"/>
-                            <TextBlock Text="API Keys (for backend tools)" FontWeight="SemiBold" FontSize="13"
-                                       Foreground="{StaticResource DigitalBlueBrush}" Margin="0,0,0,6"/>
+            <Border Style="{StaticResource CardBorderStyle}">
+              <StackPanel>
+                <CheckBox x:Name="EnableMcpClientCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Enable MCP client (connect to external servers)" Margin="0,0,0,8"/>
+                <CheckBox x:Name="EnableMcpServerCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Expose Aemeath as MCP server" Margin="0,0,0,12"/>
 
-                            <TextBlock Text="Tavily API key (web search)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <PasswordBox x:Name="TavilyApiKeyBox" Width="280" Padding="4,3"
-                                         Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                         BorderBrush="{StaticResource SeparatorBrush}" Margin="0,0,0,8" HorizontalAlignment="Left"/>
+                <Rectangle Height="1" Fill="{DynamicResource BorderSubtleBrush}" Margin="0,0,0,12"/>
+                <TextBlock Text="MCP Servers" FontWeight="SemiBold" FontSize="14"
+                           Foreground="{DynamicResource AccentCyanTextBrush}" Margin="0,0,0,4"/>
+                <TextBlock Text="Configure external MCP servers to connect to."
+                           Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,0,0,8" TextWrapping="Wrap"/>
 
-                            <TextBlock Text="OpenWeatherMap API key" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <PasswordBox x:Name="WeatherApiKeyBox" Width="280" Padding="4,3"
-                                         Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                         BorderBrush="{StaticResource SeparatorBrush}" Margin="0,0,0,8" HorizontalAlignment="Left"/>
+                <ListBox x:Name="McpServerListBox" Height="110" Margin="0,0,0,10"
+                         Background="{DynamicResource SurfaceElevatedBrush}"
+                         Foreground="{DynamicResource TextPrimaryBrush}"
+                         BorderBrush="{DynamicResource BorderInteractiveBrush}" BorderThickness="1"
+                         SelectionChanged="McpServerList_SelectionChanged"
+                         AutomationProperties.Name="Configured MCP Servers"/>
 
-                            <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,4,0,12"/>
+                <WrapPanel Margin="0,0,0,8">
+                  <Button Style="{StaticResource SecondaryButtonStyle}" Content="Add Server" Margin="0,0,8,4" Click="McpAddServer_Click"/>
+                  <Button Style="{StaticResource SubtleDangerButtonStyle}" Content="Remove" Margin="0,0,8,4" Click="McpRemoveServer_Click"/>
+                  <Button Style="{StaticResource SecondaryButtonStyle}" Content="Connect &amp; Scan" Margin="0,0,8,4" Click="McpConnectAndScan_Click"/>
+                  <Button Style="{StaticResource PrimaryButtonStyle}" Content="Pin Safe Tools" Margin="0,0,0,4" Click="McpPinSafeTools_Click"/>
+                </WrapPanel>
 
-                            <TextBlock Text="Max crash retries" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <TextBox x:Name="MaxRetriesBox" Width="60" HorizontalAlignment="Left"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,8"/>
+                <TextBlock x:Name="McpLiveStatusText"
+                           Text="CLI MCP Server mode: run AemeathDesktopPet.exe --mcp-server"
+                           Foreground="{DynamicResource AccentCyanTextBrush}" FontSize="12" Margin="0,0,0,10" TextWrapping="Wrap"/>
 
-                            <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,4,0,12"/>
-                            <TextBlock Text="Status" FontWeight="SemiBold" FontSize="13"
-                                       Foreground="{StaticResource DigitalBlueBrush}" Margin="0,0,0,6"/>
-                            <TextBlock x:Name="BackendStatusLabel" Text="Not started"
-                                       Foreground="#888" FontSize="12" Margin="0,0,0,8"/>
-                        </StackPanel>
-                    </StackPanel>
-                </ScrollViewer>
-            </TabItem>
+                <StackPanel x:Name="McpServerEditor" Visibility="Collapsed">
+                  <TextBlock Text="Server name" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                  <TextBox x:Name="McpServerNameBox" Style="{StaticResource ModernTextBoxStyle}" Width="260" HorizontalAlignment="Left" Margin="0,0,0,8" AutomationProperties.Name="MCP Server Name"/>
 
-            <!-- MCP Tab (Host-governed MCP Client + Server with Tool-Poisoning & Anti-Rug-Pull Pinning) -->
-            <TabItem Header="MCP">
-                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="16">
-                    <StackPanel>
-                        <TextBlock Text="MCP (Model Context Protocol)" FontWeight="Bold" FontSize="16"
-                                   Foreground="{StaticResource PrimaryPinkBrush}" Margin="0,0,0,8"/>
-                        <TextBlock Text="Host-governed MCP: all external tool calls route through CapabilityBroker approvals, static tool-poisoning scans, and SHA-256 schema pinning against rug-pull mutations."
-                                   Foreground="#7AD99E" FontSize="11" Margin="0,0,0,12" TextWrapping="Wrap"/>
+                  <TextBlock Text="Command" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                  <TextBox x:Name="McpServerCommandBox" Style="{StaticResource ModernTextBoxStyle}" Margin="0,0,0,8" AutomationProperties.Name="MCP Server Command"/>
 
-                        <CheckBox x:Name="EnableMcpClientCheck"
-                                  Content="Enable MCP client (connect to external servers)"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,8"/>
+                  <TextBlock Text="Arguments" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                  <TextBox x:Name="McpServerArgsBox" Style="{StaticResource ModernTextBoxStyle}" Margin="0,0,0,8" AutomationProperties.Name="MCP Server Arguments"/>
 
-                        <CheckBox x:Name="EnableMcpServerCheck"
-                                  Content="Expose Aemeath as MCP server"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,12"/>
+                  <TextBlock Text="Transport type" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                  <ComboBox x:Name="McpTransportCombo" Style="{StaticResource ModernComboBoxStyle}" Width="140" HorizontalAlignment="Left" Margin="0,0,0,8">
+                    <ComboBoxItem Content="stdio" Tag="stdio"/>
+                    <ComboBoxItem Content="SSE" Tag="sse"/>
+                  </ComboBox>
 
-                        <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,4,0,12"/>
-                        <TextBlock Text="MCP Servers" FontWeight="SemiBold" FontSize="13"
-                                   Foreground="{StaticResource DigitalBlueBrush}" Margin="0,0,0,6"/>
-                        <TextBlock Text="Configure external MCP servers to connect to."
-                                   Foreground="#888" FontSize="11" Margin="0,0,0,8" TextWrapping="Wrap"/>
+                  <CheckBox x:Name="McpServerEnabledCheck" Style="{StaticResource ModernCheckBoxStyle}" Content="Enabled"/>
+                </StackPanel>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </ScrollViewer>
+      </TabItem>
 
-                        <ListBox x:Name="McpServerListBox" Height="100" Margin="0,0,0,8"
-                                 Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                 BorderBrush="{StaticResource SeparatorBrush}"
-                                 SelectionChanged="McpServerList_SelectionChanged"/>
+      <!-- Plugins, Feishu & Sync Tab -->
+      <TabItem Header="Plugins &amp; Sync">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="20,16">
+          <StackPanel>
+            <TextBlock Text="Plugins, Feishu &amp; Cross-Device Sync" FontWeight="Bold" FontSize="18"
+                       Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,12"/>
 
-                        <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
-                            <Button Content="Add Server" Padding="12,4" Margin="0,0,8,0" Click="McpAddServer_Click"/>
-                            <Button Content="Remove" Padding="12,4" Margin="0,0,8,0" Click="McpRemoveServer_Click"/>
-                            <Button Content="Connect &amp; Scan" Padding="12,4" Margin="0,0,8,0" Click="McpConnectAndScan_Click"/>
-                            <Button Content="Pin Safe Tools" Padding="12,4" Click="McpPinSafeTools_Click"/>
-                        </StackPanel>
-                        <TextBlock x:Name="McpLiveStatusText"
-                                   Text="CLI MCP Server mode: run AemeathDesktopPet.exe --mcp-server"
-                                   Foreground="#9BB8FF" FontSize="11" Margin="0,0,0,10" TextWrapping="Wrap"/>
+            <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,12">
+              <StackPanel>
+                <TextBlock Text="Per-Device Plug-and-Play Plugins (本机插件)" FontWeight="SemiBold" FontSize="14"
+                           Foreground="{DynamicResource AccentCyanTextBrush}" Margin="0,0,0,4"/>
+                <TextBlock x:Name="DeviceProfileInfoLabel"
+                           Text="Plugin states are saved locally in device-profile.json (never overwritten by sync)."
+                           Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,0,0,10" TextWrapping="Wrap"/>
 
-                        <StackPanel x:Name="McpServerEditor" Visibility="Collapsed">
-                            <TextBlock Text="Server name" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <TextBox x:Name="McpServerNameBox" Width="240" HorizontalAlignment="Left"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,8"/>
+                <CheckBox x:Name="PluginActivityTrackerCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Built-In Activity Tracker (内置活动追踪 — turn off on Work PCs)" Margin="0,0,0,6"/>
+                <CheckBox x:Name="PluginChromeMonitorCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="External Chrome &amp; Desktop Monitor (外部监控联动)" Margin="0,0,0,6"/>
+                <CheckBox x:Name="PluginPomodoroPipeCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Pomodoro &amp; To-Do Named Pipe (番茄钟/待办联动)" Margin="0,0,0,6"/>
+                <CheckBox x:Name="PluginFeishuCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Feishu Assistant Plugin (飞书助手插件)"/>
+              </StackPanel>
+            </Border>
 
-                            <TextBlock Text="Command" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <TextBox x:Name="McpServerCommandBox"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,8"/>
+            <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,12">
+              <StackPanel>
+                <TextBlock Text="Feishu Assistant (飞书助手 — DPAPI Encrypted Secrets)" FontWeight="SemiBold" FontSize="14"
+                           Foreground="{DynamicResource AccentPinkTextBrush}" Margin="0,0,0,4"/>
+                <TextBlock Text="Read-only Calendar v4 sync merges Feishu meetings into Today Schedule. Outbound Webhook messages require R3 approval and are blocked in Local-Only mode."
+                           Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,0,0,10" TextWrapping="Wrap"/>
 
-                            <TextBlock Text="Arguments" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <TextBox x:Name="McpServerArgsBox"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,8"/>
+                <TextBlock Text="Feishu API Base URL" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                <TextBox x:Name="FeishuBaseUrlBox" Style="{StaticResource ModernTextBoxStyle}" Margin="0,0,0,8" AutomationProperties.Name="Feishu API Base URL"/>
 
-                            <TextBlock Text="Transport type" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                            <ComboBox x:Name="McpTransportCombo" Width="120" HorizontalAlignment="Left" Margin="0,0,0,8">
-                                <ComboBoxItem Content="stdio" Tag="stdio"/>
-                                <ComboBoxItem Content="SSE" Tag="sse"/>
-                            </ComboBox>
+                <TextBlock Text="Feishu App ID (for Calendar v4 Read-Only Sync)" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                <TextBox x:Name="FeishuAppIdBox" Style="{StaticResource ModernTextBoxStyle}" Margin="0,0,0,8" AutomationProperties.Name="Feishu App ID"/>
 
-                            <CheckBox x:Name="McpServerEnabledCheck"
-                                      Content="Enabled"
-                                      Foreground="{StaticResource TextBrush}" Margin="0,0,0,8"/>
-                        </StackPanel>
-                    </StackPanel>
-                </ScrollViewer>
-            </TabItem>
+                <TextBlock Text="Feishu App Secret (DPAPI Encrypted)" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                <PasswordBox x:Name="FeishuAppSecretBox" Style="{StaticResource ModernPasswordBoxStyle}" Margin="0,0,0,8" AutomationProperties.Name="Feishu App Secret"/>
 
-            <!-- Plugins, Feishu Assistant & Cross-Device Sync Tab -->
-            <TabItem Header="Plugins &amp; Sync">
-                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="16">
-                    <StackPanel>
-                        <TextBlock Text="Per-Device Plug-and-Play Plugins (本机插件)" FontWeight="Bold" FontSize="15"
-                                   Foreground="{StaticResource DigitalBlueBrush}" Margin="0,0,0,4"/>
-                        <TextBlock x:Name="DeviceProfileInfoLabel"
-                                   Text="Plugin states are saved locally in device-profile.json (never overwritten by sync)."
-                                   Foreground="#888" FontSize="11" Margin="0,0,0,8" TextWrapping="Wrap"/>
+                <TextBlock Text="Calendar ID (default: primary)" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                <TextBox x:Name="FeishuCalendarIdBox" Style="{StaticResource ModernTextBoxStyle}" Width="200" HorizontalAlignment="Left" Margin="0,0,0,8" AutomationProperties.Name="Feishu Calendar ID"/>
 
-                        <CheckBox x:Name="PluginActivityTrackerCheck"
-                                  Content="Built-In Activity Tracker (内置活动追踪 — turn off on Work PCs)"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,6"/>
-                        <CheckBox x:Name="PluginChromeMonitorCheck"
-                                  Content="External Chrome &amp; Desktop Monitor (外部监控联动)"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,6"/>
-                        <CheckBox x:Name="PluginPomodoroPipeCheck"
-                                  Content="Pomodoro &amp; To-Do Named Pipe (番茄钟/待办联动)"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,6"/>
-                        <CheckBox x:Name="PluginFeishuCheck"
-                                  Content="Feishu Assistant Plugin (飞书助手插件)"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,10"/>
+                <TextBlock Text="Custom Bot Webhook URL (DPAPI Encrypted)" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                <PasswordBox x:Name="FeishuWebhookUrlBox" Style="{StaticResource ModernPasswordBoxStyle}" Margin="0,0,0,8" AutomationProperties.Name="Feishu Webhook URL"/>
 
-                        <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,4,0,12"/>
-                        <TextBlock Text="Feishu Assistant (飞书助手 — DPAPI Encrypted Secrets)" FontWeight="SemiBold" FontSize="13"
-                                   Foreground="{StaticResource PrimaryPinkBrush}" Margin="0,0,0,6"/>
-                        <TextBlock Text="Read-only Calendar v4 sync merges Feishu meetings into Today Schedule. Outbound Webhook messages require R3 approval and are blocked in Local-Only mode."
-                                   Foreground="#888" FontSize="11" Margin="0,0,0,8" TextWrapping="Wrap"/>
+                <TextBlock Text="Webhook Sign Secret (Optional HMAC-SHA256, DPAPI Encrypted)" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                <PasswordBox x:Name="FeishuWebhookSignBox" Style="{StaticResource ModernPasswordBoxStyle}" Margin="0,0,0,10" AutomationProperties.Name="Feishu Webhook Sign Secret"/>
 
-                        <TextBlock Text="Feishu API Base URL" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                        <TextBox x:Name="FeishuBaseUrlBox"
-                                 Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                 BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
+                <CheckBox x:Name="FeishuSyncCalendarCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Enable Read-Only Feishu Calendar Sync"/>
+              </StackPanel>
+            </Border>
 
-                        <TextBlock Text="Feishu App ID (for Calendar v4 Read-Only Sync)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                        <TextBox x:Name="FeishuAppIdBox"
-                                 Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                 BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
+            <Border Style="{StaticResource CardBorderStyle}">
+              <StackPanel>
+                <TextBlock Text="Cross-Device Sync (多设备跨机同步)" FontWeight="SemiBold" FontSize="14"
+                           Foreground="{DynamicResource AccentAmberTextBrush}" Margin="0,0,0,4"/>
+                <TextBlock Text="Point to any shared folder (OneDrive / iCloud / Syncthing / NAS). Writes per-device JSONL files with tombstone-wins memory merge. Never syncs secrets.vault or device-profile.json."
+                           Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,0,0,10" TextWrapping="Wrap"/>
 
-                        <TextBlock Text="Feishu App Secret (DPAPI Encrypted)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                        <PasswordBox x:Name="FeishuAppSecretBox"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
+                <CheckBox x:Name="SyncEnabledCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Enable Cross-Device Sync" Margin="0,0,0,8"/>
 
-                        <TextBlock Text="Calendar ID (default: primary)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                        <TextBox x:Name="FeishuCalendarIdBox" Width="180" HorizontalAlignment="Left"
-                                 Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                 BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
+                <TextBlock Text="Sync Folder Path" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                <DockPanel Margin="0,0,0,8">
+                  <Button DockPanel.Dock="Right" Style="{StaticResource SecondaryButtonStyle}"
+                          Content="Browse..." Click="BrowseSyncFolder_Click" Margin="8,0,0,0"/>
+                  <TextBox x:Name="SyncFolderPathBox" Style="{StaticResource ModernTextBoxStyle}" AutomationProperties.Name="Cross-Device Sync Folder Path"/>
+                </DockPanel>
 
-                        <TextBlock Text="Custom Bot Webhook URL (DPAPI Encrypted)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                        <PasswordBox x:Name="FeishuWebhookUrlBox"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
+                <WrapPanel Margin="0,0,0,8">
+                  <StackPanel Margin="0,0,16,4">
+                    <TextBlock Text="This Device Name" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                    <TextBox x:Name="SyncDeviceNameBox" Style="{StaticResource ModernTextBoxStyle}" Width="240" HorizontalAlignment="Left" AutomationProperties.Name="This Device Name"/>
+                  </StackPanel>
+                  <StackPanel Margin="0,0,0,4">
+                    <TextBlock Text="Auto-Sync Interval (min)" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                    <TextBox x:Name="SyncIntervalBox" Style="{StaticResource ModernTextBoxStyle}" Width="88" HorizontalAlignment="Left" AutomationProperties.Name="Auto Sync Interval Minutes"/>
+                  </StackPanel>
+                </WrapPanel>
 
-                        <TextBlock Text="Webhook Sign Secret (Optional HMAC-SHA256, DPAPI Encrypted)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                        <PasswordBox x:Name="FeishuWebhookSignBox"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
+                <CheckBox x:Name="SyncEncryptCheck" Style="{StaticResource ModernCheckBoxStyle}"
+                          Content="Encrypt sync payloads with AES-256-GCM" Margin="0,0,0,8"/>
 
-                        <CheckBox x:Name="FeishuSyncCalendarCheck"
-                                  Content="Enable Read-Only Feishu Calendar Sync"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,10"/>
+                <TextBlock Text="Sync Encryption Passphrase (DPAPI Encrypted locally)" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                <PasswordBox x:Name="SyncPassphraseBox" Style="{StaticResource ModernPasswordBoxStyle}" Margin="0,0,0,10" AutomationProperties.Name="Sync Encryption Passphrase"/>
 
-                        <Rectangle Height="1" Fill="{StaticResource SeparatorBrush}" Margin="0,4,0,12"/>
-                        <TextBlock Text="Cross-Device Sync (多设备跨机同步)" FontWeight="SemiBold" FontSize="13"
-                                   Foreground="{StaticResource GoldenAmberBrush}" Margin="0,0,0,6"/>
-                        <TextBlock Text="Point to any shared folder (OneDrive / iCloud / Syncthing / NAS). Writes per-device JSONL files with tombstone-wins memory merge. Never syncs secrets.vault or device-profile.json."
-                                   Foreground="#888" FontSize="11" Margin="0,0,0,8" TextWrapping="Wrap"/>
+                <WrapPanel>
+                  <CheckBox x:Name="SyncMemoriesCheck" Style="{StaticResource ModernCheckBoxStyle}" Content="Memories" Margin="0,0,14,4"/>
+                  <CheckBox x:Name="SyncRemindersCheck" Style="{StaticResource ModernCheckBoxStyle}" Content="Reminders" Margin="0,0,14,4"/>
+                  <CheckBox x:Name="SyncThreadsCheck" Style="{StaticResource ModernCheckBoxStyle}" Content="Threads" Margin="0,0,14,4"/>
+                  <CheckBox x:Name="SyncNotesCheck" Style="{StaticResource ModernCheckBoxStyle}" Content="Notes" Margin="0,0,14,4"/>
+                  <CheckBox x:Name="SyncPersonaCheck" Style="{StaticResource ModernCheckBoxStyle}" Content="Persona" Margin="0,0,0,4"/>
+                </WrapPanel>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </ScrollViewer>
+      </TabItem>
+    </TabControl>
 
-                        <CheckBox x:Name="SyncEnabledCheck"
-                                  Content="Enable Cross-Device Sync"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,6"/>
-
-                        <TextBlock Text="Sync Folder Path" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                        <DockPanel Margin="0,0,0,6">
-                            <Button DockPanel.Dock="Right" Content="Browse..." Click="BrowseSyncFolder_Click"
-                                    Padding="12,4" Margin="8,0,0,0"/>
-                            <TextBox x:Name="SyncFolderPathBox"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3"/>
-                        </DockPanel>
-
-                        <TextBlock Text="This Device Name" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                        <TextBox x:Name="SyncDeviceNameBox" Width="220" HorizontalAlignment="Left"
-                                 Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                 BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
-
-                        <CheckBox x:Name="SyncEncryptCheck"
-                                  Content="Encrypt sync payloads with AES-256-GCM"
-                                  Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-
-                        <TextBlock Text="Sync Encryption Passphrase (DPAPI Encrypted locally)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                        <PasswordBox x:Name="SyncPassphraseBox"
-                                     Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                     BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,6"/>
-
-                        <TextBlock Text="Auto-Sync Interval (minutes)" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                        <TextBox x:Name="SyncIntervalBox" Width="70" HorizontalAlignment="Left"
-                                 Background="{StaticResource MidDarkBrush}" Foreground="{StaticResource TextBrush}"
-                                 BorderBrush="{StaticResource SeparatorBrush}" Padding="4,3" Margin="0,0,0,8"/>
-
-                        <WrapPanel>
-                            <CheckBox x:Name="SyncMemoriesCheck" Content="Memories" Foreground="{StaticResource TextBrush}" Margin="0,0,12,4"/>
-                            <CheckBox x:Name="SyncRemindersCheck" Content="Reminders" Foreground="{StaticResource TextBrush}" Margin="0,0,12,4"/>
-                            <CheckBox x:Name="SyncThreadsCheck" Content="Threads" Foreground="{StaticResource TextBrush}" Margin="0,0,12,4"/>
-                            <CheckBox x:Name="SyncNotesCheck" Content="Notes" Foreground="{StaticResource TextBrush}" Margin="0,0,12,4"/>
-                            <CheckBox x:Name="SyncPersonaCheck" Content="Persona" Foreground="{StaticResource TextBrush}" Margin="0,0,0,4"/>
-                        </WrapPanel>
-                    </StackPanel>
-                </ScrollViewer>
-            </TabItem>
-        </TabControl>
-
-        <!-- Save/Cancel buttons -->
-        <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right" Margin="10,8,10,10">
-            <Button Content="Cancel" Padding="20,6" Margin="0,0,8,0" Click="Cancel_Click"/>
-            <Button Content="Save" Padding="20,6" Click="Save_Click"
-                    Background="{StaticResource PrimaryPinkBrush}" Foreground="White" FontWeight="Bold"/>
-        </StackPanel>
-    </Grid>
+    <!-- Bottom Action Bar (WCAG 2.2 AA Compliant Primary Save + Secondary Cancel) -->
+    <Border Grid.Row="1"
+            Background="{DynamicResource SurfaceRailBrush}"
+            BorderBrush="{DynamicResource BorderSubtleBrush}"
+            BorderThickness="0,1,0,0"
+            Padding="16,10">
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+        <Button x:Name="CancelSettingsButton" Style="{StaticResource SecondaryButtonStyle}"
+                Content="Cancel" Padding="20,7" Margin="0,0,8,0" Click="Cancel_Click"
+                AutomationProperties.AutomationId="CancelSettingsButton"/>
+        <Button x:Name="SaveSettingsButton" Style="{StaticResource PrimaryButtonStyle}"
+                Content="Save" Padding="22,7" Click="Save_Click"
+                AutomationProperties.AutomationId="SaveSettingsButton"/>
+      </StackPanel>
+    </Border>
+  </Grid>
 </Window>

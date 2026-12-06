@@ -19,6 +19,11 @@ public partial class SettingsWindow : Window
     private List<McpServerDefinition> _mcpServers = new();
     private int _activeMcpServerIndex = -1;
     private bool _suppressMcpEvent;
+    private bool _suppressThemeEvent;
+    private bool _themePreviewChanged;
+    private string _initialThemeSetting = ThemeService.ThemeDark;
+    private bool _initialReduceMotion;
+    private bool _saved;
 
     public SettingsWindow(
         ConfigService config,
@@ -31,6 +36,11 @@ public partial class SettingsWindow : Window
         _backend = backend;
 
         LoadSettings();
+        Closed += (_, _) =>
+        {
+            if (_themePreviewChanged && !_saved)
+                ThemeService.ApplyTheme(_initialThemeSetting, _initialReduceMotion);
+        };
     }
 
     private void LoadSettings()
@@ -74,6 +84,12 @@ public partial class SettingsWindow : Window
         SelectComboByTag(FreqDefaultCombo, c.SpeechFrequency.Default);
 
         // Appearance
+        _initialThemeSetting = ThemeService.NormalizeThemeSetting(c.Theme);
+        _initialReduceMotion = c.ReduceMotion;
+        _suppressThemeEvent = true;
+        SelectComboByTag(ThemeCombo, _initialThemeSetting);
+        ReduceMotionCheck.IsChecked = c.ReduceMotion;
+        _suppressThemeEvent = false;
         SelectComboByTag(SizeCombo, c.PetSize.ToString());
         OpacitySlider.Value = c.Opacity * 100;
         OpacityLabel.Text = $"{(int)OpacitySlider.Value}%";
@@ -320,6 +336,15 @@ public partial class SettingsWindow : Window
             OpacityLabel.Text = $"{(int)e.NewValue}%";
     }
 
+    private void ThemeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressThemeEvent || ThemeCombo == null)
+            return;
+        _themePreviewChanged = true;
+        var selectedTheme = GetComboTag(ThemeCombo, ThemeService.ThemeDark);
+        ThemeService.ApplyTheme(selectedTheme, ReduceMotionCheck?.IsChecked == true);
+    }
+
     private void BrowseFolder_Click(object sender, RoutedEventArgs e)
     {
         var dialog = new Microsoft.Win32.OpenFileDialog
@@ -544,6 +569,9 @@ public partial class SettingsWindow : Window
         c.SpeechFrequency.Default = GetComboTag(FreqDefaultCombo, "Normal");
 
         // Appearance
+        c.Theme = GetComboTag(ThemeCombo, ThemeService.ThemeDark);
+        c.ReduceMotion = ReduceMotionCheck.IsChecked == true;
+        ThemeService.ApplyTheme(c.Theme, c.ReduceMotion);
         if (SizeCombo.SelectedItem is ComboBoxItem sizeItem && sizeItem.Tag is string sizeTag
             && int.TryParse(sizeTag, out int size))
             c.PetSize = size;
@@ -704,6 +732,7 @@ public partial class SettingsWindow : Window
 
         _config.Save();
         _music.SetMusicFolder(c.MusicFolderPath);
+        _saved = true;
 
         DialogResult = true;
         Close();
@@ -1300,6 +1329,7 @@ public partial class SettingsWindow : Window
     private void ApplyWorkMode_Click(object sender, RoutedEventArgs e)
     {
         EnableDesktopPetCheck.IsChecked = false;
+        EnableCatCheck.IsChecked = false;
         EnableProactiveChatterCheck.IsChecked = false;
         EnableScreenCheck.IsChecked = false;
         EnableActivityMonitorCheck.IsChecked = false;

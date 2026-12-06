@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Windows;
-using System.Windows.Controls;
 using System.Windows.Input;
 using AemeathDesktopPet.Models;
 using AemeathDesktopPet.Services;
@@ -25,6 +24,7 @@ public partial class QuickInputWindow : Window
 
         Loaded += (_, _) =>
         {
+            RefreshModeChips();
             QuickCommandBox.Focus();
             Keyboard.Focus(QuickCommandBox);
         };
@@ -40,11 +40,24 @@ public partial class QuickInputWindow : Window
         };
     }
 
-    private void QuickCommandBox_TextChanged(object sender, TextChangedEventArgs e)
+    private void RefreshModeChips()
     {
-        QuickPlaceholder.Visibility = string.IsNullOrEmpty(QuickCommandBox.Text)
-            ? Visibility.Visible
-            : Visibility.Collapsed;
+        var cfg = _coordinator.Config.Config;
+        QuickProfileChipText.Text = cfg.ResolveExecutionProfile() switch
+        {
+            ExecutionProfile.LocalOnly => "Local-Only",
+            ExecutionProfile.Hybrid => "Hybrid",
+            ExecutionProfile.Cloud => "Cloud",
+            _ => "Local-Only"
+        };
+
+        var isWorkMode = !cfg.EnableDesktopPet && !cfg.EnableProactiveChatter;
+        QuickWorkModeChip.Visibility = isWorkMode ? Visibility.Visible : Visibility.Collapsed;
+
+        var latestThreads = _coordinator.Database.ListConversationThreads(limit: 1);
+        var activeIncognito = latestThreads.Count > 0 &&
+            (latestThreads[0].IsIncognito || _coordinator.IsThreadIncognito(latestThreads[0].Id));
+        QuickIncognitoChip.Visibility = activeIncognito ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private async void QuickCommandBox_KeyDown(object sender, KeyEventArgs e)
@@ -79,12 +92,13 @@ public partial class QuickInputWindow : Window
             {
                 thread = new ConversationThreadRecord
                 {
-                    Title = input.Length <= 36 ? input : input[..36] + "..."
+                    Title = ContextWindowManager.BuildSafeThreadTitle(input, isIncognito: false, maxChars: 36)
                 };
                 db.UpsertConversationThread(thread);
             }
 
             var isWorkMode = _coordinator.ContextWindow?.IsWorkModeActive() == true;
+            var turnIsIncognito = thread.IsIncognito || _coordinator.IsThreadIncognito(thread.Id);
             var priorHistory = db.ListConversationMessages(thread.Id, limit: 20)
                 .Select(m => new ChatMessage(
                     m.Role,
@@ -97,7 +111,8 @@ public partial class QuickInputWindow : Window
                 Role = "user",
                 Content = input,
                 LlmSafeContent = ContextWindowManager.ScrubTextForCloudHistory(input, isWorkMode),
-                ProviderLabel = "QuickInput"
+                ProviderLabel = "QuickInput",
+                IsIncognito = turnIsIncognito
             });
 
             QuickResultText.Text = "";
@@ -114,13 +129,15 @@ public partial class QuickInputWindow : Window
                     streamedAny = true;
                     Dispatcher.BeginInvoke(() => QuickResultText.Text += chunk);
                 },
-                threadId: thread.Id);
+                threadId: thread.Id,
+                forceIncognito: turnIsIncognito);
             sw.Stop();
 
             QuickResultText.Text = resp.ReplyText;
             if (!streamedAny)
                 ResultCard.Visibility = Visibility.Visible;
 
+            var replyIsIncognito = turnIsIncognito || _coordinator.IsThreadIncognito(thread.Id);
             db.AppendConversationMessage(new ConversationMessageRecord
             {
                 ThreadId = thread.Id,
@@ -131,10 +148,12 @@ public partial class QuickInputWindow : Window
                     : ContextWindowManager.ScrubTextForCloudHistory(resp.ReplyText, isWorkMode),
                 ProviderLabel = resp.HandledLocally ? "Local" : "AI",
                 LatencyMs = Math.Max(1, (int)sw.ElapsedMilliseconds),
-                CitationsJson = JsonSerializer.Serialize(resp.Citations)
+                CitationsJson = JsonSerializer.Serialize(resp.Citations),
+                IsIncognito = replyIsIncognito
             });
 
             QuickCommandBox.Clear();
+            RefreshModeChips();
         }
         catch (Exception ex)
         {

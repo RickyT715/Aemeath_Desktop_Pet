@@ -14,6 +14,10 @@ public partial class CommandCenterWindow : Window
     private readonly CommandCenterViewModel _vm;
     private readonly Action? _openSettingsAction;
     private readonly Action? _openQuickInputAction;
+    private readonly DispatcherTimer _deleteConfirmTimer;
+    private bool _deleteThreadArmed;
+    private bool _vaultSecretRevealed;
+    private bool _syncingVaultPassword;
 
     public CommandCenterViewModel ViewModel => _vm;
 
@@ -28,12 +32,66 @@ public partial class CommandCenterWindow : Window
         _openQuickInputAction = openQuickInputAction;
         DataContext = _vm;
 
+        _deleteConfirmTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromSeconds(3)
+        };
+        _deleteConfirmTimer.Tick += (_, _) => DisarmDeleteThread();
+
         _vm.PropertyChanged += OnViewModelPropertyChanged;
         _vm.Conversation.CollectionChanged += OnConversationCollectionChanged;
 
-        Loaded += (_, _) => UpdateVisualIndicators();
+        Loaded += (_, _) => ApplyResponsiveLayout();
+        SizeChanged += (_, _) => ApplyResponsiveLayout();
+        StateChanged += OnWindowStateChanged;
         PreviewKeyDown += OnWindowPreviewKeyDown;
         Closed += OnWindowClosed;
+    }
+
+    private void OnWindowStateChanged(object? sender, EventArgs e)
+    {
+        if (WindowState == WindowState.Minimized)
+        {
+            if (_vm.HasUnlockedVaultPreview)
+                _vm.LockVaultSecrets(silent: true);
+            ResetVaultSecretReveal();
+        }
+    }
+
+    private void ApplyResponsiveLayout()
+    {
+        var width = ActualWidth > 0 ? ActualWidth : Width;
+        var collapseRail = width < 920;
+
+        NavRailColumn.Width = new GridLength(collapseRail ? 60 : 208);
+        NavRailBorder.Padding = collapseRail ? new Thickness(8, 14, 8, 14) : new Thickness(10, 14, 10, 14);
+
+        var labelVis = collapseRail ? Visibility.Collapsed : Visibility.Visible;
+        RailBrandTextPanel.Visibility = labelVis;
+        NavTodayLabel.Visibility = labelVis;
+        NavConversationLabel.Visibility = labelVis;
+        NavKnowledgeLabel.Visibility = labelVis;
+        NavApprovalsLabel.Visibility = labelVis;
+        NavMemoryLabel.Visibility = labelVis;
+        NavPrivacyLabel.Visibility = labelVis;
+
+        // Collapse badges on narrow icon-only rail so icon alignment stays clean
+        if (collapseRail)
+        {
+            TodayBadgeBorder.Visibility = Visibility.Collapsed;
+            ApprovalsBadgeBorder.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            TodayBadgeBorder.Visibility = _vm.HasDueReminders ? Visibility.Visible : Visibility.Collapsed;
+            ApprovalsBadgeBorder.Visibility = _vm.HasPendingApprovals ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        // Stack Privacy Diagnostics cards to 1 column below 900px
+        var stackPrivacy = width < 900;
+        PrivacyDiagnosticsGrid.Columns = stackPrivacy ? 1 : 2;
+        PrivacyVaultCard.Margin = stackPrivacy ? new Thickness(0, 0, 0, 12) : new Thickness(0, 0, 6, 0);
+        PrivacySidecarCard.Margin = stackPrivacy ? new Thickness(0) : new Thickness(6, 0, 0, 0);
     }
 
     private void OnConversationCollectionChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
@@ -47,6 +105,7 @@ public partial class CommandCenterWindow : Window
 
     private void OnWindowClosed(object? sender, EventArgs e)
     {
+        _deleteConfirmTimer.Stop();
         _vm.PropertyChanged -= OnViewModelPropertyChanged;
         _vm.Conversation.CollectionChanged -= OnConversationCollectionChanged;
         _vm.Dispose();
@@ -54,7 +113,8 @@ public partial class CommandCenterWindow : Window
 
     private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
     {
-        if (Keyboard.Modifiers == ModifierKeys.Control)
+        var mods = Keyboard.Modifiers;
+        if (mods == ModifierKeys.Control)
         {
             switch (e.Key)
             {
@@ -92,6 +152,46 @@ public partial class CommandCenterWindow : Window
                     break;
             }
         }
+        else if (mods == (ModifierKeys.Control | ModifierKeys.Shift))
+        {
+            switch (e.Key)
+            {
+                case Key.I:
+                    _vm.ToggleActiveThreadIncognito();
+                    e.Handled = true;
+                    break;
+                case Key.W:
+                    _vm.ToggleWorkMode();
+                    e.Handled = true;
+                    break;
+            }
+        }
+    }
+
+    private void NavRailStack_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key is not (Key.Up or Key.Down))
+            return;
+
+        var buttons = new[]
+        {
+            NavTodayButton,
+            NavConversationButton,
+            NavKnowledgeButton,
+            NavApprovalsButton,
+            NavMemoryButton,
+            NavPrivacyButton
+        };
+
+        var currentIndex = Array.FindIndex(buttons, b => b.IsKeyboardFocusWithin);
+        if (currentIndex < 0)
+            return;
+
+        var nextIndex = e.Key == Key.Down
+            ? (currentIndex + 1) % buttons.Length
+            : (currentIndex - 1 + buttons.Length) % buttons.Length;
+        buttons[nextIndex].Focus();
+        e.Handled = true;
     }
 
     private async Task RunSafeAsync(Func<Task> action)
@@ -108,36 +208,28 @@ public partial class CommandCenterWindow : Window
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName is nameof(CommandCenterViewModel.SelectedSection)
-            or nameof(CommandCenterViewModel.SelectedProfileTag)
-            or nameof(CommandCenterViewModel.PendingApprovalsBadge)
-            or nameof(CommandCenterViewModel.ChatInput)
-            or null)
+        if (e.PropertyName is nameof(CommandCenterViewModel.HasDueReminders)
+            or nameof(CommandCenterViewModel.HasPendingApprovals))
         {
-            Dispatcher.BeginInvoke(DispatcherPriority.DataBind, new Action(UpdateVisualIndicators));
+            Dispatcher.BeginInvoke(DispatcherPriority.DataBind, new Action(ApplyResponsiveLayout));
         }
-    }
-
-    private void UpdateVisualIndicators()
-    {
-        NavTodayButton.Tag = _vm.IsTodaySelected ? "Selected" : null;
-        NavConversationButton.Tag = _vm.IsConversationSelected ? "Selected" : null;
-        NavKnowledgeButton.Tag = _vm.IsKnowledgeSelected ? "Selected" : null;
-        NavApprovalsButton.Tag = _vm.IsApprovalsSelected ? "Selected" : null;
-        NavMemoryButton.Tag = _vm.IsMemorySelected ? "Selected" : null;
-        NavPrivacyButton.Tag = _vm.IsPrivacySelected ? "Selected" : null;
-
-        ProfileLocalButton.Tag = string.Equals(_vm.SelectedProfileTag, "local", StringComparison.OrdinalIgnoreCase) ? "Selected" : null;
-        ProfileHybridButton.Tag = string.Equals(_vm.SelectedProfileTag, "hybrid", StringComparison.OrdinalIgnoreCase) ? "Selected" : null;
-        ProfileCloudButton.Tag = string.Equals(_vm.SelectedProfileTag, "cloud", StringComparison.OrdinalIgnoreCase) ? "Selected" : null;
-
-        ApprovalsBadgeBorder.Visibility = _vm.PendingApprovals.Count > 0
-            ? Visibility.Visible
-            : Visibility.Collapsed;
-
-        ChatPlaceholderText.Visibility = string.IsNullOrEmpty(_vm.ChatInput)
-            ? Visibility.Visible
-            : Visibility.Collapsed;
+        else if (e.PropertyName == nameof(CommandCenterViewModel.NewVaultSecret))
+        {
+            Dispatcher.BeginInvoke(DispatcherPriority.DataBind, new Action(() =>
+            {
+                if (!_syncingVaultPassword && VaultSecretInputBox.Password != _vm.NewVaultSecret)
+                {
+                    _syncingVaultPassword = true;
+                    VaultSecretInputBox.Password = _vm.NewVaultSecret;
+                    _syncingVaultPassword = false;
+                    UpdateVaultSecretPlaceholder();
+                }
+            }));
+        }
+        else if (e.PropertyName == nameof(CommandCenterViewModel.SelectedSection) && !_vm.IsMemorySelected)
+        {
+            Dispatcher.BeginInvoke(DispatcherPriority.DataBind, new Action(ResetVaultSecretReveal));
+        }
     }
 
     private void NavToday_Click(object sender, RoutedEventArgs e) => _vm.SelectedSection = CommandCenterSection.Today;
@@ -149,6 +241,31 @@ public partial class CommandCenterWindow : Window
 
     private void OpenQuickInput_Click(object sender, RoutedEventArgs e) => _openQuickInputAction?.Invoke();
     private void OpenSettings_Click(object sender, RoutedEventArgs e) => _openSettingsAction?.Invoke();
+    private void ToggleTheme_Click(object sender, RoutedEventArgs e) => _vm.ToggleTheme();
+    private void DismissStatusNotice_Click(object sender, RoutedEventArgs e) => _vm.DismissNotice();
+
+    // Persistent Bottom Status Bar handlers
+    private void StatusWorkMode_Click(object sender, RoutedEventArgs e) => _vm.ToggleWorkMode();
+    private void StatusPetToggle_Click(object sender, RoutedEventArgs e) => _vm.TogglePetVisibility();
+    private void ToggleIncognito_Click(object sender, RoutedEventArgs e) => _vm.ToggleActiveThreadIncognito();
+
+    private void StatusProvider_Click(object sender, RoutedEventArgs e)
+    {
+        if (Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) && _openSettingsAction != null)
+        {
+            _openSettingsAction.Invoke();
+            return;
+        }
+        _vm.SelectedSection = CommandCenterSection.Privacy;
+    }
+
+    private void StatusSync_Click(object sender, RoutedEventArgs e)
+    {
+        if (_vm.Host.CrossDeviceSync.IsConfigured)
+            _vm.SyncDevicesNow();
+        else
+            _vm.SelectedSection = CommandCenterSection.Privacy;
+    }
 
     private void AddReminder_Click(object sender, RoutedEventArgs e) => _vm.AddQuickReminder();
 
@@ -192,6 +309,7 @@ public partial class CommandCenterWindow : Window
     }
 
     private async void SendChat_Click(object sender, RoutedEventArgs e) => await RunSafeAsync(() => _vm.SendChatAsync());
+    private void CancelChat_Click(object sender, RoutedEventArgs e) => _vm.CancelActiveChat();
 
     private async void ChatInputBox_KeyDown(object sender, KeyEventArgs e)
     {
@@ -202,8 +320,67 @@ public partial class CommandCenterWindow : Window
         }
     }
 
-    private void NewConversation_Click(object sender, RoutedEventArgs e) => _vm.StartNewConversation();
-    private void DeleteConversation_Click(object sender, RoutedEventArgs e) => _vm.DeleteCurrentConversation();
+    private void ConversationListBox_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.C &&
+            ConversationListBox.SelectedItem is ConversationMessageVm msg &&
+            !string.IsNullOrEmpty(msg.Content))
+        {
+            try
+            {
+                Clipboard.SetText(msg.Content);
+                _vm.SetStatusNotice("Copied selected message to clipboard.", NoticeSeverity.Info);
+                e.Handled = true;
+            }
+            catch
+            {
+                // Clipboard temporarily locked
+            }
+        }
+    }
+
+    private async void StarterDailyBrief_Click(object sender, RoutedEventArgs e)
+        => await RunSafeAsync(() => _vm.SendChatAsync("daily brief"));
+
+    private async void StarterPlanMyDay_Click(object sender, RoutedEventArgs e)
+        => await RunSafeAsync(() => _vm.SendChatAsync("plan my day"));
+
+    private void StarterSearchKnowledge_Click(object sender, RoutedEventArgs e)
+        => _vm.SelectedSection = CommandCenterSection.Knowledge;
+
+    private void StarterIncognito_Click(object sender, RoutedEventArgs e)
+        => _vm.StartNewIncognitoConversation();
+
+    private void NewConversation_Click(object sender, RoutedEventArgs e)
+    {
+        DisarmDeleteThread();
+        _vm.StartNewConversation();
+    }
+
+    private void DeleteConversation_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_deleteThreadArmed)
+        {
+            _deleteThreadArmed = true;
+            DeleteThreadButton.Tag = "Confirm";
+            DeleteThreadButtonText.Text = "Confirm?";
+            _deleteConfirmTimer.Stop();
+            _deleteConfirmTimer.Start();
+            return;
+        }
+
+        DisarmDeleteThread();
+        _vm.DeleteCurrentConversation();
+    }
+
+    private void DisarmDeleteThread()
+    {
+        _deleteConfirmTimer.Stop();
+        _deleteThreadArmed = false;
+        DeleteThreadButton.Tag = null;
+        DeleteThreadButtonText.Text = "Delete";
+    }
+
     private void CompactConversation_Click(object sender, RoutedEventArgs e) => _vm.CompactCurrentConversation();
     private async void SendToAntigravity_Click(object sender, RoutedEventArgs e) => await RunSafeAsync(() => _vm.SendToAntigravityAsync());
 
@@ -231,7 +408,7 @@ public partial class CommandCenterWindow : Window
             try
             {
                 Clipboard.SetText(text);
-                _vm.SetStatusNotice("Copied assistant message to clipboard.");
+                _vm.SetStatusNotice("Copied assistant message to clipboard.", NoticeSeverity.Info);
             }
             catch
             {
@@ -356,7 +533,66 @@ public partial class CommandCenterWindow : Window
             _vm.ExportMemoryMarkdown(dialog.FileName);
     }
 
-    private void AddVaultSecret_Click(object sender, RoutedEventArgs e) => _vm.AddVaultSecret();
+    // L3 Vault masked secret input & reveal toggle
+    private void VaultSecretPasswordBox_PasswordChanged(object sender, RoutedEventArgs e)
+    {
+        if (_syncingVaultPassword)
+            return;
+        _syncingVaultPassword = true;
+        _vm.NewVaultSecret = VaultSecretInputBox.Password;
+        _syncingVaultPassword = false;
+        UpdateVaultSecretPlaceholder();
+    }
+
+    private void ToggleVaultSecretReveal_Click(object sender, RoutedEventArgs e)
+    {
+        _vaultSecretRevealed = !_vaultSecretRevealed;
+        ApplyVaultSecretRevealVisuals();
+    }
+
+    private void ResetVaultSecretReveal()
+    {
+        if (!_vaultSecretRevealed)
+            return;
+        _vaultSecretRevealed = false;
+        ApplyVaultSecretRevealVisuals();
+    }
+
+    private void ApplyVaultSecretRevealVisuals()
+    {
+        if (_vaultSecretRevealed)
+        {
+            VaultSecretPlainBox.Text = _vm.NewVaultSecret;
+            VaultSecretInputBox.Visibility = Visibility.Collapsed;
+            VaultSecretPlaceholder.Visibility = Visibility.Collapsed;
+            VaultSecretPlainBox.Visibility = Visibility.Visible;
+            ToggleVaultSecretRevealIcon.Text = "\uED1A";
+        }
+        else
+        {
+            _syncingVaultPassword = true;
+            VaultSecretInputBox.Password = _vm.NewVaultSecret;
+            _syncingVaultPassword = false;
+            VaultSecretPlainBox.Visibility = Visibility.Collapsed;
+            VaultSecretInputBox.Visibility = Visibility.Visible;
+            ToggleVaultSecretRevealIcon.Text = "\uE7B3";
+            UpdateVaultSecretPlaceholder();
+        }
+    }
+
+    private void UpdateVaultSecretPlaceholder()
+    {
+        VaultSecretPlaceholder.Visibility = !_vaultSecretRevealed && string.IsNullOrEmpty(VaultSecretInputBox.Password)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
+    private void AddVaultSecret_Click(object sender, RoutedEventArgs e)
+    {
+        _vm.AddVaultSecret();
+        ResetVaultSecretReveal();
+        UpdateVaultSecretPlaceholder();
+    }
 
     private void UnlockVaultSecret_Click(object sender, RoutedEventArgs e)
     {
@@ -375,6 +611,12 @@ public partial class CommandCenterWindow : Window
     private void SelectLocalProfile_Click(object sender, RoutedEventArgs e) => _vm.SelectedProfileTag = "local";
     private void SelectHybridProfile_Click(object sender, RoutedEventArgs e) => _vm.SelectedProfileTag = "hybrid";
     private void SelectCloudProfile_Click(object sender, RoutedEventArgs e) => _vm.SelectedProfileTag = "cloud";
+
+    private void FilterAudit_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Content: string cat })
+            _vm.AuditFilterCategory = cat;
+    }
 
     private async void RunStandupRecipe_Click(object sender, RoutedEventArgs e) =>
         await RunSafeAsync(() => _vm.RunRecipeAsync("morning-standup"));

@@ -9,12 +9,17 @@ namespace AemeathDesktopPet.Views;
 public partial class ChatWindow : Window
 {
     private readonly ChatViewModel _vm;
+    private readonly Action? _openCommandCenterAction;
 
-    public ChatWindow(ChatViewModel viewModel)
+    public ChatWindow(ChatViewModel viewModel, Action? openCommandCenterAction = null)
     {
         InitializeComponent();
         _vm = viewModel;
+        _openCommandCenterAction = openCommandCenterAction;
         DataContext = _vm;
+
+        if (_openCommandCenterAction == null)
+            OpenCommandCenterLinkButton.Visibility = Visibility.Collapsed;
 
         _vm.Messages.CollectionChanged += (_, _) =>
         {
@@ -119,5 +124,20 @@ public partial class ChatWindow : Window
     {
         if (e.ChangedButton == MouseButton.Left)
             DragMove();
+    }
+
+    private void OpenCommandCenter_Click(object sender, RoutedEventArgs e)
+    {
+        _openCommandCenterAction?.Invoke();
+    }
+
+    private void MinimizeButton_Click(object sender, RoutedEventArgs e)
+    {
+        WindowState = WindowState.Minimized;
+    }
+
+    private void CloseButton_Click(object sender, RoutedEventArgs e)
+    {
+        Close();
     }
 }

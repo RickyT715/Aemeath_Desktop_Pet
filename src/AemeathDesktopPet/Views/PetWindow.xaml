@@ -10,99 +10,121 @@
         Topmost="True"
         ShowInTaskbar="False"
         ResizeMode="NoResize"
-        SizeToContent="Manual">
+        SizeToContent="Manual"
+        FontFamily="{StaticResource UiFontFamily}"
+        TextOptions.TextFormattingMode="Ideal">
 
-    <Grid x:Name="RootGrid">
-        <!-- Main pet sprite -->
-        <Image x:Name="PetSprite"
-               Width="{Binding SpriteSize}"
-               Height="{Binding SpriteSize}"
-               Stretch="Uniform"
-               RenderOptions.BitmapScalingMode="HighQuality"
-               Source="{Binding CurrentFrame}"
-               Opacity="{Binding PetOpacity}"/>
+  <Grid x:Name="RootGrid">
+    <!-- Main pet sprite -->
+    <Image x:Name="PetSprite"
+           Width="{Binding SpriteSize}"
+           Height="{Binding SpriteSize}"
+           Stretch="Uniform"
+           RenderOptions.BitmapScalingMode="HighQuality"
+           Source="{Binding CurrentFrame}"
+           Opacity="{Binding PetOpacity}"/>
 
-        <!-- Glitch overlay (hidden by default, toggled by GlitchEffect) -->
-        <Image x:Name="GlitchOverlay"
-               Width="{Binding SpriteSize}"
-               Height="{Binding SpriteSize}"
-               Stretch="Uniform"
-               RenderOptions.BitmapScalingMode="HighQuality"
-               Visibility="Collapsed"
-               IsHitTestVisible="False"
-               Opacity="0.5"/>
+    <!-- Glitch overlay (hidden by default, toggled by GlitchEffect) -->
+    <Image x:Name="GlitchOverlay"
+           Width="{Binding SpriteSize}"
+           Height="{Binding SpriteSize}"
+           Stretch="Uniform"
+           RenderOptions.BitmapScalingMode="HighQuality"
+           Visibility="Collapsed"
+           IsHitTestVisible="False"
+           Opacity="0.5"/>
 
-        <!-- Particle canvas (transparent overlay, no hit testing) -->
-        <Canvas x:Name="ParticleCanvas"
-                IsHitTestVisible="False"
-                Width="{Binding SpriteSize}"
-                Height="{Binding SpriteSize}"
-                Margin="-40,-80,0,0"/>
+    <!-- Particle canvas (transparent overlay, no hit testing) -->
+    <Canvas x:Name="ParticleCanvas"
+            IsHitTestVisible="False"
+            Width="{Binding SpriteSize}"
+            Height="{Binding SpriteSize}"
+            Margin="-40,-80,0,0"/>
 
-        <!-- Click-through indicator (high-contrast vector badge at top-right corner) -->
-        <Border x:Name="ClickThroughIndicator"
-                Visibility="Collapsed"
-                IsHitTestVisible="False"
-                HorizontalAlignment="Right"
-                VerticalAlignment="Top"
-                Margin="0,4,4,0"
-                Background="{StaticResource SurfaceCardBrush}"
-                BorderBrush="{StaticResource AccentCyanBrush}"
-                BorderThickness="1"
-                CornerRadius="10"
-                Padding="6,2">
-            <TextBlock Text="Pass-through"
-                       FontSize="10" FontWeight="SemiBold"
-                       Foreground="{StaticResource AccentCyanBrush}"
-                       ToolTip="Click-through mode ON"/>
-        </Border>
+    <!-- Click-through indicator (high-contrast badge at top-right corner) -->
+    <Border x:Name="ClickThroughIndicator"
+            Visibility="Collapsed"
+            IsHitTestVisible="False"
+            HorizontalAlignment="Right"
+            VerticalAlignment="Top"
+            Margin="0,4,4,0"
+            Background="{DynamicResource SurfaceCardBrush}"
+            BorderBrush="{DynamicResource AccentCyanTextBrush}"
+            BorderThickness="1"
+            CornerRadius="10"
+            Padding="7,2">
+      <TextBlock Text="Pass-through"
+                 FontSize="11.5" FontWeight="SemiBold"
+                 Foreground="{DynamicResource AccentCyanTextBrush}"
+                 ToolTip="Click-through mode ON"/>
+    </Border>
 
-        <!-- Screen awareness / Explicit context active badge -->
-        <Border x:Name="ScreenWatchBadge" Visibility="Collapsed"
-                Background="{StaticResource PillDangerBgBrush}"
-                BorderBrush="{StaticResource AccentDangerBrush}"
-                BorderThickness="1"
-                CornerRadius="10" Padding="8,2"
-                HorizontalAlignment="Left" VerticalAlignment="Top" Margin="4"
-                Cursor="Hand"
-                MouseLeftButtonUp="ScreenWatchBadge_Click"
-                AutomationProperties.AutomationId="PetCaptureIndicator"
-                AutomationProperties.Name="Context Capture Active - Click to Stop">
-            <TextBlock Text="Capturing • Stop" FontSize="10" FontWeight="SemiBold"
-                       Foreground="{StaticResource AccentDangerBrush}"
-                       ToolTip="Desktop context capture is active — click to stop and clear immediately"/>
-        </Border>
+    <!-- Screen awareness / Explicit context active kill-switch (keyboard accessible Button!) -->
+    <Button x:Name="ScreenWatchBadge"
+            Visibility="Collapsed"
+            HorizontalAlignment="Left"
+            VerticalAlignment="Top"
+            Margin="4"
+            Cursor="Hand"
+            Click="ScreenWatchBadge_Click"
+            FocusVisualStyle="{StaticResource AemeathFocusVisual}"
+            ToolTip="Desktop context capture is active — click to stop and clear immediately"
+            AutomationProperties.AutomationId="PetCaptureIndicator"
+            AutomationProperties.Name="Context Capture Active - Click to Stop">
+      <Button.Template>
+        <ControlTemplate TargetType="Button">
+          <Border Background="{DynamicResource PillDangerBgBrush}"
+                  BorderBrush="{DynamicResource AccentDangerTextBrush}"
+                  BorderThickness="1"
+                  CornerRadius="11" Padding="8,2">
+            <TextBlock Text="Capturing • Stop" FontSize="11.5" FontWeight="SemiBold"
+                       Foreground="{DynamicResource AccentDangerTextBrush}"/>
+          </Border>
+        </ControlTemplate>
+      </Button.Template>
+    </Button>
 
-        <!-- Compact Assistant Status Pill (derived from single AssistantPresentationReducer) -->
-        <Border x:Name="AssistantStatusPill"
-                HorizontalAlignment="Center"
-                VerticalAlignment="Bottom"
-                Margin="0,0,0,4"
-                Background="{StaticResource SurfaceCardBrush}"
-                BorderBrush="{StaticResource BorderInteractiveBrush}"
-                BorderThickness="1"
-                CornerRadius="12"
-                Padding="9,3"
-                Cursor="Hand"
-                MouseLeftButtonUp="StatusPill_Click"
-                AutomationProperties.AutomationId="PetStatusPill"
-                AutomationProperties.Name="Aemeath Assistant Status">
-            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                <Ellipse x:Name="StatusDot" Width="7" Height="7"
-                         Fill="{StaticResource AccentCyanBrush}" Margin="0,0,6,0" VerticalAlignment="Center"/>
-                <TextBlock x:Name="StatusPillLabel"
-                           Text="{Binding AssistantStatus.Label}"
-                           FontSize="10.5" FontWeight="SemiBold"
-                           Foreground="{StaticResource TextPrimaryBrush}"
-                           VerticalAlignment="Center"/>
-            </StackPanel>
-        </Border>
+    <!-- Compact Assistant Status Pill (keyboard accessible Button derived from AssistantPresentationReducer) -->
+    <Button x:Name="AssistantStatusPill"
+            HorizontalAlignment="Center"
+            VerticalAlignment="Bottom"
+            Margin="0,0,0,4"
+            Cursor="Hand"
+            Click="StatusPill_Click"
+            FocusVisualStyle="{StaticResource AemeathFocusVisual}"
+            AutomationProperties.AutomationId="PetStatusPill"
+            AutomationProperties.Name="Aemeath Assistant Status">
+      <Button.Template>
+        <ControlTemplate TargetType="Button">
+          <Border Background="{DynamicResource SurfaceCardBrush}"
+                  BorderBrush="{DynamicResource BorderInteractiveBrush}"
+                  BorderThickness="1"
+                  CornerRadius="12"
+                  Padding="9,3">
+            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+          </Border>
+        </ControlTemplate>
+      </Button.Template>
+      <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+        <Ellipse x:Name="StatusDot" Width="7" Height="7"
+                 Fill="{DynamicResource AccentCyanTextBrush}" Margin="0,0,6,0" VerticalAlignment="Center"/>
+        <TextBlock x:Name="StatusPillLabel"
+                   Text="{Binding AssistantStatus.Label}"
+                   FontSize="11.5" FontWeight="SemiBold"
+                   Foreground="{DynamicResource TextPrimaryBrush}"
+                   VerticalAlignment="Center"/>
+      </StackPanel>
+    </Button>
 
-        <!-- Speech bubble (anchored above pet) -->
-        <views:SpeechBubble x:Name="SpeechBubbleControl"
-                            VerticalAlignment="Top"
-                            HorizontalAlignment="Center"
-                            Margin="0,-100,0,0"
-                            Visibility="Collapsed"/>
-    </Grid>
+    <!-- Unclipped Popup host for multi-line CJK SpeechBubble above PetSprite -->
+    <Popup x:Name="SpeechBubblePopup"
+           PlacementTarget="{Binding ElementName=PetSprite}"
+           Placement="Top"
+           VerticalOffset="-4"
+           AllowsTransparency="True"
+           StaysOpen="True"
+           PopupAnimation="Fade">
+      <views:SpeechBubble x:Name="SpeechBubbleControl" Visibility="Collapsed"/>
+    </Popup>
+  </Grid>
 </Window>

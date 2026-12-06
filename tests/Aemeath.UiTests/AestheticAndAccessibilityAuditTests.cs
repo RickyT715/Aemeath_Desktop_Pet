@@ -18,9 +18,9 @@ using AemeathDesktopPet.Views;
 namespace Aemeath.UiTests;
 
 /// <summary>
-/// Real-XAML in-process WPF functional, aesthetic, WCAG 2.2 AA contrast, layout overlap,
-/// text truncation, UIA accessibility, multi-DPI visual render, SSIM determinism,
-/// and GDI/USER handle soak verification suite.
+/// Real-XAML in-process WPF functional, aesthetic, WCAG 2.2 AA text + non-text contrast,
+/// layout overlap, text truncation, UIA accessibility, Light &amp; Dark theme parity,
+/// multi-DPI visual render, SSIM determinism, and GDI/USER handle soak verification suite.
 /// </summary>
 [CollectionDefinition("WpfStaSequential", DisableParallelization = true)]
 public sealed class WpfStaSequentialCollection
@@ -32,12 +32,14 @@ public sealed class AestheticAndAccessibilityAuditTests
 {
     private const string CanarySecret = "AEMEATH_CANARY_UI_SECRET_774411";
 
-    [Fact]
-    public void CommandCenter_AndQuickInput_PassWcagContrast_Overlap_Truncation_A11y_VisualAndSsimGates()
+    [Theory]
+    [InlineData("dark")]
+    [InlineData("light")]
+    public void AllWindows_PassWcagTextAndNonTextContrast_Overlap_Truncation_A11y_VisualAndSsimGates(string themeName)
     {
         RunInSta(async () =>
         {
-            var tempDir = Path.Combine(Path.GetTempPath(), $"aemeath_uiaudit_{Guid.NewGuid():N}");
+            var tempDir = Path.Combine(Path.GetTempPath(), $"aemeath_uiaudit_{themeName}_{Guid.NewGuid():N}");
             Directory.CreateDirectory(tempDir);
 
             var screenshotDir = Environment.GetEnvironmentVariable("AEMEATH_UI_SCREENSHOT_DIR");
@@ -47,18 +49,24 @@ public sealed class AestheticAndAccessibilityAuditTests
 
             CommandCenterWindow? center = null;
             QuickInputWindow? quick = null;
-            Application? app = null;
+            SettingsWindow? settings = null;
+            ChatWindow? chatWindow = null;
+            StatsPopup? statsPopup = null;
+            ReminderToastWindow? toast = null;
 
             try
             {
-                app = EnsureTestApplication();
+                var app = EnsureTestApplication();
+                ThemeService.ApplyTheme(themeName, reduceMotion: true, application: app);
 
                 // Seed realistic assistant state including a DPAPI secret canary (must never appear in UI!)
                 using var host = AssistantHost.BuildAndStart(tempDir);
                 host.Config.Config.ApiKey = CanarySecret;
+                host.Config.Config.Theme = themeName;
+                host.Config.Config.ReduceMotion = true;
                 host.Config.Save();
 
-                host.Reminders.CreateReminder("Review Q4 architecture RFC", DateTime.UtcNow.AddMinutes(45), source: "manual");
+                var reminder1 = host.Reminders.CreateReminder("Review Q4 architecture RFC", DateTime.UtcNow.AddMinutes(45), source: "manual");
                 host.Reminders.CreateReminder("Daily evening retrospective", DateTime.UtcNow.AddHours(3), recurrence: "daily", source: "manual");
                 host.Reminders.CreateReminder("Check over-due standup item", DateTime.UtcNow.AddMinutes(-15), source: "manual");
 
@@ -75,7 +83,7 @@ public sealed class AestheticAndAccessibilityAuditTests
                 await host.Broker.SubmitAsync(
                     ScratchNoteCapabilityHandler.Id,
                     "Save scratch note: Tomorrow Priorities",
-                    JsonSerializer.Serialize(new ScratchNotePayload("Tomorrow Priorities", "1. Inspect contact sheet\n2. Ship v2 assistant")));
+                    JsonSerializer.Serialize(new ScratchNotePayload("Tomorrow Priorities", "1. Inspect contact sheet\n2. Ship Starlight Holo UI")));
 
                 // Seed explicit opt-in context with sensitive token (verifies redaction chip + kill switch)
                 host.ContextCapture.AttachClipboardText($"Compile error CS1061 in AppHost.cs; token={CanarySecret}");
@@ -124,11 +132,11 @@ public sealed class AestheticAndAccessibilityAuditTests
                 var sections = new[]
                 {
                     (CommandCenterSection.Today, "01_today", "Today & Daily Brief"),
-                    (CommandCenterSection.Conversation, "02_conversation", "Conversation, Context & Voice"),
-                    (CommandCenterSection.Knowledge, "03_knowledge", "Knowledge Base (RAG) & Read-Only Feeds"),
+                    (CommandCenterSection.Conversation, "02_conversation", "Conversation, Context & Incognito"),
+                    (CommandCenterSection.Knowledge, "03_knowledge", "Knowledge Base (RAG) & Feeds"),
                     (CommandCenterSection.Approvals, "04_approvals", "Tasks, Approvals & Receipts"),
-                    (CommandCenterSection.Memory, "05_memory", "Memory Center"),
-                    (CommandCenterSection.Privacy, "06_privacy", "Privacy, DPAPI Vault & Sidecar"),
+                    (CommandCenterSection.Memory, "05_memory", "Memory Center & L3 Vault"),
+                    (CommandCenterSection.Privacy, "06_privacy", "Privacy, Vault & Audit Log"),
                 };
 
                 foreach (var (section, fileKey, caption) in sections)
@@ -137,52 +145,60 @@ public sealed class AestheticAndAccessibilityAuditTests
                     await DrainAsync(DispatcherPriority.Render);
                     center.UpdateLayout();
 
-                    // 1. WCAG 2.2 AA Contrast Check (>= 4.5:1 for all visible text)
-                    AssertWcagContrast(center, section.ToString());
+                    var ctx = $"{themeName}/{section}";
+                    AssertWcagContrast(center, ctx);
+                    AssertNonTextControlContrast(center, ctx);
+                    AssertNoInteractiveOverlapOrClipping(center, ctx);
+                    AssertNoButtonTextTruncation(center, ctx);
+                    AssertAccessibilityAndZeroSecretExposure(center, ctx);
 
-                    // 2. Overlap & Viewport Clipping Check (standard 1060x700 AND minimum 860x580)
-                    AssertNoInteractiveOverlapOrClipping(center, section.ToString());
-
-                    // 3. Single-line button label truncation check
-                    AssertNoButtonTextTruncation(center, section.ToString());
-
-                    // 4. Accessibility & Canary Secret Tree Check
-                    AssertAccessibilityAndZeroSecretExposure(center, section.ToString());
-
-                    // 5. Frozen visual capture (96 DPI) + SSIM determinism check
+                    // Frozen visual capture (96 DPI) + SSIM determinism check (zero idle animations!)
                     var frameA = RenderVisualToBitmap(center, 96);
                     var frameB = RenderVisualToBitmap(center, 96);
                     var ssim = ComputeSsim(frameA, frameB);
-                    Assert.True(ssim >= 0.999, $"Non-deterministic render on {section}: SSIM={ssim:F4}");
+                    Assert.True(ssim >= 0.999, $"Non-deterministic render on {ctx}: SSIM={ssim:F4}");
 
                     renderedFrames.Add((caption, frameA));
                     if (shouldExportShots)
                     {
-                        SavePng(frameA, Path.Combine(screenshotDir!, $"{fileKey}_100dpi.png"));
+                        SavePng(frameA, Path.Combine(screenshotDir!, $"{fileKey}_{themeName}_100dpi.png"));
                     }
                 }
 
-                // Multi-DPI (150% = 144 DPI) + Minimum-size responsive check (840x560) across Today & Knowledge
-                vm.SelectedSection = CommandCenterSection.Today;
+                // Multi-DPI (150% = 144 DPI) + Minimum-size responsive check (840x560)
                 center.Width = 840;
                 center.Height = 560;
-                await DrainAsync(DispatcherPriority.Render);
-                center.UpdateLayout();
-                AssertNoInteractiveOverlapOrClipping(center, "Today@840x560");
-                var highDpiFrame = RenderVisualToBitmap(center, 144);
-                Assert.True(highDpiFrame.PixelWidth > 1150, "150% DPI render should scale pixel width cleanly.");
-                if (shouldExportShots)
+                foreach (var compactSection in new[]
                 {
-                    SavePng(highDpiFrame, Path.Combine(screenshotDir!, "01_today_840x560_150dpi.png"));
+                    CommandCenterSection.Today,
+                    CommandCenterSection.Conversation,
+                    CommandCenterSection.Knowledge,
+                    CommandCenterSection.Memory,
+                    CommandCenterSection.Privacy
+                })
+                {
+                    vm.SelectedSection = compactSection;
+                    await DrainAsync(DispatcherPriority.Render);
+                    center.UpdateLayout();
+
+                    var compactCtx = $"{themeName}/{compactSection}@840x560";
+                    AssertWcagContrast(center, compactCtx);
+                    AssertNonTextControlContrast(center, compactCtx);
+                    AssertNoInteractiveOverlapOrClipping(center, compactCtx);
+                    AssertNoButtonTextTruncation(center, compactCtx);
+
+                    if (compactSection == CommandCenterSection.Today)
+                    {
+                        var highDpiFrame = RenderVisualToBitmap(center, 144);
+                        Assert.True(highDpiFrame.PixelWidth > 1150, "150% DPI render should scale pixel width cleanly.");
+                        if (shouldExportShots)
+                        {
+                            SavePng(highDpiFrame, Path.Combine(screenshotDir!, $"01_today_840x560_150dpi_{themeName}.png"));
+                        }
+                    }
                 }
 
-                vm.SelectedSection = CommandCenterSection.Knowledge;
-                await DrainAsync(DispatcherPriority.Render);
-                center.UpdateLayout();
-                AssertNoInteractiveOverlapOrClipping(center, "Knowledge@840x560");
-                AssertWcagContrast(center, "Knowledge@840x560");
-
-                // Quick Input Window audit & capture
+                // 7. Quick Input Window audit & capture
                 quick = new QuickInputWindow(host.Coordinator);
                 quick.Show();
                 await DrainAsync(DispatcherPriority.Loaded);
@@ -196,21 +212,109 @@ public sealed class AestheticAndAccessibilityAuditTests
                 await DrainAsync(DispatcherPriority.Render);
                 quick.UpdateLayout();
 
-                AssertWcagContrast(quick, "QuickInput");
-                AssertNoInteractiveOverlapOrClipping(quick, "QuickInput");
-                AssertAccessibilityAndZeroSecretExposure(quick, "QuickInput");
+                AssertWcagContrast(quick, $"{themeName}/QuickInput");
+                AssertNonTextControlContrast(quick, $"{themeName}/QuickInput");
+                AssertNoInteractiveOverlapOrClipping(quick, $"{themeName}/QuickInput");
+                AssertNoButtonTextTruncation(quick, $"{themeName}/QuickInput");
+                AssertAccessibilityAndZeroSecretExposure(quick, $"{themeName}/QuickInput");
 
                 var quickFrame = RenderVisualToBitmap(quick, 96);
                 renderedFrames.Add(("Quick Input Palette", quickFrame));
                 if (shouldExportShots)
                 {
-                    SavePng(quickFrame, Path.Combine(screenshotDir!, "07_quick_input_100dpi.png"));
-                    var contactSheet = BuildContactSheet(renderedFrames);
-                    SavePng(contactSheet, Path.Combine(screenshotDir!, "gui_contact_sheet.png"));
+                    SavePng(quickFrame, Path.Combine(screenshotDir!, $"07_quick_input_{themeName}_100dpi.png"));
+                }
+
+                // 8. Settings Window (Left-Rail 9 Tabs) audit & capture
+                var music = new MusicService();
+                settings = new SettingsWindow(host.Config, music);
+                settings.Show();
+                await DrainAsync(DispatcherPriority.Loaded);
+                var settingsTabs = Assert.IsType<TabControl>(settings.FindName("SettingsTabs"));
+                foreach (var tabIdx in new[] { 0, 1, 3, 5, 8 })
+                {
+                    settingsTabs.SelectedIndex = tabIdx;
+                    await DrainAsync(DispatcherPriority.Render);
+                    settings.UpdateLayout();
+                    var sCtx = $"{themeName}/SettingsTab{tabIdx}";
+                    AssertWcagContrast(settings, sCtx);
+                    AssertNonTextControlContrast(settings, sCtx);
+                    AssertNoInteractiveOverlapOrClipping(settings, sCtx);
+                    AssertNoButtonTextTruncation(settings, sCtx);
+                    AssertAccessibilityAndZeroSecretExposure(settings, sCtx);
+                }
+                settingsTabs.SelectedIndex = 1; // Appearance tab for contact sheet capture
+                await DrainAsync(DispatcherPriority.Render);
+                settings.UpdateLayout();
+                var settingsFrame = RenderVisualToBitmap(settings, 96);
+                renderedFrames.Add(("Settings (Left-Rail)", settingsFrame));
+                if (shouldExportShots)
+                {
+                    SavePng(settingsFrame, Path.Combine(screenshotDir!, $"08_settings_{themeName}_100dpi.png"));
+                }
+
+                // 9. Legacy ChatWindow audit & capture
+                var legacyPersistence = new JsonPersistenceService(Path.Combine(tempDir, "legacy_chat"));
+                var legacyMemory = new MemoryService(legacyPersistence);
+                legacyMemory.Load();
+                legacyMemory.AddMessage(new ChatMessage("user", "Hi Aemeath, how does Starlight Holo look?"));
+                legacyMemory.AddMessage(new ChatMessage("assistant", "Crystal clear in both Dark and Light themes~"));
+                legacyMemory.Save();
+                var legacyStats = new StatsService(legacyPersistence);
+                legacyStats.Load();
+                var chatVm = new ChatViewModel(new StaticTestChatService(), legacyMemory, legacyStats);
+                chatWindow = new ChatWindow(chatVm, openCommandCenterAction: () => { });
+                chatWindow.Show();
+                await DrainAsync(DispatcherPriority.Loaded);
+                chatWindow.UpdateLayout();
+
+                AssertWcagContrast(chatWindow, $"{themeName}/ChatWindow");
+                AssertNonTextControlContrast(chatWindow, $"{themeName}/ChatWindow");
+                AssertNoInteractiveOverlapOrClipping(chatWindow, $"{themeName}/ChatWindow");
+                AssertNoButtonTextTruncation(chatWindow, $"{themeName}/ChatWindow");
+                AssertAccessibilityAndZeroSecretExposure(chatWindow, $"{themeName}/ChatWindow");
+
+                var chatFrame = RenderVisualToBitmap(chatWindow, 96);
+                renderedFrames.Add(("Pet Chat Window", chatFrame));
+
+                // 10. StatsPopup & ReminderToastWindow audit & capture
+                statsPopup = new StatsPopup(legacyStats.Stats);
+                statsPopup.Show();
+                await DrainAsync(DispatcherPriority.Loaded);
+                statsPopup.UpdateLayout();
+                AssertWcagContrast(statsPopup, $"{themeName}/StatsPopup");
+                AssertNoInteractiveOverlapOrClipping(statsPopup, $"{themeName}/StatsPopup");
+                AssertNoButtonTextTruncation(statsPopup, $"{themeName}/StatsPopup");
+                AssertAccessibilityAndZeroSecretExposure(statsPopup, $"{themeName}/StatsPopup");
+                var statsClose = Assert.IsType<Button>(statsPopup.FindName("StatsCloseButton"));
+                var statsCloseBounds = GetBoundsRelativeToWindow(statsClose, statsPopup);
+                Assert.True(statsCloseBounds.Bottom <= statsPopup.ActualHeight + 2,
+                    $"[{themeName}/StatsPopup] Close button clipped vertically: bottom={statsCloseBounds.Bottom:F1} > height={statsPopup.ActualHeight:F1}");
+                var statsFrame = RenderVisualToBitmap(statsPopup, 96);
+                renderedFrames.Add(("Stats Popup", statsFrame));
+
+                toast = new ReminderToastWindow(reminder1);
+                toast.Show();
+                await DrainAsync(DispatcherPriority.Loaded);
+                toast.UpdateLayout();
+                AssertWcagContrast(toast, $"{themeName}/ReminderToast");
+                AssertNoInteractiveOverlapOrClipping(toast, $"{themeName}/ReminderToast");
+                AssertNoButtonTextTruncation(toast, $"{themeName}/ReminderToast");
+                AssertAccessibilityAndZeroSecretExposure(toast, $"{themeName}/ReminderToast");
+
+                if (shouldExportShots)
+                {
+                    var isLight = string.Equals(themeName, "light", StringComparison.OrdinalIgnoreCase);
+                    var contactSheet = BuildContactSheet(renderedFrames, isLight);
+                    SavePng(contactSheet, Path.Combine(screenshotDir!, $"gui_contact_sheet_{themeName}.png"));
                 }
             }
             finally
             {
+                toast?.Close();
+                statsPopup?.Close();
+                chatWindow?.Close();
+                settings?.Close();
                 quick?.Close();
                 center?.Close();
                 if (Directory.Exists(tempDir))
@@ -238,7 +342,8 @@ public sealed class AestheticAndAccessibilityAuditTests
 
             try
             {
-                EnsureTestApplication();
+                var app = EnsureTestApplication();
+                ThemeService.ApplyTheme("dark", reduceMotion: true, application: app);
                 using var host = AssistantHost.BuildAndStart(tempDir);
 
                 // Warm up once
@@ -333,7 +438,7 @@ public sealed class AestheticAndAccessibilityAuditTests
             if (tb.Foreground is not SolidColorBrush fgBrush)
                 continue;
 
-            var bgColor = ResolveEffectiveBackground(tb);
+            var bgColor = ResolveEffectiveBackground(tb, window);
             var fgColor = CompositeOver(fgBrush.Color, bgColor);
             var ratio = ComputeContrastRatio(fgColor, bgColor);
 
@@ -344,6 +449,36 @@ public sealed class AestheticAndAccessibilityAuditTests
             {
                 failures.Add(
                     $"[{contextName}] TextBlock '{Truncate(tb.Text, 32)}' contrast={ratio:F2}:1 < {minRatio:F1}:1 (fg={fgColor}, bg={bgColor})");
+            }
+        }
+
+        Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
+    }
+
+    private static void AssertNonTextControlContrast(Window window, string contextName)
+    {
+        var failures = new List<string>();
+        foreach (var ctrl in FindVisualChildren<Control>(window))
+        {
+            if (!ctrl.IsVisible || ctrl.ActualWidth <= 0 || ctrl.ActualHeight <= 0)
+                continue;
+            if (ctrl is not (TextBox or PasswordBox or ComboBox))
+                continue;
+            if (ctrl.BorderThickness.Left <= 0 && ctrl.BorderThickness.Top <= 0)
+                continue;
+            if (ctrl.BorderBrush is not SolidColorBrush borderBrush || borderBrush.Color.A == 0)
+                continue;
+
+            var parent = VisualTreeHelper.GetParent(ctrl);
+            var bgColor = parent != null
+                ? ResolveEffectiveBackground(parent, window)
+                : ResolveEffectiveBackground(ctrl, window);
+            var borderColor = CompositeOver(borderBrush.Color, bgColor);
+            var ratio = ComputeContrastRatio(borderColor, bgColor);
+            if (ratio < 3.0)
+            {
+                failures.Add(
+                    $"[{contextName}] Non-text border contrast on {DescribeElement(ctrl)} = {ratio:F2}:1 < 3.0:1 (border={borderColor}, bg={bgColor})");
             }
         }
 
@@ -480,6 +615,11 @@ public sealed class AestheticAndAccessibilityAuditTests
                 }
             }
 
+            if (ctrl is PasswordBox pb && string.IsNullOrWhiteSpace(autoName))
+            {
+                failures.Add($"[{contextName}] PasswordBox {DescribeElement(pb)} is missing AutomationProperties.Name.");
+            }
+
             if (!string.IsNullOrWhiteSpace(autoName) && autoName.Contains(CanarySecret, StringComparison.Ordinal))
             {
                 failures.Add($"[{contextName}] SECURITY LEAK: Canary secret exposed in AutomationProperties.Name!");
@@ -534,7 +674,7 @@ public sealed class AestheticAndAccessibilityAuditTests
         return rtb;
     }
 
-    private static BitmapSource BuildContactSheet(IReadOnlyList<(string Label, BitmapSource Bitmap)> frames)
+    private static BitmapSource BuildContactSheet(IReadOnlyList<(string Label, BitmapSource Bitmap)> frames, bool isLightTheme)
     {
         const int cols = 2;
         var rows = (int)Math.Ceiling(frames.Count / (double)cols);
@@ -546,10 +686,15 @@ public sealed class AestheticAndAccessibilityAuditTests
         var totalW = cols * tileW + (cols + 1) * pad;
         var totalH = rows * (tileH + labelH) + (rows + 1) * pad;
 
+        var sheetBg = isLightTheme ? Color.FromRgb(0xE8, 0xF1, 0xFB) : Color.FromRgb(0x0B, 0x10, 0x1A);
+        var tileBg = isLightTheme ? Color.FromRgb(0xFF, 0xFF, 0xFF) : Color.FromRgb(0x12, 0x19, 0x29);
+        var tileBorder = isLightTheme ? Color.FromRgb(0x67, 0x7D, 0x96) : Color.FromRgb(0x2A, 0x38, 0x56);
+        var labelFg = isLightTheme ? Color.FromRgb(0x0A, 0x5C, 0x99) : Color.FromRgb(0x72, 0xCE, 0xFF);
+
         var dv = new DrawingVisual();
         using (var dc = dv.RenderOpen())
         {
-            dc.DrawRectangle(new SolidColorBrush(Color.FromRgb(0x0B, 0x0D, 0x14)), null, new Rect(0, 0, totalW, totalH));
+            dc.DrawRectangle(new SolidColorBrush(sheetBg), null, new Rect(0, 0, totalW, totalH));
             var typeface = new Typeface(new FontFamily("Segoe UI"), FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal);
 
             for (var idx = 0; idx < frames.Count; idx++)
@@ -565,7 +710,7 @@ public sealed class AestheticAndAccessibilityAuditTests
                     FlowDirection.LeftToRight,
                     typeface,
                     14,
-                    new SolidColorBrush(Color.FromRgb(0xF2, 0xA0, 0xB5)),
+                    new SolidColorBrush(labelFg),
                     1.0);
                 dc.DrawText(ft, new Point(x + 2, y + 2));
 
@@ -577,8 +722,8 @@ public sealed class AestheticAndAccessibilityAuditTests
                 var drawY = y + labelH + (tileH - drawH) / 2;
 
                 dc.DrawRectangle(
-                    new SolidColorBrush(Color.FromRgb(0x16, 0x19, 0x26)),
-                    new Pen(new SolidColorBrush(Color.FromRgb(0x38, 0x3F, 0x5E)), 1),
+                    new SolidColorBrush(tileBg),
+                    new Pen(new SolidColorBrush(tileBorder), 1),
                     new Rect(x, y + labelH, tileW, tileH));
                 dc.DrawImage(bmp, new Rect(drawX, drawY, drawW, drawH));
             }
@@ -635,7 +780,7 @@ public sealed class AestheticAndAccessibilityAuditTests
 
     // --- Color & Visual Tree Helpers ---
 
-    private static Color ResolveEffectiveBackground(DependencyObject element)
+    private static Color ResolveEffectiveBackground(DependencyObject element, Window window)
     {
         var current = element;
         while (current != null)
@@ -651,7 +796,13 @@ public sealed class AestheticAndAccessibilityAuditTests
                 return brush.Color;
             current = VisualTreeHelper.GetParent(current);
         }
-        return Color.FromRgb(0x12, 0x14, 0x1E);
+
+        if (window.Background is SolidColorBrush windowBg && windowBg.Color.A >= 200)
+            return windowBg.Color;
+
+        return ThemeService.CurrentTheme == ResolvedTheme.Light
+            ? Color.FromRgb(0xF3, 0xF8, 0xFE)
+            : Color.FromRgb(0x0E, 0x13, 0x1F);
     }
 
     private static Color CompositeOver(Color fg, Color bg)
@@ -732,11 +883,11 @@ public sealed class AestheticAndAccessibilityAuditTests
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         app.Resources.MergedDictionaries.Add(new ResourceDictionary
         {
-            Source = new Uri("pack://application:,,,/AemeathDesktopPet;component/Themes/AemeathTokens.xaml", UriKind.Absolute)
+            Source = new Uri("pack://application:,,,/AemeathDesktopPet;component/Themes/AemeathControls.xaml", UriKind.Absolute)
         });
         app.Resources.MergedDictionaries.Add(new ResourceDictionary
         {
-            Source = new Uri("pack://application:,,,/AemeathDesktopPet;component/Themes/AemeathTheme.xaml", UriKind.Absolute)
+            Source = new Uri("pack://application:,,,/AemeathDesktopPet;component/Themes/Tokens.Dark.xaml", UriKind.Absolute)
         });
         return app;
     }
@@ -793,7 +944,7 @@ public sealed class AestheticAndAccessibilityAuditTests
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
 
-        if (!thread.Join(TimeSpan.FromSeconds(45)))
+        if (!thread.Join(TimeSpan.FromSeconds(60)))
         {
             dispatcher?.BeginInvokeShutdown(DispatcherPriority.Send);
             throw new TimeoutException("STA UI test thread timed out.");
@@ -805,4 +956,18 @@ public sealed class AestheticAndAccessibilityAuditTests
 
     [DllImport("user32.dll")]
     private static extern uint GetGuiResources(IntPtr hProcess, uint uiFlags);
+
+    private sealed class StaticTestChatService : IChatService
+    {
+        public bool IsAvailable => true;
+
+        public Task<string> SendMessageAsync(string userMessage, IReadOnlyList<ChatMessage> history)
+            => Task.FromResult("Starlight Holo response");
+
+        public async IAsyncEnumerable<string> StreamMessageAsync(string userMessage, IReadOnlyList<ChatMessage> history)
+        {
+            yield return "Starlight Holo response";
+            await Task.CompletedTask;
+        }
+    }
 }

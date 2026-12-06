@@ -27,7 +27,7 @@ public class JsonPersistenceService
     /// <summary>
     /// Constructor for isolated data roots and testing.
     /// </summary>
-    internal JsonPersistenceService(string dataDir)
+    public JsonPersistenceService(string dataDir)
     {
         _dataDir = dataDir;
         Directory.CreateDirectory(_dataDir);
