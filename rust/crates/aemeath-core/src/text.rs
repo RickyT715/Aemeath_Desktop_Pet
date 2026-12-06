@@ -177,10 +177,85 @@ fn summary_finance_unambiguous_keyword_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|每月预算|预算|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalar(?:y|ies)\b|\bbonus(?:es)?\b|\bincomes?\b|\bbudgets?\b|\bwages?\b|\bearnings?\b|\bcompensation\b|\bsavings?\b|\bmortgages?\b|\bdebts?\b|\bnet\s*worth\b|\bloans?\b|\bpay\b[ \t]*(?:\b(?:is|are|was|were|around|about|approx|approximately|roughly|nearly)\b\.?|[:：=~≈～\-–—]))",
+            r"(?i)(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|每月预算|预算|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalar(?:y|ies)\b|\bbonus(?:es)?\b|\bincomes?\b|\bbudgets?\b|\bwages?\b|\bearnings?\b|\bcompensation\b|\bsavings?\b|\bmortgages?\b|\bdebts?\b|\bnet\s*worth\b|\bloans?\b|\bpay\b[ \t]*(?:\b(?:is|are|was|were|around|about|approx|approximately|roughly|nearly|near|up[ \t]+to|at[ \t]+least|at[ \t]+most|from|to|of)\b\.?|[:：=~≈～\-–—]))",
         )
         .unwrap()
     })
+}
+
+fn summary_strict_finance_keyword_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|每月预算|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalar(?:y|ies)\b|\bbonus(?:es)?\b|\bincomes?\b|\bwages?\b|\bearnings?\b|\bcompensation\b|\bsavings?\b|\bmortgages?\b|\bdebts?\b|\bnet\s*worth\b|\bloans?\b)",
+        )
+        .unwrap()
+    })
+}
+
+fn consume_one_line_break(bytes: &[u8], pos: usize) -> Option<usize> {
+    if pos >= bytes.len() {
+        return None;
+    }
+    match bytes[pos] {
+        b'\r' => {
+            if pos + 1 < bytes.len() && bytes[pos + 1] == b'\n' {
+                Some(pos + 2)
+            } else {
+                Some(pos + 1)
+            }
+        }
+        b'\n' => Some(pos + 1),
+        _ => None,
+    }
+}
+
+fn skip_horizontal_ws(text: &str, mut pos: usize) -> usize {
+    for ch in text[pos..].chars() {
+        if matches!(ch, ' ' | '\t' | '\u{00A0}' | '\u{3000}') {
+            pos += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+/// Atomic O(N) paragraph splitter that consumes `\r\n` as ONE line break (never backtracking a single
+/// CRLF into `\r` + `\n`) and splits paragraphs ONLY on blank lines (2+ consecutive line breaks with
+/// optional horizontal whitespace between them), returning `(paragraph, separator)` slices whose
+/// concatenation reproduces `text` verbatim.
+pub fn split_paragraphs_with_separators(text: &str) -> Vec<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut para_start = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if let Some(after_first_lb) = consume_one_line_break(bytes, i) {
+            let scan = skip_horizontal_ws(text, after_first_lb);
+            if let Some(after_second_lb) = consume_one_line_break(bytes, scan) {
+                let mut sep_end = after_second_lb;
+                loop {
+                    let after_ws = skip_horizontal_ws(text, sep_end);
+                    if let Some(next_lb) = consume_one_line_break(bytes, after_ws) {
+                        sep_end = next_lb;
+                    } else {
+                        break;
+                    }
+                }
+                out.push((&text[para_start..i], &text[i..sep_end]));
+                para_start = sep_end;
+                i = sep_end;
+                continue;
+            }
+            i = after_first_lb;
+        } else {
+            i += 1;
+        }
+    }
+    out.push((&text[para_start..], ""));
+    out
 }
 
 /// O(N) non-regex horizontal whitespace normalizer (parity with C# & Python):
@@ -328,9 +403,29 @@ pub fn merge_canonical_scopes(existing: &[String], inferred: &[String]) -> Vec<S
     }
 }
 
+fn summary_has_currency_amount(norm: &str) -> bool {
+    summary_amount_prefix_code_re().is_match(norm)
+        || summary_amount_prefix_symbol_re().is_match(norm)
+        || summary_amount_postfix_unit_re().is_match(norm)
+        || summary_amount_suffix_code_re().is_match(norm)
+}
+
+fn summary_has_standalone_finance_amount(norm: &str) -> bool {
+    summary_finance_standalone_num_re()
+        .captures_iter(norm)
+        .any(|caps| {
+            let Some(m) = caps.name("val") else {
+                return false;
+            };
+            !is_non_finance_context_number(norm, m.start(), m.as_str())
+        })
+}
+
 /// Returns true when a legacy `search_summary` (either its leading `[...]` scope prefix or its body)
-/// carries finance context or currency amounts, so v10 migration & sync import upgrade `["general"]`
-/// rows to `["finance"]`.
+/// carries finance scope cues (`[finance]` prefix, strict non-`pay`/`budget` finance keyword,
+/// currency amount, or a paragraph with finance keyword context + non-year/non-room finance amount),
+/// so v10 migration & sync import upgrade `["general"]` finance rows to `["finance"]` without
+/// falsely tagging `"My pay is fair"` or `"My pay is discussed in 2026"`.
 pub fn summary_infers_finance_scope(raw_summary: &str) -> bool {
     if raw_summary.trim().is_empty() {
         return false;
@@ -347,51 +442,89 @@ pub fn summary_infers_finance_scope(raw_summary: &str) -> bool {
         text = text[whole_end..].to_string();
     }
     let body = collapse_horizontal_whitespace(&text);
-    summary_has_finance_keyword_context(&body)
-        || summary_amount_prefix_code_re().is_match(&body)
-        || summary_amount_prefix_symbol_re().is_match(&body)
-        || summary_amount_postfix_unit_re().is_match(&body)
-        || summary_amount_suffix_code_re().is_match(&body)
+    if summary_strict_finance_keyword_re().is_match(&body) || summary_has_currency_amount(&body) {
+        return true;
+    }
+    split_paragraphs_with_separators(&body)
+        .into_iter()
+        .any(|(para, _)| {
+            summary_has_finance_keyword_context(para)
+                && (summary_has_currency_amount(para)
+                    || summary_has_standalone_finance_amount(para))
+        })
+}
+
+fn parse_plain_year(val: &str) -> Option<u32> {
+    let mut ascii = String::with_capacity(4);
+    for ch in val.chars() {
+        if ch.is_ascii_digit() {
+            ascii.push(ch);
+        } else if ('\u{FF10}'..='\u{FF19}').contains(&ch) {
+            ascii.push((b'0' + (ch as u32 - 0xFF10) as u8) as char);
+        } else {
+            return None;
+        }
+    }
+    if ascii.len() != 4 {
+        return None;
+    }
+    ascii
+        .parse::<u32>()
+        .ok()
+        .filter(|y| (1900..=2099).contains(y))
 }
 
 /// Returns true when a standalone numeric token is preceded by an unambiguous calendar-year
-/// preposition (`in 2026`, `since 2024`, `year 2026`, `during 2026`, `until 2026`) or a
-/// non-finance entity noun (`Room 500`, `Floor 12`, `Port 8080`, etc.), so it is preserved
-/// instead of being misclassified or scrubbed as a finance amount.
+/// preposition (`in 2026`, `since 2024`, `year 2026`, `during 2026`, `until 2026`, `circa 2026`),
+/// followed by a Chinese calendar-year suffix (`2026年`, excluding `年薪`/`年终`), or preceded by a
+/// non-finance entity label (`Room 500`, `Rm. 500`, `Apt 12`, `Floor 12`, `Port 8080`, `Issue #42`,
+/// `PR #99`, etc.), so it is preserved instead of being misclassified or scrubbed as a finance amount.
 pub fn is_non_finance_context_number(text: &str, val_start: usize, val: &str) -> bool {
-    let prefix = text[..val_start].trim_end();
+    let prefix =
+        text[..val_start].trim_end_matches([' ', '\t', '\u{00A0}', '\u{3000}', '.', ':', '#']);
     let prev_word = prefix
         .rsplit(|c: char| !c.is_ascii_alphanumeric())
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
-    let is_plain_year = val.len() == 4
-        && val.bytes().all(|b| b.is_ascii_digit())
-        && val
-            .parse::<u32>()
-            .map(|y| (1900..=2099).contains(&y))
-            .unwrap_or(false);
-    if is_plain_year
-        && matches!(
+    if parse_plain_year(val).is_some() {
+        if matches!(
             prev_word.as_str(),
-            "in" | "since" | "year" | "during" | "until"
-        )
-    {
-        return true;
+            "in" | "since" | "year" | "during" | "until" | "circa"
+        ) {
+            return true;
+        }
+        let val_end = val_start + val.len();
+        if val_end <= text.len() {
+            let suffix = text[val_end..].trim_start_matches([' ', '\t', '\u{00A0}', '\u{3000}']);
+            if suffix.starts_with('年')
+                && !suffix.starts_with("年薪")
+                && !suffix.starts_with("年终")
+            {
+                return true;
+            }
+        }
     }
     matches!(
         prev_word.as_str(),
         "room"
+            | "rm"
+            | "apt"
             | "floor"
             | "suite"
             | "unit"
             | "building"
+            | "bldg"
             | "chapter"
+            | "section"
             | "line"
             | "port"
             | "step"
             | "tier"
             | "version"
+            | "ver"
+            | "issue"
+            | "pr"
     )
 }
 
@@ -449,13 +582,19 @@ pub fn scrub_search_summary_for_v10_with_scopes(summary: &str, row_scopes: &[Str
     // so "My pay\u{3000}～ 9500", "USD    42000", and "My name    is    Alice Chen" scrub identically!
     text = collapse_horizontal_whitespace(&text);
 
-    // Evaluate finance context on the collapsed post-prefix body BEFORE phone/currency rules run
-    // (so 10-digit amounts like "USD 1000000000" cannot mask out keyword context before secondary scrubbing).
-    let force_finance_context = summary_has_finance_keyword_context(&text)
-        || preserved_scopes.iter().any(|s| s == "finance")
+    // Evaluate finance context per paragraph on the collapsed post-prefix body BEFORE phone/currency
+    // rules run (so 10-digit amounts like "USD 1000000000" cannot mask out keyword context before
+    // secondary scrubbing, while multi-paragraph notes do not bleed finance context across blank lines
+    // unless row/prefix scope explicitly forces finance context).
+    let force_row_finance = preserved_scopes.iter().any(|s| s == "finance")
         || row_scopes
             .iter()
             .any(|s| s.trim().eq_ignore_ascii_case("finance"));
+    let para_finance_context: Vec<bool> = split_paragraphs_with_separators(&text)
+        .into_iter()
+        .map(|(para, _)| force_row_finance || summary_has_finance_keyword_context(para))
+        .collect();
+    let any_finance_context = para_finance_context.iter().any(|&v| v);
 
     if text.contains('@') {
         text = summary_email_re().replace_all(&text, " ").into_owned();
@@ -522,24 +661,42 @@ pub fn scrub_search_summary_for_v10_with_scopes(summary: &str, row_scopes: &[Str
                 format!(" {}", &caps["post"])
             })
             .into_owned();
-        if force_finance_context && text.chars().any(|c| c.is_numeric()) {
-            for _ in 0..4 {
-                let snapshot = text.clone();
-                let next = summary_finance_standalone_num_re()
-                    .replace_all(&snapshot, |caps: &regex::Captures<'_>| {
-                        let val_m = caps.name("val").unwrap();
-                        if is_non_finance_context_number(&snapshot, val_m.start(), val_m.as_str()) {
-                            caps.get(0).unwrap().as_str().to_string()
-                        } else {
-                            format!("{} {}", &caps["pre"], &caps["post"])
+        if any_finance_context && text.chars().any(|c| c.is_numeric()) {
+            let mut rebuilt = String::with_capacity(text.len());
+            for (idx, (para, delim)) in split_paragraphs_with_separators(&text)
+                .into_iter()
+                .enumerate()
+            {
+                if para_finance_context.get(idx).copied().unwrap_or(false) {
+                    let mut p = para.to_string();
+                    for _ in 0..4 {
+                        let snapshot = p.clone();
+                        let next = summary_finance_standalone_num_re()
+                            .replace_all(&snapshot, |caps: &regex::Captures<'_>| {
+                                let val_m = caps.name("val").unwrap();
+                                if is_non_finance_context_number(
+                                    &snapshot,
+                                    val_m.start(),
+                                    val_m.as_str(),
+                                ) {
+                                    caps.get(0).unwrap().as_str().to_string()
+                                } else {
+                                    format!("{} {}", &caps["pre"], &caps["post"])
+                                }
+                            })
+                            .into_owned();
+                        if next == p {
+                            break;
                         }
-                    })
-                    .into_owned();
-                if next == text {
-                    break;
+                        p = next;
+                    }
+                    rebuilt.push_str(&p);
+                } else {
+                    rebuilt.push_str(para);
                 }
-                text = next;
+                rebuilt.push_str(delim);
             }
+            text = rebuilt;
         }
     }
     text = summary_cn_org_re().replace_all(&text, " ").into_owned();

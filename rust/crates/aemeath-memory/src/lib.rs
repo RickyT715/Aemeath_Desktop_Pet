@@ -5228,4 +5228,273 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn v811_r13_p0_01_p0_05_p0_06_p0_09_atomic_crlf_paragraphs_circa_year_pay_colon_and_summary_scope_parity(
+    ) {
+        // 1. P0-01 / P0-05 / P0-06: Single Windows CRLF MUST stay inside ONE paragraph (never split
+        //    as blank-line break!), and `pay:` + parenthesized amount classifies L2/["finance"],
+        //    masks cleanly, and is excluded from real Rust plain sync export!
+        let crlf_and_colon_cases = [
+            ("r13-crlf-pay", "My pay is\r\n(previously 8200)", "8200"),
+            ("r13-crlf-colon", "My pay:\r\n(previously 8200)", "8200"),
+            ("r13-pay-colon", "My pay: (previously 8200)", "8200"),
+            ("r13-pay-up-to", "My pay up to (previously 8200)", "8200"),
+        ];
+        for (_, text, secret_num) in &crlf_and_colon_cases {
+            let cls = PrivacySensitivityClassifier::classify(text, "fact");
+            assert_eq!(
+                cls.tier,
+                MemorySensitivityTier::L2SensitivePrivate,
+                "Expected L2 for '{text}'"
+            );
+            assert_eq!(
+                cls.scopes,
+                vec!["finance".to_string()],
+                "Expected [\"finance\"] for '{text}'"
+            );
+            let mut map = PseudonymMap::default();
+            let scrubbed = ReversiblePseudonymizer::pseudonymize(text, &mut map);
+            assert!(
+                !scrubbed.contains(secret_num),
+                "scrubbed leaked '{secret_num}' for '{text}': {scrubbed}"
+            );
+            assert_eq!(
+                map.restore(&scrubbed),
+                aemeath_core::collapse_horizontal_whitespace(text)
+            );
+            let summary = ReversiblePseudonymizer::build_safe_search_summary(text, &cls.scopes);
+            assert!(
+                !summary.contains(secret_num),
+                "summary leaked '{secret_num}' for '{text}': {summary}"
+            );
+        }
+
+        // Plain sync MUST exclude single-CRLF and pay-colon records even if stored as legacy L0/general
+        let mgr_plain = make_manager();
+        let plain_dir = tempdir().unwrap();
+        for (id, text, _) in &crlf_and_colon_cases {
+            mgr_plain
+                .db()
+                .upsert_memory_item(&CanonicalMemoryItem {
+                    id: (*id).into(),
+                    category: "fact".into(),
+                    content: (*text).into(),
+                    sensitivity_tier: "L0".into(),
+                    scope_tags: r#"["general"]"#.into(),
+                    status: "active".into(),
+                    revision: 1,
+                    created_at_utc: "2026-06-01T00:00:00Z".into(),
+                    updated_at_utc: "2026-06-01T00:00:00Z".into(),
+                    valid_from_utc: "2026-06-01T00:00:00Z".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        CrossDeviceSyncService::new(mgr_plain)
+            .sync_now(plain_dir.path(), "dev-r13-plain", None)
+            .unwrap();
+        let raw =
+            std::fs::read_to_string(plain_dir.path().join("devices").join("dev-r13-plain.jsonl"))
+                .unwrap();
+        let env: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_str(env["payloadJson"].as_str().unwrap()).unwrap();
+        assert!(
+            payload["memories"].as_array().unwrap().is_empty(),
+            "Plain sync MUST exclude single-CRLF and pay-colon finance records: {payload}"
+        );
+
+        // 2. Multi-paragraph blank-line isolation across LF, CRLF, and lone CR:
+        //    Para 1 masks `8k`, Para 2 preserves `Reference 9500`; and `My pay:\r\n\r\n9500` stays L0!
+        for sep in ["\n\n", "\r\n\r\n", "\r\r"] {
+            let multi = format!("My pay is (previously 8k){sep}Reference 9500");
+            let cls = PrivacySensitivityClassifier::classify(&multi, "fact");
+            assert_eq!(cls.tier, MemorySensitivityTier::L2SensitivePrivate);
+            assert_eq!(cls.scopes, vec!["finance".to_string()]);
+            let mut map = PseudonymMap::default();
+            let scrubbed = ReversiblePseudonymizer::pseudonymize(&multi, &mut map);
+            assert!(!scrubbed.contains("8k"), "Para 1 must mask 8k: {scrubbed}");
+            assert!(
+                scrubbed.contains("Reference 9500"),
+                "Para 2 must preserve Reference 9500 across '{sep:?}': {scrubbed}"
+            );
+            assert_eq!(map.restore(&scrubbed), multi);
+
+            let separated_pay = format!("My pay:{sep}9500");
+            let sep_cls = PrivacySensitivityClassifier::classify(&separated_pay, "fact");
+            assert_eq!(
+                sep_cls.tier,
+                MemorySensitivityTier::L0General,
+                "Blank-line separator '{sep:?}' MUST NOT cross paragraph boundary"
+            );
+            let mut sep_map = PseudonymMap::default();
+            assert_eq!(
+                ReversiblePseudonymizer::pseudonymize(&separated_pay, &mut sep_map),
+                separated_pay
+            );
+        }
+
+        // 3. Non-finance year/label guard parity (`circa`, `年`, `rm`, `apt`, `bldg`, `section`, `ver`, `issue`, `pr`)
+        for (safe_text, preserved_token) in [
+            ("My pay: fair", "fair"),
+            ("My pay is discussed circa 2026", "2026"),
+            ("My pay is discussed in 2026年", "2026"),
+            ("My pay is reviewed at Rm. 500", "500"),
+            ("My pay is reviewed at Apt 12", "12"),
+            ("My pay is reviewed at Bldg. 40", "40"),
+            ("My pay is covered in Section 30", "30"),
+            ("My pay is tracked in Ver. 20", "20"),
+            ("My pay is tracked in Issue #42", "42"),
+            ("My pay is tracked in PR #99", "99"),
+        ] {
+            let cls = PrivacySensitivityClassifier::classify(safe_text, "fact");
+            assert_eq!(
+                cls.tier,
+                MemorySensitivityTier::L0General,
+                "Expected L0 for '{safe_text}'"
+            );
+            assert_eq!(
+                cls.scopes,
+                vec!["general".to_string()],
+                "Expected [\"general\"] for '{safe_text}'"
+            );
+            let mut map = PseudonymMap::default();
+            let scrubbed = ReversiblePseudonymizer::pseudonymize(safe_text, &mut map);
+            assert!(
+                scrubbed.contains(preserved_token),
+                "Expected '{preserved_token}' preserved in '{safe_text}', got: {scrubbed}"
+            );
+            let summary =
+                ReversiblePseudonymizer::build_safe_search_summary(safe_text, &cls.scopes);
+            assert!(
+                summary.contains(preserved_token),
+                "Expected '{preserved_token}' preserved in summary for '{safe_text}', got: {summary}"
+            );
+        }
+
+        // 4. P0-09: E2EE sync import of summary-only L2 row with "My pay is fair" keeps ["general"],
+        //    while "My pay is (previously ８．５)" upgrades ["general"] -> ["finance"] and scrubs ８．５!
+        {
+            use aes_gcm::aead::{AeadInPlace, KeyInit};
+            use aes_gcm::{Aes256Gcm, Nonce};
+            use base64::engine::general_purpose::STANDARD as B64;
+            use base64::Engine;
+            use hmac::Hmac;
+            use pbkdf2::pbkdf2;
+            use sha2::Sha256;
+
+            let sync_dir = tempdir().unwrap();
+            let dev_dir = sync_dir.path().join("devices");
+            std::fs::create_dir_all(&dev_dir).unwrap();
+            let rx_mgr = make_manager();
+            let pass = "r13-e2ee-summary-scope-pass";
+            let salt = [0x77u8; 16];
+            let nonce = [0x88u8; 12];
+            let mut key = [0u8; 32];
+            let _ = pbkdf2::<Hmac<Sha256>>(pass.as_bytes(), &salt, 100_000, &mut key);
+            let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+
+            let e2ee_payload = serde_json::json!({
+                "memories": [
+                    {
+                        "id": "r13-e2ee-pay-fair",
+                        "category": "fact",
+                        "memoryKey": "",
+                        "content": "[Encrypted Private Memory]",
+                        "sensitivityTier": "L2",
+                        "scopeTagsJson": "[\"general\"]",
+                        "searchSummary": "My pay is fair",
+                        "status": "active",
+                        "revision": 1,
+                        "createdAtUtc": "2026-06-01T00:00:00Z",
+                        "updatedAtUtc": "2026-06-01T00:00:00Z",
+                        "validFromUtc": "2026-06-01T00:00:00Z"
+                    },
+                    {
+                        "id": "r13-e2ee-pay-fw-dec",
+                        "category": "fact",
+                        "memoryKey": "",
+                        "content": "[Encrypted Private Memory]",
+                        "sensitivityTier": "L2",
+                        "scopeTagsJson": "[\"general\"]",
+                        "searchSummary": "My pay is (previously ８．５)",
+                        "status": "active",
+                        "revision": 1,
+                        "createdAtUtc": "2026-06-01T00:00:00Z",
+                        "updatedAtUtc": "2026-06-01T00:00:00Z",
+                        "validFromUtc": "2026-06-01T00:00:00Z"
+                    }
+                ],
+                "reminders": [],
+                "threads": [],
+                "messages": []
+            });
+            let mut buf = serde_json::to_vec(&e2ee_payload).unwrap();
+            let aad = build_envelope_aad("peer-r13-e2ee", 2, 1, true);
+            let tag = cipher
+                .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut buf)
+                .unwrap();
+            let env_e2ee = serde_json::json!({
+                "schemaVersion": 2,
+                "deviceId": "peer-r13-e2ee",
+                "deviceName": "PeerR13",
+                "exportedAtUtc": "2026-06-01T00:00:00Z",
+                "seq": 1,
+                "envelopeAadVersion": 1,
+                "encrypted": true,
+                "payloadJson": "",
+                "saltBase64": B64.encode(salt),
+                "nonceBase64": B64.encode(nonce),
+                "ciphertextBase64": B64.encode(&buf),
+                "tagBase64": B64.encode(tag)
+            });
+            std::fs::write(dev_dir.join("peer-r13-e2ee.jsonl"), format!("{env_e2ee}\n")).unwrap();
+            let rep = CrossDeviceSyncService::new(rx_mgr.clone())
+                .sync_now(sync_dir.path(), "dev-r13-rx", Some(pass))
+                .unwrap();
+            assert_eq!(rep.imported_memories, 2);
+
+            let fair_row = rx_mgr
+                .db()
+                .get_memory_by_id("r13-e2ee-pay-fair")
+                .unwrap()
+                .unwrap();
+            assert!(fair_row.is_encrypted);
+            assert_eq!(fair_row.sensitivity_tier, "L2");
+            assert_eq!(
+                fair_row.scope_tags, r#"["general"]"#,
+                "'My pay is fair' summary MUST NOT falsely upgrade to finance!"
+            );
+
+            let fw_row = rx_mgr
+                .db()
+                .get_memory_by_id("r13-e2ee-pay-fw-dec")
+                .unwrap()
+                .unwrap();
+            assert!(fw_row.is_encrypted);
+            assert_eq!(fw_row.sensitivity_tier, "L2");
+            assert_eq!(
+                fw_row.scope_tags, r#"["finance"]"#,
+                "'My pay is (previously ８．５)' summary MUST upgrade to [\"finance\"]!"
+            );
+            for bad in ["８．５", "８", "５"] {
+                assert!(
+                    !fw_row.search_summary.contains(bad),
+                    "{}",
+                    fw_row.search_summary
+                );
+                assert!(
+                    !fw_row.entities_json.contains(bad),
+                    "{}",
+                    fw_row.entities_json
+                );
+            }
+            assert!(rx_mgr
+                .db()
+                .search_memory_fts("８．５", 10)
+                .unwrap()
+                .is_empty());
+        }
+    }
 }

@@ -648,7 +648,7 @@ static KEYWORD_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
 // so "pay attention to Room 500" stays untouched while "My pay is USD 9500 (previously 8200)" matches on ORIGINAL text).
 static FINANCE_UNAMBIGUOUS_KEYWORD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|每月预算|预算|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalar(?:y|ies)\b|\bbonus(?:es)?\b|\bincomes?\b|\bbudgets?\b|\bwages?\b|\bearnings?\b|\bcompensation\b|\bsavings?\b|\bmortgages?\b|\bdebts?\b|\bnet\s*worth\b|\bloans?\b|\bpay\b[ \t]*(?:\b(?:is|are|was|were|around|about|approx|approximately|roughly|nearly)\b\.?|[:：=~≈～\-–—]))",
+        r"(?i)(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|每月预算|预算|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalar(?:y|ies)\b|\bbonus(?:es)?\b|\bincomes?\b|\bbudgets?\b|\bwages?\b|\bearnings?\b|\bcompensation\b|\bsavings?\b|\bmortgages?\b|\bdebts?\b|\bnet\s*worth\b|\bloans?\b|\bpay\b[ \t]*(?:\b(?:is|are|was|were|around|about|approx|approximately|roughly|nearly|near|up[ \t]+to|at[ \t]+least|at[ \t]+most|from|to|of)\b\.?|[:：=~≈～\-–—]))",
     )
     .unwrap()
 });
@@ -680,29 +680,18 @@ fn has_standalone_finance_amount(norm: &str) -> bool {
         !aemeath_core::is_non_finance_context_number(norm, m.start(), m.as_str())
     })
 }
-static PARAGRAPH_BREAK_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:\r\n|\n|\r)[ \t]*(?:\r\n|\n|\r)+").unwrap());
-
 /// Unified finance L2 classification, scope inference, and masking predicate (P0-01/P0-05/P0-06):
-/// evaluated per paragraph (never crossing blank-line paragraph boundaries like `"My pay:\n\n9500"`).
+/// evaluated per paragraph using an atomic O(N) CRLF-safe line-break scanner (never splitting a
+/// single Windows `\r\n`, and never crossing blank-line paragraph boundaries like `"My pay:\n\n9500"`).
 /// Whenever a paragraph has finance keyword context AND either a currency amount or non-year/non-room
 /// standalone finance amount, classify as L2 + `"finance"` (keeping "My pay is fair" & "My pay is discussed in 2026" L0).
 fn has_unified_finance_l2(norm: &str) -> bool {
-    PARAGRAPH_BREAK_RE.split(norm).any(|para| {
-        has_finance_keyword_context(para)
-            && (has_currency_amount(para) || has_standalone_finance_amount(para))
-    })
-}
-
-fn split_paragraphs_with_delims(text: &str) -> Vec<(&str, &str)> {
-    let mut out = Vec::new();
-    let mut last = 0usize;
-    for m in PARAGRAPH_BREAK_RE.find_iter(text) {
-        out.push((&text[last..m.start()], m.as_str()));
-        last = m.end();
-    }
-    out.push((&text[last..], ""));
-    out
+    aemeath_core::split_paragraphs_with_separators(norm)
+        .into_iter()
+        .any(|(para, _)| {
+            has_finance_keyword_context(para)
+                && (has_currency_amount(para) || has_standalone_finance_amount(para))
+        })
 }
 static CN_ORG_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[\u{4e00}-\u{9fff}]{2,10}(?:医院|诊所|银行|有限公司|股份有限公司|集团)").unwrap()
@@ -722,9 +711,9 @@ impl ReversiblePseudonymizer {
         // so "My pay\u{3000}～ 9500", "USD    42000", and "My name    is    Alice Chen" mask identically
         // across Rust, C#, and Python; evaluate finance context BEFORE phone/currency rules run!
         let mut text = aemeath_core::collapse_horizontal_whitespace(plaintext);
-        let para_finance_context: Vec<bool> = PARAGRAPH_BREAK_RE
-            .split(&text)
-            .map(has_finance_keyword_context)
+        let para_finance_context: Vec<bool> = aemeath_core::split_paragraphs_with_separators(&text)
+            .into_iter()
+            .map(|(para, _)| has_finance_keyword_context(para))
             .collect();
         let any_finance_context = para_finance_context.iter().any(|&v| v);
 
@@ -820,8 +809,9 @@ impl ReversiblePseudonymizer {
                 .into_owned();
             if any_finance_context {
                 let mut rebuilt = String::with_capacity(text.len());
-                for (idx, (para, delim)) in
-                    split_paragraphs_with_delims(&text).into_iter().enumerate()
+                for (idx, (para, delim)) in aemeath_core::split_paragraphs_with_separators(&text)
+                    .into_iter()
+                    .enumerate()
                 {
                     if para_finance_context.get(idx).copied().unwrap_or(false) {
                         let mut p = para.to_string();
@@ -880,13 +870,15 @@ impl ReversiblePseudonymizer {
         } else {
             PrivacySensitivityClassifier::filter_canonical_scopes(scopes.iter().cloned())
         };
-        let para_finance_context: Vec<bool> = PARAGRAPH_BREAK_RE
-            .split(&aemeath_core::collapse_horizontal_whitespace(plaintext))
-            .map(has_finance_keyword_context)
-            .collect();
+        let collapsed_orig = aemeath_core::collapse_horizontal_whitespace(plaintext);
+        let para_finance_context: Vec<bool> =
+            aemeath_core::split_paragraphs_with_separators(&collapsed_orig)
+                .into_iter()
+                .map(|(para, _)| has_finance_keyword_context(para))
+                .collect();
         if para_finance_context.iter().any(|&v| v) && stripped.chars().any(|c| c.is_numeric()) {
             let mut rebuilt = String::with_capacity(stripped.len());
-            for (idx, (para, delim)) in split_paragraphs_with_delims(&stripped)
+            for (idx, (para, delim)) in aemeath_core::split_paragraphs_with_separators(&stripped)
                 .into_iter()
                 .enumerate()
             {
