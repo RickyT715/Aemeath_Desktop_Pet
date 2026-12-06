@@ -867,101 +867,131 @@ public sealed partial class CanonicalMemoryManager
         string? newSensitivityTier = null,
         bool allowExplicitDowngrade = false)
     {
-        var existing = _db.GetMemoryItem(id);
-        if (existing == null || string.IsNullOrWhiteSpace(newContent))
+        if (string.IsNullOrWhiteSpace(newContent))
             return false;
 
-        var rawTrimmed = newContent.Trim();
-        var (safeContent, _) = ContextCaptureService.RedactSensitiveText(rawTrimmed);
-        var effectiveCategory = string.IsNullOrWhiteSpace(newCategory) ? existing.Category : newCategory;
-
-        // V8.1 P0-03: Classify NEW content FIRST with explicitTier: null (both raw & redacted so L3 secrets
-        // cannot slip past redaction). Never downgrade protection unless explicitly authorized!
-        var rawAutoClass = PrivacySensitivityClassifier.Classify(rawTrimmed, effectiveCategory, explicitTier: null);
-        var safeAutoClass = PrivacySensitivityClassifier.Classify(safeContent, effectiveCategory, explicitTier: null);
-        var autoTier = (MemorySensitivityTier)Math.Max((int)rawAutoClass.Tier, (int)safeAutoClass.Tier);
-        if (autoTier == MemorySensitivityTier.L3_VaultSecret)
+        // V8.1.1 Round 4 P0-03: Retry once if a concurrent edit escalated the row's live sensitivity tier
+        // between read and write tx (in-tx monotonic tier floor aborts any silent downgrade).
+        for (var attempt = 0; attempt < 2; attempt++)
         {
-            _db.AppendAudit("memory", "edit_l3_blocked", "blocked", $"id={id}");
-            return false;
-        }
+            var existing = _db.GetMemoryItem(id);
+            if (existing == null || string.Equals(existing.Status, "forgotten", StringComparison.OrdinalIgnoreCase))
+                return false;
 
-        var existingTier = MemorySensitivityHelper.Parse(existing.SensitivityTier);
-        MemorySensitivityTier effectiveTier;
-        if (!string.IsNullOrWhiteSpace(newSensitivityTier)
-            && !string.Equals(newSensitivityTier, "auto", StringComparison.OrdinalIgnoreCase))
-        {
-            var requestedTier = MemorySensitivityHelper.Parse(newSensitivityTier);
-            if (requestedTier == MemorySensitivityTier.L3_VaultSecret)
+            var rawTrimmed = newContent.Trim();
+            var (safeContent, _) = ContextCaptureService.RedactSensitiveText(rawTrimmed);
+            var effectiveCategory = string.IsNullOrWhiteSpace(newCategory) ? existing.Category : newCategory;
+
+            // V8.1 P0-03: Classify NEW content FIRST with explicitTier: null (both raw & redacted so L3 secrets
+            // cannot slip past redaction). Never downgrade protection unless explicitly authorized!
+            var rawAutoClass = PrivacySensitivityClassifier.Classify(rawTrimmed, effectiveCategory, explicitTier: null);
+            var safeAutoClass = PrivacySensitivityClassifier.Classify(safeContent, effectiveCategory, explicitTier: null);
+            var autoTier = (MemorySensitivityTier)Math.Max((int)rawAutoClass.Tier, (int)safeAutoClass.Tier);
+            if (autoTier == MemorySensitivityTier.L3_VaultSecret)
             {
                 _db.AppendAudit("memory", "edit_l3_blocked", "blocked", $"id={id}");
                 return false;
             }
-            effectiveTier = allowExplicitDowngrade
-                ? (MemorySensitivityTier)Math.Max((int)autoTier, (int)requestedTier)
-                : (MemorySensitivityTier)Math.Max((int)autoTier, Math.Max((int)existingTier, (int)requestedTier));
+
+            var existingTier = MemorySensitivityHelper.Parse(existing.SensitivityTier);
+            if (existingTier == MemorySensitivityTier.L3_VaultSecret && !allowExplicitDowngrade)
+            {
+                _db.AppendAudit("memory", "edit_l3_blocked", "blocked", $"id={id}");
+                return false;
+            }
+
+            MemorySensitivityTier effectiveTier;
+            if (!string.IsNullOrWhiteSpace(newSensitivityTier)
+                && !string.Equals(newSensitivityTier, "auto", StringComparison.OrdinalIgnoreCase))
+            {
+                var requestedTier = MemorySensitivityHelper.Parse(newSensitivityTier);
+                if (requestedTier == MemorySensitivityTier.L3_VaultSecret)
+                {
+                    _db.AppendAudit("memory", "edit_l3_blocked", "blocked", $"id={id}");
+                    return false;
+                }
+                effectiveTier = allowExplicitDowngrade
+                    ? (MemorySensitivityTier)Math.Max((int)autoTier, (int)requestedTier)
+                    : (MemorySensitivityTier)Math.Max((int)autoTier, Math.Max((int)existingTier, (int)requestedTier));
+            }
+            else
+            {
+                effectiveTier = (MemorySensitivityTier)Math.Max((int)autoTier, (int)existingTier);
+            }
+
+            var tierCode = MemorySensitivityHelper.ToCode(effectiveTier);
+            var classification = safeAutoClass;
+
+            // Fail-closed if an L2 edit cannot be encrypted at rest
+            if (effectiveTier == MemorySensitivityTier.L2_SensitivePrivate && _crypto == null)
+            {
+                _db.AppendAudit("memory", "edit_l2_no_crypto", "blocked", $"id={id}");
+                return false;
+            }
+
+            existing.Category = effectiveCategory;
+            existing.MemoryType = ResolveMemoryType(effectiveCategory, existing.MemoryType);
+            existing.SensitivityTier = tierCode;
+            existing.ScopeTagsJson = PrivacySensitivityClassifier.SerializeScopeTags(classification.Scopes);
+            existing.SceneKey = classification.SceneKey;
+            existing.ContentHash = MemoryCryptoService.ComputeNormalizedContentHash(safeContent);
+            existing.Polarity = LocalSemanticHashEmbedder.DetectTextPolarity(safeContent);
+            existing.Importance = Math.Min(1.0, existing.Importance + 0.05);
+            existing.Status = "active";
+
+            CanonicalMemoryItem diskItem;
+            if (effectiveTier == MemorySensitivityTier.L2_SensitivePrivate && _crypto != null)
+            {
+                var summary = ReversiblePseudonymizer.BuildSafeSearchSummary(safeContent, classification.Scopes);
+                existing.Content = safeContent;
+                existing.EntitiesJson = JsonSerializer.Serialize(ExtractEntities(summary));
+                diskItem = _crypto.PrepareForEncryptedStorage(existing, summary);
+            }
+            else
+            {
+                existing.Content = safeContent;
+                existing.IsEncrypted = false;
+                existing.CiphertextBlob = null;
+                existing.NonceB64 = "";
+                existing.TagB64 = "";
+                existing.AadVersion = 0;
+                existing.SearchSummary = "";
+                existing.EntitiesJson = JsonSerializer.Serialize(ExtractEntities(safeContent));
+                diskItem = existing;
+            }
+
+            // V8.1.1 P0-03 & Round 4: old vectors are deleted atomically INSIDE the same transaction
+            // AND monotonic sensitivity tier floor is enforced INSIDE the write transaction!
+            var rev = _db.UpsertMemoryItem(
+                diskItem,
+                invalidateVectors: true,
+                enforceMonotonicTier: !allowExplicitDowngrade);
+            if (rev < 0)
+            {
+                if (!allowExplicitDowngrade && attempt == 0)
+                {
+                    var latest = _db.GetMemoryItem(id);
+                    if (latest != null
+                        && !string.Equals(latest.Status, "forgotten", StringComparison.OrdinalIgnoreCase)
+                        && MemorySensitivityHelper.Parse(latest.SensitivityTier) > effectiveTier)
+                    {
+                        continue;
+                    }
+                }
+                _db.AppendAudit("memory", "edit_blocked", "blocked", $"id={id} tier={tierCode}");
+                return false;
+            }
+
+            diskItem.Revision = rev;
+            if (_vectorIndex != null)
+                _ = Task.Run(() => _vectorIndex.IndexMemoryAsync(diskItem));
+
+            _db.AppendAudit("memory", "edit", "completed", $"id={id} rev={rev} tier={tierCode}");
+            MemoriesChanged?.Invoke();
+            return true;
         }
-        else
-        {
-            effectiveTier = (MemorySensitivityTier)Math.Max((int)autoTier, (int)existingTier);
-        }
 
-        var tierCode = MemorySensitivityHelper.ToCode(effectiveTier);
-        var classification = safeAutoClass;
-
-        // Fail-closed if an L2 edit cannot be encrypted at rest
-        if (effectiveTier == MemorySensitivityTier.L2_SensitivePrivate && _crypto == null)
-        {
-            _db.AppendAudit("memory", "edit_l2_no_crypto", "blocked", $"id={id}");
-            return false;
-        }
-
-        existing.Category = effectiveCategory;
-        existing.MemoryType = ResolveMemoryType(effectiveCategory, existing.MemoryType);
-        existing.SensitivityTier = tierCode;
-        existing.ScopeTagsJson = PrivacySensitivityClassifier.SerializeScopeTags(classification.Scopes);
-        existing.SceneKey = classification.SceneKey;
-        existing.ContentHash = MemoryCryptoService.ComputeNormalizedContentHash(safeContent);
-        existing.Polarity = LocalSemanticHashEmbedder.DetectTextPolarity(safeContent);
-        existing.Importance = Math.Min(1.0, existing.Importance + 0.05);
-        existing.Status = "active";
-
-        CanonicalMemoryItem diskItem;
-        if (effectiveTier == MemorySensitivityTier.L2_SensitivePrivate && _crypto != null)
-        {
-            var summary = ReversiblePseudonymizer.BuildSafeSearchSummary(safeContent, classification.Scopes);
-            existing.Content = safeContent;
-            existing.EntitiesJson = JsonSerializer.Serialize(ExtractEntities(summary));
-            diskItem = _crypto.PrepareForEncryptedStorage(existing, summary);
-        }
-        else
-        {
-            existing.Content = safeContent;
-            existing.IsEncrypted = false;
-            existing.CiphertextBlob = null;
-            existing.NonceB64 = "";
-            existing.TagB64 = "";
-            existing.AadVersion = 0;
-            existing.SearchSummary = "";
-            existing.EntitiesJson = JsonSerializer.Serialize(ExtractEntities(safeContent));
-            diskItem = existing;
-        }
-
-        // V8.1.1 P0-03: old vectors are deleted atomically INSIDE the same transaction as content/FTS update!
-        var rev = _db.UpsertMemoryItem(diskItem, invalidateVectors: true);
-        if (rev < 0)
-        {
-            _db.AppendAudit("memory", "edit_blocked", "blocked", $"id={id} tier={tierCode}");
-            return false;
-        }
-
-        diskItem.Revision = rev;
-        if (_vectorIndex != null)
-            _ = Task.Run(() => _vectorIndex.IndexMemoryAsync(diskItem));
-
-        _db.AppendAudit("memory", "edit", "completed", $"id={id} rev={rev} tier={tierCode}");
-        MemoriesChanged?.Invoke();
-        return true;
+        return false;
     }
 
     /// <summary>
@@ -1410,25 +1440,21 @@ public sealed partial class CanonicalMemoryManager
 
     public async Task<bool> ForgetMemoryAsync(string id, bool preventRelearn = true, CancellationToken ct = default)
     {
-        var existing = _db.GetMemoryItem(id);
-        if (existing == null)
+        // V8.1.1 A3 Zero-Residue & Round 4 P1-03: ForgetMemoryItemWithDetails atomically tombstones the row,
+        // purges FTS/vectors/proposals, enqueues (memory_id, committed_hash) into `pending_sidecar_deletes`
+        // INSIDE the same SQLite transaction BEFORE any network call, and returns the exact committed hash!
+        var (_, committedHash, committedTier, found) = _db.ForgetMemoryItemWithDetails(id, preventRelearn);
+        if (!found)
             return false;
 
-        var contentHash = !string.IsNullOrWhiteSpace(existing.ContentHash)
-            ? existing.ContentHash
-            : (!existing.IsEncrypted ? MemoryCryptoService.ComputeNormalizedContentHash(existing.Content) : "");
+        _db.AppendAudit("memory", "forget", "completed", $"memory_id={id} tier={committedTier}");
 
-        // V8.1.1 A3 Zero-Residue: ForgetMemoryItem atomically tombstones the row, purges FTS/vectors/proposals,
-        // AND enqueues (memory_id, content_hash) into `pending_sidecar_deletes` INSIDE the same SQLite transaction
-        // BEFORE any network call!
-        var rev = _db.ForgetMemoryItem(id, preventRelearn);
-        _db.AppendAudit("memory", "forget", "completed", $"memory_id={id} tier={existing.SensitivityTier}");
-
-        // Delete the queue row ONLY after a verified 2xx response from Sidecar /memory/forget.
+        // Delete the queue row ONLY after a verified 2xx response from Sidecar /memory/forget,
+        // matching the exact committed content_hash so concurrent edits can never cause a stale-hash ack!
         // V8.1.1 P0-10: NEVER send plaintext content/query — send memory_id (and content_hash) ONLY!
-        var propagated = await TrySendSidecarDeleteAsync(id, contentHash, ct).ConfigureAwait(false);
+        var propagated = await TrySendSidecarDeleteAsync(id, committedHash, ct).ConfigureAwait(false);
         if (propagated)
-            _db.CompletePendingSidecarDelete(id);
+            _db.CompletePendingSidecarDelete(id, committedHash);
         else
             _db.FailPendingSidecarDelete(id, "sidecar_offline_or_failed");
 
@@ -1453,7 +1479,7 @@ public sealed partial class CanonicalMemoryManager
             var ok = await TrySendSidecarDeleteAsync(item.MemoryId, item.ContentHash, ct).ConfigureAwait(false);
             if (ok)
             {
-                _db.CompletePendingSidecarDelete(item.MemoryId);
+                _db.CompletePendingSidecarDelete(item.MemoryId, item.ContentHash);
                 drained++;
             }
             else

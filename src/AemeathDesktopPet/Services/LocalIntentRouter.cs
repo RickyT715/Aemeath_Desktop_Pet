@@ -1115,6 +1115,7 @@ public sealed partial class AssistantCoordinator
         string llmSafeReply;
         string finalReply;
         var hasPseudonyms = memBlock.PseudonymMap.Count > 0;
+        var sidecarTainted = false;
 
         if (onToken != null)
         {
@@ -1130,7 +1131,12 @@ public sealed partial class AssistantCoordinator
                     isIncognito: isIncognito,
                     isWorkMode: isWorkMode,
                     destination: sidecarDest,
-                    tainted: turnContainsUntrusted),
+                    tainted: turnContainsUntrusted,
+                    onTaintedObserved: t =>
+                    {
+                        if (t)
+                            sidecarTainted = true;
+                    }),
                 OllamaChatService ollama => ollama.StreamMessageCoreAsync(promptToSend, effectiveHistory, screenshotBytes, stablePrefix, ct),
                 OpenAiCompatibleChatService oai => oai.StreamMessageAsync(promptToSend, effectiveHistory, stablePrefix, screenshotBytes, ct),
                 AntigravityChatService agy => agy.StreamMessageCoreAsync(promptToSend, effectiveHistory, stablePrefix, ct),
@@ -1173,7 +1179,12 @@ public sealed partial class AssistantCoordinator
                     isWorkMode: isWorkMode,
                     destination: sidecarDest,
                     ct: ct,
-                    tainted: turnContainsUntrusted).ConfigureAwait(false),
+                    tainted: turnContainsUntrusted,
+                    onTaintedObserved: t =>
+                    {
+                        if (t)
+                            sidecarTainted = true;
+                    }).ConfigureAwait(false),
                 OllamaChatService ollama => await ollama.SendMessageCoreAsync(promptToSend, effectiveHistory, screenshotBytes, stablePrefix).ConfigureAwait(false),
                 OpenAiCompatibleChatService oai => await oai.SendMessageAsync(promptToSend, effectiveHistory, stablePrefix, screenshotBytes).ConfigureAwait(false),
                 AntigravityChatService agy => await agy.SendMessageCoreAsync(promptToSend, effectiveHistory, stablePrefix, ct).ConfigureAwait(false),
@@ -1191,7 +1202,7 @@ public sealed partial class AssistantCoordinator
         if (citedIds.Count > 0)
             _memory.RecordCitedUsage(citedIds);
 
-        await TryExtractPreferencesAsync(userQuestion, finalReply, turnContainsUntrusted, threadId, ct, forceIncognito).ConfigureAwait(false);
+        await TryExtractPreferencesAsync(userQuestion, finalReply, turnContainsUntrusted || sidecarTainted, threadId, ct, forceIncognito).ConfigureAwait(false);
         RecordLlmUsageBestEffort(modelProfile, stablePrefix, effectiveHistory, promptToSend, finalReply, (int)sw.ElapsedMilliseconds);
         return (finalReply, llmSafeReply, budget);
     }

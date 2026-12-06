@@ -227,11 +227,15 @@ public sealed class SidecarIntegrationService : IDisposable
 
     public ISpeechToTextService? CreateLiveSttService()
     {
+        // V8.1.1 Round 4 P0-08: Never expose sidecar cloud Whisper STT under LocalOnly profile!
+        if (_config.Config.ResolveExecutionProfile() == ExecutionProfile.LocalOnly)
+            return null;
+
         var mgr = _manager;
         if (mgr is not { IsReady: true })
             return null;
 
-        _cachedSttService ??= new BackendSttService(mgr);
+        _cachedSttService ??= new BackendSttService(mgr, () => _config.Config.ResolveExecutionProfile());
         return _cachedSttService;
     }
 

@@ -58,6 +58,9 @@ public static class ReversiblePseudonymizer
     private const string AmountCurrencyPrefixOpt = @"(?:(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|\$|¥|￥|€|£)[ \t]{0,3})?";
     private const string AmountNumberCore = @"(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?";
     private const string AmountUnitSuffixOpt = @"(?:[ \t]{0,2}(?:[kKmMwW](?![A-Za-z])|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|英镑|日元|港币|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])))?";
+    private const string AmountRangeTailOpt =
+        @"(?:[ \t]{0,2}(?:[-~～–—至到]|\bto\b)[ \t]{0,2}"
+        + AmountCurrencyPrefixOpt + AmountNumberCore + AmountUnitSuffixOpt + @")?";
 
     // Unit-less or shorthand monetary amounts (including ranges like "月薪 35000-45000", "salary 35000 to 45000",
     // filler verbs like "salary was 35000", and legacy v9 range remnants like "月薪 到 45000" / "salary to 45000")
@@ -68,17 +71,18 @@ public static class ReversiblePseudonymizer
         + @"(?:[ \t]{0,3}(?:大约是|大概是|约为|大约|大概|左右|是|为|约|有|达|：|:|=|≈|~|[-–—~～至到]|\b(?:is|are|was|were|of|around|about|approx|roughly|at|to)\b\.?)){0,4}[ \t]{0,3})"
         + @"(?<amount>"
         + AmountCurrencyPrefixOpt + AmountNumberCore + AmountUnitSuffixOpt
-        + @"(?:[ \t]{0,2}(?:[-~～–—至到]|\bto\b)[ \t]{0,2}"
-        + AmountCurrencyPrefixOpt + AmountNumberCore + AmountUnitSuffixOpt
-        + @")?)",
+        + AmountRangeTailOpt
+        + @")",
         RegexOptions.Compiled | RegexOptions.IgnoreCase,
         RegexMatchTimeout);
 
-    // Monetary amounts (preserve prefix label like "月预算", replace exact number + currency)
+    // Monetary amounts (preserve prefix label like "月预算", replace exact number + currency, including ranges like "EUR 500 to 700", "$500-700", "¥3000～5000")
     private static readonly Regex AmountRegex = new(
         @"(?:(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|\$|¥|￥|€|£)[ \t]{0,3}\d(?:,?\d){0,15}(?:\.\d{1,4})?"
-        + @"(?:[ \t]{0,2}(?:万元|万块|千元|块钱|万|千|元|块|[kKmMwW](?![A-Za-z])))?|"
-        + @"(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?[ \t]{0,3}(?:万元|万块|千元|元|块钱|人民币|美元|欧元|英镑|日元|港币|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])))",
+        + @"(?:[ \t]{0,2}(?:万元|万块|千元|块钱|万|千|元|块|[kKmMwW](?![A-Za-z])))?"
+        + AmountRangeTailOpt
+        + @"|(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?[ \t]{0,3}(?:万元|万块|千元|元|块钱|人民币|美元|欧元|英镑|日元|港币|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z]))"
+        + AmountRangeTailOpt + @")",
         RegexOptions.Compiled | RegexOptions.IgnoreCase,
         RegexMatchTimeout);
 

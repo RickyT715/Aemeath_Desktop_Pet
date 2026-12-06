@@ -394,8 +394,13 @@ public sealed class AssistantHost : IDisposable
                 getStt: () =>
                 {
                     var vi = cfg.Config.VoiceInput;
+                    var profile = cfg.Config.ResolveExecutionProfile();
                     if (string.Equals(vi.SttProvider, "local_whisper", StringComparison.OrdinalIgnoreCase))
                         return new LocalWhisperSttService(() => cfg.Config.VoiceInput.LocalWhisperUrl);
+                    // V8.1.1 Round 4 P0-08: Under LocalOnly, ONLY loopback LocalWhisperSttService is permitted;
+                    // NEVER select BackendSttService (which forwards to OpenAI Whisper) or cloud STT!
+                    if (profile == ExecutionProfile.LocalOnly)
+                        return null;
                     var liveStt = sidecar.CreateLiveSttService();
                     if (liveStt != null)
                         return liveStt;

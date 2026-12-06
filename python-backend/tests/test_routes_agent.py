@@ -40,7 +40,7 @@ def test_build_config_structure():
     config = _build_config("thread-42")
     assert config == {
         "configurable": {
-            "thread_id": "thread-42",
+            "thread_id": "cloud::thread-42",
             "user_id": "owner",
         }
     }
@@ -137,7 +137,7 @@ def test_invoke_passes_thread_id_in_config():
 
         call_args = fake_agent.ainvoke.call_args
         config = call_args.kwargs.get("config") or call_args[1].get("config")
-        assert config["configurable"]["thread_id"] == "custom-thread"
+        assert config["configurable"]["thread_id"] == "cloud::custom-thread"
     finally:
         mod._agent = old
 

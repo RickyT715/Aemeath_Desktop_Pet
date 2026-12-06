@@ -113,26 +113,36 @@ def get_agent_llm_base_url() -> str:
     return _agent_llm_base_url
 
 
-def _select_agent_for_request(*, is_incognito: bool) -> Any:
+_UNSET: Any = object()
+
+
+def _select_agent_for_request(
+    *,
+    is_incognito: bool,
+    agent: Any = _UNSET,
+    incognito_agent: Any = _UNSET,
+) -> Any:
     """Select the persistent graph for normal turns or an in-memory graph for incognito turns.
 
     Incognito turns NEVER run on a disk checkpointer (e.g. AsyncSqliteSaver).
     """
+    base_agent = _agent if agent is _UNSET else agent
+    incog_agent = _incognito_agent if incognito_agent is _UNSET else incognito_agent
     if not is_incognito:
-        return _agent
-    if _incognito_agent is not None:
-        return _incognito_agent
-    checkpointer = getattr(_agent, "checkpointer", None)
+        return base_agent
+    if incog_agent is not None:
+        return incog_agent
+    checkpointer = getattr(base_agent, "checkpointer", None)
     if isinstance(checkpointer, BaseCheckpointSaver) and not isinstance(
         checkpointer, InMemorySaver
     ):
-        derived = create_incognito_agent(_agent)
+        derived = create_incognito_agent(base_agent)
         if derived is not None:
             return derived
         raise RuntimeError(
             "Incognito turn refused: cannot isolate from persistent disk checkpointer."
         )
-    return _agent
+    return base_agent
 
 
 def _resolve_request_flags(request: AgentRequest) -> tuple[bool, bool, str, bool]:
@@ -162,8 +172,9 @@ def _build_effective_thread_id(
     """Partition LangGraph checkpoint keys by incognito, Work Mode, and active provider.
 
     Any turn executed by the local Ollama provider (`active_provider == "ollama"`) ALWAYS
-    uses the isolated `local_ollama::` namespace regardless of request `destination`, so
-    switching Ollama -> Cloud never restores unredacted local history into a cloud model.
+    uses the isolated `local_ollama::` namespace regardless of request `destination`, while
+    non-Ollama (Cloud) turns ALWAYS use the `cloud::` namespace (`work::cloud::` in Work
+    Mode), so Cloud NEVER reads `local_ollama::` checkpoints or legacy pre-prefix bare keys.
     """
     base = (thread_id or "default").strip() or "default"
     if is_incognito:
@@ -172,11 +183,11 @@ def _build_effective_thread_id(
     active_provider = (
         provider.strip().lower() if isinstance(provider, str) else get_agent_provider()
     )
-    is_local_ollama = active_provider == "ollama"
+    provider_ns = "local_ollama" if active_provider == "ollama" else "cloud"
 
     if is_work_mode:
-        return f"work::local_ollama::{base}" if is_local_ollama else f"work::{base}"
-    return f"local_ollama::{base}" if is_local_ollama else base
+        return f"work::{provider_ns}::{base}"
+    return f"{provider_ns}::{base}"
 
 
 def _build_config(
@@ -185,6 +196,7 @@ def _build_config(
     is_incognito: bool = False,
     is_work_mode: bool = False,
     destination: str = "cloud_llm",
+    provider: str | None = None,
 ) -> dict[str, Any]:
     """Build LangGraph configurable dict with thread, Work Mode, trust, and incognito isolation."""
     effective_thread = _build_effective_thread_id(
@@ -192,6 +204,7 @@ def _build_config(
         is_incognito=is_incognito,
         is_work_mode=is_work_mode,
         destination=destination,
+        provider=provider,
     )
     return {"configurable": {"thread_id": effective_thread, "user_id": "owner"}}
 
@@ -257,7 +270,10 @@ async def stream_agent(request: AgentRequest) -> EventSourceResponse:
     Event types: token, tool_call, tool_result, done, error.
     """
     is_incognito, is_work_mode, destination, tainted = _resolve_request_flags(request)
-    if _agent is not None and destination == "local_ollama" and get_agent_provider() != "ollama":
+    agent_snap = _agent
+    incognito_snap = _incognito_agent
+    provider_snap = get_agent_provider()
+    if destination == "local_ollama" and provider_snap != "ollama":
         raise HTTPException(
             status_code=409,
             detail=(
@@ -266,18 +282,20 @@ async def stream_agent(request: AgentRequest) -> EventSourceResponse:
             ),
         )
 
+    config = _build_config(
+        request.thread_id,
+        is_incognito=is_incognito,
+        is_work_mode=is_work_mode,
+        destination=destination,
+        provider=provider_snap,
+    )
+
     async def event_generator():
-        if _agent is None:
+        if agent_snap is None:
             yield build_sse_payload("error", content="Agent not initialized")
-            yield build_sse_payload("done")
+            yield build_sse_payload("done", data={"tainted": tainted})
             return
 
-        config = _build_config(
-            request.thread_id,
-            is_incognito=is_incognito,
-            is_work_mode=is_work_mode,
-            destination=destination,
-        )
         effective_thread_id = config["configurable"]["thread_id"]
         input_messages: dict[str, Any] = {
             "messages": [{"role": "user", "content": request.message}]
@@ -287,12 +305,13 @@ async def stream_agent(request: AgentRequest) -> EventSourceResponse:
             input_messages["context"] = request.context
 
         active_agent: Any = None
-        taint_db_path = _resolve_taint_db_path(_agent)
+        taint_db_path = _resolve_taint_db_path(agent_snap)
         on_taint = (
             None
             if is_incognito
             else (lambda _s: mark_thread_tainted(taint_db_path, effective_thread_id, strict=True))
         )
+        final_tainted = tainted
         with scoped_request_context(
             thread_id=request.thread_id,
             is_incognito=is_incognito,
@@ -310,7 +329,11 @@ async def stream_agent(request: AgentRequest) -> EventSourceResponse:
                 elif tainted:
                     mark_request_tainted("host_request")
 
-                active_agent = _select_agent_for_request(is_incognito=is_incognito)
+                active_agent = _select_agent_for_request(
+                    is_incognito=is_incognito,
+                    agent=agent_snap,
+                    incognito_agent=incognito_snap,
+                )
                 async for mode, chunk in active_agent.astream(
                     input_messages,
                     config=config,
@@ -339,12 +362,13 @@ async def stream_agent(request: AgentRequest) -> EventSourceResponse:
                 logger.exception("Agent stream error")
                 yield build_sse_payload("error", content="Internal agent error")
             finally:
+                final_tainted = get_request_context().tainted
                 if is_incognito and active_agent is not None:
                     await _clear_incognito_checkpoint(active_agent, effective_thread_id)
-                elif not is_incognito and get_request_context().tainted:
+                elif not is_incognito and final_tainted:
                     mark_thread_tainted(taint_db_path, effective_thread_id)
 
-        yield build_sse_payload("done")
+        yield build_sse_payload("done", data={"tainted": final_tainted})
 
     return EventSourceResponse(event_generator())
 
@@ -352,15 +376,11 @@ async def stream_agent(request: AgentRequest) -> EventSourceResponse:
 @router.post("/invoke", response_model=AgentResponse)
 async def invoke_agent(request: AgentRequest) -> AgentResponse:
     """One-shot agent invocation (non-streaming)."""
-    if _agent is None:
-        return AgentResponse(
-            reply="Agent not initialized",
-            tool_calls=[],
-            thread_id=request.thread_id,
-        )
-
     is_incognito, is_work_mode, destination, tainted = _resolve_request_flags(request)
-    if destination == "local_ollama" and get_agent_provider() != "ollama":
+    agent_snap = _agent
+    incognito_snap = _incognito_agent
+    provider_snap = get_agent_provider()
+    if destination == "local_ollama" and provider_snap != "ollama":
         raise HTTPException(
             status_code=409,
             detail=(
@@ -369,11 +389,20 @@ async def invoke_agent(request: AgentRequest) -> AgentResponse:
             ),
         )
 
+    if agent_snap is None:
+        return AgentResponse(
+            reply="Agent not initialized",
+            tool_calls=[],
+            thread_id=request.thread_id,
+            tainted=tainted,
+        )
+
     config = _build_config(
         request.thread_id,
         is_incognito=is_incognito,
         is_work_mode=is_work_mode,
         destination=destination,
+        provider=provider_snap,
     )
     effective_thread_id = config["configurable"]["thread_id"]
     input_messages: dict[str, Any] = {"messages": [{"role": "user", "content": request.message}]}
@@ -382,7 +411,7 @@ async def invoke_agent(request: AgentRequest) -> AgentResponse:
         input_messages["context"] = request.context
 
     active_agent: Any = None
-    taint_db_path = _resolve_taint_db_path(_agent)
+    taint_db_path = _resolve_taint_db_path(agent_snap)
     on_taint = (
         None
         if is_incognito
@@ -405,7 +434,11 @@ async def invoke_agent(request: AgentRequest) -> AgentResponse:
             elif tainted:
                 mark_request_tainted("host_request")
 
-            active_agent = _select_agent_for_request(is_incognito=is_incognito)
+            active_agent = _select_agent_for_request(
+                is_incognito=is_incognito,
+                agent=agent_snap,
+                incognito_agent=incognito_snap,
+            )
             result = await active_agent.ainvoke(input_messages, config=config)
             messages = result.get("messages", [])
             reply = ""
@@ -426,13 +459,21 @@ async def invoke_agent(request: AgentRequest) -> AgentResponse:
                         for tc in msg.tool_calls
                     )
 
-            return AgentResponse(reply=reply, tool_calls=tool_calls, thread_id=request.thread_id)
+            final_tainted = get_request_context().tainted
+            return AgentResponse(
+                reply=reply,
+                tool_calls=tool_calls,
+                thread_id=request.thread_id,
+                tainted=final_tainted,
+            )
         except Exception:
             logger.exception("Agent invoke error")
+            final_tainted = get_request_context().tainted
             return AgentResponse(
                 reply="I ran into an error processing your request.",
                 tool_calls=[],
                 thread_id=request.thread_id,
+                tainted=final_tainted,
             )
         finally:
             if is_incognito and active_agent is not None:

@@ -2385,4 +2385,463 @@ public sealed class V811ClosureTests : IDisposable
         Assert.Equal(-1L, db.UpsertMemoryItem(resurrectAttempt, preserveMetadata: true));
         Assert.Equal("forgotten", db.GetMemoryItem("mem-meta-rev-1")!.Status);
     }
+
+    // -------------------------------------------------------------------------
+    // 30. Astra R4 NEW-2: Sidecar->WPF mid-turn taint echo suppresses PreferenceExtractionService
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task R4_SidecarTaintEchoSuppressesWpfPreferenceExtractionOnInvokeAndStream()
+    {
+        var dir = Path.Combine(_tempDir, "r4_sidecar_taint_echo");
+        using var host = AssistantHost.BuildAndStart(dir);
+        host.Config.Config.ExecutionProfile = "hybrid";
+
+        // 1. /agent/invoke returns tainted: true -> WPF suppresses preference extraction
+        var invokeHandler = new CapturingHttpHandler((_, _) => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(
+                JsonSerializer.Serialize(new
+                {
+                    reply = "Checked the web page for you.",
+                    tool_calls = Array.Empty<object>(),
+                    thread_id = "t-invoke",
+                    tainted = true
+                }),
+                Encoding.UTF8,
+                "application/json")
+        });
+        using var mgr1 = new BackendProcessManager(new BackendConfig { Port = 19993 }, () => host.Config.Config, dir, httpHandler: invokeHandler);
+        mgr1.MarkReadyForTesting(authToken: "taint-echo-1");
+        using var sidecar1 = new BackendAgentService(mgr1, () => new AemeathStats(), "t-invoke", httpHandler: invokeHandler);
+
+        var resp1 = await host.Coordinator.HandleUserInputAsync(
+            "我以后每天早上都喜欢喝冰美式咖啡",
+            sidecar1,
+            threadId: "t-invoke");
+        Assert.Contains("Checked the web page", resp1.ReplyText);
+        Assert.Empty(host.Database.ListMemoryItems("active"));
+        Assert.Empty(host.CanonicalMemory.ListPendingProposals("pending"));
+
+        // 2. /agent/stream emits done event with data.tainted == true -> WPF suppresses preference extraction
+        var sseBody =
+            "data: {\"type\":\"token\",\"content\":\"Streamed web result.\"}\n\n" +
+            "data: {\"type\":\"done\",\"content\":\"\",\"data\":{\"tainted\":true}}\n\n";
+        var streamHandler = new CapturingHttpHandler((_, _) => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(sseBody, Encoding.UTF8, "text/event-stream")
+        });
+        using var mgr2 = new BackendProcessManager(new BackendConfig { Port = 19994 }, () => host.Config.Config, dir, httpHandler: streamHandler);
+        mgr2.MarkReadyForTesting(authToken: "taint-echo-2");
+        using var sidecar2 = new BackendAgentService(mgr2, () => new AemeathStats(), "t-stream", httpHandler: streamHandler);
+
+        var streamed = new StringBuilder();
+        var resp2 = await host.Coordinator.HandleUserInputStreamAsync(
+            "我非常喜欢吃日式拉面并且每天都会喝拿铁",
+            sidecar2,
+            onToken: chunk => streamed.Append(chunk),
+            threadId: "t-stream");
+        Assert.Contains("Streamed web result", resp2.ReplyText);
+        Assert.Empty(host.Database.ListMemoryItems("active"));
+        Assert.Empty(host.CanonicalMemory.ListPendingProposals("pending"));
+    }
+
+    // -------------------------------------------------------------------------
+    // 31. Astra R4 P0-03/P0-09/P1-03/P1-04: L2 summary regen, all-status tombstone, in-tx LWW/tier, committed hash
+    // -------------------------------------------------------------------------
+    [Fact]
+    public void R4_SyncL2RegeneratesSummaryInTxLwwTombstoneAllStatusesAndCommittedHash()
+    {
+        var dir = Path.Combine(_tempDir, "r4_sync_tx");
+        var syncDir = Path.Combine(dir, "sync");
+        Directory.CreateDirectory(dir);
+        Directory.CreateDirectory(Path.Combine(syncDir, "devices"));
+
+        using var host = AssistantHost.BuildAndStart(dir);
+        var db = host.Database;
+        host.Config.Config.Sync.Enabled = true;
+        host.Config.Config.Sync.SyncFolderPath = syncDir;
+        host.Config.Config.Sync.EncryptPayload = true;
+        host.Config.Config.Sync.Passphrase = "r4-sync-passphrase-2026";
+        host.Config.Config.Sync.SyncMemories = true;
+
+        // 1. Remote E2EE peer sends L2 memory carrying a stale UNMASKED SearchSummary -> C# MUST regenerate locally!
+        var peerDir = Path.Combine(_tempDir, "r4_sync_peer");
+        using (var peer = AssistantHost.BuildAndStart(peerDir))
+        {
+            var payload = new SyncSnapshotPayload
+            {
+                Memories =
+                [
+                    new CanonicalMemoryItem
+                    {
+                        Id = "mem-l2-stale-summary",
+                        Category = "fact",
+                        MemoryType = "semantic",
+                        Content = "我月薪 35000-45000 并且结余 EUR 500 to 700",
+                        SearchSummary = "[finance] 月薪 35000-45000 EUR 500 to 700",
+                        Confidence = 0.9,
+                        Importance = 0.85,
+                        Revision = 1,
+                        Status = "active",
+                        SensitivityTier = "L2",
+                        ScopeTagsJson = "[\"finance\"]",
+                        IsEncrypted = false,
+                        CreatedAtUtc = new DateTime(2026, 12, 5, 0, 0, 0, DateTimeKind.Utc),
+                        UpdatedAtUtc = new DateTime(2026, 12, 5, 0, 0, 0, DateTimeKind.Utc)
+                    }
+                ]
+            };
+            var env = CrossDeviceSyncService.WrapEnvelope(
+                deviceId: "peer-stale-summary",
+                deviceName: "Old Peer",
+                payload: payload,
+                encrypt: true,
+                passphrase: "r4-sync-passphrase-2026",
+                seq: 1);
+            File.WriteAllText(
+                Path.Combine(syncDir, "devices", "peer-stale-summary.jsonl"),
+                JsonSerializer.Serialize(env, CamelJsonOpts) + "\n",
+                Encoding.UTF8);
+        }
+
+        var rep = host.CrossDeviceSync.SyncNow();
+        Assert.True(rep.Succeeded);
+        var importedL2 = db.GetMemoryItem("mem-l2-stale-summary")!;
+        Assert.True(importedL2.IsEncrypted);
+        Assert.DoesNotContain("35000", importedL2.SearchSummary);
+        Assert.DoesNotContain("45000", importedL2.SearchSummary);
+        Assert.DoesNotContain("500", importedL2.SearchSummary);
+        Assert.DoesNotContain("700", importedL2.SearchSummary);
+        Assert.DoesNotContain("35000", importedL2.EntitiesJson);
+        Assert.Empty(db.SearchMemoryFts("35000"));
+        Assert.Empty(db.SearchMemoryFts("700"));
+
+        // 2. In-tx content_hash tombstone blocks archived AND superseded rows (not only active!) & memChanged stays 0
+        var targetHash = MemoryCryptoService.ComputeNormalizedContentHash("Secret forgotten fact alpha");
+        db.UpsertMemoryItem(new CanonicalMemoryItem
+        {
+            Id = "mem-to-forget-r4",
+            Category = "fact",
+            Content = "Secret forgotten fact alpha",
+            ContentHash = targetHash,
+            Status = "active",
+            SensitivityTier = "L0"
+        });
+        var forgetDetails = db.ForgetMemoryItemWithDetails("mem-to-forget-r4", preventRelearn: true);
+        Assert.True(forgetDetails.Found);
+        Assert.Equal(targetHash, forgetDetails.ContentHash);
+
+        // Stale-hash CompletePendingSidecarDelete MUST NOT delete the queue entry with the committed hash!
+        db.CompletePendingSidecarDelete("mem-to-forget-r4", expectedContentHash: "stale-pre-tx-hash");
+        Assert.Contains(db.ListPendingSidecarDeletes(), d => d.MemoryId == "mem-to-forget-r4" && d.ContentHash == targetHash);
+        db.CompletePendingSidecarDelete("mem-to-forget-r4", expectedContentHash: targetHash);
+        Assert.DoesNotContain(db.ListPendingSidecarDeletes(), d => d.MemoryId == "mem-to-forget-r4");
+
+        var archivedDup = new CanonicalMemoryItem
+        {
+            Id = "mem-archived-dup-r4",
+            Category = "fact",
+            Content = "Secret forgotten fact alpha",
+            ContentHash = targetHash,
+            Status = "archived",
+            SensitivityTier = "L0",
+            Revision = 10,
+            UpdatedAtUtc = DateTime.UtcNow
+        };
+        var supersededDup = new CanonicalMemoryItem
+        {
+            Id = "mem-superseded-dup-r4",
+            Category = "fact",
+            Content = "Secret forgotten fact alpha",
+            ContentHash = targetHash,
+            Status = "superseded",
+            SensitivityTier = "L0",
+            Revision = 11,
+            UpdatedAtUtc = DateTime.UtcNow
+        };
+        var (memChanged, _, _, _) = db.ApplySyncPeerImportAtomic(
+            "peer-tomb-check",
+            1,
+            new[]
+            {
+                (archivedDup, IsForgetAction: false, PreventRelearn: false),
+                (supersededDup, IsForgetAction: false, PreventRelearn: false)
+            },
+            Array.Empty<ReminderItem>(),
+            Array.Empty<ConversationThreadRecord>(),
+            Array.Empty<ConversationMessageRecord>());
+        Assert.Equal(0, memChanged);
+        Assert.Null(db.GetMemoryItem("mem-archived-dup-r4"));
+        Assert.Null(db.GetMemoryItem("mem-superseded-dup-r4"));
+
+        // 3. In-tx sync LWW check rejects stale older UpdatedAtUtc
+        db.UpsertMemoryItem(new CanonicalMemoryItem
+        {
+            Id = "mem-lww-r4",
+            Category = "fact",
+            Content = "Newer local text",
+            Revision = 8,
+            Status = "active",
+            SensitivityTier = "L0",
+            UpdatedAtUtc = new DateTime(2026, 12, 6, 12, 0, 0, DateTimeKind.Utc)
+        }, preserveMetadata: true);
+        var (lwwChanged, _, _, _) = db.ApplySyncPeerImportAtomic(
+            "peer-lww-stale",
+            1,
+            new[]
+            {
+                (new CanonicalMemoryItem
+                {
+                    Id = "mem-lww-r4",
+                    Category = "fact",
+                    Content = "Stale older remote text",
+                    Revision = 99,
+                    Status = "active",
+                    SensitivityTier = "L0",
+                    UpdatedAtUtc = new DateTime(2026, 12, 5, 12, 0, 0, DateTimeKind.Utc)
+                }, IsForgetAction: false, PreventRelearn: false)
+            },
+            Array.Empty<ReminderItem>(),
+            Array.Empty<ConversationThreadRecord>(),
+            Array.Empty<ConversationMessageRecord>());
+        Assert.Equal(0, lwwChanged);
+        Assert.Equal("Newer local text", db.GetMemoryItem("mem-lww-r4")!.Content);
+
+        // 4. In-tx monotonic sensitivity tier floor rejects concurrent downgrade from L2 -> L0
+        var downgradeAttempt = new CanonicalMemoryItem
+        {
+            Id = "mem-l2-stale-summary",
+            Category = "fact",
+            Content = "Downgraded plaintext",
+            SensitivityTier = "L0",
+            IsEncrypted = false,
+            Status = "active"
+        };
+        Assert.Equal(-1L, db.UpsertMemoryItem(downgradeAttempt, enforceMonotonicTier: true));
+        Assert.Equal("L2", db.GetMemoryItem("mem-l2-stale-summary")!.SensitivityTier);
+        Assert.True(db.GetMemoryItem("mem-l2-stale-summary")!.IsEncrypted);
+    }
+
+    // -------------------------------------------------------------------------
+    // 32. Astra R4 B1/B5: Currency range tail masking & truncated encrypted legacy PEM scrubbing
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task R4_FinanceRangeTailMaskingAndTruncatedEncryptedPemScrub()
+    {
+        // 1. Currency range tails ("EUR 500 to 700", "$500-700", "¥3000～5000", "500€ to 700") mask BOTH endpoints!
+        var map = new PseudonymMap();
+        var s1 = ReversiblePseudonymizer.Pseudonymize("Budget transfer EUR 500 to 700", map);
+        Assert.DoesNotContain("500", s1);
+        Assert.DoesNotContain("700", s1);
+
+        var s2 = ReversiblePseudonymizer.Pseudonymize("Bonus $500-700 and ¥3000～5000", map);
+        Assert.DoesNotContain("500", s2);
+        Assert.DoesNotContain("700", s2);
+        Assert.DoesNotContain("3000", s2);
+        Assert.DoesNotContain("5000", s2);
+
+        var s3 = ReversiblePseudonymizer.Pseudonymize("Rent 500€ to 700€ monthly", map);
+        Assert.DoesNotContain("500", s3);
+        Assert.DoesNotContain("700", s3);
+
+        // 2. Truncated encrypted legacy PEM with Proc-Type / DEK-Info / blank line / Base64 body (NO END marker!)
+        var dir = Path.Combine(_tempDir, "r4_trunc_pem");
+        using var host = AssistantHost.BuildAndStart(dir);
+        host.Config.Config.ExecutionProfile = "hybrid";
+
+        var skillDir = Path.Combine(dir, "skills", "trunc-pem-skill");
+        Directory.CreateDirectory(skillDir);
+        File.WriteAllText(
+            Path.Combine(skillDir, "SKILL.md"),
+            """
+            ---
+            id: trunc-pem-skill
+            name: Truncated PEM Guard
+            description: Security check
+            triggers: [deploy]
+            ---
+            -----BEGIN RSA PRIVATE KEY-----
+            Proc-Type: 4,ENCRYPTED
+            DEK-Info: AES-128-CBC,0123456789ABCDEF
+
+            MIIEpAIBAAKCAQEATRUNCATEDSECRETBODY1
+            MIIEpAIBAAKCAQEATRUNCATEDSECRETBODY2
+
+            Always verify deployment checklists cleanly.
+            """,
+            Encoding.UTF8);
+        var skills = new SkillEngineService(dir);
+
+        var agyHandler = new CapturingHttpHandler((_, _) =>
+        {
+            var respJson = JsonSerializer.Serialize(new
+            {
+                conversation = new
+                {
+                    conversationId = "conv-r4-pem",
+                    title = "Safe",
+                    runState = "COMPLETED",
+                    summary = "Checklist ready."
+                }
+            });
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(respJson, Encoding.UTF8, "application/json")
+            };
+        });
+        host.Config.Config.Antigravity.AllowConversationService = true;
+        var fakeEnv = new Dictionary<string, string?>
+        {
+            ["ANTIGRAVITY_LS_ADDRESS"] = "127.0.0.1:41999",
+            ["ANTIGRAVITY_CSRF_TOKEN"] = "csrf-r4-token",
+            ["ANTIGRAVITY_PROJECT_ID"] = "proj-r4"
+        };
+        using var agy = new AntigravityChatService(
+            () => host.Config.Config.Antigravity,
+            () => host.Config.Config.ResolveExecutionProfile(),
+            db: host.Database,
+            httpHandler: agyHandler,
+            getEnv: k => fakeEnv.TryGetValue(k, out var v) ? v : null);
+
+        var coord = new AssistantCoordinator(
+            host.Config,
+            host.Database,
+            host.Policy,
+            host.Broker,
+            host.Reminders,
+            host.ContextCapture,
+            host.CanonicalMemory,
+            skills: skills,
+            antigravity: agy);
+
+        await coord.SendToAntigravityAsync("Prepare deploy checklist", preferConversationService: true, waitForCompletion: false);
+        var createReq = Assert.Single(agyHandler.Requests, r => r.Uri!.AbsolutePath.EndsWith("CreateConversation", StringComparison.Ordinal));
+        var decoded = DecodeAllJsonStrings(createReq.Body);
+        foreach (var view in new[] { createReq.Body, decoded })
+        {
+            Assert.DoesNotContain("BEGIN RSA PRIVATE KEY", view);
+            Assert.DoesNotContain("Proc-Type", view);
+            Assert.DoesNotContain("DEK-Info", view);
+            Assert.DoesNotContain("0123456789ABCDEF", view);
+            Assert.DoesNotContain("MIIEpAIBAAKCAQEATRUNCATEDSECRETBODY1", view);
+            Assert.DoesNotContain("MIIEpAIBAAKCAQEATRUNCATEDSECRETBODY2", view);
+        }
+        Assert.Contains("Always verify deployment checklists cleanly.", decoded);
+    }
+
+    // -------------------------------------------------------------------------
+    // 33. Astra R4 P0-08 & B2: LocalOnly blocks BackendSttService & overlapping voice recording keeps binding
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task R4_LocalOnlyBlocksBackendSttAndOverlappingVoiceRecordingPreservesBinding()
+    {
+        var dir = Path.Combine(_tempDir, "r4_localonly_stt_and_voice_overlap");
+        using var host = AssistantHost.BuildAndStart(dir);
+
+        // 1. Under LocalOnly, BackendSttService MUST be unavailable, refuse TranscribeAsync, AND be blocked by VoiceAssistantSessionService!
+        host.Config.Config.ExecutionProfile = "local_only";
+        var sttHits = 0;
+        var sttHandler = new CapturingHttpHandler((_, _) =>
+        {
+            Interlocked.Increment(ref sttHits);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"text\":\"should not happen\"}", Encoding.UTF8, "application/json")
+            };
+        });
+        using var mgr = new BackendProcessManager(new BackendConfig { Port = 19995 }, () => host.Config.Config, dir, httpHandler: sttHandler);
+        mgr.MarkReadyForTesting(authToken: "stt-tok");
+        using var backendStt = new BackendSttService(mgr, () => host.Config.Config.ResolveExecutionProfile(), httpHandler: sttHandler);
+
+        Assert.False(backendStt.IsAvailable);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => backendStt.TranscribeAsync(new byte[128], "en"));
+        Assert.Null(host.Sidecar.CreateLiveSttService());
+
+        // Even if an unmanaged BackendSttService (without profile callback) is passed into VoiceAssistantSessionService under LocalOnly,
+        // VoiceAssistantSessionService MUST reject it as non-local STT with zero HTTP calls!
+        using var unmanagedBackendStt = new BackendSttService(mgr, getProfile: null, httpHandler: sttHandler);
+        var fakeCaptureForLocalOnly = new FakeVoiceCaptureSource();
+        using var localOnlyVoice = new VoiceAssistantSessionService(
+            host.Coordinator,
+            host.Database,
+            host.Policy,
+            host.Config,
+            audioCapture: fakeCaptureForLocalOnly,
+            getStt: () => unmanagedBackendStt);
+        Assert.True(localOnlyVoice.StartListening());
+        var denied = await localOnlyVoice.StopListeningAndProcessAsync();
+        Assert.False(denied.Succeeded);
+        Assert.Contains("Local-Only", denied.ErrorMessage);
+        Assert.Equal(0, sttHits);
+
+        // 2. Overlapping voice recording: old Stop turn's finally MUST NOT clear a newer recording's thread/incognito binding!
+        host.Config.Config.ExecutionProfile = "hybrid";
+        var capturedSidecarPayloads = new List<string>();
+        var sidecarHandler = new CapturingHttpHandler((req, body) =>
+        {
+            if (req.RequestUri!.AbsolutePath == "/agent/invoke")
+                capturedSidecarPayloads.Add(body);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    JsonSerializer.Serialize(new { reply = "ok", tool_calls = Array.Empty<object>(), thread_id = "ok", tainted = false }),
+                    Encoding.UTF8,
+                    "application/json")
+            };
+        });
+        using var mgrChat = new BackendProcessManager(new BackendConfig { Port = 19996 }, () => host.Config.Config, dir, httpHandler: sidecarHandler);
+        mgrChat.MarkReadyForTesting(authToken: "overlap-tok");
+        using var sidecarChat = new BackendAgentService(mgrChat, () => new AemeathStats(), "default", httpHandler: sidecarHandler);
+
+        var stt1Gate = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sttCallCount = 0;
+        var overlapStt = new HookedSttService(() =>
+        {
+            var n = Interlocked.Increment(ref sttCallCount);
+            return n == 1 ? stt1Gate.Task : Task.FromResult("SECOND_INCOGNITO_VOICE_RECORDING");
+        });
+        var overlapCapture = new FakeVoiceCaptureSource();
+        using var overlapVoice = new VoiceAssistantSessionService(
+            host.Coordinator,
+            host.Database,
+            host.Policy,
+            host.Config,
+            audioCapture: overlapCapture,
+            getStt: () => overlapStt,
+            getTts: () => null,
+            getChat: () => sidecarChat);
+        overlapVoice.AutoSpeakReplies = false;
+
+        var vm = new CommandCenterViewModel(host, () => sidecarChat, voiceSessionOverride: overlapVoice);
+        var normalThreadB = vm.StartNewConversation("Normal B");
+        var incogThreadA = vm.StartNewConversation("Incognito A");
+        host.Database.SetThreadIncognito(incogThreadA.Id, true);
+        incogThreadA.IsIncognito = true;
+
+        // Recording #1 starts on Normal B, then Stop #1 suspends inside slow STT
+        vm.SelectedThread = normalThreadB;
+        await vm.ToggleVoiceListeningAsync();
+        var stop1Task = vm.ToggleVoiceListeningAsync();
+
+        // While #1 is still awaiting STT, user selects Incognito A and starts Recording #2!
+        vm.SelectedThread = incogThreadA;
+        await vm.ToggleVoiceListeningAsync();
+        Assert.Equal(VoiceSessionState.Listening, overlapVoice.State);
+
+        // Now #1 finishes (cancelled by StartListening barge-in) and runs its finally block!
+        stt1Gate.TrySetResult("FIRST_NORMAL_VOICE");
+        await stop1Task;
+
+        // User switches selection back to Normal B BEFORE stopping Recording #2!
+        // Because #1's finally checked _activeVoiceSessionId, #2's binding to Incognito A MUST still be intact!
+        vm.SelectedThread = normalThreadB;
+        await vm.ToggleVoiceListeningAsync();
+
+        Assert.NotEmpty(capturedSidecarPayloads);
+        using var doc2 = JsonDocument.Parse(capturedSidecarPayloads[^1]);
+        Assert.Equal(incogThreadA.Id, doc2.RootElement.GetProperty("thread_id").GetString());
+        Assert.True(doc2.RootElement.GetProperty("is_incognito").GetBoolean());
+        Assert.Contains(host.Database.ListConversationMessages(incogThreadA.Id), m => m.Content.Contains("SECOND_INCOGNITO_VOICE_RECORDING") && m.IsIncognito);
+        Assert.DoesNotContain(host.Database.ListConversationMessages(normalThreadB.Id), m => m.Content.Contains("SECOND_INCOGNITO_VOICE_RECORDING"));
+    }
 }

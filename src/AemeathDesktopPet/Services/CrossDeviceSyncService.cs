@@ -593,15 +593,34 @@ public sealed class CrossDeviceSyncService
             return BuildMinimalTombstoneForSync(remote);
 
         var tier = MemorySensitivityHelper.Parse(remote.SensitivityTier);
-        if (tier == MemorySensitivityTier.L2_SensitivePrivate && _memoryCrypto != null && !remote.IsEncrypted)
+        if (tier == MemorySensitivityTier.L2_SensitivePrivate && _memoryCrypto != null)
         {
-            var scopes = PrivacySensitivityClassifier.ParseScopeTags(remote.ScopeTagsJson);
-            var summary = string.IsNullOrWhiteSpace(remote.SearchSummary)
-                ? ReversiblePseudonymizer.BuildSafeSearchSummary(remote.Content, scopes)
-                : remote.SearchSummary;
-            var encrypted = _memoryCrypto.PrepareForEncryptedStorage(remote, summary);
-            encrypted.EntitiesJson = JsonSerializer.Serialize(CanonicalMemoryManager.ExtractEntities(summary));
-            return encrypted;
+            if (!remote.IsEncrypted)
+            {
+                // V8.1.1 Round 4 P0-09: ALWAYS regenerate local SearchSummary from decrypted plaintext Content
+                // using the current strengthened redactor — NEVER trust a remote peer's SearchSummary verbatim!
+                var scopes = PrivacySensitivityClassifier.ParseScopeTags(remote.ScopeTagsJson);
+                var summary = ReversiblePseudonymizer.BuildSafeSearchSummary(remote.Content, scopes);
+                var encrypted = _memoryCrypto.PrepareForEncryptedStorage(remote, summary);
+                encrypted.EntitiesJson = JsonSerializer.Serialize(CanonicalMemoryManager.ExtractEntities(summary));
+                return encrypted;
+            }
+
+            var cleanSummary = AssistantDatabase.RescrubLegacyEncryptedSummary(remote.SearchSummary ?? "");
+            remote.SearchSummary = cleanSummary;
+            remote.EntitiesJson = string.IsNullOrWhiteSpace(cleanSummary)
+                ? "[]"
+                : JsonSerializer.Serialize(CanonicalMemoryManager.ExtractEntities(cleanSummary));
+            return remote;
+        }
+
+        if (remote.IsEncrypted)
+        {
+            var cleanSummary = AssistantDatabase.RescrubLegacyEncryptedSummary(remote.SearchSummary ?? "");
+            remote.SearchSummary = cleanSummary;
+            remote.EntitiesJson = string.IsNullOrWhiteSpace(cleanSummary)
+                ? "[]"
+                : JsonSerializer.Serialize(CanonicalMemoryManager.ExtractEntities(cleanSummary));
         }
 
         return remote;

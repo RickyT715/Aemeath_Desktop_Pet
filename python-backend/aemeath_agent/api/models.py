@@ -24,6 +24,7 @@ class AgentResponse(BaseModel):
     reply: str
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)
     thread_id: str
+    tainted: bool = False
 
 
 class StreamEvent(BaseModel):

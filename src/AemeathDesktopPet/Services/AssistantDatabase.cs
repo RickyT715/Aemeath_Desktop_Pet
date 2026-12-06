@@ -758,7 +758,7 @@ public sealed class AssistantDatabase : IDisposable
         @"\s{2,}",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
-    private static string RescrubLegacyEncryptedSummary(string rawSummary)
+    internal static string RescrubLegacyEncryptedSummary(string rawSummary)
     {
         if (string.IsNullOrWhiteSpace(rawSummary))
             return "";
@@ -991,13 +991,25 @@ public sealed class AssistantDatabase : IDisposable
 
     // --- Canonical Memory ---
 
-    public long UpsertMemoryItem(CanonicalMemoryItem item, bool preserveMetadata = false, bool invalidateVectors = false)
+    public long UpsertMemoryItem(
+        CanonicalMemoryItem item,
+        bool preserveMetadata = false,
+        bool invalidateVectors = false,
+        bool enforceSyncLww = false,
+        bool enforceMonotonicTier = false)
     {
         lock (_writeLock)
         {
             using var conn = OpenConnection();
             using var tx = conn.BeginTransaction();
-            var rev = UpsertMemoryItemInTx(conn, tx, item, preserveMetadata, invalidateVectors);
+            var rev = UpsertMemoryItemInTx(
+                conn,
+                tx,
+                item,
+                preserveMetadata,
+                invalidateVectors,
+                enforceSyncLww,
+                enforceMonotonicTier);
             tx.Commit();
             return rev;
         }
@@ -1008,25 +1020,30 @@ public sealed class AssistantDatabase : IDisposable
         SqliteTransaction tx,
         CanonicalMemoryItem item,
         bool preserveMetadata,
-        bool invalidateVectors = false)
+        bool invalidateVectors = false,
+        bool enforceSyncLww = false,
+        bool enforceMonotonicTier = false)
     {
         if (!preserveMetadata || item.UpdatedAtUtc == default)
             item.UpdatedAtUtc = DateTime.UtcNow;
         if (string.IsNullOrWhiteSpace(item.ContentHash) && !item.IsEncrypted)
             item.ContentHash = MemoryCryptoService.ComputeNormalizedContentHash(item.Content);
 
-        // V8.1.1 P0-03 & P1-04: Inspect existing row atomically inside the write transaction so:
+        // V8.1.1 P0-03, P1-04 & Round 4: Inspect existing row atomically inside the write transaction so:
         // (1) semantic/privacy/status changes ALWAYS purge old vectors + stale queue rows in-tx;
-        // (2) sync overwrites whose incoming revision <= existing revision bump revision monotonically!
+        // (2) sync LWW freshness and monotonic revision checks run against LIVE committed state in-tx;
+        // (3) concurrent edits can NEVER silently downgrade a live higher sensitivity tier in-tx!
         var hasPrev = false;
         long prevRevision = 0;
         var prevStatus = "active";
+        var prevTier = "L0";
+        var prevUpdatedUtc = DateTime.MinValue;
         var semanticChanged = false;
         using (var prevCmd = conn.CreateCommand())
         {
             prevCmd.Transaction = tx;
             prevCmd.CommandText = """
-                SELECT content, search_summary, is_encrypted, sensitivity_tier, status, content_hash, revision
+                SELECT content, search_summary, is_encrypted, sensitivity_tier, status, content_hash, revision, updated_at_utc
                 FROM memory_items WHERE id = @id LIMIT 1;
                 """;
             prevCmd.Parameters.AddWithValue("@id", item.Id);
@@ -1037,10 +1054,11 @@ public sealed class AssistantDatabase : IDisposable
                 var prevContent = prevReader.IsDBNull(0) ? "" : prevReader.GetString(0);
                 var prevSummary = prevReader.IsDBNull(1) ? "" : prevReader.GetString(1);
                 var prevEnc = !prevReader.IsDBNull(2) && prevReader.GetInt32(2) == 1;
-                var prevTier = prevReader.IsDBNull(3) ? "L0" : prevReader.GetString(3);
+                prevTier = prevReader.IsDBNull(3) ? "L0" : prevReader.GetString(3);
                 prevStatus = prevReader.IsDBNull(4) ? "active" : prevReader.GetString(4);
                 var prevHash = prevReader.IsDBNull(5) ? "" : prevReader.GetString(5);
                 prevRevision = prevReader.IsDBNull(6) ? 0 : prevReader.GetInt64(6);
+                prevUpdatedUtc = prevReader.IsDBNull(7) ? DateTime.MinValue : ParseIso(prevReader.GetString(7));
 
                 if (!string.Equals(prevContent, item.Content ?? "", StringComparison.Ordinal)
                     || !string.Equals(prevSummary, item.SearchSummary ?? "", StringComparison.Ordinal)
@@ -1054,7 +1072,7 @@ public sealed class AssistantDatabase : IDisposable
             }
         }
 
-        // V8.1.1 Round 3: In-tx tombstone supremacy — a forgotten row can NEVER be resurrected by ID
+        // V8.1.1 Round 3 & 4: In-tx tombstone supremacy — a forgotten row can NEVER be resurrected by ID
         if (hasPrev
             && string.Equals(prevStatus, "forgotten", StringComparison.OrdinalIgnoreCase)
             && !string.Equals(item.Status, "forgotten", StringComparison.OrdinalIgnoreCase))
@@ -1062,13 +1080,32 @@ public sealed class AssistantDatabase : IDisposable
             return -1;
         }
 
+        // V8.1.1 Round 4 P1-04: In-tx LWW timestamp/revision freshness check for sync imports
+        if (hasPrev && enforceSyncLww)
+        {
+            var incomingUtc = CrossDeviceSyncService.NormalizeUtc(item.UpdatedAtUtc);
+            var liveUtc = CrossDeviceSyncService.NormalizeUtc(prevUpdatedUtc);
+            if (incomingUtc < liveUtc || (incomingUtc == liveUtc && item.Revision <= prevRevision))
+                return -1;
+        }
+
+        // V8.1.1 Round 4 P0-03: In-tx monotonic sensitivity floor — never allow concurrent downgrade
+        if (hasPrev && enforceMonotonicTier)
+        {
+            var liveTier = MemorySensitivityHelper.Parse(prevTier);
+            var incomingTier = MemorySensitivityHelper.Parse(item.SensitivityTier);
+            if (incomingTier < liveTier)
+                return -1;
+        }
+
         var shouldDeleteVectors = invalidateVectors
             || semanticChanged
             || item.Status != "active"
             || string.Equals(item.SensitivityTier, "L3", StringComparison.OrdinalIgnoreCase);
 
-        // Check prevent_relearn tombstone for matching normalized content or SHA-256 content_hash (supports encrypted L2)
-        if (item.Status == "active")
+        // V8.1.1 Round 4: Check prevent_relearn tombstone by normalized content / SHA-256 content_hash
+        // for ALL non-forgotten rows (active, archived, superseded — not only active)!
+        if (!string.Equals(item.Status, "forgotten", StringComparison.OrdinalIgnoreCase))
         {
             using var checkCmd = conn.CreateCommand();
             checkCmd.Transaction = tx;
@@ -1361,12 +1398,22 @@ public sealed class AssistantDatabase : IDisposable
     }
 
     public long ForgetMemoryItem(string id, bool preventRelearn)
+        => ForgetMemoryItemWithDetails(id, preventRelearn).Revision;
+
+    /// <summary>
+    /// V8.1.1 Round 4 P1-03: Atomically forgets a memory and returns the EXACT committed
+    /// (Revision, ContentHash, SensitivityTier, Found) read inside the forget write transaction
+    /// so immediate Sidecar HTTP delete propagation uses the exact post-tx hash (never a stale pre-tx read).
+    /// </summary>
+    public (long Revision, string ContentHash, string SensitivityTier, bool Found) ForgetMemoryItemWithDetails(
+        string id,
+        bool preventRelearn = true)
     {
         lock (_writeLock)
         {
             using var conn = OpenConnection();
             using var tx = conn.BeginTransaction();
-            var nextRev = ForgetMemoryItemInTx(conn, tx, id, preventRelearn);
+            var result = ForgetMemoryItemInTx(conn, tx, id, preventRelearn);
             tx.Commit();
 
             // A3 Online Secure Erasure: truncate WAL after commit so deleted pages do not linger in WAL
@@ -1381,37 +1428,56 @@ public sealed class AssistantDatabase : IDisposable
                 // Best-effort when a concurrent reader snapshot is active
             }
 
-            return nextRev;
+            return result;
         }
     }
 
-    private static long ForgetMemoryItemInTx(SqliteConnection conn, SqliteTransaction tx, string id, bool preventRelearn)
+    private static (long Revision, string ContentHash, string SensitivityTier, bool Found) ForgetMemoryItemInTx(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        string id,
+        bool preventRelearn,
+        string? fallbackContentHash = null)
     {
-        // Read existing scene_key, content, content_hash, memory_key before wiping so we preserve
-        // content_hash tombstone, clean associated proposals, and synchronously rebuild memory_scenes.
+        // Read existing scene_key, content, content_hash, memory_key, prevent_relearn, tier inside the tx
+        // so we preserve strong tombstones, clean associated proposals, and return the committed hash.
+        var found = false;
         var affectedSceneKey = "";
         var existingContent = "";
         var existingHash = "";
         var existingEncrypted = false;
         var existingMemoryKey = "";
+        var existingPreventRelearn = false;
+        var existingTier = "L0";
         using (var sel = conn.CreateCommand())
         {
             sel.Transaction = tx;
-            sel.CommandText = "SELECT scene_key, content, content_hash, is_encrypted, memory_key FROM memory_items WHERE id = @id LIMIT 1;";
+            sel.CommandText = """
+                SELECT scene_key, content, content_hash, is_encrypted, memory_key, prevent_relearn, sensitivity_tier
+                FROM memory_items WHERE id = @id LIMIT 1;
+                """;
             sel.Parameters.AddWithValue("@id", id);
             using var reader = sel.ExecuteReader();
             if (reader.Read())
             {
+                found = true;
                 affectedSceneKey = reader.IsDBNull(0) ? "" : reader.GetString(0);
                 existingContent = reader.IsDBNull(1) ? "" : reader.GetString(1);
                 existingHash = reader.IsDBNull(2) ? "" : reader.GetString(2);
                 existingEncrypted = !reader.IsDBNull(3) && reader.GetInt32(3) == 1;
                 existingMemoryKey = reader.IsDBNull(4) ? "" : reader.GetString(4);
+                existingPreventRelearn = !reader.IsDBNull(5) && reader.GetInt32(5) == 1;
+                existingTier = reader.IsDBNull(6) ? "L0" : reader.GetString(6);
             }
         }
 
         if (string.IsNullOrWhiteSpace(existingHash) && !existingEncrypted && !string.IsNullOrWhiteSpace(existingContent))
             existingHash = MemoryCryptoService.ComputeNormalizedContentHash(existingContent);
+        if (string.IsNullOrWhiteSpace(existingHash) && !string.IsNullOrWhiteSpace(fallbackContentHash))
+            existingHash = fallbackContentHash.Trim();
+
+        // Preserve strong local prevent_relearn tombstone (never weaken an existing prevent_relearn=1 row)
+        var effectivePreventRelearn = preventRelearn || existingPreventRelearn;
 
         using var revCmd = conn.CreateCommand();
         revCmd.Transaction = tx;
@@ -1480,7 +1546,7 @@ public sealed class AssistantDatabase : IDisposable
             wipeProps.ExecuteNonQuery();
         }
 
-        if (preventRelearn)
+        if (effectivePreventRelearn)
         {
             using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
@@ -1541,7 +1607,7 @@ public sealed class AssistantDatabase : IDisposable
 
         // Synchronously rebuild any affected memory_scenes so zero trace persists after erasure
         RebuildAffectedMemoryScenesInTx(conn, tx, id, affectedSceneKey);
-        return nextRev;
+        return (nextRev, existingHash ?? "", existingTier, found);
     }
 
     private static void RebuildAffectedMemoryScenesInTx(
@@ -5116,14 +5182,23 @@ public sealed class AssistantDatabase : IDisposable
             {
                 if (isForgetAction)
                 {
-                    ForgetMemoryItemInTx(conn, tx, item.Id, preventRelearn);
-                    hadForget = true;
-                    memChanged++;
+                    var forgetRes = ForgetMemoryItemInTx(conn, tx, item.Id, preventRelearn, fallbackContentHash: item.ContentHash);
+                    if (forgetRes.Found)
+                    {
+                        hadForget = true;
+                        memChanged++;
+                    }
                 }
                 else
                 {
-                    UpsertMemoryItemInTx(conn, tx, item, preserveMetadata: true);
-                    memChanged++;
+                    var writtenRev = UpsertMemoryItemInTx(
+                        conn,
+                        tx,
+                        item,
+                        preserveMetadata: true,
+                        enforceSyncLww: true);
+                    if (writtenRev >= 0)
+                        memChanged++;
                 }
             }
 
@@ -5316,14 +5391,23 @@ public sealed class AssistantDatabase : IDisposable
         return list;
     }
 
-    public void CompletePendingSidecarDelete(string memoryId)
+    public void CompletePendingSidecarDelete(string memoryId, string? expectedContentHash = null)
     {
         lock (_writeLock)
         {
             using var conn = OpenConnection();
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "DELETE FROM pending_sidecar_deletes WHERE memory_id = @mid;";
-            cmd.Parameters.AddWithValue("@mid", memoryId);
+            if (expectedContentHash != null)
+            {
+                cmd.CommandText = "DELETE FROM pending_sidecar_deletes WHERE memory_id = @mid AND content_hash = @hash;";
+                cmd.Parameters.AddWithValue("@mid", memoryId);
+                cmd.Parameters.AddWithValue("@hash", expectedContentHash);
+            }
+            else
+            {
+                cmd.CommandText = "DELETE FROM pending_sidecar_deletes WHERE memory_id = @mid;";
+                cmd.Parameters.AddWithValue("@mid", memoryId);
+            }
             cmd.ExecuteNonQuery();
         }
     }

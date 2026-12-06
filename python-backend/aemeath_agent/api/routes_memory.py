@@ -550,6 +550,7 @@ async def update_core_memory(request: MemoryCoreUpdateRequest) -> MemoryCoreUpda
         )
         from aemeath_agent.tools.save_memory import (
             _is_canonical_data_dir_configured,
+            _normalize_canonical_category,
             _resolve_assistant_db,
             _sync_to_canonical_db_detailed_async,
         )
@@ -570,7 +571,10 @@ async def update_core_memory(request: MemoryCoreUpdateRequest) -> MemoryCoreUpda
                 store.put(
                     NAMESPACE_FACTS,
                     str(uuid.uuid4()),
-                    {"content": fact_text, "category": category},
+                    {
+                        "content": fact_text,
+                        "category": _normalize_canonical_category(category),
+                    },
                 )
             updated.append(fact_text)
 

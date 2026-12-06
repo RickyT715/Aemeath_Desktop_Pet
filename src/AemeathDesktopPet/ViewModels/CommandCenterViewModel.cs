@@ -1714,17 +1714,19 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
 
     private ConversationThreadRecord? _voiceRecordingThread;
     private bool _voiceRecordingWasIncognito;
+    private long _voiceSessionSeq;
+    private long _activeVoiceSessionId;
 
     public async Task ToggleVoiceListeningAsync()
     {
         if (_voiceSession.State == VoiceSessionState.Listening)
         {
-            // V8.1.1 P0-04 & B2: Use the thread and incognito flag captured at StartListening() time
-            // (fallback to current selection only if somehow uncaptured), and clear in finally so
-            // switching threads BEFORE Stop OR toggling incognito OFF during STT can NEVER misroute
-            // or downgrade incognito voice turns!
+            // V8.1.1 P0-04, B2 & Round 4: Use the thread and incognito flag captured at StartListening() time,
+            // guarded by a monotonic session ID so an overlapping new recording's binding is NEVER cleared
+            // by an older Stop turn's finally block!
             ConversationThreadRecord activeThread;
             bool wasIncognito;
+            var capturedSessionId = _activeVoiceSessionId;
             try
             {
                 if (_voiceRecordingThread != null)
@@ -1754,8 +1756,12 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
             }
             finally
             {
-                _voiceRecordingThread = null;
-                _voiceRecordingWasIncognito = false;
+                if (capturedSessionId != 0 && _activeVoiceSessionId == capturedSessionId)
+                {
+                    _voiceRecordingThread = null;
+                    _voiceRecordingWasIncognito = false;
+                    _activeVoiceSessionId = 0;
+                }
             }
             return;
         }
@@ -1767,12 +1773,14 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
 
         if (_voiceSession.StartListening())
         {
+            _activeVoiceSessionId = Interlocked.Increment(ref _voiceSessionSeq);
             _voiceRecordingThread = capturedThread;
             _voiceRecordingWasIncognito = capturedIncognito;
             StatusNotice = "Listening via microphone... Click 'Stop & Send' when finished.";
         }
         else
         {
+            _activeVoiceSessionId = 0;
             _voiceRecordingThread = null;
             _voiceRecordingWasIncognito = false;
             StatusNotice = _voiceSession.LastError;
@@ -1782,6 +1790,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
 
     public void StopVoice()
     {
+        _activeVoiceSessionId = 0;
         _voiceRecordingThread = null;
         _voiceRecordingWasIncognito = false;
         _voiceSession.Interrupt();

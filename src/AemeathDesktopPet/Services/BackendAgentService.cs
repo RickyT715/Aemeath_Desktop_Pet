@@ -85,7 +85,8 @@ public class BackendAgentService : IChatService, IDisposable
         bool? isWorkMode = null,
         string? destination = null,
         CancellationToken ct = default,
-        bool tainted = false)
+        bool tainted = false,
+        Action<bool>? onTaintedObserved = null)
     {
         if (!IsAvailable)
             return OfflineResponses.GetContextual(_getStats(), DateTime.Now);
@@ -122,6 +123,8 @@ public class BackendAgentService : IChatService, IDisposable
 
             var json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("tainted", out var tProp) && tProp.ValueKind == JsonValueKind.True)
+                onTaintedObserved?.Invoke(true);
             if (doc.RootElement.TryGetProperty("reply", out var replyProp))
                 return replyProp.GetString() ?? "";
             if (doc.RootElement.TryGetProperty("response", out var responseProp))
@@ -165,7 +168,8 @@ public class BackendAgentService : IChatService, IDisposable
         bool isIncognito = false,
         bool? isWorkMode = null,
         string? destination = null,
-        bool tainted = false)
+        bool tainted = false,
+        Action<bool>? onTaintedObserved = null)
     {
         if (!IsAvailable)
         {
@@ -261,6 +265,13 @@ public class BackendAgentService : IChatService, IDisposable
                                 await channel.Writer.WriteAsync($"[Sidecar Error] {errText}");
                                 goto done;
                             case "done":
+                                if (root.TryGetProperty("data", out var doneData)
+                                    && doneData.ValueKind == JsonValueKind.Object
+                                    && doneData.TryGetProperty("tainted", out var doneTainted)
+                                    && doneTainted.ValueKind == JsonValueKind.True)
+                                {
+                                    onTaintedObserved?.Invoke(true);
+                                }
                                 goto done;
                         }
                     }

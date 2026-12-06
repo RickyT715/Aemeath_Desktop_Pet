@@ -51,7 +51,8 @@ _L2_PATTERN = re.compile(
     r"预算(?:[ \t]{0,3}(?:大约|大概|是|为|约|有|达|[:：=~≈～\-–—至到])){0,3}"
     r"[ \t]{0,3}(?:\$|¥|￥|€|£)?\d|"
     r"家庭住址|住址|住在|手机号|我叫[\u4e00-\u9fffA-Za-z]{2,8}|"
-    r"allergic|allergy|medical|diagnosis|salary|income|wages?|compensation|bonus(?:es)?|savings|"
+    r"allergic|allergy|medical|diagnosis|salar(?:y|ies)|income|wages?|compensation|bonus(?:es)?|"
+    r"savings|"
     r"net\s{1,3}worth|mortgage|debt|loans?|\bmonthly[ \t]{1,3}budget\b|"
     r"\bbudgets?(?:[ \t]{0,3}(?:\b(?:is|are|was|were|of|at|around|about|approx|roughly|to)\b\.?|"
     r"[:=~≈～\-–—])){0,3}[ \t]{0,3}(?:\$|¥|￥|€|£)?\d|"
@@ -138,6 +139,13 @@ _AMOUNT_SUFFIX_OPT = (
     r"(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])|"
     r"万|千|元|块|(?:k|m|w)(?![A-Za-z])))?"
 )
+_AMOUNT_RANGE_TAIL_OPT = (
+    r"(?:[ \t]{0,2}(?:[-–—~～至到]|\bto\b)[ \t]{0,2}"
+    + _AMOUNT_CURRENCY_OPT
+    + _AMOUNT_NUMBER
+    + _AMOUNT_SUFFIX_OPT
+    + r")?"
+)
 _KEYWORD_AMOUNT_RE = re.compile(
     r"(?P<prefix>"
     r"(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|预算|奖金|存款|积蓄|"
@@ -150,20 +158,20 @@ _KEYWORD_AMOUNT_RE = re.compile(
     + _AMOUNT_CURRENCY_OPT
     + _AMOUNT_NUMBER
     + _AMOUNT_SUFFIX_OPT
-    + r"(?:[ \t]{0,2}(?:[-–—~～至到]|\bto\b)[ \t]{0,2}"
-    + _AMOUNT_CURRENCY_OPT
-    + _AMOUNT_NUMBER
-    + _AMOUNT_SUFFIX_OPT
-    + r")?",
+    + _AMOUNT_RANGE_TAIL_OPT,
     re.IGNORECASE,
 )
 _AMOUNT_RE = re.compile(
     r"(?:(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|\$|¥|￥|€|£)[ \t]{0,4}"
     r"\d(?:,?\d){0,15}(?:\.\d{1,4})?"
-    r"(?:[ \t]{0,2}(?:万元|万块|千元|块钱|万|千|元|块|(?:k|m|w)(?![A-Za-z])))?|"
+    r"(?:[ \t]{0,2}(?:万元|万块|千元|块钱|万|千|元|块|(?:k|m|w)(?![A-Za-z])))?"
+    + _AMOUNT_RANGE_TAIL_OPT
+    + r"|"
     r"(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?[ \t]{0,4}"
     r"(?:万元|万块|千元|元|块钱|人民币|美元|欧元|英镑|日元|港币|€|£|"
-    r"(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])))",
+    r"(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z]))"
+    + _AMOUNT_RANGE_TAIL_OPT
+    + r")",
     re.IGNORECASE,
 )
 _CN_ORG_RE = re.compile(r"[\u4e00-\u9fff]{2,10}(?:医院|诊所|银行|有限公司|股份有限公司|集团)")
