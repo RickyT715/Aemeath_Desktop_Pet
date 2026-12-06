@@ -237,13 +237,17 @@ _POSTFIX_AMOUNT_RE = re.compile(
 _FINANCE_KEYWORD_CONTEXT_RE = re.compile(
     r"(?i)("
     + _CN_FINANCE_KEYWORDS_STRICT
+    + r"|预算(?:[ \t]{0,3}(?:[:：=~≈～\-–—]|大约是|大概是|约为|大约|大概|左右|"
+    r"高达|超过|低于|是|为|约|有|达|到|至)){1,3}"
     + r"|预算(?:[ \t]{0,3}"
     + _CN_FINANCE_FILLER
     + r"){0,3}[ \t]{0,3}(?:(?:\r?\n|\r)[ \t]{0,3})?"
     + _AMOUNT_CURRENCY_OPT
     + r"\d|"
     + _EN_FINANCE_KEYWORDS_STRICT
-    + r"|(?<![A-Za-z])(?:budgets?|pay)(?![A-Za-z])[ \t]{1,3}\b(?:is|are|was|were)\b"
+    + r"|(?<![A-Za-z])(?:budgets?|pay)(?![A-Za-z])(?:[ \t]{0,3}(?:[:：=~≈～\-–—]|"
+    r"\b(?:is|are|was|were|around|about|approx\.?|approximately|roughly|near|nearly|"
+    r"up[ \t]{1,3}to|at[ \t]{1,3}least|at[ \t]{1,3}most|from|to|of)\b)){1,3}"
     + r"|(?<![A-Za-z])(?:budgets?|pay)(?![A-Za-z])(?:[ \t]{0,3}(?:"
     + _EN_FINANCE_FILLER
     + r"|[:：=~≈～\-–—])){0,3}[ \t]{0,3}(?:(?:\r?\n|\r)[ \t]{0,3})?"
@@ -370,27 +374,68 @@ def _has_standalone_finance_amount(norm: str) -> bool:
     return False
 
 
+def _split_paragraphs_with_separators(text: str) -> list[tuple[str, bool]]:
+    """Atomic O(N) paragraph splitter treating CRLF as ONE line break and preserving separators."""
+    lines: list[tuple[str, str]] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        start = pos
+        while pos < n and text[pos] not in ("\r", "\n"):
+            pos += 1
+        content = text[start:pos]
+        lb = ""
+        if pos < n:
+            if text[pos] == "\r" and pos + 1 < n and text[pos + 1] == "\n":
+                lb = "\r\n"
+                pos += 2
+            else:
+                lb = text[pos]
+                pos += 1
+        lines.append((content, lb))
+
+    parts: list[tuple[str, bool]] = []
+    buf: list[str] = []
+    cur_is_sep = False
+    has_cur = False
+
+    for i, (line_content, lb) in enumerate(lines):
+        is_blank = not line_content.strip()
+        if not is_blank:
+            if has_cur and cur_is_sep:
+                parts.append(("".join(buf), True))
+                buf.clear()
+            cur_is_sep = False
+            has_cur = True
+            buf.append(line_content)
+            if i + 1 < len(lines) and lines[i + 1][0].strip():
+                buf.append(lb)
+            elif lb:
+                parts.append(("".join(buf), False))
+                buf.clear()
+                cur_is_sep = True
+                buf.append(lb)
+        else:
+            if has_cur and not cur_is_sep:
+                parts.append(("".join(buf), False))
+                buf.clear()
+            cur_is_sep = True
+            has_cur = True
+            buf.append(line_content)
+            buf.append(lb)
+
+    if has_cur and buf:
+        parts.append(("".join(buf), cur_is_sep))
+    return parts
+
+
 def _has_unified_finance_signal(norm: str) -> bool:
     """Unified per-paragraph finance predicate shared by classify, scope inference, and masking."""
     if not norm:
         return False
-    lines = norm.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    buf: list[str] = []
-    for line in lines:
-        if not line.strip():
-            if buf:
-                para = "\n".join(buf)
-                if _FINANCE_KEYWORD_CONTEXT_RE.search(para) and (
-                    _PREFIX_AMOUNT_RE.search(para)
-                    or _POSTFIX_AMOUNT_RE.search(para)
-                    or _has_standalone_finance_amount(para)
-                ):
-                    return True
-                buf.clear()
+    for para, is_sep in _split_paragraphs_with_separators(norm):
+        if is_sep:
             continue
-        buf.append(line)
-    if buf:
-        para = "\n".join(buf)
         if _FINANCE_KEYWORD_CONTEXT_RE.search(para) and (
             _PREFIX_AMOUNT_RE.search(para)
             or _POSTFIX_AMOUNT_RE.search(para)
@@ -412,13 +457,8 @@ def _merge_canonical_tags(caller_tags: list[str] | None, inferred_scopes: list[s
     return merged or ["general"]
 
 
-def _mask_l2_pii_summary(content: str) -> str:
-    """Scrub direct L2 PII before queuing into pending_memory_proposals."""
-    text = _collapse_horizontal_whitespace((content or "").strip())
-    if not text:
-        return "[L2 Redacted Pending Approval]"
-
-    raw_content = text
+def _mask_l2_pii_paragraph(raw_para: str) -> str:
+    text = raw_para
     text = _EMAIL_RE.sub("[CONTACT_REDACTED]", text)
     text = _CN_PHONE_RE.sub("[PHONE_REDACTED]", text)
     text = _INTL_PHONE_RE.sub("[PHONE_REDACTED]", text)
@@ -433,7 +473,7 @@ def _mask_l2_pii_summary(content: str) -> str:
             break
         text = updated
     text = _POSTFIX_AMOUNT_RE.sub("[AMOUNT_REDACTED]", text)
-    if _FINANCE_KEYWORD_CONTEXT_RE.search(raw_content):
+    if _FINANCE_KEYWORD_CONTEXT_RE.search(raw_para):
         current_text = text
         text = _STANDALONE_FINANCE_AMOUNT_RE.sub(
             lambda m: m.group(0)
@@ -442,7 +482,20 @@ def _mask_l2_pii_summary(content: str) -> str:
             current_text,
         )
     text = _CN_ORG_RE.sub("[ORG_REDACTED]", text)
-    text = " ".join(text.split())
+    return text
+
+
+def _mask_l2_pii_summary(content: str) -> str:
+    """Scrub direct L2 PII per paragraph before queuing into pending_memory_proposals."""
+    norm = _collapse_horizontal_whitespace((content or "").strip())
+    if not norm:
+        return "[L2 Redacted Pending Approval]"
+
+    parts = _split_paragraphs_with_separators(norm)
+    masked_parts = [
+        part if is_sep else _mask_l2_pii_paragraph(part) for part, is_sep in parts
+    ]
+    text = " ".join("".join(masked_parts).split())
     return f"[L2 Redacted Pending Approval] {text}"[:260]
 
 

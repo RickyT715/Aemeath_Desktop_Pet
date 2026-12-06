@@ -99,14 +99,16 @@ public static class ReversiblePseudonymizer
         RegexOptions.Compiled | RegexOptions.IgnoreCase,
         RegexMatchTimeout);
 
-    // V8.1.1 Round 8 P0-01/P0-05: Matches finance-keyword statements (excluding currency-only mentions
-    // like "In 2026 USD 42000" / "Room 500 £250") so secondary standalone amounts (e.g. "My pay is 9500 (previously 8200)")
-    // are also masked without clobbering calendar years or room numbers in non-keyword sentences.
+    // V8.1.1 Round 8/13 P0-01/P0-05: Matches finance-keyword statements (excluding currency-only mentions
+    // like "In 2026 USD 42000" / "Room 500 £250") using the exact 3-way CN/EN filler parity set
+    // (including "My pay: (previously 8200)" and "预算：（之前 8200）") so secondary standalone amounts
+    // are classified, scoped, and masked identically per paragraph across C#, Python, and Rust.
     private static readonly Regex FinanceKeywordContextRegex = new(
         @"(?i)(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|奖金|补贴|年终奖|分红|结余|存款|积蓄|房贷|车贷|负债|欠款|信用卡账单|资产|股票持仓|理财|报税|税前|税后|银行账户|"
-        + @"预算(?:[ \t]{0,3}(?:大约是|大概是|约为|大约|大概|左右|是|为|约|有|达|到|至|[:：=~≈～\-–—])){0,3}[ \t]{0,3}(?:(?:\r?\n|\r)[ \t]{0,3})?(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}(?:\d|\[REDACTED_(?:PHONE|SSN)\])|"
+        + @"预算(?:[ \t]{0,3}(?:[:：=~≈～\-–—]|大约是|大概是|约为|大约|大概|左右|高达|超过|低于|是|为|约|有|达|到|至)){1,3}|"
+        + @"预算(?:[ \t]{0,3}(?:大约是|大概是|约为|大约|大概|左右|高达|超过|低于|是|为|约|有|达|到|至|[:：=~≈～\-–—])){0,3}[ \t]{0,3}(?:(?:\r?\n|\r)[ \t]{0,3})?(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}(?:\d|\[REDACTED_(?:PHONE|SSN)\])|"
         + @"\b(?:net[ \t]{1,3}worth|monthly[ \t]{1,3}budgets?|salar(?:y|ies)|incomes?|wages?|earnings?|compensation|bonus(?:es)?|savings?|mortgages?|debts?|loans?)\b|"
-        + @"\b(?:budgets?|pay)\b[ \t]{1,3}\b(?:is|are|was|were)\b|"
+        + @"\b(?:budgets?|pay)\b(?:[ \t]{0,3}(?:[:：=~≈～\-–—]|\b(?:is|are|was|were|around|about|approx\.?|approximately|roughly|near|nearly|up[ \t]{1,3}to|at[ \t]{1,3}least|at[ \t]{1,3}most|from|to|of)\b)){1,3}|"
         + @"\b(?:budgets?|pay)\b(?:[ \t]{0,3}(?:\b(?:is|are|was|were|of|around|about|approx|approximately|roughly|nearly|at|to)\b\.?|[:：=~≈～\-–—])){0,3}[ \t]{0,3}(?:(?:\r?\n|\r)[ \t]{0,3})?(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}(?:\d|\[REDACTED_(?:PHONE|SSN)\]))",
         RegexOptions.Compiled,
         RegexMatchTimeout);
@@ -208,13 +210,90 @@ public static class ReversiblePseudonymizer
         RegexOptions.Compiled,
         RegexMatchTimeout);
 
-    public static string Pseudonymize(string plaintext, PseudonymMap map, bool forceFinanceContext = false)
+    /// <summary>
+    /// V8.1.1 Round 13: Atomic O(N) paragraph splitter treating \r\n as ONE line break (never splitting
+    /// single CRLF into a blank-line paragraph break) and preserving exact original separators.
+    /// </summary>
+    internal static List<(string Text, bool IsSeparator)> SplitParagraphsWithSeparators(string text)
     {
-        if (string.IsNullOrWhiteSpace(plaintext))
-            return "";
+        var lines = new List<(string Content, string LineBreak)>();
+        var pos = 0;
+        while (pos < text.Length)
+        {
+            var start = pos;
+            while (pos < text.Length && text[pos] != '\r' && text[pos] != '\n')
+                pos++;
+            var content = text[start..pos];
+            var lb = "";
+            if (pos < text.Length)
+            {
+                if (text[pos] == '\r' && pos + 1 < text.Length && text[pos + 1] == '\n')
+                {
+                    lb = "\r\n";
+                    pos += 2;
+                }
+                else
+                {
+                    lb = text[pos].ToString();
+                    pos += 1;
+                }
+            }
+            lines.Add((content, lb));
+        }
 
-        var normalizedPlaintext = PrivacySensitivityClassifier.CollapseHorizontalWhitespace(plaintext);
-        var text = normalizedPlaintext;
+        var parts = new List<(string Text, bool IsSeparator)>();
+        var cur = new StringBuilder();
+        var curIsSep = false;
+        var hasCur = false;
+
+        for (var i = 0; i < lines.Count; i++)
+        {
+            var isBlank = string.IsNullOrWhiteSpace(lines[i].Content);
+            if (!isBlank)
+            {
+                if (hasCur && curIsSep)
+                {
+                    parts.Add((cur.ToString(), true));
+                    cur.Clear();
+                }
+                curIsSep = false;
+                hasCur = true;
+                cur.Append(lines[i].Content);
+                if (i + 1 < lines.Count && !string.IsNullOrWhiteSpace(lines[i + 1].Content))
+                {
+                    cur.Append(lines[i].LineBreak);
+                }
+                else if (!string.IsNullOrEmpty(lines[i].LineBreak))
+                {
+                    parts.Add((cur.ToString(), false));
+                    cur.Clear();
+                    curIsSep = true;
+                    cur.Append(lines[i].LineBreak);
+                }
+            }
+            else
+            {
+                if (hasCur && !curIsSep)
+                {
+                    parts.Add((cur.ToString(), false));
+                    cur.Clear();
+                }
+                curIsSep = true;
+                hasCur = true;
+                cur.Append(lines[i].Content);
+                cur.Append(lines[i].LineBreak);
+            }
+        }
+
+        if (hasCur && cur.Length > 0)
+            parts.Add((cur.ToString(), curIsSep));
+
+        return parts;
+    }
+
+    private static string PseudonymizeParagraph(string normalizedParagraph, PseudonymMap map, bool forceFinanceContext)
+    {
+        var text = normalizedParagraph;
 
         text = EmailRegex.Replace(text, m => map.GetOrCreatePlaceholder("CONTACT", m.Value));
         text = CnPhoneRegex.Replace(text, m => map.GetOrCreatePlaceholder("CONTACT", m.Value));
@@ -238,7 +317,7 @@ public static class ReversiblePseudonymizer
             text = updated;
         }
         text = PostfixAmountRegex.Replace(text, m => map.GetOrCreatePlaceholder("AMOUNT", m.Value));
-        if (forceFinanceContext || FinanceKeywordContextRegex.IsMatch(normalizedPlaintext))
+        if (forceFinanceContext || FinanceKeywordContextRegex.IsMatch(normalizedParagraph))
         {
             var currentText = text;
             text = StandaloneFinanceAmountRegex.Replace(currentText, m =>
@@ -249,6 +328,24 @@ public static class ReversiblePseudonymizer
         text = CnOrgRegex.Replace(text, m => map.GetOrCreatePlaceholder("ORG", m.Value));
 
         return text;
+    }
+
+    public static string Pseudonymize(string plaintext, PseudonymMap map, bool forceFinanceContext = false)
+    {
+        if (string.IsNullOrWhiteSpace(plaintext))
+            return "";
+
+        var normalizedPlaintext = PrivacySensitivityClassifier.CollapseHorizontalWhitespace(plaintext);
+        var parts = SplitParagraphsWithSeparators(normalizedPlaintext);
+        if (parts.Count == 1 && !parts[0].IsSeparator)
+            return PseudonymizeParagraph(parts[0].Text, map, forceFinanceContext);
+
+        var sb = new StringBuilder(normalizedPlaintext.Length);
+        foreach (var (partText, isSep) in parts)
+        {
+            sb.Append(isSep ? partText : PseudonymizeParagraph(partText, map, forceFinanceContext));
+        }
+        return sb.ToString();
     }
 
     /// <summary>

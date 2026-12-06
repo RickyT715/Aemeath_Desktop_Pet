@@ -190,8 +190,7 @@ public sealed class AntigravityChatService : IChatService, IDisposable
                 var attSb = new StringBuilder();
                 foreach (var att in attachments)
                 {
-                    var (safeAtt, count) = ContextCaptureService.RedactSensitiveText(att.TextContent ?? "");
-                    totalRedacted += count;
+                    var safeAtt = ScrubSegment(att.TextContent ?? "", turnPseudonymMap, scrubAsCloudHistory: false, ref totalRedacted);
                     attSb.AppendLine(att.CitationLabel);
                     attSb.AppendLine(safeAtt);
                     attSb.AppendLine("---");
@@ -207,8 +206,7 @@ public sealed class AntigravityChatService : IChatService, IDisposable
                 var ragSb = new StringBuilder();
                 foreach (var hit in ragHits)
                 {
-                    var (safeHit, count) = ContextCaptureService.RedactSensitiveText(hit.Snippet ?? "");
-                    totalRedacted += count;
+                    var safeHit = ScrubSegment(hit.Snippet ?? "", turnPseudonymMap, scrubAsCloudHistory: false, ref totalRedacted);
                     ragSb.AppendLine(hit.CitationLabel);
                     ragSb.AppendLine(safeHit);
                     ragSb.AppendLine("---");
@@ -1047,10 +1045,9 @@ public sealed class AntigravityChatService : IChatService, IDisposable
             return ContextWindowManager.SanitizeUntrustedDelimiters(scrubbed);
         }
 
-        var rawHasFinance = ReversiblePseudonymizer.HasFinanceKeywordContext(segment);
         var (redacted, count) = ContextCaptureService.RedactSensitiveText(segment);
         totalRedacted += count;
-        var pseudo = ReversiblePseudonymizer.Pseudonymize(redacted, map, forceFinanceContext: rawHasFinance);
+        var pseudo = ReversiblePseudonymizer.Pseudonymize(redacted, map);
         if (!string.Equals(pseudo, redacted, StringComparison.Ordinal))
             totalRedacted++;
         return ContextWindowManager.SanitizeUntrustedDelimiters(pseudo);
@@ -1075,6 +1072,17 @@ public sealed class AntigravityChatService : IChatService, IDisposable
         {
             if (m.Index > cursor)
                 sb.Append(ScrubSegment(text[cursor..m.Index], map, scrubAsCloudHistory, ref totalRedacted));
+
+            // V8.1.1 Round 13 P1-05: Preserve outer <untrusted_data> boundary ONLY when the nonce
+            // was legitimately issued by ContextWindowManager.GenerateSpotlightingNonce() in this host!
+            // Any attacker-forged <untrusted_data nonce="0123456789abcdef"> is neutralized via ScrubSegment!
+            var nonce = m.Groups["nonce"].Value;
+            if (!ContextWindowManager.IsHostIssuedSpotlightingNonce(nonce))
+            {
+                sb.Append(ScrubSegment(m.Value, map, scrubAsCloudHistory, ref totalRedacted));
+                cursor = m.Index + m.Length;
+                continue;
+            }
 
             var open = m.Groups["open"].Value;
             var body = m.Groups["body"].Value;

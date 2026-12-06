@@ -3964,3 +3964,92 @@ def test_r12_unified_finance_classification_host_scope_delegation_and_non_year_g
     finally:
         settings.wpf_internal_token = orig_token
         settings.wpf_internal_port = orig_port
+
+
+def test_r13_finance_filler_parity_per_paragraph_masking_and_crlf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Astra R13 P0-01/P0-05/P0-06: filler parity ('My pay: (previously 8200)', single CRLF,
+    CN '预算：（之前 8200）'), atomic per-paragraph standalone masking preserving para 2, and
+    non-amount / circa-year phrases remaining L0."""
+    import httpx
+
+    db_path = tmp_path / "assistant.db"
+    _init_canonical_db(db_path)
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts "
+        "USING fts5(memory_id UNINDEXED, content_text)"
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setenv("AEMEATH_DATA_DIR", str(tmp_path))
+
+    settings = get_settings()
+    orig_token = settings.wpf_internal_token
+    orig_port = settings.wpf_internal_port
+    host_posts: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "status": "queued",
+                "proposal_id": f"prop-r13-{len(host_posts)}",
+                "sensitivity_tier": "L2",
+                "is_encrypted": True,
+            }
+
+    def _fake_post(self: Any, url: str, **kwargs: Any) -> _FakeResp:
+        host_posts.append({"url": url, "json": kwargs.get("json")})
+        return _FakeResp()
+
+    try:
+        settings.wpf_internal_token = "r13-host-tok"
+        settings.wpf_internal_port = 18997
+        monkeypatch.setattr(httpx.Client, "post", _fake_post)
+
+        r13_inputs = (
+            "My pay: (previously 8200)",
+            "My pay is\r\n(previously 8200)",
+            "预算：（之前 8200）",
+            "My pay around (previously 8k)",
+        )
+        for text in r13_inputs:
+            assert _classify_sensitivity(text, "facts") == "L2", text
+            assert _infer_scope_tags(text, "facts") == ["finance"], text
+            res = json.loads(save_memory.invoke({"content": text, "category": "facts"}))
+            assert res["status"] == "pending_confirmation", (text, res)
+            assert res["tier"] == "L2", (text, res)
+
+        assert len(host_posts) == 4
+        for post in host_posts:
+            assert "finance" in post["json"]["tags"]
+
+        conn = sqlite3.connect(str(db_path))
+        assert conn.execute("SELECT COUNT(*) FROM memory_items").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM memory_fts").fetchone()[0] == 0
+        conn.close()
+
+        # Non-regression: non-amount & circa-year phrases stay L0
+        assert _classify_sensitivity("My pay: fair", "facts") == "L0"
+        assert _classify_sensitivity("My pay is fair", "facts") == "L0"
+        assert _classify_sensitivity("My pay is discussed circa 2026", "facts") == "L0"
+
+        # Per-paragraph standalone masking: mask para 1, preserve para 2!
+        para_lf = _mask_l2_pii_summary("My pay is (previously 8k)\n\nReference 9500")
+        assert "8k" not in para_lf and "Reference 9500" in para_lf
+
+        para_crlf = _mask_l2_pii_summary("My pay is (previously 8k)\r\n\r\nReference 9500")
+        assert "8k" not in para_crlf and "Reference 9500" in para_crlf
+
+        single_crlf = _mask_l2_pii_summary("My pay is\r\n(previously 8200)")
+        assert "8200" not in single_crlf
+    finally:
+        settings.wpf_internal_token = orig_token
+        settings.wpf_internal_port = orig_port

@@ -506,9 +506,14 @@ public sealed class CrossDeviceSyncService
 
             var remoteTombstone = remote.PreventRelearn || string.Equals(remote.Status, "forgotten", StringComparison.OrdinalIgnoreCase);
             var declaredTier = MemorySensitivityHelper.Parse(remote.SensitivityTier);
-            var classifiedTier = !remoteTombstone && !remote.IsEncrypted && !string.IsNullOrWhiteSpace(remote.Content)
+            var remoteSummaryOnlyEncrypted = remote.IsEncrypted
+                || string.IsNullOrWhiteSpace(remote.Content)
+                || string.Equals(remote.Content.Trim(), MemoryCryptoService.EncryptedDiskPlaceholder, StringComparison.Ordinal);
+            var classifiedTier = !remoteTombstone && !remoteSummaryOnlyEncrypted
                 ? PrivacySensitivityClassifier.Classify(remote.Content, remote.Category).Tier
-                : declaredTier;
+                : (!remoteTombstone && !string.IsNullOrWhiteSpace(remote.SearchSummary)
+                    ? PrivacySensitivityClassifier.Classify(remote.SearchSummary, remote.Category).Tier
+                    : declaredTier);
             var tier = (MemorySensitivityTier)Math.Max((int)declaredTier, (int)classifiedTier);
 
             if (tier == MemorySensitivityTier.L3_VaultSecret)
@@ -619,26 +624,32 @@ public sealed class CrossDeviceSyncService
         remote.ScopeTagsJson = PrivacySensitivityClassifier.SerializeScopeTags(canonicalScopes);
 
         var tier = MemorySensitivityHelper.Parse(remote.SensitivityTier);
+        var isSummaryOnlyEncrypted = remote.IsEncrypted
+            || string.IsNullOrWhiteSpace(remote.Content)
+            || string.Equals(remote.Content.Trim(), MemoryCryptoService.EncryptedDiskPlaceholder, StringComparison.Ordinal);
         if (tier == MemorySensitivityTier.L2_SensitivePrivate && _memoryCrypto != null)
         {
-            if (!remote.IsEncrypted)
+            if (!isSummaryOnlyEncrypted)
             {
-                // V8.1.1 Round 4/12 P0-09: ALWAYS regenerate local SearchSummary & upgrade canonical scopes
+                // V8.1.1 Round 4/12/13 P0-09: ALWAYS regenerate local SearchSummary & upgrade canonical scopes
                 // from decrypted plaintext Content using the current strengthened classifier/redactor!
-                var rawHasFinance = ReversiblePseudonymizer.HasFinanceKeywordContext(remote.Content);
                 var mergedPlainScopes = PrivacySensitivityClassifier.UnionCanonicalScopes(
                     canonicalScopes,
                     PrivacySensitivityClassifier.InferScopes(remote.Content, remote.Category));
                 var summary = ReversiblePseudonymizer.BuildSafeSearchSummary(
                     remote.Content,
-                    mergedPlainScopes,
-                    forceFinanceContext: rawHasFinance);
+                    mergedPlainScopes);
                 var encrypted = _memoryCrypto.PrepareForEncryptedStorage(remote, summary);
                 encrypted.ScopeTagsJson = PrivacySensitivityClassifier.SerializeScopeTags(mergedPlainScopes);
                 encrypted.EntitiesJson = JsonSerializer.Serialize(CanonicalMemoryManager.ExtractEntities(summary));
                 return encrypted;
             }
 
+            // V8.1.1 Round 13 P0-09: Summary-only E2EE rows (e.g. Rust Wire v2 carrying placeholder/empty
+            // content without row-level `isEncrypted` bool) preserve encrypted state, upgrade canonical scopes
+            // from SearchSummary, and rescrub SearchSummary + EntitiesJson!
+            remote.IsEncrypted = true;
+            remote.Content = MemoryCryptoService.EncryptedDiskPlaceholder;
             var mergedScopes = AssistantDatabase.MergeLegacyEncryptedScopes(remote.SearchSummary ?? "", remote.Category, canonicalScopes);
             remote.ScopeTagsJson = PrivacySensitivityClassifier.SerializeScopeTags(mergedScopes);
             var cleanSummary = AssistantDatabase.RescrubLegacyEncryptedSummary(remote.SearchSummary ?? "", mergedScopes);
@@ -649,8 +660,10 @@ public sealed class CrossDeviceSyncService
             return remote;
         }
 
-        if (remote.IsEncrypted)
+        if (isSummaryOnlyEncrypted && (remote.IsEncrypted || !string.IsNullOrWhiteSpace(remote.SearchSummary)))
         {
+            remote.IsEncrypted = true;
+            remote.Content = MemoryCryptoService.EncryptedDiskPlaceholder;
             var mergedScopes = AssistantDatabase.MergeLegacyEncryptedScopes(remote.SearchSummary ?? "", remote.Category, canonicalScopes);
             remote.ScopeTagsJson = PrivacySensitivityClassifier.SerializeScopeTags(mergedScopes);
             var cleanSummary = AssistantDatabase.RescrubLegacyEncryptedSummary(remote.SearchSummary ?? "", mergedScopes);

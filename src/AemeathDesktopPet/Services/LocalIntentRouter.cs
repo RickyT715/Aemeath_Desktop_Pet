@@ -834,10 +834,45 @@ public sealed partial class AssistantCoordinator
         }
         else
         {
+            // V8.1.1 Round 13 P1-05: NEVER place recalled/pinned memories into privileged stablePrefix!
+            // Spotlight them into the user-role preparedTurnPrompt with a host-issued nonce alongside any attachments/RAG hits.
+            stablePrefix = null;
             var pinnedBlock = _memory.FormatForPrompt(maxItems: 10, isWorkMode: isWorkMode, pinnedOnly: true);
-            stablePrefix = string.IsNullOrWhiteSpace(memBlock.PromptMarkdown)
+            var fallbackMemories = string.IsNullOrWhiteSpace(memBlock.PromptMarkdown)
                 ? pinnedBlock
-                : $"{pinnedBlock}\n\n{memBlock.PromptMarkdown}".Trim();
+                : string.IsNullOrWhiteSpace(pinnedBlock)
+                    ? memBlock.PromptMarkdown
+                    : $"{pinnedBlock}\n\n{memBlock.PromptMarkdown}".Trim();
+
+            if (!string.IsNullOrWhiteSpace(fallbackMemories))
+            {
+                var turnNonce = ContextWindowManager.GenerateSpotlightingNonce();
+                var turnSb = new StringBuilder();
+                turnSb.AppendLine(ContextWindowManager.WrapUntrustedData("recalled_memory", fallbackMemories, turnNonce));
+                if (attachments.Count > 0)
+                {
+                    var attSb = new StringBuilder();
+                    foreach (var att in attachments)
+                    {
+                        attSb.AppendLine($"--- {att.CitationLabel} ---");
+                        attSb.AppendLine(att.TextContent ?? "");
+                    }
+                    turnSb.AppendLine(ContextWindowManager.WrapUntrustedData("desktop_context", attSb.ToString().TrimEnd(), turnNonce));
+                }
+                if (kbHits.Count > 0)
+                {
+                    var ragSb = new StringBuilder();
+                    foreach (var hit in kbHits)
+                    {
+                        ragSb.AppendLine(hit.CitationLabel);
+                        ragSb.AppendLine(hit.Snippet ?? "");
+                    }
+                    turnSb.AppendLine(ContextWindowManager.WrapUntrustedData("local_knowledge_rag", ragSb.ToString().TrimEnd(), turnNonce));
+                }
+                turnSb.AppendLine();
+                turnSb.AppendLine($"User request: {text}");
+                preparedTurnPrompt = turnSb.ToString().TrimEnd();
+            }
         }
 
         var workingBrief = _consolidation?.BuildWorkingBrief(
@@ -1109,7 +1144,7 @@ public sealed partial class AssistantCoordinator
                 promptToSend = userQuestion;
 
             if (!string.IsNullOrWhiteSpace(memBlock.PromptMarkdown))
-                promptToSend = $"{memBlock.PromptMarkdown}\n\n{promptToSend}";
+                promptToSend = $"{ContextWindowManager.WrapUntrustedData("recalled_memory", memBlock.PromptMarkdown)}\n\n{promptToSend}";
             else
                 promptToSend = AppendCanonicalMemoryPrompt(promptToSend, isWorkMode);
 
@@ -1455,7 +1490,9 @@ public sealed partial class AssistantCoordinator
     private string AppendCanonicalMemoryPrompt(string prompt, bool isWorkMode = false)
     {
         var memBlock = _memory.FormatForPrompt(maxItems: 8, isWorkMode: isWorkMode, pinnedOnly: true);
-        return string.IsNullOrWhiteSpace(memBlock) ? prompt : $"{memBlock}\n\n{prompt}";
+        return string.IsNullOrWhiteSpace(memBlock)
+            ? prompt
+            : $"{ContextWindowManager.WrapUntrustedData("recalled_memory", memBlock)}\n\n{prompt}";
     }
 
     [GeneratedRegex(@"^/incognito(?:\s+(?<mode>on|off|enable|disable|true|false|status))?$", RegexOptions.IgnoreCase | RegexOptions.Compiled)]

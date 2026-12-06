@@ -246,11 +246,18 @@ public class ChatViewModel : INotifyPropertyChanged
                 }
             }
 
-            // V8.1.1 Round 5 NEW-2: Compute Pet Chat turn taint AND observe Sidecar mid-turn taint!
+            // V8.1.1 Round 5/13 NEW-2: Compute Pet Chat turn taint across prompt, history, AND memoryContext,
+            // AND observe Sidecar mid-turn taint!
             var turnHadUntrusted = (screenshot is { Length: > 0 })
-                || userText.Contains("<untrusted_data", StringComparison.OrdinalIgnoreCase)
-                || userText.Contains("[Source: MCP", StringComparison.OrdinalIgnoreCase)
-                || userText.Contains("[Source: Web", StringComparison.OrdinalIgnoreCase);
+                || ContextWindowManager.ContainsUntrustedSourceMarker(userText)
+                || rawHistory.Any(m => ContextWindowManager.ContainsUntrustedSourceMarker(m.Content))
+                || (memoryContext != null && (
+                    memoryContext.UserFacts.Any(ContextWindowManager.ContainsUntrustedProvenanceTag)
+                    || memoryContext.Preferences.Any(ContextWindowManager.ContainsUntrustedProvenanceTag)
+                    || memoryContext.UpcomingEvents.Any(ContextWindowManager.ContainsUntrustedProvenanceTag)
+                    || memoryContext.RecentTopics.Any(ContextWindowManager.ContainsUntrustedProvenanceTag)
+                    || memoryContext.Observations.Any(ContextWindowManager.ContainsUntrustedProvenanceTag)
+                    || ContextWindowManager.ContainsUntrustedProvenanceTag(memoryContext.SessionSummary)));
             var sidecarTainted = false;
 
             IAsyncEnumerable<string> stream = _chat is BackendAgentService sidecarChat

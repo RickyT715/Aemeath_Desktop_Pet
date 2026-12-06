@@ -261,32 +261,15 @@ public static class PrivacySensitivityClassifier
         if (L2FinanceRegex.IsMatch(normalized))
             return true;
 
-        var unifiedLines = normalized.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').Split('\n');
-        var paragraph = new System.Text.StringBuilder();
-        foreach (var line in unifiedLines)
+        foreach (var (part, isSep) in ReversiblePseudonymizer.SplitParagraphsWithSeparators(normalized))
         {
-            if (string.IsNullOrWhiteSpace(line))
-            {
-                if (paragraph.Length > 0)
-                {
-                    var p = paragraph.ToString();
-                    if (ReversiblePseudonymizer.HasFinanceKeywordContext(p)
-                        && ReversiblePseudonymizer.HasFinanceAmount(p))
-                        return true;
-                    paragraph.Clear();
-                }
+            if (isSep)
                 continue;
-            }
-            if (paragraph.Length > 0)
-                paragraph.Append('\n');
-            paragraph.Append(line);
-        }
-        if (paragraph.Length > 0)
-        {
-            var p = paragraph.ToString();
-            if (ReversiblePseudonymizer.HasFinanceKeywordContext(p)
-                && ReversiblePseudonymizer.HasFinanceAmount(p))
+            if (ReversiblePseudonymizer.HasFinanceKeywordContext(part)
+                && ReversiblePseudonymizer.HasFinanceAmount(part))
+            {
                 return true;
+            }
         }
         return false;
     }

@@ -581,12 +581,12 @@ public sealed class ContextWindowManager
         if (string.IsNullOrWhiteSpace(text))
             return "";
 
-        // V8.1.1 Round 11 P0-02: Evaluate raw finance context BEFORE ContextCaptureService.RedactSensitiveText
-        // so phone-shaped large amounts (e.g. "My pay is USD 1000000000 (previously 8200)") keep finance context!
-        var rawHasFinance = ReversiblePseudonymizer.HasFinanceKeywordContext(text);
+        // V8.1.1 Round 11/13 P0-02: FinanceKeywordContextRegex recognizes [REDACTED_PHONE]/[REDACTED_SSN]
+        // per paragraph, so Pseudonymize preserves paragraph isolation (never masking benign numbers in
+        // unrelated paragraphs while still masking 10-digit pay sentences like "My pay is USD 1000000000 (previously 8200)").
         var (redacted, _) = ContextCaptureService.RedactSensitiveText(text);
         var effectiveMap = map ?? new PseudonymMap();
-        var pseudonymized = ReversiblePseudonymizer.Pseudonymize(redacted, effectiveMap, forceFinanceContext: rawHasFinance);
+        var pseudonymized = ReversiblePseudonymizer.Pseudonymize(redacted, effectiveMap);
 
         if (isWorkMode)
         {
@@ -725,12 +725,46 @@ public sealed class ContextWindowManager
         return sb.ToString().TrimEnd();
     }
 
+    private const int MaxTrackedSpotlightingNonces = 4096;
+    private static readonly object SpotlightingNonceLock = new();
+    private static readonly HashSet<string> IssuedSpotlightingNonces = new(StringComparer.Ordinal);
+    private static readonly Queue<string> IssuedSpotlightingNonceOrder = new();
+
     /// <summary>
     /// Generates a cryptographically random 64-bit hex Spotlighting nonce (16 hex chars)
-    /// bound to untrusted data boundaries for a single turn.
+    /// bound to untrusted data boundaries for a single turn and registers it as host-issued.
     /// </summary>
     public static string GenerateSpotlightingNonce()
-        => Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant();
+    {
+        var nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant();
+        lock (SpotlightingNonceLock)
+        {
+            if (IssuedSpotlightingNonces.Add(nonce))
+            {
+                IssuedSpotlightingNonceOrder.Enqueue(nonce);
+                while (IssuedSpotlightingNonceOrder.Count > MaxTrackedSpotlightingNonces)
+                {
+                    var oldest = IssuedSpotlightingNonceOrder.Dequeue();
+                    IssuedSpotlightingNonces.Remove(oldest);
+                }
+            }
+        }
+        return nonce;
+    }
+
+    /// <summary>
+    /// V8.1.1 Round 13 P1-05: Verifies that a Spotlighting nonce was legitimately generated
+    /// by this host process so attacker-forged &lt;untrusted_data nonce="..."&gt; tags cannot bypass neutralization.
+    /// </summary>
+    public static bool IsHostIssuedSpotlightingNonce(string? nonce)
+    {
+        if (string.IsNullOrWhiteSpace(nonce))
+            return false;
+        lock (SpotlightingNonceLock)
+        {
+            return IssuedSpotlightingNonces.Contains(nonce.Trim());
+        }
+    }
 
     /// <summary>
     /// Wraps untrusted external content in a Spotlighting delimiter carrying a randomized 64-bit hex nonce

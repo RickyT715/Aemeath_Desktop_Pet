@@ -107,6 +107,7 @@ public class BackendAgentService : IChatService, IDisposable
                 userMessage,
                 screenshot,
                 memoryContext: null,
+                history: history,
                 threadIdOverride: threadId,
                 isIncognito: isIncognito,
                 isWorkMode: effectiveWorkMode,
@@ -208,6 +209,7 @@ public class BackendAgentService : IChatService, IDisposable
                     userMessage,
                     screenshot,
                     memoryContext,
+                    history: history,
                     threadIdOverride: threadId,
                     isIncognito: isIncognito,
                     isWorkMode: effectiveWorkMode,
@@ -338,6 +340,7 @@ public class BackendAgentService : IChatService, IDisposable
         string message,
         byte[]? screenshot,
         MemoryContext? memoryContext,
+        IReadOnlyList<ChatMessage>? history = null,
         string? threadIdOverride = null,
         bool isIncognito = false,
         bool isWorkMode = false,
@@ -348,6 +351,7 @@ public class BackendAgentService : IChatService, IDisposable
         var effectiveTainted = tainted
             || screenshot is { Length: > 0 }
             || ContextWindowManager.ContainsUntrustedProvenanceTag(message)
+            || (history != null && history.Any(h => ContextWindowManager.ContainsUntrustedProvenanceTag(h.Content)))
             || (memoryContext != null && (
                 memoryContext.UserFacts.Any(ContextWindowManager.ContainsUntrustedProvenanceTag)
                 || memoryContext.Preferences.Any(ContextWindowManager.ContainsUntrustedProvenanceTag)
