@@ -213,6 +213,8 @@ public class BackendAgentService : IChatService, IDisposable
 
                 using var stream = await httpResponse.Content.ReadAsStreamAsync();
                 using var reader = new StreamReader(stream);
+                var sawStreamError = false;
+                var sawDoneEvent = false;
 
                 while (!reader.EndOfStream)
                 {
@@ -262,9 +264,13 @@ public class BackendAgentService : IChatService, IDisposable
                                 var errText = root.TryGetProperty("content", out var errProp)
                                     ? errProp.GetString() ?? "Sidecar agent error."
                                     : "Sidecar agent error.";
+                                // V8.1.1 Round 5 NEW-2: Do NOT exit early on `error` before draining
+                                // the trailing `done` event carrying `data.tainted=true`!
+                                sawStreamError = true;
                                 await channel.Writer.WriteAsync($"[Sidecar Error] {errText}");
-                                goto done;
+                                break;
                             case "done":
+                                sawDoneEvent = true;
                                 if (root.TryGetProperty("data", out var doneData)
                                     && doneData.ValueKind == JsonValueKind.Object
                                     && doneData.TryGetProperty("tainted", out var doneTainted)
@@ -281,10 +287,14 @@ public class BackendAgentService : IChatService, IDisposable
                     }
                 }
             done:
-                ;
+                // Fail-closed: if an error occurred without a clean trailing `done` event confirming taint=false,
+                // mark the turn tainted so WPF never extracts memories from an aborted tool turn.
+                if (sawStreamError && !sawDoneEvent)
+                    onTaintedObserved?.Invoke(true);
             }
             catch
             {
+                onTaintedObserved?.Invoke(true);
                 await channel.Writer.WriteAsync(
                     OfflineResponses.GetContextual(_getStats(), DateTime.Now));
             }

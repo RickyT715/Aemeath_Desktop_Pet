@@ -57,7 +57,7 @@ public static class ReversiblePseudonymizer
 
     private const string AmountCurrencyPrefixOpt = @"(?:(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|\$|¥|￥|€|£)[ \t]{0,3})?";
     private const string AmountNumberCore = @"(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?";
-    private const string AmountUnitSuffixOpt = @"(?:[ \t]{0,2}(?:[kKmMwW](?![A-Za-z])|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|英镑|日元|港币|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])))?";
+    private const string AmountUnitSuffixOpt = @"(?:[ \t]{0,2}(?:[kKmMwW](?![A-Za-z])|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|英镑|日元|港币|\$|¥|￥|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])))?";
     private const string AmountRangeTailOpt =
         @"(?:[ \t]{0,2}(?:[-~～–—至到]|\bto\b)[ \t]{0,2}"
         + AmountCurrencyPrefixOpt + AmountNumberCore + AmountUnitSuffixOpt + @")?";
@@ -66,9 +66,9 @@ public static class ReversiblePseudonymizer
     // filler verbs like "salary was 35000", and legacy v9 range remnants like "月薪 到 45000" / "salary to 45000")
     // following all salary/income/budget/finance keywords classified as L2 by PrivacySensitivityClassifier.
     private static readonly Regex KeywordAmountRegex = new(
-        @"(?<prefix>(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|预算|奖金|存款|积蓄|房贷|车贷|负债|欠款|信用卡账单|资产|股票持仓|理财|报税|税前|税后|银行账户|"
-        + @"\bnet[ \t]{1,3}worth\b|\bsalar(?:y|ies)\b|\bincome\b|\bbudgets?\b|\bwages?\b|\bpay\b|\bcompensation\b|\bbonus(?:es)?\b|\bsavings\b|\bmortgage\b|\bdebt\b|\bloans?\b)"
-        + @"(?:[ \t]{0,3}(?:大约是|大概是|约为|大约|大概|左右|是|为|约|有|达|：|:|=|≈|~|[-–—~～至到]|\b(?:is|are|was|were|of|around|about|approx|roughly|at|to)\b\.?)){0,4}[ \t]{0,3})"
+        @"(?<prefix>(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|预算|奖金|补贴|年终奖|分红|结余|存款|积蓄|房贷|车贷|负债|欠款|信用卡账单|资产|股票持仓|理财|报税|税前|税后|银行账户|"
+        + @"\bnet[ \t]{1,3}worth\b|\bsalar(?:y|ies)\b|\bincomes?\b|\bbudgets?\b|\bwages?\b|\bearnings?\b|\bpay\b|\bcompensation\b|\bbonus(?:es)?\b|\bsavings?\b|\bmortgages?\b|\bdebts?\b|\bloans?\b)"
+        + @"(?:[ \t]{0,3}(?:大约是|大概是|约为|大约|大概|左右|是|为|约|有|达|：|:|=|≈|~|[-–—~～至到]|\b(?:is|are|was|were|of|around|about|approx|approximately|roughly|nearly|at|to)\b\.?)){0,4}[ \t]{0,3})"
         + @"(?<amount>"
         + AmountCurrencyPrefixOpt + AmountNumberCore + AmountUnitSuffixOpt
         + AmountRangeTailOpt
@@ -81,7 +81,7 @@ public static class ReversiblePseudonymizer
         @"(?:(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|\$|¥|￥|€|£)[ \t]{0,3}\d(?:,?\d){0,15}(?:\.\d{1,4})?"
         + @"(?:[ \t]{0,2}(?:万元|万块|千元|块钱|万|千|元|块|[kKmMwW](?![A-Za-z])))?"
         + AmountRangeTailOpt
-        + @"|(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?[ \t]{0,3}(?:万元|万块|千元|元|块钱|人民币|美元|欧元|英镑|日元|港币|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z]))"
+        + @"|(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?[ \t]{0,3}(?:万元|万块|千元|元|块钱|人民币|美元|欧元|英镑|日元|港币|\$|¥|￥|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z]))"
         + AmountRangeTailOpt + @")",
         RegexOptions.Compiled | RegexOptions.IgnoreCase,
         RegexMatchTimeout);

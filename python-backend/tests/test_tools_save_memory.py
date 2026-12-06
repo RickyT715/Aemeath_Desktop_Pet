@@ -42,7 +42,7 @@ class TestSaveMemory:
         assert data["status"] == "success"
         call_args = mock_store.put.call_args
         assert call_args[0][2]["tags"] == ["name", "personal"]
-        mock_upsert.assert_called_once_with("User's name is Ricky", "facts", ["name", "personal"])
+        mock_upsert.assert_called_once_with("User's name is Ricky", "fact", ["name", "personal"])
 
     def test_save_episode(self):
         mock_store = MagicMock()

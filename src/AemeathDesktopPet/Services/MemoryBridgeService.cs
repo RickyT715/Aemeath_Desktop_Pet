@@ -238,7 +238,10 @@ public class MemoryBridgeService : IDisposable
     /// Fire-and-forget: submits a conversation turn to Python for memory extraction.
     /// Does not block the chat response.
     /// </summary>
-    public async Task SubmitForExtraction(string userMessage, string assistantResponse)
+    public async Task SubmitForExtraction(
+        string userMessage,
+        string assistantResponse,
+        bool turnHadUntrustedData = false)
     {
         // Single-track V7 mode: route Pet Chat extraction through Option A PreferenceExtractionService -> assistant.db
         if (_preferenceExtractor != null)
@@ -248,7 +251,7 @@ public class MemoryBridgeService : IDisposable
                 await _preferenceExtractor.IngestTurnAsync(
                     userMessage,
                     assistantResponse,
-                    turnHadUntrustedData: false).ConfigureAwait(false);
+                    turnHadUntrustedData: turnHadUntrustedData).ConfigureAwait(false);
             }
             catch
             {
@@ -266,7 +269,8 @@ public class MemoryBridgeService : IDisposable
             var payload = new
             {
                 user_message = userMessage,
-                assistant_response = assistantResponse
+                assistant_response = assistantResponse,
+                tainted = turnHadUntrustedData
             };
             using var content = new StringContent(
                 JsonSerializer.Serialize(payload, JsonOpts),

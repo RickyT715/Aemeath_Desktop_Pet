@@ -213,7 +213,25 @@ public class ChatViewModel : INotifyPropertyChanged
         IsSending = true;
         try
         {
-            var history = _memory.GetContextWindow();
+            var rawHistory = _memory.GetContextWindow();
+            var isLocalLoopbackChat = _chat is OllamaChatService
+                || (_chat is BackendAgentService baLocal && baLocal.IsVerifiedLocalOllama);
+            // V8.1.1 Round 5 P0-02: Scrub Pet Chat history before sending to any cloud chat provider!
+            IReadOnlyList<ChatMessage> history;
+            if (!isLocalLoopbackChat && rawHistory.Count > 0)
+            {
+                var histMap = new PseudonymMap();
+                history = rawHistory
+                    .Select(m => new ChatMessage(
+                        m.Role,
+                        ContextWindowManager.ScrubTextForCloudHistory(m.Content, isWorkMode: false, histMap)))
+                    .ToList();
+            }
+            else
+            {
+                history = rawHistory;
+            }
+
             MemoryContext? memoryContext = null;
             if (_memoryBridge != null)
             {
@@ -227,7 +245,28 @@ public class ChatViewModel : INotifyPropertyChanged
                 }
             }
 
-            await foreach (var chunk in _chat.StreamMessageAsync(userText, history, screenshot, memoryContext))
+            // V8.1.1 Round 5 NEW-2: Compute Pet Chat turn taint AND observe Sidecar mid-turn taint!
+            var turnHadUntrusted = (screenshot is { Length: > 0 })
+                || userText.Contains("<untrusted_data", StringComparison.OrdinalIgnoreCase)
+                || userText.Contains("[Source: MCP", StringComparison.OrdinalIgnoreCase)
+                || userText.Contains("[Source: Web", StringComparison.OrdinalIgnoreCase);
+            var sidecarTainted = false;
+
+            IAsyncEnumerable<string> stream = _chat is BackendAgentService sidecarChat
+                ? sidecarChat.StreamMessageWithOptionsAsync(
+                    userText,
+                    history,
+                    screenshot,
+                    memoryContext,
+                    tainted: turnHadUntrusted,
+                    onTaintedObserved: t =>
+                    {
+                        if (t)
+                            sidecarTainted = true;
+                    })
+                : _chat.StreamMessageAsync(userText, history, screenshot, memoryContext);
+
+            await foreach (var chunk in stream)
             {
                 assistantMsg.Content += chunk;
                 int idx = Messages.IndexOf(assistantMsg);
@@ -242,9 +281,9 @@ public class ChatViewModel : INotifyPropertyChanged
             _memory.Save();
             _stats.OnChatted();
 
-            // Fire-and-forget: submit conversation turn for memory extraction
+            // Fire-and-forget: submit conversation turn for memory extraction with full bidirectional taint
             if (_memoryBridge != null)
-                _ = _memoryBridge.SubmitForExtraction(userText, assistantMsg.Content);
+                _ = _memoryBridge.SubmitForExtraction(userText, assistantMsg.Content, turnHadUntrustedData: turnHadUntrusted || sidecarTainted);
 
             // Auto-speak response via TTS
             if (_tts != null && _getConfig?.Invoke().Tts is { Enabled: true, SpeakChatResponses: true })

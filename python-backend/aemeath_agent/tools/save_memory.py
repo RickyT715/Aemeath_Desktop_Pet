@@ -45,22 +45,61 @@ _CANDIDATE_CN_ID_RE = re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)")
 _CN_ID_WEIGHTS = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
 _CN_ID_CHECK_CHARS = "10X98765432"
 
+_ISO_CURRENCY_CODE = r"(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])"
+_PREFIX_CURRENCY = r"(?:" + _ISO_CURRENCY_CODE + r"|\$|¥|￥|€|£)"
+_POSTFIX_L2_CURRENCY = (
+    r"(?:万元|万块|千元|美元|欧元|英镑|日元|港币|人民币|\$|¥|￥|€|£|" + _ISO_CURRENCY_CODE + r")"
+)
+_CN_FINANCE_KEYWORDS_STRICT = (
+    r"月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|奖金|补贴|年终奖|分红|结余|"
+    r"存款|积蓄|负债|欠款|房贷|车贷|信用卡账单|银行账户|资产|股票持仓|理财|报税|税前|税后"
+)
+_EN_FINANCE_KEYWORDS_STRICT = (
+    r"(?<![A-Za-z])(?:salar(?:y|ies)|bonus(?:es)?|incomes?|wages?|earnings?|"
+    r"compensation|savings?|loans?|debts?|mortgages?|net\s{1,3}worth|"
+    r"monthly[ \t]{1,3}budgets?)(?![A-Za-z])"
+)
+_EN_FINANCE_FILLER = (
+    r"\b(?:is|are|was|were|of|at|around|about|approximately|approx|roughly|nearly|to)\b\.?"
+)
+_CN_FINANCE_FILLER = r"(?:大约是|大概是|约为|大约|大概|左右|是|为|约|有|达|[:：=~≈～\-–—至到])"
+_AMOUNT_CURRENCY_OPT = r"(?:" + _PREFIX_CURRENCY + r"[ \t]{0,3})?"
+_AMOUNT_NUMBER = r"(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?"
+_AMOUNT_SUFFIX_OPT = (
+    r"(?:[ \t]{0,2}(?:万元|万块|千元|块钱|人民币|美元|欧元|英镑|日元|港币|\$|¥|￥|€|£|"
+    + _ISO_CURRENCY_CODE
+    + r"|万|千|元|块|(?:k|m|w)(?![A-Za-z])))?"
+)
+_AMOUNT_RANGE_TAIL_OPT = (
+    r"(?:[ \t]{0,2}(?:[-–—~～至到]|\bto\b)[ \t]{0,2}"
+    + _AMOUNT_CURRENCY_OPT
+    + _AMOUNT_NUMBER
+    + _AMOUNT_SUFFIX_OPT
+    + r")?"
+)
+
 _L2_PATTERN = re.compile(
-    r"(?i)(过敏|哮喘|糖尿病|高血压|医院|焦虑|抑郁|失眠|工资|月薪|年薪|日薪|时薪|薪资|薪水|薪酬|"
-    r"收入|奖金|存款|积蓄|负债|欠款|房贷|车贷|信用卡账单|银行账户|资产|股票持仓|理财|报税|税前|税后|月预算|"
-    r"预算(?:[ \t]{0,3}(?:大约|大概|是|为|约|有|达|[:：=~≈～\-–—至到])){0,3}"
-    r"[ \t]{0,3}(?:\$|¥|￥|€|£)?\d|"
+    r"(?i)(过敏|哮喘|糖尿病|高血压|医院|焦虑|抑郁|失眠|"
+    + _CN_FINANCE_KEYWORDS_STRICT
+    + r"|预算(?:[ \t]{0,3}"
+    + _CN_FINANCE_FILLER
+    + r"){0,3}[ \t]{0,3}"
+    + _AMOUNT_CURRENCY_OPT
+    + r"\d|"
     r"家庭住址|住址|住在|手机号|我叫[\u4e00-\u9fffA-Za-z]{2,8}|"
-    r"allergic|allergy|medical|diagnosis|salar(?:y|ies)|income|wages?|compensation|bonus(?:es)?|"
-    r"savings|"
-    r"net\s{1,3}worth|mortgage|debt|loans?|\bmonthly[ \t]{1,3}budget\b|"
-    r"\bbudgets?(?:[ \t]{0,3}(?:\b(?:is|are|was|were|of|at|around|about|approx|roughly|to)\b\.?|"
-    r"[:=~≈～\-–—])){0,3}[ \t]{0,3}(?:\$|¥|￥|€|£)?\d|"
-    r"(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)[ \t]{0,3}\d(?:,?\d){0,15}|"
-    r"(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?[ \t]{0,3}"
-    r"(?:万元|万块|千元|美元|欧元|英镑|日元|港币|人民币|€|£|"
-    r"(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z]))|"
-    r"home\s{1,3}address|phone\s{1,3}number|"
+    r"allergic|allergy|medical|diagnosis|"
+    + _EN_FINANCE_KEYWORDS_STRICT
+    + r"|(?<![A-Za-z])budgets?(?![A-Za-z])(?:[ \t]{0,3}(?:"
+    + _EN_FINANCE_FILLER
+    + r"|[:：=~≈～\-–—])){0,3}[ \t]{0,3}"
+    + _AMOUNT_CURRENCY_OPT
+    + r"\d|"
+    + _PREFIX_CURRENCY
+    + r"[ \t]{0,3}\d(?:,?\d){0,15}|"
+    + _AMOUNT_NUMBER
+    + r"[ \t]{0,3}"
+    + _POSTFIX_L2_CURRENCY
+    + r"|home\s{1,3}address|phone\s{1,3}number|"
     r"my\s{1,3}(?:real\s{1,3})?name\s{1,3}is|\b1[3-9]\d{9}\b|"
     r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}"
     r"(?:\.[A-Za-z0-9-]{1,63}){0,5}\.[A-Za-z]{2,16}\b)"
@@ -86,13 +125,16 @@ _DINING_SCOPE_RE = re.compile(
     r"\bpeanut\b|\bcoffee\b|\bspicy\b|\bvegetarian\b)"
 )
 _FINANCE_SCOPE_RE = re.compile(
-    r"(?i)(工资|月薪|年薪|日薪|时薪|薪资|薪水|薪酬|收入|奖金|存款|积蓄|负债|欠款|房贷|车贷|"
-    r"信用卡账单|银行账户|资产|股票持仓|报税|税前|税后|预算|账单|开销|理财|报销|税务|"
-    r"\b(?:salar(?:y|ies)|income|wages?|compensation|bonus(?:es)?|savings|net\s{1,3}worth|"
-    r"mortgage|debt|loans?|budgets?|finance|expense|tax)\b|"
-    r"(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)[ \t]{0,3}\d|"
-    r"\d[ \t]{0,3}(?:万元|万块|千元|美元|欧元|英镑|日元|港币|人民币|€|£|"
-    r"(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])))"
+    r"(?i)("
+    + _CN_FINANCE_KEYWORDS_STRICT
+    + r"|预算|账单|开销|报销|税务|"
+    + _EN_FINANCE_KEYWORDS_STRICT
+    + r"|(?<![A-Za-z])(?:budgets?|finance|expenses?|tax(?:es)?)(?![A-Za-z])|"
+    + _PREFIX_CURRENCY
+    + r"[ \t]{0,3}\d|"
+    r"\d[ \t]{0,3}"
+    + _POSTFIX_L2_CURRENCY
+    + r")"
 )
 _IDENTITY_SCOPE_RE = re.compile(
     r"(?i)(家庭住址|住址|住在|手机号|电话|邮箱|身份证|真名|本名|我叫|"
@@ -130,30 +172,19 @@ _EN_ADDR_RE = re.compile(
     r"(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Way|Court|Ct)\.?\b",
     re.IGNORECASE,
 )
-_AMOUNT_CURRENCY_OPT = (
-    r"(?:(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|\$|¥|￥|€|£)[ \t]{0,3})?"
-)
-_AMOUNT_NUMBER = r"(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?"
-_AMOUNT_SUFFIX_OPT = (
-    r"(?:[ \t]{0,2}(?:万元|万块|千元|块钱|人民币|美元|欧元|英镑|日元|港币|€|£|"
-    r"(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])|"
-    r"万|千|元|块|(?:k|m|w)(?![A-Za-z])))?"
-)
-_AMOUNT_RANGE_TAIL_OPT = (
-    r"(?:[ \t]{0,2}(?:[-–—~～至到]|\bto\b)[ \t]{0,2}"
-    + _AMOUNT_CURRENCY_OPT
-    + _AMOUNT_NUMBER
-    + _AMOUNT_SUFFIX_OPT
-    + r")?"
-)
 _KEYWORD_AMOUNT_RE = re.compile(
     r"(?P<prefix>"
-    r"(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|预算|奖金|存款|积蓄|"
-    r"负债|欠款|房贷|车贷|资产|信用卡账单|银行账户|理财|股票持仓|报税|税前|税后|"
-    r"\b(?:net\s{1,3}worth|salar(?:y|ies)|income|budgets?|wages?|pay|compensation|"
-    r"bonus(?:es)?|savings|mortgage|debt|loans?)\b)"
-    r"(?:[ \t]{0,3}(?:[:：=~≈～\-–—至到]|大[约概]|是|为|约|有|达|"
-    r"\b(?:is|are|was|were|of|at|around|about|approx|roughly|to)\b\.?)){0,3}"
+    r"(?:"
+    + _CN_FINANCE_KEYWORDS_STRICT
+    + r"|预算|"
+    r"(?<![A-Za-z])(?:net\s{1,3}worth|monthly[ \t]{1,3}budgets?|salar(?:y|ies)|"
+    r"bonus(?:es)?|incomes?|budgets?|wages?|earnings?|pay|compensation|"
+    r"savings?|loans?|debts?|mortgages?)(?![A-Za-z]))"
+    r"(?:[ \t]{0,3}(?:"
+    + _CN_FINANCE_FILLER
+    + r"|"
+    + _EN_FINANCE_FILLER
+    + r")){0,3}"
     r"[ \t]{0,3})"
     + _AMOUNT_CURRENCY_OPT
     + _AMOUNT_NUMBER
@@ -162,14 +193,18 @@ _KEYWORD_AMOUNT_RE = re.compile(
     re.IGNORECASE,
 )
 _AMOUNT_RE = re.compile(
-    r"(?:(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|\$|¥|￥|€|£)[ \t]{0,4}"
-    r"\d(?:,?\d){0,15}(?:\.\d{1,4})?"
-    r"(?:[ \t]{0,2}(?:万元|万块|千元|块钱|万|千|元|块|(?:k|m|w)(?![A-Za-z])))?"
+    r"(?:"
+    + _PREFIX_CURRENCY
+    + r"[ \t]{0,4}"
+    + _AMOUNT_NUMBER
+    + r"(?:[ \t]{0,2}(?:万元|万块|千元|块钱|万|千|元|块|(?:k|m|w)(?![A-Za-z])))?"
     + _AMOUNT_RANGE_TAIL_OPT
     + r"|"
-    r"(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?[ \t]{0,4}"
-    r"(?:万元|万块|千元|元|块钱|人民币|美元|欧元|英镑|日元|港币|€|£|"
-    r"(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z]))"
+    + _AMOUNT_NUMBER
+    + r"[ \t]{0,4}"
+    r"(?:万元|万块|千元|元|块钱|人民币|美元|欧元|英镑|日元|港币|\$|¥|￥|€|£|"
+    + _ISO_CURRENCY_CODE
+    + r")"
     + _AMOUNT_RANGE_TAIL_OPT
     + r")",
     re.IGNORECASE,
@@ -884,15 +919,17 @@ def save_memory(content: str, category: str = "facts", tags: str = "") -> str:
                 }
             )
 
+        canonical_cat = _normalize_canonical_category(category)
+
         # Keep legacy fallback store updated only when canonical SQLite is absent (standalone L0/L1)
         if _resolve_assistant_db() is None and not _is_canonical_data_dir_configured():
             store = get_memory_store()
             namespace_map = {
-                "facts": NAMESPACE_FACTS,
-                "episodes": NAMESPACE_EPISODES,
-                "preferences": NAMESPACE_PREFERENCES,
+                "fact": NAMESPACE_FACTS,
+                "episode": NAMESPACE_EPISODES,
+                "preference": NAMESPACE_PREFERENCES,
             }
-            namespace = namespace_map.get(category, NAMESPACE_FACTS)
+            namespace = namespace_map.get(canonical_cat, NAMESPACE_FACTS)
             store.put(
                 namespace,
                 str(uuid.uuid4()),
@@ -902,13 +939,13 @@ def save_memory(content: str, category: str = "facts", tags: str = "") -> str:
                     "content_hash": _compute_content_hash(content),
                 },
             )
-            _upsert_to_chromadb(content, category, tag_list)
+            _upsert_to_chromadb(content, canonical_cat, tag_list)
 
         logger.info(
             "Saved memory [outcome=%s tier=%s category=%s id=%s]",
             res.outcome,
             res.tier,
-            _normalize_canonical_category(category),
+            canonical_cat,
             res.memory_id or "standalone",
         )
         return json.dumps(
@@ -952,7 +989,7 @@ def _upsert_to_chromadb(content: str, category: str, tags: list[str]) -> None:
         now_iso = datetime.now(UTC).isoformat()
         metadata = {
             "id": doc_id,
-            "type": category,
+            "type": _normalize_canonical_category(category),
             "importance": 0.6,
             "created_at": now_iso,
             "source": "agent_save",

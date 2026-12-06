@@ -49,8 +49,8 @@ public sealed partial class LocalKnowledgeService : IDisposable
     private const int ChunkOverlap = 4;
     private const int VectorDimensions = 128;
     private const string LocalVectorModel = "local-trigram-128";
-    // V8.1 P0-09: versioned hash salt ensures V7/V8 indexed documents automatically re-index with redacted breadcrumbs
-    private const string IndexerContentHashVersion = "rag-v4.1-redacted-bc:";
+    // V8.1.1 Round 5 NEW-3: versioned hash salt ensures unchanged files automatically re-index with truncated-PEM scrubber
+    private const string IndexerContentHashVersion = "rag-v4.2-trunc-pem:";
 
     private static readonly HashSet<string> SupportedExtensions = new(StringComparer.OrdinalIgnoreCase)
     {

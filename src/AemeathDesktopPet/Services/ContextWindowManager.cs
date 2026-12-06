@@ -557,8 +557,9 @@ public sealed class ContextWindowManager
         var summaryText = requireSafeHistory
             ? ScrubTextForCloudHistory(compaction.SummaryMarkdown, isWorkMode, historyPseudonymMap)
             : compaction.SummaryMarkdown;
+        // V8.1.1 Round 5 P1-05: Emit compacted summaries as unprivileged "user" role (matching Rust context.rs)
         return new ChatMessage(
-            "assistant",
+            "user",
             $"[Anchored Thread Context Snapshot · ×{compaction.CompactionCount}]\n{summaryText}");
     }
 

@@ -1809,7 +1809,8 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
             || _host.Coordinator.IsThreadIncognito(targetThread.Id);
         var isTargetVisible = _selectedThread?.Id == targetThread.Id;
 
-        if (!string.IsNullOrWhiteSpace(result.Transcript))
+        // V8.1.1 Round 5 P0-04: Never persist a transcript from a failed/cancelled voice turn into SQLite or UI!
+        if (result.Succeeded && !string.IsNullOrWhiteSpace(result.Transcript))
         {
             var userContent = $"[Voice] {result.Transcript}";
             if (isTargetVisible)

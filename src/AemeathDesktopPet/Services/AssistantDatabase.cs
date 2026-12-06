@@ -667,12 +667,15 @@ public sealed class AssistantDatabase : IDisposable
         }
         foreach (var row in encryptedUpdates)
         {
+            var sanitizedScopes = PrivacySensitivityClassifier.SerializeScopeTags(
+                PrivacySensitivityClassifier.ParseScopeTags(row.ScopeTags));
             using (var upd = conn.CreateCommand())
             {
                 upd.Transaction = tx;
-                upd.CommandText = "UPDATE memory_items SET search_summary = @sum, entities_json = @e WHERE id = @id;";
+                upd.CommandText = "UPDATE memory_items SET search_summary = @sum, entities_json = @e, scope_tags = @scopes WHERE id = @id;";
                 upd.Parameters.AddWithValue("@sum", row.CleanSummary);
                 upd.Parameters.AddWithValue("@e", row.EntitiesJson);
+                upd.Parameters.AddWithValue("@scopes", sanitizedScopes);
                 upd.Parameters.AddWithValue("@id", row.Id);
                 upd.ExecuteNonQuery();
             }
@@ -688,7 +691,7 @@ public sealed class AssistantDatabase : IDisposable
             if (string.Equals(row.Status, "active", StringComparison.OrdinalIgnoreCase)
                 && !string.Equals(row.Tier, "L3", StringComparison.OrdinalIgnoreCase))
             {
-                var rawIndexable = $"{row.Category} {row.ScopeTags} {row.CleanSummary}".Trim();
+                var rawIndexable = $"{row.Category} {sanitizedScopes} {row.CleanSummary}".Trim();
                 if (!string.IsNullOrWhiteSpace(rawIndexable))
                 {
                     using var insFts = conn.CreateCommand();
@@ -996,7 +999,8 @@ public sealed class AssistantDatabase : IDisposable
         bool preserveMetadata = false,
         bool invalidateVectors = false,
         bool enforceSyncLww = false,
-        bool enforceMonotonicTier = false)
+        bool enforceMonotonicTier = false,
+        bool autoSupersedeSameSlot = false)
     {
         lock (_writeLock)
         {
@@ -1009,7 +1013,8 @@ public sealed class AssistantDatabase : IDisposable
                 preserveMetadata,
                 invalidateVectors,
                 enforceSyncLww,
-                enforceMonotonicTier);
+                enforceMonotonicTier,
+                autoSupersedeSameSlot);
             tx.Commit();
             return rev;
         }
@@ -1022,7 +1027,8 @@ public sealed class AssistantDatabase : IDisposable
         bool preserveMetadata,
         bool invalidateVectors = false,
         bool enforceSyncLww = false,
-        bool enforceMonotonicTier = false)
+        bool enforceMonotonicTier = false,
+        bool autoSupersedeSameSlot = false)
     {
         if (!preserveMetadata || item.UpdatedAtUtc == default)
             item.UpdatedAtUtc = DateTime.UtcNow;
@@ -1095,8 +1101,13 @@ public sealed class AssistantDatabase : IDisposable
             item.ContentHash = mergedHash;
         }
 
+        // V8.1.1 Round 5 P0-09: Always enforce canonical domain scope allowlist before SQL/FTS persistence!
+        item.ScopeTagsJson = PrivacySensitivityClassifier.SerializeScopeTags(
+            PrivacySensitivityClassifier.ParseScopeTags(item.ScopeTagsJson));
+
         // V8.1.1 Round 4 P1-04: In-tx LWW timestamp/revision freshness check for sync imports
-        if (hasPrev && enforceSyncLww)
+        // (never allow LWW to drop an incoming forgotten tombstone!)
+        if (hasPrev && enforceSyncLww && !string.Equals(item.Status, "forgotten", StringComparison.OrdinalIgnoreCase))
         {
             var incomingUtc = CrossDeviceSyncService.NormalizeUtc(item.UpdatedAtUtc);
             var liveUtc = CrossDeviceSyncService.NormalizeUtc(prevUpdatedUtc);
@@ -1322,7 +1333,109 @@ public sealed class AssistantDatabase : IDisposable
             delQueue.ExecuteNonQuery();
         }
 
+        // V8.1.1 Round 5 P1-02: Atomic in-tx slot supersession on evolve/remember active inserts —
+        // guarantees two active rows can NEVER coexist for the same non-empty slot key even under first-time races!
+        if (autoSupersedeSameSlot
+            && !preserveMetadata
+            && string.Equals(item.Status, "active", StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(item.MemoryKey))
+        {
+            var rivalSlotIds = new List<string>();
+            using (var slotSel = conn.CreateCommand())
+            {
+                slotSel.Transaction = tx;
+                slotSel.CommandText = """
+                    SELECT id FROM memory_items
+                    WHERE status = 'active'
+                      AND id != @id
+                      AND LOWER(TRIM(memory_key)) = LOWER(TRIM(@key));
+                    """;
+                slotSel.Parameters.AddWithValue("@id", item.Id);
+                slotSel.Parameters.AddWithValue("@key", item.MemoryKey);
+                using var sr = slotSel.ExecuteReader();
+                while (sr.Read())
+                    rivalSlotIds.Add(sr.GetString(0));
+            }
+
+            if (rivalSlotIds.Count > 0)
+            {
+                var nowSlotIso = FormatIso(DateTime.UtcNow);
+                foreach (var oldSlotId in rivalSlotIds)
+                {
+                    using (var ret = conn.CreateCommand())
+                    {
+                        ret.Transaction = tx;
+                        ret.CommandText = """
+                            UPDATE memory_items
+                            SET status = 'superseded',
+                                valid_until_utc = @now,
+                                invalidated_at_utc = @now,
+                                superseded_by_id = @newId,
+                                updated_at_utc = @now
+                            WHERE id = @oldId AND status = 'active';
+                            """;
+                        ret.Parameters.AddWithValue("@now", nowSlotIso);
+                        ret.Parameters.AddWithValue("@newId", item.Id);
+                        ret.Parameters.AddWithValue("@oldId", oldSlotId);
+                        ret.ExecuteNonQuery();
+                    }
+
+                    foreach (var cleanSql in new[]
+                             {
+                                 "DELETE FROM memory_fts WHERE memory_id = @oldId;",
+                                 "DELETE FROM memory_vectors WHERE memory_id = @oldId;",
+                                 "DELETE FROM vector_index_queue WHERE target_kind = 'memory' AND target_id = @oldId;"
+                             })
+                    {
+                        using var cleanCmd = conn.CreateCommand();
+                        cleanCmd.Transaction = tx;
+                        cleanCmd.CommandText = cleanSql;
+                        cleanCmd.Parameters.AddWithValue("@oldId", oldSlotId);
+                        cleanCmd.ExecuteNonQuery();
+                    }
+
+                    using var linkCmd = conn.CreateCommand();
+                    linkCmd.Transaction = tx;
+                    linkCmd.CommandText = """
+                        INSERT INTO memory_links(id, source_memory_id, target_memory_id, relation_type, weight, created_at_utc)
+                        VALUES(@lid, @src, @dst, 'supersedes', 1.0, @now);
+                        """;
+                    linkCmd.Parameters.AddWithValue("@lid", Guid.NewGuid().ToString("N")[..12]);
+                    linkCmd.Parameters.AddWithValue("@src", item.Id);
+                    linkCmd.Parameters.AddWithValue("@dst", oldSlotId);
+                    linkCmd.Parameters.AddWithValue("@now", nowSlotIso);
+                    linkCmd.ExecuteNonQuery();
+                }
+            }
+        }
+
         return nextRev;
+    }
+
+    /// <summary>
+    /// V8.1.1 Round 5 P0-03: Metadata-only reinforcement update that NEVER touches content,
+    /// sensitivity_tier, is_encrypted, or ciphertext columns — eliminates concurrent L0->L2 downgrade races.
+    /// </summary>
+    public bool TouchMemoryReinforce(string id, double minImportance)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            var nowIso = FormatIso(DateTime.UtcNow);
+            cmd.CommandText = """
+                UPDATE memory_items
+                SET importance = MAX(importance, @imp),
+                    access_count = access_count + 1,
+                    last_accessed_utc = @now,
+                    updated_at_utc = @now
+                WHERE id = @id AND status = 'active';
+                """;
+            cmd.Parameters.AddWithValue("@imp", Math.Clamp(minImportance, 0.05, 1.0));
+            cmd.Parameters.AddWithValue("@now", nowIso);
+            cmd.Parameters.AddWithValue("@id", id);
+            return cmd.ExecuteNonQuery() > 0;
+        }
     }
 
     private const string MemorySelectColumns = """
@@ -1452,7 +1565,8 @@ public sealed class AssistantDatabase : IDisposable
         SqliteTransaction tx,
         string id,
         bool preventRelearn,
-        string? fallbackContentHash = null)
+        string? fallbackContentHash = null,
+        bool insertIfMissing = false)
     {
         // Read existing scene_key, content, content_hash, memory_key, prevent_relearn, tier inside the tx
         // so we preserve strong tombstones, clean associated proposals, and return the committed hash.
@@ -1493,6 +1607,9 @@ public sealed class AssistantDatabase : IDisposable
 
         // Preserve strong local prevent_relearn tombstone (never weaken an existing prevent_relearn=1 row)
         var effectivePreventRelearn = preventRelearn || existingPreventRelearn;
+
+        if (!found && !insertIfMissing)
+            return (-1, existingHash ?? "", existingTier, false);
 
         using var revCmd = conn.CreateCommand();
         revCmd.Transaction = tx;
@@ -1565,38 +1682,80 @@ public sealed class AssistantDatabase : IDisposable
         {
             using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
-            // V8.1 Zero-Residue Cryptographic Erasure: wipe ALL sensitive text, ciphertext, scene_key & scope_tags,
-            // keeping ONLY SHA-256 content_hash for tombstone prevent_relearn matching!
-            cmd.CommandText = """
-                UPDATE memory_items
-                SET status = 'forgotten',
-                    prevent_relearn = 1,
-                    memory_key = '',
-                    content = '',
-                    search_summary = '',
-                    evidence_quote = '',
-                    entities_json = '[]',
-                    scene_key = '',
-                    scope_tags = '[]',
-                    ciphertext_blob = NULL,
-                    nonce_b64 = '',
-                    tag_b64 = '',
-                    content_hash = @hash,
-                    revision = @rev,
-                    updated_at_utc = @now
-                WHERE id = @id;
-                """;
+            // V8.1 & Round 5 Zero-Residue Cryptographic Erasure: wipe ALL sensitive text, ciphertext,
+            // scene_key & scope_tags, keeping ONLY SHA-256 content_hash for tombstone prevent_relearn matching!
+            // If unknown-ID remote tombstone arrived via sync (insertIfMissing && !found), INSERT it cleanly!
+            if (found)
+            {
+                cmd.CommandText = """
+                    UPDATE memory_items
+                    SET status = 'forgotten',
+                        prevent_relearn = 1,
+                        memory_key = '',
+                        content = '',
+                        search_summary = '',
+                        evidence_quote = '',
+                        entities_json = '[]',
+                        scene_key = '',
+                        scope_tags = '[]',
+                        ciphertext_blob = NULL,
+                        nonce_b64 = '',
+                        tag_b64 = '',
+                        content_hash = @hash,
+                        revision = @rev,
+                        updated_at_utc = @now
+                    WHERE id = @id;
+                    """;
+            }
+            else
+            {
+                cmd.CommandText = """
+                    INSERT INTO memory_items(
+                        id, category, memory_type, memory_key, content, confidence, importance,
+                        access_count, entities_json, provenance, revision, status, prevent_relearn,
+                        sensitivity_tier, scope_tags, scene_key, is_encrypted, search_summary,
+                        evidence_quote, content_hash, created_at_utc, updated_at_utc)
+                    VALUES(
+                        @id, 'fact', 'semantic', '', '', 0.0, 0.05,
+                        0, '[]', 'sync', @rev, 'forgotten', 1,
+                        'L0', '[]', '', 0, '',
+                        '', @hash, @now, @now);
+                    """;
+            }
             cmd.Parameters.AddWithValue("@hash", existingHash);
             cmd.Parameters.AddWithValue("@rev", nextRev);
             cmd.Parameters.AddWithValue("@now", nowIso);
             cmd.Parameters.AddWithValue("@id", id);
             cmd.ExecuteNonQuery();
         }
-        else
+        else if (found)
         {
             using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText = "DELETE FROM memory_items WHERE id = @id;";
+            cmd.Parameters.AddWithValue("@id", id);
+            cmd.ExecuteNonQuery();
+        }
+        else if (insertIfMissing)
+        {
+            // Unknown-ID weak remote tombstone (status='forgotten', prevent_relearn=0): persist tombstone row
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO memory_items(
+                    id, category, memory_type, memory_key, content, confidence, importance,
+                    access_count, entities_json, provenance, revision, status, prevent_relearn,
+                    sensitivity_tier, scope_tags, scene_key, is_encrypted, search_summary,
+                    evidence_quote, content_hash, created_at_utc, updated_at_utc)
+                VALUES(
+                    @id, 'fact', 'semantic', '', '', 0.0, 0.05,
+                    0, '[]', 'sync', @rev, 'forgotten', 0,
+                    'L0', '[]', '', 0, '',
+                    '', @hash, @now, @now);
+                """;
+            cmd.Parameters.AddWithValue("@hash", existingHash);
+            cmd.Parameters.AddWithValue("@rev", nextRev);
+            cmd.Parameters.AddWithValue("@now", nowIso);
             cmd.Parameters.AddWithValue("@id", id);
             cmd.ExecuteNonQuery();
         }
@@ -1620,9 +1779,22 @@ public sealed class AssistantDatabase : IDisposable
             enqSidecar.ExecuteNonQuery();
         }
 
+        // V8.1.1 Round 5 P1-03: If existingHash was empty, return whatever non-empty hash the queue retained!
+        var effectiveQueueHash = existingHash ?? "";
+        if (string.IsNullOrWhiteSpace(effectiveQueueHash))
+        {
+            using var qHashCmd = conn.CreateCommand();
+            qHashCmd.Transaction = tx;
+            qHashCmd.CommandText = "SELECT content_hash FROM pending_sidecar_deletes WHERE memory_id = @mid LIMIT 1;";
+            qHashCmd.Parameters.AddWithValue("@mid", id);
+            var obj = qHashCmd.ExecuteScalar();
+            if (obj != null && obj != DBNull.Value)
+                effectiveQueueHash = Convert.ToString(obj, CultureInfo.InvariantCulture) ?? "";
+        }
+
         // Synchronously rebuild any affected memory_scenes so zero trace persists after erasure
         RebuildAffectedMemoryScenesInTx(conn, tx, id, affectedSceneKey);
-        return (nextRev, existingHash ?? "", existingTier, found);
+        return (nextRev, effectiveQueueHash, existingTier, found || insertIfMissing);
     }
 
     private static void RebuildAffectedMemoryScenesInTx(
@@ -5197,7 +5369,13 @@ public sealed class AssistantDatabase : IDisposable
             {
                 if (isForgetAction)
                 {
-                    var forgetRes = ForgetMemoryItemInTx(conn, tx, item.Id, preventRelearn, fallbackContentHash: item.ContentHash);
+                    var forgetRes = ForgetMemoryItemInTx(
+                        conn,
+                        tx,
+                        item.Id,
+                        preventRelearn,
+                        fallbackContentHash: item.ContentHash,
+                        insertIfMissing: true);
                     if (forgetRes.Found)
                     {
                         hadForget = true;

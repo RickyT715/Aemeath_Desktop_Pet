@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import sys
 import threading
@@ -33,7 +34,12 @@ from aemeath_agent.agent.graph import (
     create_aemeath_agent,
     is_loopback_url,
 )
-from aemeath_agent.agent.memory_store import NAMESPACE_FACTS, JsonPersistentStore
+from aemeath_agent.agent.memory_store import (
+    NAMESPACE_EPISODES,
+    NAMESPACE_FACTS,
+    NAMESPACE_PREFERENCES,
+    JsonPersistentStore,
+)
 from aemeath_agent.agent.request_context import get_request_context, mark_request_tainted
 from aemeath_agent.api import routes_agent
 from aemeath_agent.api.models import AgentRequest
@@ -48,6 +54,7 @@ from aemeath_agent.tools.save_memory import (
     _normalize_canonical_category,
     _parse_host_proposal_response,
     _sync_to_canonical_db_detailed,
+    _upsert_to_chromadb,
     save_memory,
 )
 from aemeath_agent.tools.todo import configure as configure_todo
@@ -3159,3 +3166,228 @@ def test_r4_standalone_core_update_normalizes_free_text_category(
         assert "alice_secret_998877" not in raw_disk
     finally:
         settings.auth_token = orig_auth
+
+
+# ---------------------------------------------------------------------------
+# 11. Round 5 Closure Tests: Systematic finance regex parity, standalone
+#     ChromaDB metadata.type normalization, and versioned agent_state_v2.db.
+# ---------------------------------------------------------------------------
+
+
+def test_r5_finance_approximately_bonuses_earnings_and_chinese_variants() -> None:
+    """Finance plurals, English/Chinese fillers & keywords classify L2 and mask all amounts."""
+    l2_cases = [
+        ("Our salaries were approximately 42000", ["42000"], ["salaries"]),
+        ("Our bonuses were 42000", ["42000"], ["bonuses"]),
+        ("Our incomes are nearly 85000", ["85000"], ["incomes"]),
+        ("Our earnings were 60000", ["60000"], ["earnings"]),
+        ("补贴 2500", ["2500"], ["补贴"]),
+        ("年终奖大约 80000", ["80000"], ["年终奖"]),
+        ("EUR 500 to 700", ["500", "700"], []),
+        ("500€ to 700€", ["500", "700"], []),
+        ("分红约为 15000", ["15000"], ["分红"]),
+        ("结余左右 3000", ["3000"], ["结余"]),
+        ("Our debts are approximately $12,000 to $15,000", ["12,000", "15,000"], ["debts"]),
+        ("Our mortgages were nearly 350k", ["350k"], ["mortgages"]),
+    ]
+    for raw_text, forbidden_tokens, preserved_tokens in l2_cases:
+        assert _classify_sensitivity(raw_text, "facts") == "L2", raw_text
+        assert "finance" in _infer_scope_tags(raw_text, "facts"), raw_text
+        masked = _mask_l2_pii_summary(raw_text)
+        assert "[AMOUNT_REDACTED]" in masked, raw_text
+        for token in forbidden_tokens:
+            assert token.lower() not in masked.lower(), (raw_text, token, masked)
+        for token in preserved_tokens:
+            assert token.lower() in masked.lower(), (raw_text, token, masked)
+
+    benign_l0_cases = [
+        "pay attention",
+        "Amateur 500",
+        "learning 100 new words",
+        "The team is discussing project budget planning",
+        "讨论项目预算方案",
+    ]
+    for benign_text in benign_l0_cases:
+        assert _classify_sensitivity(benign_text, "facts") == "L0", benign_text
+        assert "[AMOUNT_REDACTED]" not in _mask_l2_pii_summary(benign_text), benign_text
+
+
+def test_r5_standalone_save_memory_normalizes_chromadb_metadata_type(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Standalone save_memory and _upsert_to_chromadb normalize free-text category to 'fact'."""
+    monkeypatch.delenv("AEMEATH_DATA_DIR", raising=False)
+    store_path = tmp_path / "memory_store.json"
+    store = JsonPersistentStore(store_path)
+
+    mock_vs = MagicMock()
+    mock_vs.similarity_search_with_relevance_scores.return_value = []
+
+    settings = get_settings()
+    orig_token = settings.wpf_internal_token
+    settings.wpf_internal_token = ""
+
+    try:
+        with (
+            patch("aemeath_agent.tools.save_memory.get_memory_store", return_value=store),
+            patch(
+                "aemeath_agent.rag.memory_vectorstore.get_memory_vectorstore",
+                return_value=mock_vs,
+            ),
+        ):
+            res = json.loads(
+                save_memory.invoke(
+                    {
+                        "content": "User writes clean Python code",
+                        "category": "alice_secret_998877",
+                        "tags": "coding",
+                    }
+                )
+            )
+            assert res["status"] == "success"
+            assert res["outcome"] == "saved"
+
+            assert mock_vs.add_texts.call_count == 1
+            first_meta = mock_vs.add_texts.call_args.kwargs["metadatas"]
+            assert len(first_meta) == 1
+            assert first_meta[0]["type"] == "fact"
+            assert "alice_secret_998877" not in json.dumps(first_meta)
+
+            # Canonical singular categories also route to the proper fallback namespaces
+            res_pref = json.loads(
+                save_memory.invoke({"content": "Prefers lo-fi jazz", "category": "preference"})
+            )
+            res_ep = json.loads(
+                save_memory.invoke({"content": "Completed sprint demo", "category": "episode"})
+            )
+            assert res_pref["status"] == "success"
+            assert res_ep["status"] == "success"
+
+            # Direct _upsert_to_chromadb defense-in-depth normalization
+            _upsert_to_chromadb("Direct upsert note", "raw_untrusted_cat_4455", ["demo"])
+            direct_meta = mock_vs.add_texts.call_args.kwargs["metadatas"]
+            assert direct_meta[0]["type"] == "fact"
+            assert "raw_untrusted_cat_4455" not in json.dumps(direct_meta)
+
+        assert len(store.search(NAMESPACE_FACTS)) == 1
+        assert len(store.search(NAMESPACE_PREFERENCES)) == 1
+        assert len(store.search(NAMESPACE_EPISODES)) == 1
+        raw_disk = store_path.read_text(encoding="utf-8")
+        assert "alice_secret_998877" not in raw_disk
+    finally:
+        settings.wpf_internal_token = orig_token
+
+
+@pytest.mark.asyncio
+async def test_r5_versioned_checkpointer_db_isolates_legacy_literal_cloud_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Default agent_state_v2.db isolates V8.1.1 checkpoints from legacy agent_state.db."""
+    orig_data_dir = os.environ.get("AEMEATH_DATA_DIR")
+    orig_agent_db = os.environ.get("AEMEATH_AGENT_DB_PATH")
+    orig_agent = routes_agent.get_agent()
+    orig_incog = routes_agent.get_incognito_agent()
+    orig_prov = routes_agent.get_agent_provider()
+    orig_url = routes_agent.get_agent_llm_base_url()
+
+    monkeypatch.setenv("AEMEATH_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("AEMEATH_AGENT_DB_PATH", raising=False)
+
+    legacy_db = tmp_path / "agent_state.db"
+    legacy_model = _RecordingFakeChatModel(
+        messages=iter([AIMessage(content="legacy-cloud-prefix-reply")]),
+        recorded_prompts=[],
+    )
+    cloud_model = _RecordingFakeChatModel(
+        messages=iter([AIMessage(content="v2-fresh-cloud-reply")]),
+        recorded_prompts=[],
+    )
+
+    try:
+        v2_settings = reset_settings()
+        default_db = Path(v2_settings.agent_db_path)
+        assert get_settings().agent_db_path.endswith("agent_state_v2.db")
+        assert default_db.name == "agent_state_v2.db"
+        assert default_db.resolve() == (tmp_path / "agent_state_v2.db").resolve()
+        assert default_db.resolve() != legacy_db.resolve()
+
+        # 1. Pre-populate legacy agent_state.db with a checkpoint literally keyed "cloud::review"
+        legacy_settings = Settings(
+            _env_file=None,  # type: ignore[call-arg]
+            ai_provider="claude",
+            agent_db_path=str(legacy_db),
+            data_dir=str(tmp_path),
+            todos_db_path=str(tmp_path / "todos.db"),
+        )
+        with patch(
+            "aemeath_agent.agent.graph._build_model",
+            return_value=(legacy_model, "ollama", "http://127.0.0.1:11434"),
+        ):
+            legacy_agent = await create_aemeath_agent(legacy_settings)
+
+        await legacy_agent.ainvoke(
+            {"messages": [{"role": "user", "content": "LEGACY_LITERAL_CLOUD_SECRET_7733"}]},
+            config={"configurable": {"thread_id": "cloud::review", "user_id": "owner"}},
+        )
+
+        sconn = sqlite3.connect(str(legacy_db))
+        legacy_threads = {
+            row[0] for row in sconn.execute("SELECT DISTINCT thread_id FROM checkpoints").fetchall()
+        }
+        sconn.close()
+        assert legacy_threads == {"cloud::review"}
+
+        # 2. Boot V8.1.1 default agent using get_settings() -> agent_state_v2.db
+        await close_checkpointer()
+        v2_settings.auth_token = "r5-v2-checkpointer-tok"
+        headers = {"Authorization": "Bearer r5-v2-checkpointer-tok"}
+
+        with patch(
+            "aemeath_agent.agent.graph._build_model",
+            return_value=(cloud_model, "claude", ""),
+        ):
+            cloud_agent = await create_aemeath_agent(get_settings())
+        routes_agent.set_agent(cloud_agent, init_error="")
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.post(
+                "/agent/invoke",
+                json={"message": "V2_CLOUD_REVIEW_PROMPT", "thread_id": "review"},
+                headers=headers,
+            )
+            assert resp.status_code == 200
+            assert resp.json()["reply"] == "v2-fresh-cloud-reply"
+
+        assert len(cloud_model.recorded_prompts) == 1
+        rendered = "\n".join(
+            str(getattr(m, "content", "")) for m in cloud_model.recorded_prompts[0]
+        )
+        assert "V2_CLOUD_REVIEW_PROMPT" in rendered
+        assert "LEGACY_LITERAL_CLOUD_SECRET_7733" not in rendered
+
+        assert default_db.exists()
+        v2_conn = sqlite3.connect(str(default_db))
+        v2_threads = {
+            row[0]
+            for row in v2_conn.execute("SELECT DISTINCT thread_id FROM checkpoints").fetchall()
+        }
+        v2_conn.close()
+        assert v2_threads == {"cloud::review"}
+    finally:
+        await close_checkpointer()
+        if orig_data_dir is None:
+            os.environ.pop("AEMEATH_DATA_DIR", None)
+        else:
+            os.environ["AEMEATH_DATA_DIR"] = orig_data_dir
+        if orig_agent_db is None:
+            os.environ.pop("AEMEATH_AGENT_DB_PATH", None)
+        else:
+            os.environ["AEMEATH_AGENT_DB_PATH"] = orig_agent_db
+        reset_settings()
+        routes_agent.set_agent(
+            orig_agent,
+            provider=orig_prov,
+            llm_base_url=orig_url,
+            incognito_agent=orig_incog,
+        )

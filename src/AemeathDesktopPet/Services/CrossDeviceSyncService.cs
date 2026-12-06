@@ -159,6 +159,14 @@ public sealed class CrossDeviceSyncService
                     if (envelope == null)
                         continue;
 
+                    // V8.1.1 Round 5 P0-07: In E2EE mode (or any encrypted envelope), reject empty/whitespace DeviceId
+                    // strictly — NEVER fall back to unauthenticated filename as cursor key!
+                    if ((sc.EncryptPayload || envelope.Encrypted) && string.IsNullOrWhiteSpace(envelope.DeviceId))
+                    {
+                        _db.AppendAudit("sync", "reject_empty_device_id", "blocked", $"file={peerId}");
+                        continue;
+                    }
+
                     var peerCursorKey = SanitizeDeviceId(
                         !string.IsNullOrWhiteSpace(envelope.DeviceId) ? envelope.DeviceId : peerId);
 
@@ -234,7 +242,7 @@ public sealed class CrossDeviceSyncService
                     impNotes += noteChg;
 
                     if (sc.SyncPersona && payload.Persona != null && (!sc.EncryptPayload || envelope.Encrypted))
-                        personaUpdated |= MergePersona(payload.Persona);
+                        personaUpdated |= MergePersona(payload.Persona, sourceWasEncrypted: envelope.Encrypted);
                 }
 
                 // 2. Build & write our own device snapshot envelope (Wire v2 with monotonic seq + Header AAD)
@@ -370,11 +378,14 @@ public sealed class CrossDeviceSyncService
         if (sc.SyncPersona)
         {
             var p = _config.Config.Persona;
+            var allowDisplayName = sc.EncryptPayload
+                || PrivacySensitivityClassifier.Classify(p.DisplayName ?? "").Tier == MemorySensitivityTier.L0_General;
             payload.Persona = new PersonaConfig
             {
                 PresetId = p.PresetId,
-                DisplayName = p.DisplayName,
-                CustomSystemPrompt = p.CustomSystemPrompt,
+                DisplayName = allowDisplayName ? (p.DisplayName ?? "") : "",
+                // V8.1.1 Round 5 P0-06: NEVER export free-text CustomSystemPrompt in plain unencrypted sync!
+                CustomSystemPrompt = sc.EncryptPayload ? (p.CustomSystemPrompt ?? "") : "",
                 UseRoleplayEmotes = p.UseRoleplayEmotes,
                 IncludePetStateInPrompt = p.IncludePetStateInPrompt,
                 UpdatedAtUtc = p.UpdatedAtUtc
@@ -535,7 +546,9 @@ public sealed class CrossDeviceSyncService
 
             if (!localById.TryGetValue(remote.Id, out var local))
             {
-                ops.Add((preparedRemote, IsForgetAction: false, PreventRelearn: remote.PreventRelearn));
+                // V8.1.1 Round 5 P1-03/P1-04: Unknown-ID remote tombstones MUST emit IsForgetAction: true
+                // so they ALWAYS commit atomically (never dropped by LWW!) AND enqueue pending_sidecar_deletes!
+                ops.Add((preparedRemote, IsForgetAction: remoteTombstone, PreventRelearn: remote.PreventRelearn));
                 localById[remote.Id] = preparedRemote;
                 if (remoteTombstone && !string.IsNullOrWhiteSpace(remote.ContentHash))
                     localTombstoneHashes.Add(remote.ContentHash);
@@ -595,6 +608,11 @@ public sealed class CrossDeviceSyncService
         if (isTombstone)
             return BuildMinimalTombstoneForSync(remote);
 
+        // V8.1.1 Round 5 P0-09: Sanitize peer scope_tags strictly against canonical domain allowlist
+        // BEFORE building SearchSummary or persisting to SQLite/memory_fts!
+        var canonicalScopes = PrivacySensitivityClassifier.ParseScopeTags(remote.ScopeTagsJson);
+        remote.ScopeTagsJson = PrivacySensitivityClassifier.SerializeScopeTags(canonicalScopes);
+
         var tier = MemorySensitivityHelper.Parse(remote.SensitivityTier);
         if (tier == MemorySensitivityTier.L2_SensitivePrivate && _memoryCrypto != null)
         {
@@ -602,9 +620,9 @@ public sealed class CrossDeviceSyncService
             {
                 // V8.1.1 Round 4 P0-09: ALWAYS regenerate local SearchSummary from decrypted plaintext Content
                 // using the current strengthened redactor — NEVER trust a remote peer's SearchSummary verbatim!
-                var scopes = PrivacySensitivityClassifier.ParseScopeTags(remote.ScopeTagsJson);
-                var summary = ReversiblePseudonymizer.BuildSafeSearchSummary(remote.Content, scopes);
+                var summary = ReversiblePseudonymizer.BuildSafeSearchSummary(remote.Content, canonicalScopes);
                 var encrypted = _memoryCrypto.PrepareForEncryptedStorage(remote, summary);
+                encrypted.ScopeTagsJson = remote.ScopeTagsJson;
                 encrypted.EntitiesJson = JsonSerializer.Serialize(CanonicalMemoryManager.ExtractEntities(summary));
                 return encrypted;
             }
@@ -777,7 +795,7 @@ public sealed class CrossDeviceSyncService
         return changed;
     }
 
-    private bool MergePersona(PersonaConfig remote)
+    private bool MergePersona(PersonaConfig remote, bool sourceWasEncrypted = true)
     {
         var local = _config.Config.Persona;
         var remoteUtc = NormalizeUtc(remote.UpdatedAtUtc);
@@ -785,8 +803,14 @@ public sealed class CrossDeviceSyncService
             return false;
 
         local.PresetId = remote.PresetId;
-        local.DisplayName = remote.DisplayName;
-        local.CustomSystemPrompt = remote.CustomSystemPrompt;
+        if (sourceWasEncrypted
+            || PrivacySensitivityClassifier.Classify(remote.DisplayName ?? "").Tier == MemorySensitivityTier.L0_General)
+        {
+            local.DisplayName = remote.DisplayName ?? "";
+        }
+        // V8.1.1 Round 5 P0-06: Only merge free-text CustomSystemPrompt from E2EE envelopes
+        if (sourceWasEncrypted)
+            local.CustomSystemPrompt = remote.CustomSystemPrompt;
         local.UseRoleplayEmotes = remote.UseRoleplayEmotes;
         local.IncludePetStateInPrompt = remote.IncludePetStateInPrompt;
         local.UpdatedAtUtc = remoteUtc;
@@ -809,6 +833,9 @@ public sealed class CrossDeviceSyncService
         string passphrase,
         long seq = 1)
     {
+        if (encrypt && string.IsNullOrWhiteSpace(deviceId))
+            throw new ArgumentException("DeviceId is required for encrypted sync envelopes.", nameof(deviceId));
+
         var payloadJson = JsonSerializer.Serialize(payload, JsonOpts);
         var env = new SyncEnvelope
         {
@@ -862,8 +889,8 @@ public sealed class CrossDeviceSyncService
                     return null;
 
                 // V8.1.1 P0-07 Strict E2EE first-packet rule: EVERY encrypted envelope MUST carry
-                // authenticated header AAD (envelopeAadVersion >= 1) and a positive sequence number (seq >= 1).
-                if (envelope.EnvelopeAadVersion < 1 || envelope.Seq < 1)
+                // a non-empty authenticated DeviceId, header AAD (envelopeAadVersion >= 1), and seq >= 1.
+                if (string.IsNullOrWhiteSpace(envelope.DeviceId) || envelope.EnvelopeAadVersion < 1 || envelope.Seq < 1)
                     return null;
 
                 var salt = Convert.FromBase64String(envelope.SaltBase64);

@@ -18,7 +18,7 @@ def _resolve_data_dir() -> Path:
 
 
 def _default_agent_db_path() -> str:
-    return str(_resolve_data_dir() / "agent_state.db")
+    return str(_resolve_data_dir() / "agent_state_v2.db")
 
 
 def _default_chromadb_path() -> str:

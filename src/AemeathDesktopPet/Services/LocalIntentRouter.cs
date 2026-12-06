@@ -404,7 +404,9 @@ public sealed partial class AssistantCoordinator
 
             var rawFact = rememberMatch.Groups["fact"].Value.Trim();
             var normalizedFact = PreferenceExtractionService.NormalizeTemporalExpressions(rawFact, DateTime.Now);
-            var saved = await _memory.AddMemoryAsync(normalizedFact, category: "fact", provenance: "user", ct: ct).ConfigureAwait(false);
+            // V8.1.1 Round 5 P1-02: Route explicit "remember" through AddOrEvolveMemoryAsync so slot updates
+            // atomically supersede predecessors instead of leaving duplicate active slot rows!
+            var (saved, _) = await _memory.AddOrEvolveMemoryAsync(normalizedFact, category: "fact", provenance: "user", ct: ct).ConfigureAwait(false);
             var msg = saved != null
                 ? $"Saved to Memory Center ({saved.TierBadge}, rev {saved.Revision}): \"{saved.Content}\". You can inspect, edit, or forget it anytime."
                 : "That item was either isolated into the L3 Knowledge Vault or matched a 'Prevent re-learning' rule in your Memory Center.";

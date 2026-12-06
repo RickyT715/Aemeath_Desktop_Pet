@@ -2935,4 +2935,395 @@ public sealed class V811ClosureTests : IDisposable
         Assert.Contains(host.Database.ListConversationMessages(incogThreadA.Id), m => m.Content.Contains("SECOND_INCOGNITO_VOICE_RECORDING") && m.IsIncognito);
         Assert.DoesNotContain(host.Database.ListConversationMessages(normalThreadB.Id), m => m.Content.Contains("SECOND_INCOGNITO_VOICE_RECORDING"));
     }
+
+    // -------------------------------------------------------------------------
+    // 34. Astra R5 P0-04/P0-06: Prior incognito voice transcript NEVER leaks into subsequent failed normal turn
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task R5_P0_04_IncognitoVoiceTranscriptNeverLeaksIntoSubsequentFailedNormalTurn()
+    {
+        var dir = Path.Combine(_tempDir, "r5_voice_fail_leak");
+        using var host = AssistantHost.BuildAndStart(dir);
+        host.Config.Config.ExecutionProfile = "hybrid";
+
+        var sttCall = 0;
+        var stt = new HookedSttService(() =>
+        {
+            var n = Interlocked.Increment(ref sttCall);
+            if (n == 1)
+                return Task.FromResult("INCOGNITO_SECRET_VOICE_TRANSCRIPT_R5");
+            throw new InvalidOperationException("Simulated STT network outage");
+        });
+        var capture = new FakeVoiceCaptureSource();
+        using var voice = new VoiceAssistantSessionService(
+            host.Coordinator,
+            host.Database,
+            host.Policy,
+            host.Config,
+            audioCapture: capture,
+            getStt: () => stt,
+            getTts: () => null,
+            getChat: () => null);
+        voice.AutoSpeakReplies = false;
+
+        var vm = new CommandCenterViewModel(host, () => null, voiceSessionOverride: voice);
+        var incogThread = vm.StartNewConversation("Incognito R5");
+        host.Database.SetThreadIncognito(incogThread.Id, true);
+        incogThread.IsIncognito = true;
+        var normalThread = vm.StartNewConversation("Normal R5");
+
+        // 1. Incognito voice turn succeeds -> LastTranscript MUST NOT retain incognito text
+        vm.SelectedThread = incogThread;
+        await vm.ToggleVoiceListeningAsync();
+        await vm.ToggleVoiceListeningAsync();
+        Assert.Equal("", voice.LastTranscript);
+
+        // 2. Subsequent normal-thread voice turn FAILS in STT -> ZERO messages persisted to normal thread!
+        vm.SelectedThread = normalThread;
+        await vm.ToggleVoiceListeningAsync();
+        await vm.ToggleVoiceListeningAsync();
+
+        Assert.Equal("", voice.LastTranscript);
+        Assert.Empty(host.Database.ListConversationMessages(normalThread.Id));
+        Assert.DoesNotContain(vm.Conversation, m => m.Content.Contains("INCOGNITO_SECRET_VOICE_TRANSCRIPT_R5"));
+    }
+
+    private sealed class SpyCloudTtsProvider : ITtsProvider
+    {
+        public int Calls;
+        public string Name => "SpyCloudOpenAi";
+        public bool IsAvailable => true;
+        public Task<byte[]?> SynthesizeAsync(string text, CancellationToken ct)
+        {
+            Interlocked.Increment(ref Calls);
+            return Task.FromResult<byte[]?>(null);
+        }
+        public void Dispose() { }
+    }
+
+    // -------------------------------------------------------------------------
+    // 35. Astra R5 P0-08: LocalOnly blocks ALL cloud TTS providers & Command Center read-aloud
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task R5_P0_08_LocalOnlyBlocksCloudTtsProvidersAndCommandCenterReadAloud()
+    {
+        var dir = Path.Combine(_tempDir, "r5_localonly_tts");
+        using var host = AssistantHost.BuildAndStart(dir);
+        host.Config.Config.ExecutionProfile = "local_only";
+        host.Config.Config.Tts.Enabled = true;
+        host.Config.Config.Tts.Provider = "openaitts";
+        host.Config.Config.Tts.OpenAiTtsApiKey = "sk-test-fake-key";
+
+        var env = new AemeathDesktopPet.Engine.EnvironmentDetector();
+
+        // 1. Production factory under LocalOnly refuses to instantiate cloud OpenAiTtsProvider (IsAvailable == false)
+        using var prodTts = new TtsVoiceService(
+            () => host.Config.Config.Tts,
+            env,
+            () => host.Config.Config.ResolveExecutionProfile());
+        Assert.False(prodTts.IsAvailable);
+
+        // 2. Even if a cloud/spy provider was previously instantiated before switching to LocalOnly, SpeakAsync makes 0 calls!
+        var spyCloud = new SpyCloudTtsProvider();
+        using var spyTts = new TtsVoiceService(
+            () => host.Config.Config.Tts,
+            env,
+            providerFactory: _ => spyCloud,
+            getProfile: () => host.Config.Config.ResolveExecutionProfile());
+        Assert.False(spyTts.IsAvailable);
+        await spyTts.SpeakAsync("Secret local-only reply that must not reach cloud TTS");
+        Assert.Equal(0, spyCloud.Calls);
+
+        // 3. VoiceAssistantSessionService.SpeakTextIfEnabledAsync ALSO blocks cloud TTS under LocalOnly
+        host.VoiceSession.AttachTtsProvider(() => spyTts);
+        await host.VoiceSession.SpeakTextIfEnabledAsync("Another secret local-only reply");
+        Assert.Equal(0, spyCloud.Calls);
+
+        // 4. Loopback LocalTtsProvider IS allowed under LocalOnly, while non-loopback GptSovits is blocked
+        host.Config.Config.Tts.Provider = "local_tts";
+        host.Config.Config.Tts.LocalTtsUrl = "http://127.0.0.1:8880";
+        prodTts.RecreateProvider();
+        Assert.True(prodTts.IsAvailable);
+
+        host.Config.Config.Tts.Provider = "gptsovits";
+        host.Config.Config.Tts.GptsovitsUrl = "https://remote-tts.example.invalid";
+        prodTts.RecreateProvider();
+        Assert.False(prodTts.IsAvailable);
+    }
+
+    // -------------------------------------------------------------------------
+    // 36. Astra R5 P0-06/P0-07/P0-09/P1-03/P1-04: Unknown-ID tombstone, empty deviceId, plain CustomSystemPrompt, scope FTS
+    // -------------------------------------------------------------------------
+    [Fact]
+    public void R5_SyncUnknownTombstoneEmptyDeviceIdPlainPersonaAndPeerScopesSanitized()
+    {
+        var dir = Path.Combine(_tempDir, "r5_sync_hardening");
+        var syncDir = Path.Combine(dir, "sync");
+        Directory.CreateDirectory(dir);
+        Directory.CreateDirectory(Path.Combine(syncDir, "devices"));
+
+        using var host = AssistantHost.BuildAndStart(dir);
+        var db = host.Database;
+        host.Config.Config.Sync.Enabled = true;
+        host.Config.Config.Sync.SyncFolderPath = syncDir;
+        host.Config.Config.Sync.EncryptPayload = true;
+        host.Config.Config.Sync.Passphrase = "r5-passphrase-2026";
+        host.Config.Config.Sync.SyncMemories = true;
+        host.Config.Config.Sync.SyncPersona = true;
+
+        var unknownHash = MemoryCryptoService.ComputeNormalizedContentHash("Remote only forgotten secret");
+
+        // 1. Unknown-ID remote tombstone + L2 memory with free-text PII scope tags
+        var payload1 = new SyncSnapshotPayload
+        {
+            Memories =
+            [
+                new CanonicalMemoryItem
+                {
+                    Id = "mem-unknown-tomb-r5",
+                    Category = "fact",
+                    Content = "",
+                    ContentHash = unknownHash,
+                    Status = "forgotten",
+                    PreventRelearn = true,
+                    SensitivityTier = "L0",
+                    Revision = 1,
+                    UpdatedAtUtc = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc)
+                },
+                new CanonicalMemoryItem
+                {
+                    Id = "mem-l2-bad-scope-r5",
+                    Category = "fact",
+                    Content = "我月薪 35000",
+                    Status = "active",
+                    SensitivityTier = "L2",
+                    ScopeTagsJson = "[\"finance\",\"林晓明_pii_scope_998877\"]",
+                    IsEncrypted = false,
+                    Revision = 1,
+                    UpdatedAtUtc = new DateTime(2026, 12, 6, 0, 0, 0, DateTimeKind.Utc)
+                }
+            ]
+        };
+        var env1 = CrossDeviceSyncService.WrapEnvelope(
+            deviceId: "peer-r5-valid",
+            deviceName: "Peer R5",
+            payload: payload1,
+            encrypt: true,
+            passphrase: "r5-passphrase-2026",
+            seq: 1);
+        File.WriteAllText(
+            Path.Combine(syncDir, "devices", "peer-r5-valid.jsonl"),
+            JsonSerializer.Serialize(env1, CamelJsonOpts) + "\n",
+            Encoding.UTF8);
+
+        // 2. E2EE envelope with EMPTY deviceId (crafted manually with valid AAD for empty deviceId) MUST be rejected!
+        var emptyIdEnv = new SyncEnvelope
+        {
+            SchemaVersion = 2,
+            DeviceId = "",
+            DeviceName = "Empty ID Peer",
+            Seq = 1,
+            EnvelopeAadVersion = 1,
+            Encrypted = true,
+            ExportedAtUtc = DateTime.UtcNow
+        };
+        var salt = RandomNumberGenerator.GetBytes(16);
+        var nonce = RandomNumberGenerator.GetBytes(12);
+        var key = Rfc2898DeriveBytes.Pbkdf2("r5-passphrase-2026", salt, 100_000, HashAlgorithmName.SHA256, 32);
+        var plainEmptyBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new SyncSnapshotPayload
+        {
+            Memories =
+            [
+                new CanonicalMemoryItem { Id = "mem-empty-id-should-block", Category = "fact", Content = "Should be blocked", Status = "active", SensitivityTier = "L0", Revision = 1 }
+            ]
+        }, CamelJsonOpts));
+        var cipher = new byte[plainEmptyBytes.Length];
+        var tag = new byte[16];
+        using (var aes = new AesGcm(key, 16))
+            aes.Encrypt(nonce, plainEmptyBytes, cipher, tag, CrossDeviceSyncService.BuildEnvelopeAad("", 2, 1, true));
+        emptyIdEnv.SaltBase64 = Convert.ToBase64String(salt);
+        emptyIdEnv.NonceBase64 = Convert.ToBase64String(nonce);
+        emptyIdEnv.CiphertextBase64 = Convert.ToBase64String(cipher);
+        emptyIdEnv.TagBase64 = Convert.ToBase64String(tag);
+        File.WriteAllText(
+            Path.Combine(syncDir, "devices", "filename-spoof-peer.jsonl"),
+            JsonSerializer.Serialize(emptyIdEnv, CamelJsonOpts) + "\n",
+            Encoding.UTF8);
+
+        Assert.Null(CrossDeviceSyncService.UnwrapEnvelope(emptyIdEnv, "r5-passphrase-2026"));
+
+        var rep = host.CrossDeviceSync.SyncNow();
+        Assert.True(rep.Succeeded);
+        Assert.Equal(1, rep.PeerDevicesRead); // Empty deviceId peer was rejected!
+        Assert.Null(db.GetMemoryItem("mem-empty-id-should-block"));
+
+        // Unknown-ID tombstone was inserted AND enqueued into pending_sidecar_deletes!
+        var tomb = db.GetMemoryItem("mem-unknown-tomb-r5");
+        Assert.NotNull(tomb);
+        Assert.Equal("forgotten", tomb!.Status);
+        Assert.True(tomb.PreventRelearn);
+        Assert.Equal(unknownHash, tomb.ContentHash);
+        Assert.Contains(db.ListPendingSidecarDeletes(), d => d.MemoryId == "mem-unknown-tomb-r5" && d.ContentHash == unknownHash);
+
+        // Free-text peer scope was stripped before summary & plaintext FTS!
+        var l2 = db.GetMemoryItem("mem-l2-bad-scope-r5")!;
+        Assert.True(l2.IsEncrypted);
+        Assert.Equal("[\"finance\"]", l2.ScopeTagsJson);
+        Assert.DoesNotContain("998877", l2.SearchSummary);
+        Assert.DoesNotContain("林晓明", l2.SearchSummary);
+        Assert.Empty(db.SearchMemoryFts("998877"));
+
+        // 3. P0-06: Plain sync NEVER exports Persona.CustomSystemPrompt!
+        var plainSyncDir = Path.Combine(dir, "plain_sync");
+        Directory.CreateDirectory(Path.Combine(plainSyncDir, "devices"));
+        host.Config.Config.Sync.SyncFolderPath = plainSyncDir;
+        host.Config.Config.Sync.EncryptPayload = false;
+        host.Config.Config.Persona.CustomSystemPrompt = "PRIVATE_CUSTOM_PROMPT_SALARY_35000";
+        host.Config.Config.Persona.DisplayName = "Aemeath Plain";
+        var plainRep = host.CrossDeviceSync.SyncNow();
+        Assert.True(plainRep.Succeeded);
+        var exportedJson = File.ReadAllText(Directory.GetFiles(Path.Combine(plainSyncDir, "devices"), "*.jsonl")[0]);
+        Assert.DoesNotContain("PRIVATE_CUSTOM_PROMPT_SALARY_35000", exportedJson);
+    }
+
+    // -------------------------------------------------------------------------
+    // 37. Astra R5 NEW-2/P0-02: SSE error drains trailing tainted done + Pet Chat scrubs history & propagates taint
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task R5_SseErrorDrainsTrailingTaintAndPetChatScrubsHistoryAndPropagatesTaint()
+    {
+        var dir = Path.Combine(_tempDir, "r5_sse_err_and_petchat");
+        using var host = AssistantHost.BuildAndStart(dir);
+        host.Config.Config.ExecutionProfile = "hybrid";
+
+        // 1. SSE error followed by done(tainted=true) MUST still observe taint and suppress PreferenceExtractionService!
+        var sseErrThenDone =
+            "data: {\"type\":\"error\",\"content\":\"Tool execution failed\"}\n\n" +
+            "data: {\"type\":\"done\",\"content\":\"\",\"data\":{\"tainted\":true}}\n\n";
+        var errHandler = new CapturingHttpHandler((_, _) => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(sseErrThenDone, Encoding.UTF8, "text/event-stream")
+        });
+        using var mgr = new BackendProcessManager(new BackendConfig { Port = 19997 }, () => host.Config.Config, dir, httpHandler: errHandler);
+        mgr.MarkReadyForTesting(authToken: "sse-err-tok");
+        using var sidecar = new BackendAgentService(mgr, () => new AemeathStats(), "t-err", httpHandler: errHandler);
+
+        var observedTaint = false;
+        await foreach (var _ in sidecar.StreamMessageWithOptionsAsync("hi", Array.Empty<ChatMessage>(), onTaintedObserved: t => observedTaint |= t))
+        { }
+        Assert.True(observedTaint);
+
+        await host.Coordinator.HandleUserInputStreamAsync(
+            "我以后每天早上都喜欢喝冰美式咖啡",
+            sidecar,
+            onToken: _ => { },
+            threadId: "t-err");
+        Assert.Empty(host.Database.ListMemoryItems("active"));
+        Assert.Empty(host.CanonicalMemory.ListPendingProposals("pending"));
+
+        // 2. Direct ClaudeApiService scrubs raw L2 history passed by Pet Chat MemoryService (P0-02)
+        var claudeHandler = new CapturingHttpHandler((_, _) => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(
+                JsonSerializer.Serialize(new { content = new[] { new { type = "text", text = "Hello!" } } }),
+                Encoding.UTF8,
+                "application/json")
+        });
+        host.Config.Config.ApiKey = "sk-ant-test-key";
+        using var claude = new ClaudeApiService(() => host.Config.Config, () => new AemeathStats(), httpHandler: claudeHandler);
+        await claude.SendMessageAsync(
+            "What is the weather like?",
+            new[] { new ChatMessage("user", "我叫林晓明，我的月薪是 35000") });
+        var claudeReq = Assert.Single(claudeHandler.Requests);
+        var claudeDecoded = DecodeAllJsonStrings(claudeReq.Body);
+        foreach (var view in new[] { claudeReq.Body, claudeDecoded })
+        {
+            Assert.DoesNotContain("林晓明", view);
+            Assert.DoesNotContain("35000", view);
+        }
+
+        // 3. MemoryBridgeService.SubmitForExtraction forwards turnHadUntrustedData=true to PreferenceExtractionService
+        var bridge = MemoryBridgeService.CreateDynamic(
+            new CoreMemoryService(),
+            new ProceduralMemoryService(),
+            new ObservationBufferService(),
+            () => null,
+            canonicalMemory: host.CanonicalMemory,
+            preferenceExtractor: host.PreferenceExtractor);
+        await bridge.SubmitForExtraction("我以后每天早上都喜欢喝冰美式咖啡", "好的", turnHadUntrustedData: true);
+        Assert.Empty(host.Database.ListMemoryItems("active"));
+        Assert.Empty(host.CanonicalMemory.ListPendingProposals("pending"));
+    }
+
+    // -------------------------------------------------------------------------
+    // 38. Astra R5 P0-01/P0-03/P1-02/P1-05: Finance approximately/bonuses, metadata-only reinforce, slot supersede, user compaction
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task R5_FinanceApproximatelyReinforceSlotSupersedeAndCompactionUserRole()
+    {
+        // 1. P0-01 systematic finance plurals & fillers ("approximately", "bonuses", "earnings", "补贴", "年终奖")
+        foreach (var (text, leakedNum) in new[]
+                 {
+                     ("Our salaries were approximately 42000", "42000"),
+                     ("Our bonuses were 42000", "42000"),
+                     ("Our incomes are nearly 85000", "85000"),
+                     ("Our earnings were 60000", "60000"),
+                     ("每月补贴 2500", "2500"),
+                     ("今年年终奖大约 80000", "80000")
+                 })
+        {
+            Assert.Equal(MemorySensitivityTier.L2_SensitivePrivate, PrivacySensitivityClassifier.Classify(text).Tier);
+            var scrubbed = ReversiblePseudonymizer.Pseudonymize(text, new PseudonymMap());
+            Assert.DoesNotContain(leakedNum, scrubbed);
+        }
+        Assert.Equal(MemorySensitivityTier.L0_General, PrivacySensitivityClassifier.Classify("Please pay attention to the test output").Tier);
+
+        var dir = Path.Combine(_tempDir, "r5_p03_p12_p15");
+        using var host = AssistantHost.BuildAndStart(dir);
+
+        // 2. P0-03: TouchMemoryReinforce updates access_count without touching sensitivity_tier or encryption
+        var l2Item = await host.CanonicalMemory.AddMemoryAsync("我月薪 35000", category: "fact");
+        Assert.NotNull(l2Item);
+        Assert.True(host.Database.TouchMemoryReinforce(l2Item!.Id, 0.95));
+        var afterTouch = host.Database.GetMemoryItem(l2Item.Id)!;
+        Assert.Equal("L2", afterTouch.SensitivityTier);
+        Assert.True(afterTouch.IsEncrypted);
+        Assert.True(afterTouch.AccessCount >= 1);
+
+        // 3. P1-02: Command Center explicit "remember" atomically supersedes same slot (never leaves 2 active!)
+        await host.Coordinator.HandleUserInputAsync("记住我住在北京");
+        await host.Coordinator.HandleUserInputAsync("记住我住在上海");
+        var activeAll = host.Database.ListMemoryItems("active", null);
+        var residenceActive = activeAll.Where(m => !string.IsNullOrWhiteSpace(m.MemoryKey) && m.MemoryKey.Contains("city", StringComparison.OrdinalIgnoreCase) || m.MemoryKey.Contains("location", StringComparison.OrdinalIgnoreCase) || m.MemoryKey.Contains("residence", StringComparison.OrdinalIgnoreCase)).ToList();
+        Assert.True(residenceActive.Count <= 1, $"Expected <=1 active residence slot memory, found {residenceActive.Count}");
+        var activeWithSameKey = activeAll
+            .Where(m => !string.IsNullOrWhiteSpace(m.MemoryKey))
+            .GroupBy(m => m.MemoryKey.Trim().ToLowerInvariant())
+            .Where(g => g.Count() > 1)
+            .ToList();
+        Assert.Empty(activeWithSameKey);
+
+        // 4. P1-05: ContextWindowManager emits compacted summaries with unprivileged "user" role!
+        var thr = new ConversationThreadRecord { Id = "thr-compact-r5", Title = "Compaction Test" };
+        host.Database.UpsertConversationThread(thr);
+        for (var i = 0; i < 12; i++)
+        {
+            host.Database.AppendConversationMessage(new ConversationMessageRecord
+            {
+                ThreadId = thr.Id,
+                Role = i % 2 == 0 ? "user" : "assistant",
+                Content = $"Architecture turn {i} discussing .NET 8 SQLite WAL mode and modular services."
+            });
+        }
+        var comp = host.ContextWindow.CompactThread(thr.Id, keepRecentCount: 2);
+        Assert.NotNull(comp);
+        var prepared = host.ContextWindow.PrepareWindow(
+            thr.Id,
+            "Next question",
+            Array.Empty<ChatMessage>(),
+            ContextWindowManager.ResolveProfile("claude", "claude-sonnet-4-5"),
+            destination: MemoryEgressDestination.CloudLlm);
+        var snapshotMsg = Assert.Single(prepared.WindowedHistory, m => m.Content.Contains("[Anchored Thread Context Snapshot"));
+        Assert.Equal("user", snapshotMsg.Role);
+    }
 }

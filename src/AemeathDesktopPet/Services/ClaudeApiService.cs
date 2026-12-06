@@ -159,9 +159,12 @@ public class ClaudeApiService : IChatService, IDisposable
         var memoryUserBlock = ChatPromptBuilder.BuildSpotlightedMemoryUserMessage(memoryContext);
 
         var messages = new List<object>();
+        var historyMap = new PseudonymMap();
         foreach (var msg in history)
         {
-            messages.Add(new { role = msg.Role, content = msg.Content });
+            // V8.1.1 Round 5 P0-02: Defense-in-depth scrubbing of outbound history messages to Claude cloud API
+            var safeHist = ContextWindowManager.ScrubTextForCloudHistory(msg.Content, isWorkMode: false, historyMap);
+            messages.Add(new { role = msg.Role, content = safeHist });
         }
 
         var combinedUserText = string.IsNullOrWhiteSpace(memoryUserBlock)

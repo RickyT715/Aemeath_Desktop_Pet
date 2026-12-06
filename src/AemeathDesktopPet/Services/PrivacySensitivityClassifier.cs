@@ -44,13 +44,13 @@ public static class PrivacySensitivityClassifier
         RegexMatchTimeout);
 
     private static readonly Regex L2FinanceRegex = new(
-        @"(?i)(?:工资|月薪|年薪|日薪|时薪|薪资|薪水|薪酬|收入|奖金|存款|积蓄|负债|欠款|房贷|车贷|信用卡账单|月预算|"
+        @"(?i)(?:工资|月薪|年薪|日薪|时薪|薪资|薪水|薪酬|收入|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|信用卡账单|月预算|"
         + @"预算(?:[ \t]{0,3}(?:大约是|大概是|约为|大约|大概|左右|是|为|约|有|达|：|:|=|≈|~|[-–—~～至到])){0,3}[ \t]{0,3}(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}\d|"
         + @"资产|股票持仓|理财|报税|税前|税后|银行账户|"
-        + @"\b(?:salar(?:y|ies)|income|wages?|compensation|bonus(?:es)?|net[ \t]{1,3}worth|savings|debt|mortgage|loans?|monthly[ \t]{1,3}budget)\b|"
-        + @"\bbudgets?(?:[ \t]{0,3}(?:\b(?:is|are|was|were|of|around|about|approx|roughly|at|to)\b\.?|[:=≈~–—-])){0,3}[ \t]{0,3}(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}\d|"
+        + @"\b(?:salar(?:y|ies)|incomes?|wages?|earnings?|compensation|bonus(?:es)?|net[ \t]{1,3}worth|savings?|debts?|mortgages?|loans?|monthly[ \t]{1,3}budgets?)\b|"
+        + @"\bbudgets?(?:[ \t]{0,3}(?:\b(?:is|are|was|were|of|around|about|approx|approximately|roughly|nearly|at|to)\b\.?|[:=≈~–—-])){0,3}[ \t]{0,3}(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}\d|"
         + @"(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)[ \t]{0,3}\d(?:,?\d){0,15}|"
-        + @"(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?[ \t]{0,3}(?:万元|万块|千元|美元|欧元|英镑|日元|港币|人民币|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])))",
+        + @"(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?[ \t]{0,3}(?:万元|万块|千元|美元|欧元|英镑|日元|港币|人民币|\$|¥|￥|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])))",
         RegexOptions.Compiled,
         RegexMatchTimeout);
 
@@ -411,8 +411,11 @@ public static class PrivacySensitivityClassifier
         try
         {
             var parsed = JsonSerializer.Deserialize<List<string>>(scopeTagsJson);
-            if (parsed is { Count: > 0 })
-                return parsed.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim().ToLowerInvariant()).Distinct().ToList();
+            // V8.1.1 Round 5 P0-09: Filter parsed scope tags strictly through the canonical domain allowlist
+            // so unsanitized free-text peer scopes can NEVER leak into search_summary or plaintext memory_fts!
+            var filtered = FilterCanonicalScopes(parsed);
+            if (filtered.Count > 0)
+                return filtered;
         }
         catch
         {
@@ -424,11 +427,7 @@ public static class PrivacySensitivityClassifier
 
     public static string SerializeScopeTags(IEnumerable<string> scopes)
     {
-        var clean = scopes
-            .Where(s => !string.IsNullOrWhiteSpace(s))
-            .Select(s => s.Trim().ToLowerInvariant())
-            .Distinct()
-            .ToList();
+        var clean = FilterCanonicalScopes(scopes);
         if (clean.Count == 0)
             clean.Add("general");
         return JsonSerializer.Serialize(clean);

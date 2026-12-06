@@ -567,7 +567,8 @@ public sealed partial class CanonicalMemoryManager
         int? ttlDays,
         string speakerSource,
         bool isPinned,
-        out CanonicalMemoryItem? persistedItem)
+        out CanonicalMemoryItem? persistedItem,
+        bool autoSupersedeSameSlot = false)
     {
         persistedItem = null;
         if (string.IsNullOrWhiteSpace(content))
@@ -632,7 +633,7 @@ public sealed partial class CanonicalMemoryManager
             ? _crypto!.PrepareForEncryptedStorage(ramItem, searchSummary)
             : ramItem;
 
-        var rev = _db.UpsertMemoryItem(diskItem);
+        var rev = _db.UpsertMemoryItem(diskItem, autoSupersedeSameSlot: autoSupersedeSameSlot);
         if (rev < 0)
         {
             _db.AppendAudit("memory", "relearn_blocked", "blocked", $"tier={tierCode} category={category}");
@@ -744,16 +745,19 @@ public sealed partial class CanonicalMemoryManager
             if (!string.IsNullOrEmpty(incomingHash)
                 && string.Equals(existing.ContentHash, incomingHash, StringComparison.OrdinalIgnoreCase))
             {
-                existing.Importance = Math.Min(1.0, Math.Max(existing.Importance, importance ?? existing.Importance) + 0.05);
-                existing.AccessCount++;
-                existing.LastAccessedUtc = DateTime.UtcNow;
-                _db.UpsertMemoryItem(existing);
-                _db.AppendAudit("memory", "reinforce_duplicate", "completed", existing.Id);
+                var nextImp = Math.Min(1.0, Math.Max(existing.Importance, importance ?? existing.Importance) + 0.05);
+                // V8.1.1 Round 5 P0-03: Use targeted metadata-only SQL UPDATE so duplicate reinforcement
+                // can NEVER overwrite a concurrent L0->L2 tier escalation, encryption fields, or forget!
+                if (!_db.TouchMemoryReinforce(existing.Id, nextImp))
+                    return (null, "blocked");
+
+                var refreshed = _db.GetMemoryItem(existing.Id) ?? existing;
+                _db.AppendAudit("memory", "reinforce_duplicate", "completed", refreshed.Id);
                 MemoriesChanged?.Invoke();
 
-                var existingPlain = _crypto != null ? _crypto.ResolvePlaintextContent(existing) : existing.Content;
-                persistedItem = existing;
-                return (CloneForRam(existing, existingPlain), "reinforced");
+                var existingPlain = _crypto != null ? _crypto.ResolvePlaintextContent(refreshed) : refreshed.Content;
+                persistedItem = refreshed;
+                return (CloneForRam(refreshed, existingPlain), "reinforced");
             }
         }
 
@@ -842,21 +846,23 @@ public sealed partial class CanonicalMemoryManager
             if (NormalizeForMatch(existingPlain) == normalizedNew
                 || ComputeTokenJaccard(existingPlain, safeContent) >= 0.88)
             {
-                existing.Importance = Math.Min(1.0, Math.Max(existing.Importance, importance ?? existing.Importance) + 0.05);
-                existing.AccessCount++;
-                existing.LastAccessedUtc = DateTime.UtcNow;
-                _db.UpsertMemoryItem(existing);
-                _db.AppendAudit("memory", "reinforce_duplicate", "completed", existing.Id);
+                var nextImp = Math.Min(1.0, Math.Max(existing.Importance, importance ?? existing.Importance) + 0.05);
+                if (!_db.TouchMemoryReinforce(existing.Id, nextImp))
+                    return (null, "blocked");
+
+                var refreshed = _db.GetMemoryItem(existing.Id) ?? existing;
+                _db.AppendAudit("memory", "reinforce_duplicate", "completed", refreshed.Id);
                 MemoriesChanged?.Invoke();
 
-                persistedItem = existing;
-                return (CloneForRam(existing, existingPlain), "reinforced");
+                persistedItem = refreshed;
+                return (CloneForRam(refreshed, existingPlain), "reinforced");
             }
         }
 
         var added = AddMemoryInternal(
             safeContent, category, resolvedKey, provenance, "active", null,
-            memoryType, importance, sensitivityTier, ttlDays, speakerSource, isPinned: false, out persistedItem);
+            memoryType, importance, sensitivityTier, ttlDays, speakerSource, isPinned: false, out persistedItem,
+            autoSupersedeSameSlot: true);
         return added != null ? (added, "added") : (null, "blocked");
     }
 
