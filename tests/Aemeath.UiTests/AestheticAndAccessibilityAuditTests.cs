@@ -219,6 +219,8 @@ public sealed class AestheticAndAccessibilityAuditTests
                 AssertAccessibilityAndZeroSecretExposure(quick, $"{themeName}/QuickInput");
 
                 var quickFrame = RenderVisualToBitmap(quick, 96);
+                Assert.True(quickFrame.PixelWidth >= 638,
+                    $"[{themeName}/QuickInput] Floating overlay capture clipped: PixelWidth={quickFrame.PixelWidth} < 638");
                 renderedFrames.Add(("Quick Input Palette", quickFrame));
                 if (shouldExportShots)
                 {
@@ -301,6 +303,9 @@ public sealed class AestheticAndAccessibilityAuditTests
                 AssertNoInteractiveOverlapOrClipping(toast, $"{themeName}/ReminderToast");
                 AssertNoButtonTextTruncation(toast, $"{themeName}/ReminderToast");
                 AssertAccessibilityAndZeroSecretExposure(toast, $"{themeName}/ReminderToast");
+                var toastFrame = RenderVisualToBitmap(toast, 96);
+                Assert.True(toastFrame.PixelWidth >= 382,
+                    $"[{themeName}/ReminderToast] Floating toast capture clipped: PixelWidth={toastFrame.PixelWidth} < 382");
 
                 if (shouldExportShots)
                 {
@@ -651,8 +656,11 @@ public sealed class AestheticAndAccessibilityAuditTests
     private static RenderTargetBitmap RenderVisualToBitmap(Window window, double dpi)
     {
         var content = window.Content as FrameworkElement;
-        var logicalW = content is { ActualWidth: > 0 } ? content.ActualWidth : window.ActualWidth;
-        var logicalH = content is { ActualHeight: > 0 } ? content.ActualHeight : window.ActualHeight;
+        var hostVisual = content != null && content.Margin != default
+            ? VisualTreeHelper.GetParent(content) as FrameworkElement ?? content
+            : content;
+        var logicalW = hostVisual is { ActualWidth: > 0 } ? hostVisual.ActualWidth : window.ActualWidth;
+        var logicalH = hostVisual is { ActualHeight: > 0 } ? hostVisual.ActualHeight : window.ActualHeight;
         var scale = dpi / 96.0;
         var width = Math.Max(1, (int)Math.Round(logicalW * scale));
         var height = Math.Max(1, (int)Math.Round(logicalH * scale));
@@ -661,7 +669,14 @@ public sealed class AestheticAndAccessibilityAuditTests
         var dv = new DrawingVisual();
         using (var dc = dv.RenderOpen())
         {
-            var brush = new VisualBrush(content ?? (Visual)window) { Stretch = Stretch.None, AlignmentX = AlignmentX.Left, AlignmentY = AlignmentY.Top };
+            var brush = new VisualBrush(hostVisual ?? (Visual)window)
+            {
+                Stretch = Stretch.None,
+                AlignmentX = AlignmentX.Left,
+                AlignmentY = AlignmentY.Top,
+                ViewboxUnits = BrushMappingMode.Absolute,
+                Viewbox = new Rect(0, 0, logicalW, logicalH)
+            };
             dc.DrawRectangle(
                 window.Background ?? Brushes.Transparent,
                 null,

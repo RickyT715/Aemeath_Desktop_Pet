@@ -11,7 +11,8 @@
         AutomationProperties.AutomationId="ReminderToastWindow"
         AutomationProperties.Name="Aemeath Reminder Notification">
 
-  <Border Background="{DynamicResource SurfaceCardBrush}"
+  <Grid Background="Transparent">
+    <Border Background="{DynamicResource SurfaceCardBrush}"
           BorderBrush="{DynamicResource AccentCyanTextBrush}"
           BorderThickness="1.5" CornerRadius="16" Padding="16,14" Margin="24">
     <Border.Effect>
@@ -53,4 +54,5 @@
       </StackPanel>
     </StackPanel>
   </Border>
+  </Grid>
 </Window>

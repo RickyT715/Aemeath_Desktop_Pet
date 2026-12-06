@@ -16,7 +16,8 @@
         AutomationProperties.AutomationId="QuickInputWindow"
         AutomationProperties.Name="Aemeath Quick Input Bar">
 
-  <Border Margin="24"
+  <Grid Background="Transparent">
+    <Border Margin="24"
           Background="{DynamicResource SurfaceCardBrush}"
           BorderBrush="{DynamicResource AccentCyanTextBrush}"
           BorderThickness="1.5"
@@ -109,4 +110,5 @@
       </Border>
     </StackPanel>
   </Border>
+  </Grid>
 </Window>

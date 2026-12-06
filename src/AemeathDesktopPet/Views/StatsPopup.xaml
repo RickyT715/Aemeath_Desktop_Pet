@@ -13,7 +13,8 @@
         AutomationProperties.AutomationId="StatsPopupWindow"
         AutomationProperties.Name="How's Aemeath Stats">
 
-  <Grid Margin="20">
+  <Border Background="{DynamicResource SurfaceCanvasBrush}" Padding="20">
+    <Grid>
     <Grid.RowDefinitions>
       <RowDefinition Height="Auto"/>
       <RowDefinition Height="Auto"/>
@@ -103,5 +104,6 @@
             Content="Close" Padding="22,7" HorizontalAlignment="Right"
             Margin="0,12,0,0" Click="Close_Click"
             AutomationProperties.AutomationId="StatsCloseButton"/>
-  </Grid>
+    </Grid>
+  </Border>
 </Window>
