@@ -22,6 +22,12 @@ public class AppConfigTests
         Assert.Equal("normal", config.BehaviorFrequency);
         Assert.True(config.CloseToTray);
         Assert.Equal("default", config.Theme);
+        Assert.True(config.KeepPetAboveFullscreen);
+        Assert.False(config.AutoClickThroughInFullscreen);
+        Assert.True(config.EnableWindowPerching);
+        Assert.True(config.EnableCodingCompanionReactions);
+        Assert.True(config.EnableShutdownWave);
+        Assert.False(config.EnableWeatherReactions);
     }
 
     [Fact]

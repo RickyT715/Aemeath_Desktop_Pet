@@ -4,7 +4,8 @@ namespace AemeathDesktopPet.Engine;
 
 /// <summary>
 /// Lightweight particle system for visual effects. Max 12 particles.
-/// Particle types: MusicNote, Heart, Sparkle, SleepZ, PawPrint, FurPuff.
+/// Supports upward ambient particles (MusicNote, Heart, Sparkle, SleepZ, PawPrint, FurPuff,
+/// Steam, Confetti, AlertPing) and downward gravity weather particles (Snowflake, Raindrop).
 /// </summary>
 public class ParticleSystem
 {
@@ -37,13 +38,14 @@ public class ParticleSystem
     {
         for (int i = 0; i < count && _particles.Count < MaxParticles; i++)
         {
+            var (vx, vy) = CreateInitialVelocity(type);
             _particles.Add(new Particle
             {
                 Type = type,
                 X = x + _rng.Next(-20, 20),
                 Y = y + _rng.Next(-10, 10),
-                VelocityX = (_rng.NextDouble() - 0.5) * 40,
-                VelocityY = -30 - _rng.NextDouble() * 40, // float upward
+                VelocityX = vx,
+                VelocityY = vy,
                 Life = 1.0,
                 DecayRate = 0.02 + _rng.NextDouble() * 0.02,
                 Glyph = GetGlyph(type),
@@ -54,6 +56,11 @@ public class ParticleSystem
 
     private void OnTick(object? sender, EventArgs e)
     {
+        SimulateTick();
+    }
+
+    internal void SimulateTick()
+    {
         if (_particles.Count == 0)
             return;
 
@@ -63,7 +70,7 @@ public class ParticleSystem
             var p = _particles[i];
             p.X += p.VelocityX * 0.05; // dt = 50ms
             p.Y += p.VelocityY * 0.05;
-            p.VelocityY += 5; // slight gravity/slowdown
+            p.VelocityY += GetGravityDelta(p.Type);
             p.Life -= p.DecayRate;
             p.Opacity = Math.Max(0, p.Life);
 
@@ -77,6 +84,24 @@ public class ParticleSystem
             ParticlesChanged?.Invoke();
     }
 
+    private static (double vx, double vy) CreateInitialVelocity(ParticleType type) => type switch
+    {
+        ParticleType.Snowflake => ((_rng.NextDouble() - 0.5) * 20, 25 + _rng.NextDouble() * 20),
+        ParticleType.Raindrop => ((_rng.NextDouble() - 0.5) * 10, 50 + _rng.NextDouble() * 30),
+        ParticleType.Steam => ((_rng.NextDouble() - 0.5) * 12, -18 - _rng.NextDouble() * 14),
+        ParticleType.Confetti => ((_rng.NextDouble() - 0.5) * 70, -45 - _rng.NextDouble() * 35),
+        ParticleType.AlertPing => ((_rng.NextDouble() - 0.5) * 10, -28 - _rng.NextDouble() * 15),
+        _ => ((_rng.NextDouble() - 0.5) * 40, -30 - _rng.NextDouble() * 40),
+    };
+
+    private static double GetGravityDelta(ParticleType type) => type switch
+    {
+        ParticleType.Raindrop => 12.0,
+        ParticleType.Snowflake => 4.0,
+        ParticleType.Steam => 1.0,
+        _ => 5.0,
+    };
+
     private static string GetGlyph(ParticleType type) => type switch
     {
         ParticleType.MusicNote => "\u266A",
@@ -85,6 +110,11 @@ public class ParticleSystem
         ParticleType.SleepZ => "Z",
         ParticleType.PawPrint => "\uD83D\uDC3E", // 🐾
         ParticleType.FurPuff => "\u2022",
+        ParticleType.Steam => "\u2668",
+        ParticleType.Confetti => "\u2605",
+        ParticleType.Snowflake => "\u2744",
+        ParticleType.Raindrop => "\uD83D\uDCA7",
+        ParticleType.AlertPing => "!",
         _ => "\u2726",
     };
 }
@@ -97,6 +127,11 @@ public enum ParticleType
     SleepZ,
     PawPrint,
     FurPuff,
+    Steam,
+    Confetti,
+    Snowflake,
+    Raindrop,
+    AlertPing,
 }
 
 public class Particle

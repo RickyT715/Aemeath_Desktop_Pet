@@ -32,6 +32,14 @@ public sealed class FeishuAssistantService : IDisposable
     private DateTime _cachedTokenExpiresUtc = DateTime.MinValue;
     private string _cachedTokenAppId = "";
 
+    public event Action<string>? NotificationReceived;
+
+    public void NotifyInboundMessage(string summary)
+    {
+        if (!string.IsNullOrWhiteSpace(summary))
+            NotificationReceived?.Invoke(summary);
+    }
+
     public FeishuAssistantService(
         Func<AppConfig> getConfig,
         AssistantDatabase db,
@@ -287,6 +295,8 @@ public sealed class FeishuAssistantService : IDisposable
             _db.UpsertConnectorSource(source);
 
             _db.AppendAudit("feishu", "sync_calendar", "completed", $"Synced {events.Count} Feishu calendar event(s).");
+            if (events.Count > 0)
+                NotificationReceived?.Invoke($"Synced {events.Count} Feishu calendar event(s).");
             return new FeishuOperationResult(true, events.Count, $"Synced {events.Count} Feishu calendar event(s).");
         }
         catch (Exception ex)

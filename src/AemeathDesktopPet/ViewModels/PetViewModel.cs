@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using AemeathDesktopPet.Engine;
 using AemeathDesktopPet.Models;
 using AemeathDesktopPet.Services;
@@ -49,9 +50,20 @@ public class PetViewModel : INotifyPropertyChanged
 
     // Backend integration (unified through AssistantHost.Sidecar — zero duplicate BackendProcessManager)
     private readonly Host.AssistantHost? _assistantHost;
+    private readonly Dispatcher _dispatcher;
     private AssistantStatusSnapshot _assistantStatus = AssistantPresentationReducer.Reduce(
         ExecutionProfile.LocalOnly, false, false, false, 0, 0);
     private Action? _onHostStateChanged;
+    private Action<ReminderItem>? _onReminderCompleted;
+    private Action<AssistantTaskRecord>? _onTaskCompleted;
+    private Action<string>? _onFeishuNotification;
+    private Action<string>? _onAgentToolStarted;
+    private Action<string, string>? _onMcpToolStarted;
+
+    // Rapid-pet tracker for ShyBlush reaction (>= 3 pets within 10s at Affection >= 50)
+    private readonly Queue<DateTime> _recentPetTimestamps = new();
+    private DateTime _lastShyBlushBonusUtc = DateTime.MinValue;
+    private static readonly Random _rng = new();
 
     // Memory services
     private readonly CoreMemoryService _coreMemory;
@@ -61,6 +73,8 @@ public class PetViewModel : INotifyPropertyChanged
 
     // Bindable properties
     private BitmapSource? _currentFrame;
+    private BitmapSource? _sealPropFrame;
+    private bool _showSealProp;
     private double _petX;
     private double _petY;
     private int _spriteSize = 200;
@@ -72,6 +86,18 @@ public class PetViewModel : INotifyPropertyChanged
     {
         get => _currentFrame;
         set { _currentFrame = value; OnPropertyChanged(); }
+    }
+
+    public BitmapSource? SealPropFrame
+    {
+        get => _sealPropFrame;
+        private set { _sealPropFrame = value; OnPropertyChanged(); }
+    }
+
+    public bool ShowSealProp
+    {
+        get => _showSealProp;
+        private set { _showSealProp = value; OnPropertyChanged(); }
     }
 
     public double PetX
@@ -126,7 +152,9 @@ public class PetViewModel : INotifyPropertyChanged
     public ActivityMonitorService ActivityMonitor => _activityMonitor;
     public IScreenAwarenessService ScreenAwareness => _screenAwareness;
     public BehaviorEngine Behavior => _behavior;
+    public AnimationEngine Animation => _animation;
     public EnvironmentDetector Environment => _environment;
+    public bool PetVisualEnginesRunning => _petVisualEnginesRunning;
     public AemeathStats CurrentStats => _stats.Stats;
     public BackendProcessManager? BackendManager => _assistantHost?.Sidecar.Manager;
     public CoreMemoryService CoreMemory => _coreMemory;
@@ -134,9 +162,19 @@ public class PetViewModel : INotifyPropertyChanged
     public ObservationBufferService ObservationBuffer => _observationBuffer;
     public MemoryBridgeService? MemoryBridge => _memoryBridge;
 
-    public PetViewModel()
+    public PetViewModel() : this(null, null)
     {
-        if (App.AssistantHost != null)
+    }
+
+    internal PetViewModel(ConfigService? configOverride, JsonPersistenceService? persistenceOverride)
+    {
+        _dispatcher = Dispatcher.CurrentDispatcher;
+
+        if (configOverride != null)
+        {
+            _config = configOverride;
+        }
+        else if (App.AssistantHost != null)
         {
             _assistantHost = App.AssistantHost;
             _config = _assistantHost.Config;
@@ -161,8 +199,11 @@ public class PetViewModel : INotifyPropertyChanged
         _windowEdge = new WindowEdgeManager(_environment);
 
         // New services
-        _persistence = new JsonPersistenceService();
-        _stats = new StatsService(_persistence);
+        _persistence = persistenceOverride ?? new JsonPersistenceService();
+        _stats = new StatsService(_persistence)
+        {
+            CurrentStateProvider = () => _behavior.CurrentState
+        };
         _memory = new MemoryService(_persistence);
         _chat = CreateChatService();
         _tts = new TtsVoiceService(() => _config.Config.Tts, _environment, () => _config.Config.ResolveExecutionProfile());
@@ -219,8 +260,11 @@ public class PetViewModel : INotifyPropertyChanged
 
     public void Initialize()
     {
-        // Pre-load all GIF frames
+        // Pre-load all GIF frames (Aemeath, Seal, Effects)
         _animation.PreloadAll();
+        var sealFrames = _animation.GetFrames("seal");
+        if (sealFrames is { Length: > 0 })
+            SealPropFrame = sealFrames[0];
 
         // Load stats
         _stats.Load();
@@ -248,8 +292,9 @@ public class PetViewModel : INotifyPropertyChanged
         _catBehavior.CatX = PetX + 60;
         _catBehavior.CatY = PetY + 30;
 
-        // Feed stats context to behavior engine
-        _behavior.SetStatsContext(_stats.Stats.Mood, _stats.Stats.Energy);
+        // Feed stats & environment context to behavior engine
+        _behavior.SetStatsContext(_stats.Stats.Mood, _stats.Stats.Energy, _stats.Stats.Affection);
+        SyncBehaviorContextFromConfig();
 
         // Start pet visual engines only when Desktop Pet overlay is enabled
         if (_config.Config.EnableDesktopPet)
@@ -299,10 +344,21 @@ public class PetViewModel : INotifyPropertyChanged
         if (_assistantHost != null)
         {
             _onHostStateChanged = () => RefreshAssistantStatus();
+            _onReminderCompleted = _ => InvokeOnUiThread(OnTaskOrReminderCompleted);
+            _onTaskCompleted = _ => InvokeOnUiThread(OnTaskOrReminderCompleted);
+            _onFeishuNotification = _ => InvokeOnUiThread(OnNotificationReceived);
+            _onAgentToolStarted = _ => InvokeOnUiThread(OnToolExecutionStarted);
+            _onMcpToolStarted = (_, _) => InvokeOnUiThread(OnToolExecutionStarted);
+
             _assistantHost.Broker.StateChanged += _onHostStateChanged;
+            _assistantHost.Broker.TaskCompleted += _onTaskCompleted;
             _assistantHost.Reminders.RemindersChanged += _onHostStateChanged;
+            _assistantHost.Reminders.ReminderCompleted += _onReminderCompleted;
             _assistantHost.ContextCapture.AttachmentsChanged += _onHostStateChanged;
             _assistantHost.Sidecar.HealthChanged += OnSidecarHealthChanged;
+            _assistantHost.Feishu.NotificationReceived += _onFeishuNotification;
+            _assistantHost.AgentOrchestrator.ToolExecutionStarted += _onAgentToolStarted;
+            _assistantHost.McpClient.ToolCallStarted += _onMcpToolStarted;
         }
         RefreshAssistantStatus();
     }
@@ -354,12 +410,25 @@ public class PetViewModel : INotifyPropertyChanged
 
     public void Shutdown()
     {
-        if (_assistantHost != null && _onHostStateChanged != null)
+        if (_assistantHost != null)
         {
-            _assistantHost.Broker.StateChanged -= _onHostStateChanged;
-            _assistantHost.Reminders.RemindersChanged -= _onHostStateChanged;
-            _assistantHost.ContextCapture.AttachmentsChanged -= _onHostStateChanged;
-            _assistantHost.Sidecar.HealthChanged -= OnSidecarHealthChanged;
+            if (_onHostStateChanged != null)
+            {
+                _assistantHost.Broker.StateChanged -= _onHostStateChanged;
+                _assistantHost.Reminders.RemindersChanged -= _onHostStateChanged;
+                _assistantHost.ContextCapture.AttachmentsChanged -= _onHostStateChanged;
+                _assistantHost.Sidecar.HealthChanged -= OnSidecarHealthChanged;
+            }
+            if (_onTaskCompleted != null)
+                _assistantHost.Broker.TaskCompleted -= _onTaskCompleted;
+            if (_onReminderCompleted != null)
+                _assistantHost.Reminders.ReminderCompleted -= _onReminderCompleted;
+            if (_onFeishuNotification != null)
+                _assistantHost.Feishu.NotificationReceived -= _onFeishuNotification;
+            if (_onAgentToolStarted != null)
+                _assistantHost.AgentOrchestrator.ToolExecutionStarted -= _onAgentToolStarted;
+            if (_onMcpToolStarted != null)
+                _assistantHost.McpClient.ToolCallStarted -= _onMcpToolStarted;
         }
 
         _screenAwareness.Stop();
@@ -397,8 +466,9 @@ public class PetViewModel : INotifyPropertyChanged
         SpriteSize = _config.Config.PetSize;
         PetOpacity = _config.Config.Opacity;
         _physics.SpriteSize = SpriteSize;
-        _glitch.IsEnabled = _config.Config.EnableGlitchEffect;
-        _paperPlanes.EnableAmbient = _config.Config.EnableAmbientPaperPlanes;
+        _glitch.IsEnabled = _config.Config.EnableGlitchEffect && !_config.Config.ReduceMotion;
+        _paperPlanes.EnableAmbient = _config.Config.EnableAmbientPaperPlanes && !_config.Config.ReduceMotion;
+        SyncBehaviorContextFromConfig();
 
         // Recreate chat service if provider changed
         ReplaceChatService(CreateChatService());
@@ -645,29 +715,212 @@ public class PetViewModel : INotifyPropertyChanged
         };
     }
 
+    // --- Behavior Context & Reaction Triggers ---
+
+    public void SyncBehaviorContextFromConfig()
+    {
+        var c = _config.Config;
+        var ctx = _behavior.Context;
+        ctx.Affection = _stats.Stats.Affection;
+        ctx.EnableWindowPerching = c.EnableWindowPerching;
+        ctx.EnableCodingCompanionReactions = c.EnableCodingCompanionReactions;
+        ctx.EnableWeatherReactions = c.EnableWeatherReactions;
+        ctx.ReduceMotion = c.ReduceMotion;
+        ctx.EnableBlackCat = c.EnableBlackCat;
+        ctx.IsPomodoroWork = _pomodoroIntegration is { IsWorkMode: true };
+        ctx.IsPomodoroBreak = _pomodoroIntegration is { IsBreakMode: true };
+        ctx.IsNearWindowEdge = _windowEdge.IsNearWindowEdge;
+        ctx.IsNearTaskbar = _windowEdge.IsNearTaskbar;
+        if (c.EnableWeatherReactions && string.IsNullOrWhiteSpace(ctx.ActiveWeather))
+        {
+            ctx.ActiveWeather = ResolveLocalSeasonalWeather(DateTime.Now);
+        }
+        else if (!c.EnableWeatherReactions)
+        {
+            ctx.ActiveWeather = "";
+        }
+    }
+
+    public void UpdateEnvironmentContext(ActivityContext activityContext, bool isCodingProcess, string? weatherOverride = null)
+    {
+        var ctx = _behavior.Context;
+        ctx.ActivityContext = activityContext;
+        ctx.IsCodingActive = isCodingProcess || activityContext == ActivityContext.StudyingCoding;
+        ctx.IsPomodoroWork = _pomodoroIntegration is { IsWorkMode: true } || activityContext == ActivityContext.PomodoroWork;
+        ctx.IsPomodoroBreak = _pomodoroIntegration is { IsBreakMode: true } || activityContext == ActivityContext.PomodoroBreak;
+        ctx.IsNearWindowEdge = _windowEdge.IsNearWindowEdge;
+        ctx.IsNearTaskbar = _windowEdge.IsNearTaskbar;
+        ctx.EnableWindowPerching = _config.Config.EnableWindowPerching;
+        ctx.EnableCodingCompanionReactions = _config.Config.EnableCodingCompanionReactions;
+        ctx.EnableWeatherReactions = _config.Config.EnableWeatherReactions;
+        ctx.ReduceMotion = _config.Config.ReduceMotion;
+        ctx.EnableBlackCat = _config.Config.EnableBlackCat;
+        ctx.Affection = _stats.Stats.Affection;
+
+        if (!_config.Config.EnableWeatherReactions)
+            ctx.ActiveWeather = "";
+        else if (weatherOverride is not null)
+            ctx.ActiveWeather = weatherOverride;
+        else if (string.IsNullOrWhiteSpace(ctx.ActiveWeather))
+            ctx.ActiveWeather = ResolveLocalSeasonalWeather(DateTime.Now);
+    }
+
+    private static string ResolveLocalSeasonalWeather(DateTime localNow)
+    {
+        // LocalOnly-safe zero-network seasonal cue (winter evenings -> Snow)
+        return (localNow.Month is 12 or 1 or 2) && localNow.Hour >= 17 ? "Snow" : "";
+    }
+
+    private void InvokeOnUiThread(Action action)
+    {
+        if (_dispatcher.CheckAccess())
+            action();
+        else
+            _dispatcher.BeginInvoke(action);
+    }
+
+    public void OnPomodoroWorkStarted()
+    {
+        if (!_config.Config.EnableDesktopPet)
+            return;
+        _behavior.Context.IsPomodoroWork = true;
+        _behavior.Context.IsPomodoroBreak = false;
+        _behavior.ForceState(PetState.PomodoroFocus, 25.0, forceOverride: _behavior.CurrentState != PetState.WaveGoodbye);
+    }
+
+    public void OnPomodoroWorkFinished()
+    {
+        if (!_config.Config.EnableDesktopPet)
+            return;
+        _behavior.Context.IsPomodoroWork = false;
+        _behavior.ForceState(PetState.Celebrate, 2.2);
+        _stats.OnCelebrated();
+    }
+
+    public void OnPomodoroBreakStarted()
+    {
+        if (!_config.Config.EnableDesktopPet)
+            return;
+        _behavior.Context.IsPomodoroWork = false;
+        _behavior.Context.IsPomodoroBreak = true;
+        _behavior.ForceState(PetState.PomodoroBreak, 15.0, forceOverride: _behavior.CurrentState != PetState.WaveGoodbye);
+    }
+
+    public void OnPomodoroBreakFinished()
+    {
+        if (!_config.Config.EnableDesktopPet)
+            return;
+        _behavior.Context.IsPomodoroBreak = false;
+        _behavior.ForceState(PetState.Wave, 1.5);
+    }
+
+    public void OnTaskOrReminderCompleted()
+    {
+        if (!_config.Config.EnableDesktopPet)
+            return;
+        _behavior.ForceState(PetState.Celebrate, 2.2);
+        _stats.OnCelebrated();
+    }
+
+    public void OnNotificationReceived()
+    {
+        if (!_config.Config.EnableDesktopPet)
+            return;
+        if (_config.Config.DeferRemindersInFullscreen && _environment.IsFullscreenAppActive())
+            return;
+        _behavior.ForceState(PetState.ReactNotification, 1.8);
+    }
+
+    public void OnToolExecutionStarted()
+    {
+        if (!_config.Config.EnableDesktopPet)
+            return;
+        if (BehaviorEngine.GetPriority(_behavior.CurrentState) == StatePriority.ContextualAmbient)
+            _behavior.ForceState(PetState.HologramHack, 4.0);
+    }
+
+    public void OnFarewellRequested()
+    {
+        if (!_config.Config.EnableDesktopPet)
+            return;
+        _behavior.ForceState(PetState.WaveGoodbye, 1.2, forceOverride: true);
+        _stats.OnWaveGoodbye();
+    }
+
+    public void OnIdolDanceRequested()
+    {
+        if (!_config.Config.EnableDesktopPet)
+            return;
+        _behavior.ForceState(PetState.IdolDance, 10.0, forceOverride: _behavior.CurrentState != PetState.WaveGoodbye);
+    }
+
+    public void OnSipDrinkRequested()
+    {
+        if (!_config.Config.EnableDesktopPet)
+            return;
+        _behavior.ForceState(PetState.SipDrink, 8.0, forceOverride: _behavior.CurrentState != PetState.WaveGoodbye);
+    }
+
+    public void OnReadBookRequested()
+    {
+        if (!_config.Config.EnableDesktopPet)
+            return;
+        _behavior.ForceState(PetState.ReadBook, 10.0, forceOverride: _behavior.CurrentState != PetState.WaveGoodbye);
+    }
+
     // --- User Interactions ---
 
     public void OnLeftClick()
     {
-        if (_isDragging)
+        if (_isDragging || !_config.Config.EnableDesktopPet)
             return;
-        _behavior.ForceState(PetState.Wave, 1.5);
-        _stats.OnPetted();
-        _particles.Emit(ParticleType.Heart, PetX + SpriteSize / 2, PetY, 2);
+        RecordPetInteraction(defaultState: PetState.Wave);
     }
 
     public void OnPetHappy()
     {
-        if (_isDragging)
+        if (_isDragging || !_config.Config.EnableDesktopPet)
             return;
-        _behavior.ForceState(PetState.PetHappy, 1.5);
+        RecordPetInteraction(defaultState: PetState.PetHappy);
+    }
+
+    /// <summary>
+    /// Tracks rapid pet clicks/hovers within a 10-second rolling window.
+    /// At &gt;= 3 pets within 10s and Affection &gt;= 50, triggers <see cref="PetState.ShyBlush"/>.
+    /// </summary>
+    internal PetState RecordPetInteraction(DateTime? nowUtc = null, PetState defaultState = PetState.Wave)
+    {
+        var now = nowUtc ?? DateTime.UtcNow;
+        while (_recentPetTimestamps.Count > 0 && (now - _recentPetTimestamps.Peek()).TotalSeconds > 10.0)
+            _recentPetTimestamps.Dequeue();
+
+        _recentPetTimestamps.Enqueue(now);
+
+        if (_recentPetTimestamps.Count >= 3 && _stats.Stats.Affection >= 50)
+        {
+            _behavior.ForceState(PetState.ShyBlush, 2.0);
+            if ((now - _lastShyBlushBonusUtc).TotalSeconds >= 15.0)
+            {
+                _lastShyBlushBonusUtc = now;
+                _stats.OnShyBlush();
+            }
+            _particles.Emit(ParticleType.Heart, PetX + SpriteSize / 2, PetY, 3);
+            return PetState.ShyBlush;
+        }
+
+        _behavior.ForceState(defaultState, 1.5);
         _stats.OnPetted();
-        _particles.Emit(ParticleType.Sparkle, PetX + SpriteSize / 2, PetY, 3);
+        if (defaultState == PetState.PetHappy)
+            _particles.Emit(ParticleType.Sparkle, PetX + SpriteSize / 2, PetY, 3);
+        else
+            _particles.Emit(ParticleType.Heart, PetX + SpriteSize / 2, PetY, 2);
+        return defaultState;
     }
 
     public void OnDragStart()
     {
         _isDragging = true;
+        _windowEdge.ClearPerchedWindow();
         _behavior.ForceState(PetState.Drag);
         _physics.IsDragging = true;
         _physics.IsGravityActive = false;
@@ -704,14 +957,16 @@ public class PetViewModel : INotifyPropertyChanged
             return;
         _isDragging = false;
         _physics.EndDrag();
-        _behavior.ForceState(PetState.Idle);
+        _behavior.ForceState(PetState.Idle, forceOverride: true);
     }
 
     // --- Music ---
 
     public void OnSingRequested()
     {
-        _behavior.ForceState(PetState.Sing, 15.0);
+        if (!_config.Config.EnableDesktopPet)
+            return;
+        _behavior.ForceState(PetState.Sing, 15.0, forceOverride: _behavior.CurrentState != PetState.WaveGoodbye);
         _stats.OnSang();
         _particles.Emit(ParticleType.MusicNote, PetX + SpriteSize / 2, PetY, 3);
     }
@@ -720,17 +975,21 @@ public class PetViewModel : INotifyPropertyChanged
 
     public void OnChatRequested()
     {
+        if (!_config.Config.EnableDesktopPet)
+            return;
         _behavior.ForceState(PetState.Chat, 60.0); // long duration, user-driven
     }
 
     public void OnChatClosed()
     {
         if (_behavior.CurrentState == PetState.Chat)
-            _behavior.ForceState(PetState.Idle);
+            _behavior.ForceState(PetState.Idle, forceOverride: true);
     }
 
     public void OnPaperPlaneRequested()
     {
+        if (!_config.Config.EnableDesktopPet)
+            return;
         _behavior.ForceState(PetState.PaperPlane, 2.0);
         var bounds = _environment.GetWorkArea();
         _paperPlanes.ThrowPlane(PetX + SpriteSize / 2, PetY, bounds);
@@ -770,18 +1029,28 @@ public class PetViewModel : INotifyPropertyChanged
         {
             var state = _behavior.CurrentState;
             if (state is PetState.Wave or PetState.PetHappy or PetState.Landing
-                or PetState.PaperPlane or PetState.PetCat)
+                or PetState.PaperPlane or PetState.PetCat
+                or PetState.StretchYawn or PetState.Celebrate
+                or PetState.ShyBlush or PetState.ReactNotification)
             {
-                _behavior.ForceState(PetState.Idle);
+                var returnState = _behavior.Context.IsPomodoroWork
+                    ? PetState.PomodoroFocus
+                    : PetState.Idle;
+                _behavior.ForceState(returnState, forceOverride: true);
             }
         };
 
         _behavior.StateChanged += (state, anim) =>
         {
+            if (!_config.Config.EnableDesktopPet)
+                return;
+
             _animation.Play(anim);
             HandleStatePhysics(state);
             HandleStateMusic(state);
             HandleStateParticles(state);
+            ShowSealProp = SealPropFrame != null
+                && state is PetState.PomodoroBreak or PetState.Sleep;
         };
 
         _physics.PositionChanged += () =>
@@ -790,6 +1059,8 @@ public class PetViewModel : INotifyPropertyChanged
             PetY = _physics.Y;
             _catBehavior.OnAemeathMoved(PetX, PetY);
             _windowEdge.Update(PetX, PetY, SpriteSize);
+            _behavior.Context.IsNearWindowEdge = _windowEdge.IsNearWindowEdge;
+            _behavior.Context.IsNearTaskbar = _windowEdge.IsNearTaskbar;
         };
 
         _physics.HitGround += () =>
@@ -808,8 +1079,8 @@ public class PetViewModel : INotifyPropertyChanged
 
         _music.PlaybackEnded += () =>
         {
-            if (_behavior.CurrentState == PetState.Sing)
-                _behavior.ForceState(PetState.Idle);
+            if (_behavior.CurrentState is PetState.Sing or PetState.IdolDance)
+                _behavior.ForceState(PetState.Idle, forceOverride: true);
         };
 
         // Glitch triggers cat startled
@@ -824,18 +1095,50 @@ public class PetViewModel : INotifyPropertyChanged
             _catBehavior.OnPaperPlaneLanded(landingX);
         };
 
-        // Stats changes update behavior weights
+        // Stats changes update behavior weights (including Affection)
         _stats.StatsChanged += () =>
         {
-            _behavior.SetStatsContext(_stats.Stats.Mood, _stats.Stats.Energy);
+            _behavior.SetStatsContext(_stats.Stats.Mood, _stats.Stats.Energy, _stats.Stats.Affection);
         };
 
         // Window edge: perched window closed -> fall
         _windowEdge.PerchedWindowClosed += () =>
         {
-            _behavior.ForceState(PetState.Fall);
-            _physics.IsGravityActive = true;
-            _physics.IsFlying = false;
+            if (_behavior.CurrentState is PetState.SitWindowBar or PetState.LieOnWindow)
+            {
+                _behavior.ForceState(PetState.Fall);
+                _physics.IsGravityActive = true;
+                _physics.IsFlying = false;
+            }
+        };
+
+        // Window edge: perched window moved -> ride along synchronously
+        _windowEdge.PerchedWindowMoved += (dx, dy) =>
+        {
+            if (_behavior.CurrentState is PetState.SitWindowBar or PetState.LieOnWindow)
+            {
+                _physics.X += dx;
+                _physics.Y += dy;
+                PetX = _physics.X;
+                PetY = _physics.Y;
+            }
+        };
+
+        // Optional flight perch onto a non-fullscreen window title bar (25% chance)
+        _windowEdge.NearbyEdgeChanged += isNear =>
+        {
+            _behavior.Context.IsNearWindowEdge = isNear;
+            if (isNear
+                && _config.Config.EnableDesktopPet
+                && _config.Config.EnableWindowPerching
+                && !_config.Config.ReduceMotion
+                && _behavior.CurrentState is PetState.FlyLeft or PetState.FlyRight
+                && _windowEdge.NearbyWindowBounds.Top > 2
+                && _rng.NextDouble() < 0.25)
+            {
+                var perchState = _rng.NextDouble() < 0.5 ? PetState.SitWindowBar : PetState.LieOnWindow;
+                _behavior.ForceState(perchState, 16.0);
+            }
         };
     }
 
@@ -844,15 +1147,37 @@ public class PetViewModel : INotifyPropertyChanged
         switch (state)
         {
             case PetState.FlyRight:
+                _windowEdge.ClearPerchedWindow();
                 _physics.StartFlying(1);
                 break;
             case PetState.FlyLeft:
+                _windowEdge.ClearPerchedWindow();
                 _physics.StartFlying(-1);
                 break;
             case PetState.Fall:
             case PetState.Thrown:
+                _windowEdge.ClearPerchedWindow();
                 _physics.IsGravityActive = true;
                 _physics.IsFlying = false;
+                break;
+            case PetState.SitWindowBar:
+            case PetState.LieOnWindow:
+                _physics.StopFlying();
+                if (_windowEdge.IsNearWindowEdge && _windowEdge.NearbyWindowBounds.Top > 2)
+                {
+                    _windowEdge.SetPerchedWindow(_windowEdge.NearbyWindowHwnd, _windowEdge.NearbyWindowBounds);
+                    double anchorY = Math.Max(_physics.ScreenBounds.Top, _windowEdge.NearbyWindowBounds.Top - SpriteSize + 18);
+                    _physics.Y = anchorY;
+                    PetY = anchorY;
+                }
+                break;
+            case PetState.HideTaskbar:
+                _windowEdge.ClearPerchedWindow();
+                _physics.StopFlying();
+                var workArea = _environment.GetWorkArea();
+                double taskbarY = Math.Max(workArea.Top, workArea.Bottom - SpriteSize * 0.55);
+                _physics.Y = taskbarY;
+                PetY = taskbarY;
                 break;
             case PetState.Idle:
             case PetState.Wave:
@@ -871,13 +1196,23 @@ public class PetViewModel : INotifyPropertyChanged
             case PetState.Speaking:
             case PetState.ScreenComment:
             case PetState.Glitch:
-                _physics.StopFlying();
-                break;
-            // Window edge states: keep current physics (position-driven)
             case PetState.PeekEdge:
-            case PetState.LieOnWindow:
-            case PetState.HideTaskbar:
             case PetState.ClingEdge:
+            case PetState.StretchYawn:
+            case PetState.ReadBook:
+            case PetState.TypeOnLaptop:
+            case PetState.SipDrink:
+            case PetState.IdolDance:
+            case PetState.HologramHack:
+            case PetState.WaveGoodbye:
+            case PetState.Celebrate:
+            case PetState.PomodoroFocus:
+            case PetState.PomodoroBreak:
+            case PetState.WeatherReact:
+            case PetState.ShyBlush:
+            case PetState.SleepyNod:
+            case PetState.ReactNotification:
+                _windowEdge.ClearPerchedWindow();
                 _physics.StopFlying();
                 break;
         }
@@ -889,7 +1224,7 @@ public class PetViewModel : INotifyPropertyChanged
         {
             _music.PlayRandom();
         }
-        else if (state != PetState.Sing && _music.IsPlaying)
+        else if (state is not PetState.Sing and not PetState.IdolDance && _music.IsPlaying)
         {
             _music.Stop();
         }
@@ -906,6 +1241,7 @@ public class PetViewModel : INotifyPropertyChanged
                 _particles.Emit(ParticleType.MusicNote, cx, cy, 2);
                 break;
             case PetState.Sleep:
+            case PetState.SleepyNod:
                 _particles.Emit(ParticleType.SleepZ, cx, cy, 1);
                 break;
             case PetState.PetHappy:
@@ -914,6 +1250,54 @@ public class PetViewModel : INotifyPropertyChanged
                 break;
             case PetState.PetCat:
                 _particles.Emit(ParticleType.PawPrint, cx, cy + SpriteSize, 2);
+                break;
+            case PetState.StretchYawn:
+                _stats.OnStretchYawn();
+                _particles.Emit(ParticleType.Sparkle, cx, cy, 1);
+                break;
+            case PetState.ReadBook:
+                _particles.Emit(ParticleType.Sparkle, cx, cy, 1);
+                if (_config.Config.EnableBlackCat)
+                    _catBehavior.OnAemeathReading();
+                break;
+            case PetState.TypeOnLaptop:
+                _particles.Emit(ParticleType.Sparkle, cx, cy + SpriteSize * 0.4, 1);
+                break;
+            case PetState.SipDrink:
+                _stats.OnSippedDrink();
+                _particles.Emit(ParticleType.Steam, cx, cy + SpriteSize * 0.35, 2);
+                break;
+            case PetState.IdolDance:
+                _stats.OnIdolDanced();
+                _particles.Emit(ParticleType.MusicNote, cx, cy, 2);
+                _particles.Emit(ParticleType.Sparkle, cx, cy, 2);
+                break;
+            case PetState.HologramHack:
+                _particles.Emit(ParticleType.Sparkle, cx, cy, 2);
+                if (_config.Config.EnableGlitchEffect && !_config.Config.ReduceMotion)
+                    _glitch.TriggerPulse(250);
+                break;
+            case PetState.WaveGoodbye:
+                _particles.Emit(ParticleType.Heart, cx, cy, 2);
+                _particles.Emit(ParticleType.Sparkle, cx, cy, 2);
+                break;
+            case PetState.Celebrate:
+                _particles.Emit(ParticleType.Confetti, cx, cy, 5);
+                if (_config.Config.EnableBlackCat)
+                    _catBehavior.OnAemeathCelebrated();
+                break;
+            case PetState.PomodoroBreak:
+                _stats.OnPomodoroBreak();
+                _particles.Emit(ParticleType.Heart, cx, cy, 2);
+                break;
+            case PetState.WeatherReact:
+                var weatherParticle = string.Equals(_behavior.Context.ActiveWeather, "Snow", StringComparison.OrdinalIgnoreCase)
+                    ? ParticleType.Snowflake
+                    : ParticleType.Raindrop;
+                _particles.Emit(weatherParticle, cx, cy, 3);
+                break;
+            case PetState.ReactNotification:
+                _particles.Emit(ParticleType.AlertPing, cx, cy, 2);
                 break;
         }
     }

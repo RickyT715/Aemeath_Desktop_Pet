@@ -38,6 +38,7 @@ public partial class McpClientService : IDisposable
     private bool _disposed;
 
     public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(15);
+    public event Action<string, string>? ToolCallStarted;
 
     public McpClientService()
     {
@@ -204,6 +205,8 @@ public partial class McpClientService : IDisposable
     {
         if (!_connections.TryGetValue(serverId, out var conn))
             return JsonSerializer.Serialize(new { error = "Server not connected" });
+
+        ToolCallStarted?.Invoke(serverId, toolName);
 
         var response = await SendRequestAsync(conn, "tools/call", new
         {

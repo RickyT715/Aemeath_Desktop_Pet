@@ -135,6 +135,18 @@ public class CatBehaviorEngine
         TransitionTo(CatState.CatPurr, 3.0);
     }
 
+    public void OnAemeathReading()
+    {
+        if (_currentState == CatState.CatNap)
+            return;
+        TransitionTo(_rng.NextDouble() < 0.5 ? CatState.CatNap : CatState.CatWatch, 6.0);
+    }
+
+    public void OnAemeathCelebrated()
+    {
+        TransitionTo(CatState.CatPounce, 2.0);
+    }
+
     // --- Internal ---
 
     private void OnBehaviorTick(object? sender, EventArgs e)

@@ -19,6 +19,7 @@ public partial class PetWindow : Window
     private readonly DispatcherTimer _hoverTimer;
     private readonly DispatcherTimer _idleBubbleTimer;
     private readonly DispatcherTimer _distillationTimer;
+    private readonly DispatcherTimer _environmentContextTimer;
     private Hardcodet.Wpf.TaskbarNotification.TaskbarIcon? _trayIcon;
 
     // Child windows
@@ -30,8 +31,10 @@ public partial class PetWindow : Window
     // Particle TextBlocks pool
     private readonly Dictionary<Particle, TextBlock> _particleElements = new();
 
-    // Click-through & Pet visibility tray items
+    // Click-through, Fullscreen & Pet visibility tray items
     private bool _isClickThrough;
+    private bool _isAutoFullscreenClickThrough;
+    private bool _isFarewellInProgress;
     private MenuItem? _clickThroughTrayItem;
     private MenuItem? _petVisibleTrayItem;
 
@@ -77,6 +80,13 @@ public partial class PetWindow : Window
         };
         _distillationTimer.Tick += OnDistillationTick;
 
+        // Lightweight environment context & non-hiding fullscreen topmost safeguard (every 2s)
+        _environmentContextTimer = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromSeconds(2)
+        };
+        _environmentContextTimer.Tick += OnEnvironmentContextTick;
+
         // Bind position to window location
         _vm.PropertyChanged += (_, args) =>
         {
@@ -98,6 +108,14 @@ public partial class PetWindow : Window
             if (args.PropertyName == nameof(PetViewModel.AssistantStatus))
             {
                 Dispatcher.BeginInvoke(UpdateAssistantStatusVisuals);
+            }
+            if (args.PropertyName == nameof(PetViewModel.ShowSealProp))
+            {
+                Dispatcher.BeginInvoke(() =>
+                {
+                    if (SealPropImage != null)
+                        SealPropImage.Visibility = _vm.ShowSealProp ? Visibility.Visible : Visibility.Collapsed;
+                });
             }
         };
 
@@ -169,7 +187,10 @@ public partial class PetWindow : Window
                     if (!isFullscreenDnd)
                     {
                         if (_vm.Config.Config.EnableDesktopPet && IsVisible)
+                        {
+                            _vm.OnNotificationReceived();
                             SpeechBubbleControl.ShowMessage($"Reminder: {reminder.Title}", 8.0);
+                        }
                         try
                         {
                             var toast = new ReminderToastWindow(
@@ -216,6 +237,7 @@ public partial class PetWindow : Window
     {
         _idleBubbleTimer.Stop();
         _distillationTimer.Stop();
+        _environmentContextTimer.Stop();
         _catWindow?.Close();
         _chatWindow?.Close();
         _quickInputWindow?.Close();
@@ -346,12 +368,25 @@ public partial class PetWindow : Window
         var planeItem = new MenuItem { Header = "Throw Paper Plane" };
         planeItem.Click += (_, _) => _vm.OnPaperPlaneRequested();
 
+        // Companion Animations (V8.2)
+        var danceItem = new MenuItem { Header = "Idol Dance" };
+        danceItem.Click += (_, _) => _vm.OnIdolDanceRequested();
+
+        var sipItem = new MenuItem { Header = "Sip Tea" };
+        sipItem.Click += (_, _) => _vm.OnSipDrinkRequested();
+
+        var readItem = new MenuItem { Header = "Read Book" };
+        readItem.Click += (_, _) => _vm.OnReadBookRequested();
+
         menu.Items.Add(centerItem);
         menu.Items.Add(quickInputItem);
         menu.Items.Add(new Separator());
         menu.Items.Add(chatItem);
         menu.Items.Add(singItem);
         menu.Items.Add(planeItem);
+        menu.Items.Add(danceItem);
+        menu.Items.Add(sipItem);
+        menu.Items.Add(readItem);
         menu.Items.Add(new Separator());
 
         // Call Cat
@@ -392,25 +427,71 @@ public partial class PetWindow : Window
         settingsItem.Click += (_, _) => OpenSettings();
         menu.Items.Add(settingsItem);
 
-        // Hide
+        // Hide (graceful WaveGoodbye farewell when enabled)
         var hideItem = new MenuItem { Header = "See you later!" };
-        hideItem.Click += (_, _) =>
+        hideItem.Click += async (_, _) =>
         {
-            Hide();
-            _catWindow?.Hide();
-            _trayIcon?.ShowBalloonTip("Aemeath", "I'm still here~ Find me in the system tray!",
-                Hardcodet.Wpf.TaskbarNotification.BalloonIcon.Info);
+            await PerformGracefulFarewellAsync(() =>
+            {
+                Hide();
+                _catWindow?.Hide();
+                _trayIcon?.ShowBalloonTip("Aemeath", "I'm still here~ Find me in the system tray!",
+                    Hardcodet.Wpf.TaskbarNotification.BalloonIcon.Info);
+            });
         };
         menu.Items.Add(hideItem);
 
         menu.Items.Add(new Separator());
 
-        // Quit
+        // Quit (graceful WaveGoodbye farewell when enabled)
         var quitItem = new MenuItem { Header = "Quit" };
-        quitItem.Click += (_, _) => Application.Current.Shutdown();
+        quitItem.Click += async (_, _) =>
+        {
+            await PerformGracefulFarewellAsync(() => Application.Current.Shutdown());
+        };
         menu.Items.Add(quitItem);
 
         menu.IsOpen = true;
+    }
+
+    private async Task PerformGracefulFarewellAsync(Action finalAction)
+    {
+        if (!IsVisible
+            || !_vm.Config.Config.EnableDesktopPet
+            || !_vm.Config.Config.EnableShutdownWave)
+        {
+            finalAction();
+            return;
+        }
+
+        // Clicking hide/quit again while already waving skips immediately to finalAction
+        if (_isFarewellInProgress)
+        {
+            finalAction();
+            return;
+        }
+
+        _isFarewellInProgress = true;
+        try
+        {
+            _vm.OnFarewellRequested();
+            SpeechBubbleControl.ShowMessage("See you soon~ \u2726", 1.2);
+            using var failsafe = new CancellationTokenSource(1300);
+            try
+            {
+                await Task.Delay(1150, failsafe.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                // Hard 1.3s failsafe guarantees OS/app shutdown is never blocked
+            }
+        }
+        finally
+        {
+            _isFarewellInProgress = false;
+        }
+
+        finalAction();
     }
 
     private void OpenSettings()
@@ -429,15 +510,26 @@ public partial class PetWindow : Window
         }
     }
 
+    /// <summary>
+    /// Fullscreen non-hiding policy: desktop pet visibility is strictly governed by
+    /// <see cref="AppConfig.EnableDesktopPet"/> and NEVER auto-hidden on fullscreen games or videos.
+    /// </summary>
+    internal static bool ShouldShowDesktopPet(AppConfig config, bool isFullscreenAppActive)
+    {
+        _ = isFullscreenAppActive;
+        return config.EnableDesktopPet;
+    }
+
     private void ApplyDesktopPetVisibility(bool initialStartup)
     {
-        var petEnabled = _vm.Config.Config.EnableDesktopPet;
+        var petEnabled = ShouldShowDesktopPet(_vm.Config.Config, _vm.Environment.IsFullscreenAppActive());
         if (_petVisibleTrayItem != null)
             _petVisibleTrayItem.IsChecked = petEnabled;
 
         if (!petEnabled)
         {
             _idleBubbleTimer.Stop();
+            _environmentContextTimer.Stop();
             SpeechBubbleControl.Hide();
             SpeechBubblePopup.IsOpen = false;
             _vm.PausePetVisualEngines();
@@ -452,6 +544,8 @@ public partial class PetWindow : Window
 
         Show();
         _vm.ResumePetVisualEngines();
+        if (!_environmentContextTimer.IsEnabled)
+            _environmentContextTimer.Start();
 
         if (_vm.Config.Config.EnableBlackCat && _catWindow == null)
             CreateCatWindow();
@@ -713,6 +807,7 @@ public partial class PetWindow : Window
         {
             _workStartedTime = DateTime.Now;
             UpdateSuppressSinging();
+            _vm.OnPomodoroWorkStarted();
             _vm.ObservationBuffer.AddObservation("pomodoro",
                 $"Work session started: \"{taskTitle}\" ({duration} min)", "PomodoroWork");
             var prompt = BuildPomodoroPrompt(
@@ -720,14 +815,15 @@ public partial class PetWindow : Window
                 taskTitle, duration);
             prompt = AppendActivitySummary(prompt, DateTime.Now.AddMinutes(-5));
             var text = await GetPomodoroAiResponseAsync(prompt, OfflineResponses.PomodoroWorkStarted, taskTitle);
-            SpeechBubbleControl.ShowMessage(text, 6.0);
+            if (_vm.Config.Config.EnableDesktopPet && IsVisible)
+                SpeechBubbleControl.ShowMessage(text, 6.0);
             _lastSpeechTime = DateTime.Now;
-            _vm.OnPetHappy();
         };
 
         pomo.WorkFinished += async (taskTitle) =>
         {
             UpdateSuppressSinging();
+            _vm.OnPomodoroWorkFinished();
             _vm.ObservationBuffer.AddObservation("pomodoro",
                 $"Work session finished: \"{taskTitle}\"", "PomodoroWork");
             var prompt = BuildPomodoroPrompt(
@@ -735,10 +831,9 @@ public partial class PetWindow : Window
                 taskTitle);
             prompt = AppendActivitySummary(prompt, _workStartedTime);
             var text = await GetPomodoroAiResponseAsync(prompt, OfflineResponses.PomodoroWorkFinished, taskTitle);
-            SpeechBubbleControl.ShowMessage(text, 6.0);
+            if (_vm.Config.Config.EnableDesktopPet && IsVisible)
+                SpeechBubbleControl.ShowMessage(text, 6.0);
             _lastSpeechTime = DateTime.Now;
-            _vm.Stats.Stats.Adjust(StatType.Mood, 3);
-            _vm.Particles.Emit(ParticleType.Sparkle, _vm.PetX + _vm.SpriteSize / 2, _vm.PetY, 5);
             if (_vm.Tts.IsAvailable)
                 _ = _vm.Tts.SpeakAsync(text);
         };
@@ -746,6 +841,7 @@ public partial class PetWindow : Window
         pomo.BreakStarted += async (breakType, duration) =>
         {
             UpdateSuppressSinging();
+            _vm.OnPomodoroBreakStarted();
             _vm.ObservationBuffer.AddObservation("pomodoro",
                 $"Break started: {breakType} ({duration} min)", "PomodoroBreak");
             var prompt = BuildPomodoroPrompt(
@@ -754,7 +850,8 @@ public partial class PetWindow : Window
                 duration: duration ?? 5);
             prompt = AppendActivitySummary(prompt, DateTime.Now.AddMinutes(-5));
             var text = await GetPomodoroAiResponseAsync(prompt, OfflineResponses.PomodoroBreakStarted);
-            SpeechBubbleControl.ShowMessage(text, 5.0);
+            if (_vm.Config.Config.EnableDesktopPet && IsVisible)
+                SpeechBubbleControl.ShowMessage(text, 5.0);
             _lastSpeechTime = DateTime.Now;
             if (_vm.Tts.IsAvailable)
                 _ = _vm.Tts.SpeakAsync(text);
@@ -763,13 +860,15 @@ public partial class PetWindow : Window
         pomo.BreakFinished += async () =>
         {
             UpdateSuppressSinging();
+            _vm.OnPomodoroBreakFinished();
             _vm.ObservationBuffer.AddObservation("pomodoro",
                 "Break finished", "PomodoroBreak");
             var prompt = BuildPomodoroPrompt(
                 _vm.Config.Config.PomodoroIntegration.BreakFinishedPrompt);
             prompt = AppendActivitySummary(prompt, DateTime.Now.AddMinutes(-5));
             var text = await GetPomodoroAiResponseAsync(prompt, OfflineResponses.PomodoroBreakFinished);
-            SpeechBubbleControl.ShowMessage(text, 4.0);
+            if (_vm.Config.Config.EnableDesktopPet && IsVisible)
+                SpeechBubbleControl.ShowMessage(text, 4.0);
             _lastSpeechTime = DateTime.Now;
         };
 
@@ -785,6 +884,41 @@ public partial class PetWindow : Window
             SpeechBubbleControl.ShowMessage(text, 4.0);
             _lastSpeechTime = DateTime.Now;
         };
+    }
+
+    private void OnEnvironmentContextTick(object? sender, EventArgs e)
+    {
+        if (!_vm.Config.Config.EnableDesktopPet || !IsVisible)
+            return;
+
+        var context = ResolveActivityContext();
+        var (procName, _) = _vm.Environment.GetForegroundAppInfo();
+        var isCoding = EnvironmentDetector.IsCodingProcess(procName);
+        _vm.UpdateEnvironmentContext(context, isCoding);
+
+        // Fullscreen non-hiding safeguard: NEVER hide PetWindow on fullscreen games or videos.
+        // Instead, non-activatingly re-assert HWND_TOPMOST over borderless fullscreen windows.
+        bool isFullscreen = _vm.Environment.IsFullscreenAppActive();
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (isFullscreen && _vm.Config.Config.KeepPetAboveFullscreen && hwnd != IntPtr.Zero)
+        {
+            _vm.Environment.ReassertTopmostOverFullscreen(hwnd);
+        }
+
+        // Optional click-through pass-through during fullscreen games (never hides pet!)
+        bool shouldAutoPassThrough = isFullscreen
+            && _vm.Config.Config.AutoClickThroughInFullscreen
+            && context == ActivityContext.Gaming;
+        if (shouldAutoPassThrough != _isAutoFullscreenClickThrough)
+        {
+            _isAutoFullscreenClickThrough = shouldAutoPassThrough;
+            if (hwnd != IntPtr.Zero)
+            {
+                bool effectiveClickThrough = _isClickThrough || _isAutoFullscreenClickThrough;
+                Win32Api.SetClickThrough(hwnd, effectiveClickThrough);
+                ClickThroughIndicator.Visibility = effectiveClickThrough ? Visibility.Visible : Visibility.Collapsed;
+            }
+        }
     }
 
     private void UpdateSuppressSinging()
@@ -870,6 +1004,11 @@ public partial class PetWindow : Window
         ParticleType.SleepZ => new SolidColorBrush(Color.FromRgb(0xA8, 0xE0, 0xF0)),
         ParticleType.PawPrint => new SolidColorBrush(Color.FromRgb(0x2D, 0x2D, 0x3D)),
         ParticleType.FurPuff => new SolidColorBrush(Color.FromRgb(0xE8, 0xE8, 0xF0)),
+        ParticleType.Steam => new SolidColorBrush(Color.FromRgb(0xFF, 0xF4, 0xE9)),
+        ParticleType.Confetti => new SolidColorBrush(Color.FromRgb(0xF5, 0xE0, 0x6D)),
+        ParticleType.Snowflake => new SolidColorBrush(Color.FromRgb(0xA8, 0xE0, 0xF0)),
+        ParticleType.Raindrop => new SolidColorBrush(Color.FromRgb(0x5C, 0xB8, 0xE6)),
+        ParticleType.AlertPing => new SolidColorBrush(Color.FromRgb(0x7A, 0xEA, 0xF7)),
         _ => Brushes.White,
     };
 
@@ -948,7 +1087,8 @@ public partial class PetWindow : Window
         // Don't show bubble during certain states
         var state = _vm.CurrentState;
         if (state is PetState.Drag or PetState.Thrown or PetState.Fall
-            or PetState.Chat or PetState.Sleep or PetState.Speaking)
+            or PetState.Chat or PetState.Sleep or PetState.Speaking
+            or PetState.WaveGoodbye or PetState.PomodoroFocus)
             return;
 
         // Try screen awareness commentary first
@@ -1127,7 +1267,10 @@ public partial class PetWindow : Window
         settingsTrayItem.Click += (_, _) => OpenSettings();
 
         var quitItem = new MenuItem { Header = "Quit" };
-        quitItem.Click += (_, _) => Application.Current.Shutdown();
+        quitItem.Click += async (_, _) =>
+        {
+            await PerformGracefulFarewellAsync(() => Application.Current.Shutdown());
+        };
 
         trayMenu.Items.Add(centerTrayItem);
         trayMenu.Items.Add(quickTrayItem);

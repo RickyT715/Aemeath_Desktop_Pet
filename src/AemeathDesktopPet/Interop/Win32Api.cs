@@ -22,12 +22,14 @@ internal static class Win32Api
     public const int SW_HIDE = 0;
     public const int SW_SHOW = 5;
 
-    // SetWindowPos flags
+    // SetWindowPos special insert-after handles & flags
+    public static readonly IntPtr HWND_TOPMOST = new(-1);
     public const uint SWP_NOMOVE = 0x0002;
     public const uint SWP_NOSIZE = 0x0001;
     public const uint SWP_NOZORDER = 0x0004;
     public const uint SWP_NOACTIVATE = 0x0010;
     public const uint SWP_FRAMECHANGED = 0x0020;
+    public const uint SWP_NOOWNERZORDER = 0x0200;
 
     public delegate void WinEventDelegate(
         IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
