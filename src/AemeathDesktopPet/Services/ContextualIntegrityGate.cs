@@ -57,7 +57,7 @@ public static class ReversiblePseudonymizer
         RegexMatchTimeout);
 
     private const string AmountCurrencyPrefixOpt = @"(?:(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])|\$|¥|￥|€|£)[ \t]{0,3})?";
-    private const string AmountNumberCore = @"(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?";
+    private const string AmountNumberCore = @"(?<![\d,，])\d(?:[,，]?\d){0,15}(?:[.．]\d{1,4})?";
     private const string AmountPostfixSymbolOrIso = @"(?:(?:\$|¥|￥|€|£|(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])))(?![ \t]{0,3}\d))";
     private const string AmountUnitSuffixOpt = @"(?:[ \t]{0,2}(?:[kKmMwW](?![A-Za-z])|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|英镑|日元|港币|" + AmountPostfixSymbolOrIso + @"))?";
     private const string AmountRangeTailOpt =
@@ -70,7 +70,7 @@ public static class ReversiblePseudonymizer
     private static readonly Regex KeywordAmountRegex = new(
         @"(?<prefix>(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|预算|奖金|补贴|年终奖|分红|结余|存款|积蓄|房贷|车贷|负债|欠款|信用卡账单|资产|股票持仓|理财|报税|税前|税后|银行账户|"
         + @"\bnet[ \t]{1,3}worth\b|\bsalar(?:y|ies)\b|\bincomes?\b|\bbudgets?\b|\bwages?\b|\bearnings?\b|\bpay\b|\bcompensation\b|\bbonus(?:es)?\b|\bsavings?\b|\bmortgages?\b|\bdebts?\b|\bloans?\b)"
-        + @"(?:[ \t]{0,3}(?:大约是|大概是|约为|大约|大概|左右|是|为|约|有|达|：|:|=|≈|~|[-–—~～至到]|\b(?:is|are|was|were|of|around|about|approx|approximately|roughly|nearly|at|to)\b\.?)){0,4}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?)"
+        + @"(?:[ \t]{0,3}(?:大约是|大概是|约为|大约|大概|左右|是|为|约|有|达|：|:|=|≈|~|[-–—~～至到]|\b(?:is|are|was|were|of|around|about|approx|approximately|roughly|nearly|at|to)\b\.?)){0,4}[ \t]{0,3}(?:(?:\r?\n|\r)[ \t]{0,3})?)"
         + @"(?<amount>"
         + AmountCurrencyPrefixOpt + AmountNumberCore + AmountUnitSuffixOpt
         + AmountRangeTailOpt
@@ -104,16 +104,24 @@ public static class ReversiblePseudonymizer
     // are also masked without clobbering calendar years or room numbers in non-keyword sentences.
     private static readonly Regex FinanceKeywordContextRegex = new(
         @"(?i)(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|奖金|补贴|年终奖|分红|结余|存款|积蓄|房贷|车贷|负债|欠款|信用卡账单|资产|股票持仓|理财|报税|税前|税后|银行账户|"
-        + @"预算(?:[ \t]{0,3}(?:大约是|大概是|约为|大约|大概|左右|是|为|约|有|达|到|至|[:：=~≈～\-–—])){0,3}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}\d|"
+        + @"预算(?:[ \t]{0,3}(?:大约是|大概是|约为|大约|大概|左右|是|为|约|有|达|到|至|[:：=~≈～\-–—])){0,3}[ \t]{0,3}(?:(?:\r?\n|\r)[ \t]{0,3})?(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}(?:\d|\[REDACTED_(?:PHONE|SSN)\])|"
         + @"\b(?:net[ \t]{1,3}worth|monthly[ \t]{1,3}budgets?|salar(?:y|ies)|incomes?|wages?|earnings?|compensation|bonus(?:es)?|savings?|mortgages?|debts?|loans?)\b|"
-        + @"\b(?:budgets?|pay)\b(?:[ \t]{0,3}(?:\b(?:is|are|was|were|of|around|about|approx|approximately|roughly|nearly|at|to)\b\.?|[:：=~≈～\-–—])){0,3}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}\d)",
+        + @"\b(?:budgets?|pay)\b[ \t]{1,3}\b(?:is|are|was|were)\b|"
+        + @"\b(?:budgets?|pay)\b(?:[ \t]{0,3}(?:\b(?:is|are|was|were|of|around|about|approx|approximately|roughly|nearly|at|to)\b\.?|[:：=~≈～\-–—])){0,3}[ \t]{0,3}(?:(?:\r?\n|\r)[ \t]{0,3})?(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}(?:\d|\[REDACTED_(?:PHONE|SSN)\]))",
         RegexOptions.Compiled,
         RegexMatchTimeout);
 
     private static readonly Regex StandaloneFinanceAmountRegex = new(
-        @"(?<![\dA-Za-z_.,/\-])\d(?:,?\d){1,15}(?:\.\d{1,4})?(?:[ \t]{0,2}(?:[kKmMwW](?![A-Za-z])|万|千))?(?![\dA-Za-z_/\-])",
+        @"(?<![\dA-Za-z_.,，．/\-])(?:(?:\d(?:[,，]?\d){1,15}(?:[.．]\d{1,4})?|\d[.．]\d{1,4})(?:[ \t]{0,2}(?:[kKmMwW](?![A-Za-z])|万|千))?|\d[ \t]{0,2}(?:[kKmMwW](?![A-Za-z])|万|千))(?![\dA-Za-z_/\-])",
         RegexOptions.Compiled,
         RegexMatchTimeout);
+
+    internal static bool HasFinanceKeywordContext(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return false;
+        return FinanceKeywordContextRegex.IsMatch(PrivacySensitivityClassifier.CollapseHorizontalWhitespace(text));
+    }
 
     internal static bool HasFinanceContinuationAmount(string? text)
     {
@@ -185,10 +193,10 @@ public static class ReversiblePseudonymizer
     /// so FTS5 and dense vector indexing can recall relevant L2 constraints on-device
     /// WITHOUT writing raw PII (names, phones, addresses, exact salaries) into plaintext columns.
     /// </summary>
-    public static string BuildSafeSearchSummary(string plaintext, IReadOnlyList<string> scopes)
+    public static string BuildSafeSearchSummary(string plaintext, IReadOnlyList<string> scopes, bool forceFinanceContext = false)
     {
         var tempMap = new PseudonymMap();
-        var scrubbed = Pseudonymize(plaintext, tempMap);
+        var scrubbed = Pseudonymize(plaintext, tempMap, forceFinanceContext: forceFinanceContext);
 
         // Strip placeholder brackets so FTS/vector index keeps pure semantic terms without leaking identifiers
         scrubbed = PlaceholderStripRegex.Replace(scrubbed, " ");

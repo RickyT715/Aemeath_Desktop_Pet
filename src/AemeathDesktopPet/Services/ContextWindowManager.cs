@@ -557,10 +557,11 @@ public sealed class ContextWindowManager
         var summaryText = requireSafeHistory
             ? ScrubTextForCloudHistory(compaction.SummaryMarkdown, isWorkMode, historyPseudonymMap)
             : compaction.SummaryMarkdown;
-        // V8.1.1 Round 5 P1-05: Emit compacted summaries as unprivileged "user" role (matching Rust context.rs)
+        // V8.1.1 Round 11 P1-05: Emit compacted summaries strictly as Spotlighted unprivileged "user" role
+        var body = $"[Anchored Thread Context Snapshot · ×{compaction.CompactionCount}]\n{summaryText}";
         return new ChatMessage(
             "user",
-            $"[Anchored Thread Context Snapshot · ×{compaction.CompactionCount}]\n{summaryText}");
+            WrapUntrustedData("conversation_compaction_summary", body));
     }
 
     /// <summary>
@@ -572,12 +573,16 @@ public sealed class ContextWindowManager
         if (string.IsNullOrWhiteSpace(text))
             return "";
 
+        // V8.1.1 Round 11 P0-02: Evaluate raw finance context BEFORE ContextCaptureService.RedactSensitiveText
+        // so phone-shaped large amounts (e.g. "My pay is USD 1000000000 (previously 8200)") keep finance context!
+        var rawHasFinance = ReversiblePseudonymizer.HasFinanceKeywordContext(text);
         var (redacted, _) = ContextCaptureService.RedactSensitiveText(text);
         var effectiveMap = map ?? new PseudonymMap();
-        var pseudonymized = ReversiblePseudonymizer.Pseudonymize(redacted, effectiveMap);
+        var pseudonymized = ReversiblePseudonymizer.Pseudonymize(redacted, effectiveMap, forceFinanceContext: rawHasFinance);
 
         if (isWorkMode)
         {
+            var rawCls = PrivacySensitivityClassifier.Classify(text, category: null, explicitTier: null);
             var preCls = PrivacySensitivityClassifier.Classify(redacted, category: null, explicitTier: null);
             var postCls = PrivacySensitivityClassifier.Classify(pseudonymized, category: null, explicitTier: null);
             var hasOptionBPlaceholder =
@@ -588,6 +593,7 @@ public sealed class ContextWindowManager
                 pseudonymized.Contains("[ORG_", StringComparison.Ordinal);
 
             if (hasOptionBPlaceholder ||
+                rawCls.Tier >= MemorySensitivityTier.L2_SensitivePrivate ||
                 preCls.Tier >= MemorySensitivityTier.L2_SensitivePrivate ||
                 postCls.Tier >= MemorySensitivityTier.L2_SensitivePrivate)
             {
@@ -671,7 +677,8 @@ public sealed class ContextWindowManager
 
         if (hasMemory)
         {
-            sb.AppendLine(dynamicMemoryBlock!.Trim());
+            // V8.1.1 Round 11 P1-05: Spotlight recalled/pinned memory blocks in user turn tail
+            sb.AppendLine(WrapUntrustedData("recalled_memory", dynamicMemoryBlock!.Trim(), turnNonce));
         }
 
         if (attachments is { Count: > 0 })

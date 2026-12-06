@@ -3756,3 +3756,120 @@ def test_r10_four_spaces_fullwidth_10digit_and_runtime_exception_tainted(
             llm_base_url=orig_url,
             incognito_agent=orig_incog,
         )
+
+
+def test_r11_cr_preservation_fullwidth_decimal_comma_and_exact_scope_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Astra R11 P0-01/P0-05/P0-06: lone CR keeps L2 finance classification and attached-host
+    delegation (zero memory_items/memory_fts writes); fullwidth decimal/comma amounts scrub
+    cleanly; and scope lists match C#/Rust exactly (no spurious 'personal' on dining)."""
+    import httpx
+
+    db_path = tmp_path / "assistant.db"
+    _init_canonical_db(db_path)
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts "
+        "USING fts5(memory_id UNINDEXED, content_text)"
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setenv("AEMEATH_DATA_DIR", str(tmp_path))
+
+    settings = get_settings()
+    orig_token = settings.wpf_internal_token
+    orig_port = settings.wpf_internal_port
+    host_posts: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "status": "queued",
+                "proposal_id": f"prop-{len(host_posts)}",
+                "sensitivity_tier": "L2",
+                "is_encrypted": True,
+            }
+
+    def _fake_post(self: Any, url: str, **kwargs: Any) -> _FakeResp:
+        host_posts.append({"url": url, "json": kwargs.get("json")})
+        return _FakeResp()
+
+    try:
+        # 1. Attached host mode: lone \r between words AND between keyword & amount MUST
+        #    classify L2/finance, delegate to host endpoint, and write 0 rows to memory_items/FTS!
+        settings.wpf_internal_token = "r11-host-tok"
+        settings.wpf_internal_port = 18999
+        monkeypatch.setattr(httpx.Client, "post", _fake_post)
+
+        for cr_text in (
+            "My\rpay ～ 9500 (previously 8200)",
+            "My pay\r9500 (previously 8200)",
+        ):
+            assert _classify_sensitivity(cr_text, "facts") == "L2", cr_text
+            assert "finance" in _infer_scope_tags(cr_text, "facts"), cr_text
+            res = json.loads(save_memory.invoke({"content": cr_text, "category": "facts"}))
+            assert res["status"] == "pending_confirmation", (cr_text, res)
+            assert res["tier"] == "L2", (cr_text, res)
+
+        assert len(host_posts) == 2
+        conn = sqlite3.connect(str(db_path))
+        assert conn.execute("SELECT COUNT(*) FROM memory_items").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM memory_fts").fetchone()[0] == 0
+        conn.close()
+
+        # 2. Standalone mode: fullwidth comma/decimal & shorthand units mask completely
+        settings.wpf_internal_token = ""
+        standalone_cases = [
+            ("USD ９，５００．５", ("９", "５００", "５")),
+            ("９，５００．５ 元", ("９", "５００", "５")),
+            ("My pay is 9500 (previously ８．５)", ("9500", "８．５")),
+            ("My pay is 9500 (previously 8k)", ("9500", "8k")),
+            ("My\rpay ～ 9500 (previously 8200)", ("9500", "8200")),
+        ]
+        for text, forbidden in standalone_cases:
+            assert _classify_sensitivity(text, "facts") == "L2", text
+            assert "finance" in _infer_scope_tags(text, "facts"), text
+            res = json.loads(save_memory.invoke({"content": text, "category": "facts"}))
+            assert res["status"] == "pending_confirmation", (text, res)
+            assert res["tier"] == "L2", (text, res)
+            for tok in forbidden:
+                assert tok not in json.dumps(res, ensure_ascii=False)
+
+        conn = sqlite3.connect(str(db_path))
+        rows = conn.execute(
+            "SELECT proposed_content, sensitivity_tier FROM pending_memory_proposals"
+        ).fetchall()
+        assert conn.execute("SELECT COUNT(*) FROM memory_items").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM memory_fts").fetchone()[0] == 0
+        conn.close()
+        assert len(rows) == 5
+        for preview, tier in rows:
+            assert tier == "L2"
+            for tok in ("９", "５００", "８．５", "8k", "9500", "8200"):
+                assert tok not in preview
+
+        # Direct preview masking of "My pay is (previously ８．５)" (matches C# & Rust!)
+        assert "８．５" not in _mask_l2_pii_summary("My pay is (previously ８．５)")
+
+        # Non-regression on non-keyword currency sentences (preserve year & room numbers)
+        year_masked = _mask_l2_pii_summary("In 2026 USD 42000")
+        assert "2026" in year_masked and "42000" not in year_masked
+        room_masked = _mask_l2_pii_summary("Room 500 £250")
+        assert "Room 500" in room_masked and "250" not in room_masked
+
+        # 3. Exact 3-way scope parity (no spurious 'personal' on dining!)
+        assert _infer_scope_tags("我喜欢吃海鲜", "facts") == ["dining"]
+        assert _classify_sensitivity("健康", "facts") == "L0"
+        assert _infer_scope_tags("健康", "facts") == ["health"]
+        assert _classify_sensitivity("OK", "medical") == "L2"
+        assert _infer_scope_tags("OK", "medical") == ["health"]
+    finally:
+        settings.wpf_internal_token = orig_token
+        settings.wpf_internal_port = orig_port

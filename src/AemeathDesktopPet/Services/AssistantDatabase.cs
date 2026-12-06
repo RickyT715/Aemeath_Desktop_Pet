@@ -792,10 +792,12 @@ public sealed class AssistantDatabase : IDisposable
             text = text[leadingMatch.Length..].TrimStart();
         }
 
-        // V8.1.1 Round 9 P0-09: When the legacy row is finance-scoped (either via the stripped
-        // "[finance]" prefix or its sanitized `scope_tags`), force secondary standalone finance
-        // amount scrubbing so v9 remnants like "[finance] My pay is (previously 8200)" strip 8200!
-        var isFinanceRow = preservedScopes.Contains("finance", StringComparer.OrdinalIgnoreCase)
+        // V8.1.1 Round 9/11 P0-09: Detect finance context BEFORE generic phone redaction (so 10-digit
+        // amounts like "My pay is USD 1000000000 (previously 8200)" keep finance context even on legacy
+        // "[general]" rows), AND honor stripped "[finance]" prefix or sanitized `scope_tags`!
+        var rawHasFinance = ReversiblePseudonymizer.HasFinanceKeywordContext(text);
+        var isFinanceRow = rawHasFinance
+            || preservedScopes.Contains("finance", StringComparer.OrdinalIgnoreCase)
             || (knownScopes?.Contains("finance", StringComparer.OrdinalIgnoreCase) == true);
 
         var (redacted, _) = ContextCaptureService.RedactSensitiveText(text);

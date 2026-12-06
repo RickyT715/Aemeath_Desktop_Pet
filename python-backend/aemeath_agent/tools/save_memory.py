@@ -67,7 +67,7 @@ _EN_FINANCE_FILLER = (
 )
 _CN_FINANCE_FILLER = r"(?:大约是|大概是|约为|大约|大概|左右|是|为|约|有|达|[:：=~≈～\-–—至到])"
 _AMOUNT_CURRENCY_OPT = r"(?:" + _PREFIX_CURRENCY + r"[ \t]{0,3})?"
-_AMOUNT_NUMBER = r"(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?"
+_AMOUNT_NUMBER = r"(?<![\d,，])\d(?:[,，]?\d){0,15}(?:[.．]\d{1,4})?"
 _AMOUNT_SUFFIX_OPT = (
     r"(?:[ \t]{0,2}(?:万元|万块|千元|块钱|人民币|美元|欧元|英镑|日元|港币|"
     + _POSTFIX_SYMBOL_OR_ISO
@@ -99,7 +99,7 @@ _L2_PATTERN = re.compile(
     + _CN_FINANCE_KEYWORDS_STRICT
     + r"|预算(?:[ \t]{0,3}"
     + _CN_FINANCE_FILLER
-    + r"){0,3}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?"
+    + r"){0,3}[ \t]{0,3}(?:(?:\r?\n|\r)[ \t]{0,3})?"
     + _AMOUNT_CURRENCY_OPT
     + r"\d|"
     r"家庭住址|住址|住在|手机号|我叫[\u4e00-\u9fffA-Za-z]{2,8}|"
@@ -108,11 +108,11 @@ _L2_PATTERN = re.compile(
     + _EN_FINANCE_KEYWORDS_STRICT
     + r"|(?<![A-Za-z])(?:budgets?|pay)(?![A-Za-z])(?:[ \t]{0,3}(?:"
     + _EN_FINANCE_FILLER
-    + r"|[:：=~≈～\-–—])){0,3}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?"
+    + r"|[:：=~≈～\-–—])){0,3}[ \t]{0,3}(?:(?:\r?\n|\r)[ \t]{0,3})?"
     + _AMOUNT_CURRENCY_OPT
     + r"\d|"
     + _PREFIX_CURRENCY
-    + r"[ \t]{0,3}\d(?:,?\d){0,15}|"
+    + r"[ \t]{0,3}\d(?:[,，]?\d){0,15}|"
     + _AMOUNT_NUMBER
     + r"[ \t]{0,3}"
     + _POSTFIX_L2_CURRENCY
@@ -151,7 +151,7 @@ _FINANCE_SCOPE_RE = re.compile(
     + r"|(?<![A-Za-z])(?:budgets?|finance|expenses?|tax(?:es)?)(?![A-Za-z])|"
     r"(?<![A-Za-z])pay(?![A-Za-z])(?:[ \t]{0,3}(?:"
     + _EN_FINANCE_FILLER
-    + r"|[:：=~≈～\-–—])){0,3}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?"
+    + r"|[:：=~≈～\-–—])){0,3}[ \t]{0,3}(?:(?:\r?\n|\r)[ \t]{0,3})?"
     + _AMOUNT_CURRENCY_OPT
     + r"\d|"
     + _PREFIX_CURRENCY
@@ -210,7 +210,7 @@ _KEYWORD_AMOUNT_RE = re.compile(
     + r"|"
     + _EN_FINANCE_FILLER
     + r")){0,3}"
-    r"[ \t]{0,3}(?:\r?\n[ \t]{0,3})?)"
+    r"[ \t]{0,3}(?:(?:\r?\n|\r)[ \t]{0,3})?)"
     + _AMOUNT_CURRENCY_OPT
     + _AMOUNT_NUMBER
     + _AMOUNT_SUFFIX_OPT
@@ -239,19 +239,23 @@ _FINANCE_KEYWORD_CONTEXT_RE = re.compile(
     + _CN_FINANCE_KEYWORDS_STRICT
     + r"|预算(?:[ \t]{0,3}"
     + _CN_FINANCE_FILLER
-    + r"){0,3}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?"
+    + r"){0,3}[ \t]{0,3}(?:(?:\r?\n|\r)[ \t]{0,3})?"
     + _AMOUNT_CURRENCY_OPT
     + r"\d|"
     + _EN_FINANCE_KEYWORDS_STRICT
+    + r"|(?<![A-Za-z])(?:budgets?|pay)(?![A-Za-z])[ \t]{1,3}\b(?:is|are|was|were)\b"
     + r"|(?<![A-Za-z])(?:budgets?|pay)(?![A-Za-z])(?:[ \t]{0,3}(?:"
     + _EN_FINANCE_FILLER
-    + r"|[:：=~≈～\-–—])){0,3}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?"
+    + r"|[:：=~≈～\-–—])){0,3}[ \t]{0,3}(?:(?:\r?\n|\r)[ \t]{0,3})?"
     + _AMOUNT_CURRENCY_OPT
     + r"\d)"
 )
 _STANDALONE_FINANCE_AMOUNT_RE = re.compile(
-    r"(?<![\dA-Za-z_.,/\-])\d(?:,?\d){1,15}(?:\.\d{1,4})?"
-    r"(?:[ \t]{0,2}(?:[kKmMwW](?![A-Za-z])|万|千))?(?![\dA-Za-z_/\-])"
+    r"(?<![\dA-Za-z_.,，．/\-])"
+    r"(?:(?:\d(?:[,，]?\d){1,15}(?:[.．]\d{1,4})?|\d[.．]\d{1,4})"
+    r"(?:[ \t]{0,2}(?:[kKmMwW](?![A-Za-z])|万|千))?"
+    r"|\d[ \t]{0,2}(?:[kKmMwW](?![A-Za-z])|万|千))"
+    r"(?![\dA-Za-z_/\-])"
 )
 _CN_ORG_RE = re.compile(r"[\u4e00-\u9fff]{2,10}(?:医院|诊所|银行|有限公司|股份有限公司|集团)")
 
@@ -320,10 +324,8 @@ def _collapse_horizontal_whitespace(text: str) -> str:
     out: list[str] = []
     prev_space = False
     for ch in text:
-        if ch == "\r":
-            continue
-        if ch == "\n":
-            out.append("\n")
+        if ch in ("\r", "\n"):
+            out.append(ch)
             prev_space = False
             continue
         if ch in (" ", "\t", "\u00a0", "\u3000"):
@@ -413,8 +415,9 @@ def _infer_scope_tags(content: str, category: str = "") -> list[str]:
         _add("finance")
     if cat in ("identity", "name") or _IDENTITY_SCOPE_RE.search(text):
         _add("identity")
-    if cat in ("preference", "preferences", "hobby", "lifestyle") or _PERSONAL_SCOPE_RE.search(
-        text
+    if not scopes and (
+        cat in ("preference", "preferences", "hobby", "lifestyle")
+        or _PERSONAL_SCOPE_RE.search(text)
     ):
         _add("personal")
 

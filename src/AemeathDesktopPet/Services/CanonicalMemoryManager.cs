@@ -574,8 +574,10 @@ public sealed partial class CanonicalMemoryManager
         if (string.IsNullOrWhiteSpace(content))
             return null;
 
-        var (safeContent, _) = ContextCaptureService.RedactSensitiveText(content.Trim());
-        var classification = PrivacySensitivityClassifier.Classify(safeContent, category, sensitivityTier);
+        var rawTrimmed = content.Trim();
+        var rawHasFinance = ReversiblePseudonymizer.HasFinanceKeywordContext(rawTrimmed);
+        var (safeContent, _) = ContextCaptureService.RedactSensitiveText(rawTrimmed);
+        var classification = PrivacySensitivityClassifier.ClassifyRawAndRedacted(rawTrimmed, safeContent, category, sensitivityTier);
         var tierCode = MemorySensitivityHelper.ToCode(classification.Tier);
 
         // L3 secrets NEVER belong in plaintext/vector memory_items: redirect safely to L3 Knowledge Vault
@@ -597,7 +599,7 @@ public sealed partial class CanonicalMemoryManager
         var resolvedImportance = importance ?? Math.Max(ResolveDefaultImportance(category, provenance), classification.DefaultImportance);
         var isSensitiveL2 = classification.Tier == MemorySensitivityTier.L2_SensitivePrivate && _crypto != null;
         var searchSummary = isSensitiveL2
-            ? ReversiblePseudonymizer.BuildSafeSearchSummary(safeContent, classification.Scopes)
+            ? ReversiblePseudonymizer.BuildSafeSearchSummary(safeContent, classification.Scopes, forceFinanceContext: rawHasFinance)
             : "";
         var entities = ExtractEntities(isSensitiveL2 ? searchSummary : safeContent);
         var contentHash = MemoryCryptoService.ComputeNormalizedContentHash(safeContent);
@@ -728,14 +730,16 @@ public sealed partial class CanonicalMemoryManager
         if (string.IsNullOrWhiteSpace(content))
             return (null, "ignored");
 
-        var (safeContent, _) = ContextCaptureService.RedactSensitiveText(content.Trim());
+        var rawTrimmed = content.Trim();
+        var rawHasFinance = ReversiblePseudonymizer.HasFinanceKeywordContext(rawTrimmed);
+        var (safeContent, _) = ContextCaptureService.RedactSensitiveText(rawTrimmed);
         var incomingHash = MemoryCryptoService.ComputeNormalizedContentHash(safeContent);
         var resolvedKey = SlotKeyResolver.ResolveSlotKey(safeContent, memoryKey, category);
         var incomingPolarity = LocalSemanticHashEmbedder.DetectTextPolarity(safeContent);
-        var classification = PrivacySensitivityClassifier.Classify(safeContent, category, sensitivityTier);
+        var classification = PrivacySensitivityClassifier.ClassifyRawAndRedacted(rawTrimmed, safeContent, category, sensitivityTier);
         var isIncomingL2 = classification.Tier == MemorySensitivityTier.L2_SensitivePrivate;
         var incomingSummary = isIncomingL2
-            ? ReversiblePseudonymizer.BuildSafeSearchSummary(safeContent, classification.Scopes)
+            ? ReversiblePseudonymizer.BuildSafeSearchSummary(safeContent, classification.Scopes, forceFinanceContext: rawHasFinance)
             : "";
         var active = _db.ListMemoryItems("active", null);
 
@@ -769,7 +773,7 @@ public sealed partial class CanonicalMemoryManager
                 string.Equals(m.MemoryKey.Trim(), resolvedKey, StringComparison.OrdinalIgnoreCase));
             if (sameKey != null)
             {
-                var evolved = SupersedeMemoryInternal(sameKey.Id, safeContent, category, sensitivityTier, speakerSource, out persistedItem);
+                var evolved = SupersedeMemoryInternal(sameKey.Id, rawTrimmed, category, sensitivityTier, speakerSource, out persistedItem);
                 return evolved != null ? (evolved, "superseded") : (null, "blocked");
             }
         }
@@ -792,12 +796,12 @@ public sealed partial class CanonicalMemoryManager
                               && string.Equals(sameSummaryL2.MemoryKey.Trim(), resolvedKey, StringComparison.OrdinalIgnoreCase);
                 if (sameKey)
                 {
-                    var evolved = SupersedeMemoryInternal(sameSummaryL2.Id, safeContent, category, sensitivityTier, speakerSource, out persistedItem);
+                    var evolved = SupersedeMemoryInternal(sameSummaryL2.Id, rawTrimmed, category, sensitivityTier, speakerSource, out persistedItem);
                     return evolved != null ? (evolved, "superseded") : (null, "blocked");
                 }
 
                 QueuePendingProposal(
-                    proposedContent: safeContent,
+                    proposedContent: rawTrimmed,
                     category: category,
                     memoryType: memoryType ?? classification.SuggestedMemoryType,
                     memoryKey: resolvedKey,
@@ -819,7 +823,7 @@ public sealed partial class CanonicalMemoryManager
             if (existingAllergy != null)
             {
                 QueuePendingProposal(
-                    proposedContent: safeContent,
+                    proposedContent: rawTrimmed,
                     category: category,
                     memoryType: memoryType ?? classification.SuggestedMemoryType,
                     memoryKey: "",
@@ -860,7 +864,7 @@ public sealed partial class CanonicalMemoryManager
         }
 
         var added = AddMemoryInternal(
-            safeContent, category, resolvedKey, provenance, "active", null,
+            rawTrimmed, category, resolvedKey, provenance, "active", null,
             memoryType, importance, sensitivityTier, ttlDays, speakerSource, isPinned: false, out persistedItem,
             autoSupersedeSameSlot: true);
         return added != null ? (added, "added") : (null, "blocked");
@@ -885,14 +889,14 @@ public sealed partial class CanonicalMemoryManager
                 return false;
 
             var rawTrimmed = newContent.Trim();
+            var rawHasFinance = ReversiblePseudonymizer.HasFinanceKeywordContext(rawTrimmed);
             var (safeContent, _) = ContextCaptureService.RedactSensitiveText(rawTrimmed);
             var effectiveCategory = string.IsNullOrWhiteSpace(newCategory) ? existing.Category : newCategory;
 
-            // V8.1 P0-03: Classify NEW content FIRST with explicitTier: null (both raw & redacted so L3 secrets
-            // cannot slip past redaction). Never downgrade protection unless explicitly authorized!
-            var rawAutoClass = PrivacySensitivityClassifier.Classify(rawTrimmed, effectiveCategory, explicitTier: null);
-            var safeAutoClass = PrivacySensitivityClassifier.Classify(safeContent, effectiveCategory, explicitTier: null);
-            var autoTier = (MemorySensitivityTier)Math.Max((int)rawAutoClass.Tier, (int)safeAutoClass.Tier);
+            // V8.1 P0-03 & V8.1.1 Round 11: Classify BOTH raw & redacted content FIRST with explicitTier: null
+            // so phone/secret redaction cannot downgrade L2/L3 tier or erase finance/contact scopes!
+            var mergedAutoClass = PrivacySensitivityClassifier.ClassifyRawAndRedacted(rawTrimmed, safeContent, effectiveCategory, explicitTier: null);
+            var autoTier = mergedAutoClass.Tier;
             if (autoTier == MemorySensitivityTier.L3_VaultSecret)
             {
                 _db.AppendAudit("memory", "edit_l3_blocked", "blocked", $"id={id}");
@@ -926,7 +930,7 @@ public sealed partial class CanonicalMemoryManager
             }
 
             var tierCode = MemorySensitivityHelper.ToCode(effectiveTier);
-            var classification = safeAutoClass;
+            var classification = mergedAutoClass;
 
             // Fail-closed if an L2 edit cannot be encrypted at rest
             if (effectiveTier == MemorySensitivityTier.L2_SensitivePrivate && _crypto == null)
@@ -948,7 +952,7 @@ public sealed partial class CanonicalMemoryManager
             CanonicalMemoryItem diskItem;
             if (effectiveTier == MemorySensitivityTier.L2_SensitivePrivate && _crypto != null)
             {
-                var summary = ReversiblePseudonymizer.BuildSafeSearchSummary(safeContent, classification.Scopes);
+                var summary = ReversiblePseudonymizer.BuildSafeSearchSummary(safeContent, classification.Scopes, forceFinanceContext: rawHasFinance);
                 existing.Content = safeContent;
                 existing.EntitiesJson = JsonSerializer.Serialize(ExtractEntities(summary));
                 diskItem = _crypto.PrepareForEncryptedStorage(existing, summary);
@@ -1027,13 +1031,14 @@ public sealed partial class CanonicalMemoryManager
             return null;
 
         var rawTrimmed = newContent.Trim();
+        var rawHasFinance = ReversiblePseudonymizer.HasFinanceKeywordContext(rawTrimmed);
         var (safeContent, _) = ContextCaptureService.RedactSensitiveText(rawTrimmed);
         var effectiveCategory = string.IsNullOrWhiteSpace(newCategory) ? existing.Category : newCategory;
 
-        // V8.1 P0-03: Classify NEW content FIRST with explicitTier: null; reject L3; take max(autoTier, existingTier)
-        var rawAuto = PrivacySensitivityClassifier.Classify(rawTrimmed, effectiveCategory, explicitTier: null);
-        var safeAuto = PrivacySensitivityClassifier.Classify(safeContent, effectiveCategory, explicitTier: null);
-        var autoTier = (MemorySensitivityTier)Math.Max((int)rawAuto.Tier, (int)safeAuto.Tier);
+        // V8.1 P0-03 & V8.1.1 Round 11: Classify BOTH raw & redacted content FIRST with explicitTier: null;
+        // reject L3; preserve merged raw+safe scopes; take max(autoTier, existingTier, requestedTier).
+        var mergedAuto = PrivacySensitivityClassifier.ClassifyRawAndRedacted(rawTrimmed, safeContent, effectiveCategory, explicitTier: null);
+        var autoTier = mergedAuto.Tier;
         if (autoTier == MemorySensitivityTier.L3_VaultSecret)
         {
             _db.AppendAudit("memory", "supersede_l3_blocked", "blocked", $"oldId={oldId}");
@@ -1061,7 +1066,7 @@ public sealed partial class CanonicalMemoryManager
         var tierCode = MemorySensitivityHelper.ToCode(effectiveTier);
         var isSensitiveL2 = effectiveTier == MemorySensitivityTier.L2_SensitivePrivate && _crypto != null;
         var searchSummary = isSensitiveL2
-            ? ReversiblePseudonymizer.BuildSafeSearchSummary(safeContent, safeAuto.Scopes)
+            ? ReversiblePseudonymizer.BuildSafeSearchSummary(safeContent, mergedAuto.Scopes, forceFinanceContext: rawHasFinance)
             : "";
         var entities = ExtractEntities(isSensitiveL2 ? searchSummary : safeContent);
         var contentHash = MemoryCryptoService.ComputeNormalizedContentHash(safeContent);
@@ -1082,8 +1087,8 @@ public sealed partial class CanonicalMemoryManager
             ExpiresAtUtc = effectiveExpires,
             ValidFromUtc = DateTime.UtcNow,
             SensitivityTier = tierCode,
-            ScopeTagsJson = PrivacySensitivityClassifier.SerializeScopeTags(safeAuto.Scopes),
-            SceneKey = safeAuto.SceneKey,
+            ScopeTagsJson = PrivacySensitivityClassifier.SerializeScopeTags(mergedAuto.Scopes),
+            SceneKey = mergedAuto.SceneKey,
             SearchSummary = searchSummary,
             ContentHash = contentHash,
             TtlDays = existing.TtlDays,
@@ -1192,8 +1197,10 @@ public sealed partial class CanonicalMemoryManager
         if (string.IsNullOrWhiteSpace(proposedContent))
             return null;
 
-        var (safeContent, _) = ContextCaptureService.RedactSensitiveText(proposedContent.Trim());
-        var classification = PrivacySensitivityClassifier.Classify(safeContent, category, sensitivityTier);
+        var rawTrimmed = proposedContent.Trim();
+        var rawHasFinance = ReversiblePseudonymizer.HasFinanceKeywordContext(rawTrimmed);
+        var (safeContent, _) = ContextCaptureService.RedactSensitiveText(rawTrimmed);
+        var classification = PrivacySensitivityClassifier.ClassifyRawAndRedacted(rawTrimmed, safeContent, category, sensitivityTier);
         if (classification.Tier == MemorySensitivityTier.L3_VaultSecret)
             return null;
 
@@ -1271,7 +1278,7 @@ public sealed partial class CanonicalMemoryManager
 
         if (_crypto != null)
         {
-            var preview = ReversiblePseudonymizer.BuildSafeSearchSummary(safeContent, resolvedScopes);
+            var preview = ReversiblePseudonymizer.BuildSafeSearchSummary(safeContent, resolvedScopes, forceFinanceContext: rawHasFinance);
             _crypto.EncryptProposalInPlace(diskProposal, string.IsNullOrWhiteSpace(preview) ? MemoryCryptoService.EncryptedDiskPlaceholder : preview);
             proposal.IsEncrypted = true;
             proposal.CiphertextBlob = diskProposal.CiphertextBlob;

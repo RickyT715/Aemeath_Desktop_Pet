@@ -348,6 +348,30 @@ public sealed partial class ContextCaptureService
     }
 
     /// <summary>
+    /// Redacts ONLY multi-line complete and truncated PEM private key blocks before line-by-line
+    /// classification so private key bodies never survive line splitting while preserving raw
+    /// non-PEM tokens (e.g. currency amounts) for accurate pre-redaction L2 classification.
+    /// </summary>
+    internal static (string Redacted, int Count) RedactPemBlocks(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return ("", 0);
+
+        var count = 0;
+        var output = PemPrivateKeyRegex().Replace(text, _ =>
+        {
+            count++;
+            return "[REDACTED_PRIVATE_KEY]";
+        });
+        output = TruncatedPemPrivateKeyRegex().Replace(output, _ =>
+        {
+            count++;
+            return "[REDACTED_PRIVATE_KEY]";
+        });
+        return (output, count);
+    }
+
+    /// <summary>
     /// Redacts PII (emails, SSNs, phone numbers, password assignments) and API key/token patterns
     /// before context is attached, stored in conversation, or sent to any model.
     /// </summary>

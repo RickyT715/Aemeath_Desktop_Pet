@@ -222,9 +222,11 @@ public sealed class AntigravityChatService : IChatService, IDisposable
             {
                 if (string.IsNullOrWhiteSpace(msg.Content))
                     continue;
-                var (safeContent, count) = ContextCaptureService.RedactSensitiveText(msg.Content);
+                var (_, count) = ContextCaptureService.RedactSensitiveText(msg.Content);
                 totalRedacted += count;
-                var scrubbedHistory = ContextWindowManager.ScrubTextForCloudHistory(safeContent, isWorkMode: false);
+                // V8.1.1 Round 11 P0-02: Pass RAW msg.Content so ScrubTextForCloudHistory preserves
+                // finance keyword context before generic phone redaction replaces 10-digit amounts.
+                var scrubbedHistory = ContextWindowManager.ScrubTextForCloudHistory(msg.Content, isWorkMode: false);
                 var role = string.IsNullOrWhiteSpace(msg.Role) ? "user" : msg.Role.Trim().ToLowerInvariant();
                 ctx.AppendLine($"[{role}]: {ContextWindowManager.SanitizeUntrustedDelimiters(scrubbedHistory)}");
                 historyCount++;
@@ -235,9 +237,9 @@ public sealed class AntigravityChatService : IChatService, IDisposable
         ctx.AppendLine("</aemeath_context>");
 
         var contextDoc = ctx.ToString().Trim();
-        // V8.1.1 P0-02: ALWAYS scrub threadTitle before embedding into package.Title & CombinedPrompt!
+        // V8.1.1 P0-02: ALWAYS scrub threadTitle from raw input before embedding into package.Title & CombinedPrompt!
         var cleanTitle = string.IsNullOrWhiteSpace(threadTitle)
-            ? BuildConversationTitle(safeUserMessage)
+            ? BuildConversationTitle(userMessage ?? "")
             : ScrubOutboundTitle(threadTitle);
 
         var combined = new StringBuilder();
@@ -1022,18 +1024,20 @@ public sealed class AntigravityChatService : IChatService, IDisposable
         if (string.IsNullOrEmpty(block))
             return "";
 
-        // V8.1.1 B5 & Round 9/10 P0-02:
-        // 1. Whole-block secret redaction FIRST (strips multi-line PEM private keys before line splitting).
-        // 2. Filter L2/L3 directly on `wholeRedacted` single lines, space-joined/newline-joined 2-line
-        //    continuation windows (closing "My name is\nAlice Smith", "My name is Alice\nSmith",
-        //    "My address is:\n123 Main St"), AND multi-line finance paragraph continuations
-        //    (closing "My salary:\n42000\n(previously 8200)" while preserving benign lines!).
-        // 3. Pseudonymize & scrub surviving lines.
+        // V8.1.1 B5 & Round 9/10/11 P0-02:
+        // 1. Strip ONLY multi-line PEM private keys BEFORE line splitting so raw non-PEM lines
+        //    keep full L2/L3 classification & finance context (e.g. 10-digit amounts not prematurely
+        //    turned into [REDACTED_PHONE]).
+        // 2. Filter L2/L3 directly on single lines, 2-line continuation windows, AND contiguous
+        //    non-blank finance paragraphs (keeping activeFinanceParagraph true across non-numeric
+        //    intervening lines like "(previously\n8200)" until a blank line, while preserving
+        //    non-numeric benign lines like "Normal coding tip: use async/await.").
+        // 3. Pseudonymize & scrub surviving lines with pre-redaction finance context preserved.
         var normalized = block.Replace("\r\n", "\n");
-        var (wholeRedacted, wholeCount) = ContextCaptureService.RedactSensitiveText(normalized);
-        totalRedacted += wholeCount;
+        var (pemStripped, pemCount) = ContextCaptureService.RedactPemBlocks(normalized);
+        totalRedacted += pemCount;
 
-        var rawLines = wholeRedacted.Split('\n');
+        var rawLines = pemStripped.Split('\n');
         var dropLine = new bool[rawLines.Length];
         var activeFinanceParagraph = false;
 
@@ -1046,6 +1050,9 @@ public sealed class AntigravityChatService : IChatService, IDisposable
                 continue;
             }
 
+            if (cur.Contains("[REDACTED_PRIVATE_KEY]", StringComparison.Ordinal))
+                dropLine[i] = true;
+
             var curClass = PrivacySensitivityClassifier.Classify(cur, null, null);
             var curTier = curClass.Tier;
             if (curTier >= MemorySensitivityTier.L2_SensitivePrivate)
@@ -1053,24 +1060,8 @@ public sealed class AntigravityChatService : IChatService, IDisposable
 
             if (activeFinanceParagraph)
             {
-                if (dropLine[i])
-                {
-                    // Keep finance paragraph active if this dropped line is also finance/numeric
-                    if (!curClass.Scopes.Contains("finance", StringComparer.OrdinalIgnoreCase)
-                        && !PrivacySensitivityClassifier.HasFinanceContinuationCue(cur)
-                        && !ReversiblePseudonymizer.HasFinanceContinuationAmount(cur))
-                    {
-                        activeFinanceParagraph = false;
-                    }
-                }
-                else if (ReversiblePseudonymizer.HasFinanceContinuationAmount(cur))
-                {
+                if (!dropLine[i] && ReversiblePseudonymizer.HasFinanceContinuationAmount(cur))
                     dropLine[i] = true;
-                }
-                else
-                {
-                    activeFinanceParagraph = false;
-                }
             }
 
             if (dropLine[i]
@@ -1144,9 +1135,10 @@ public sealed class AntigravityChatService : IChatService, IDisposable
                 continue;
             }
 
+            var lineHasFinance = ReversiblePseudonymizer.HasFinanceKeywordContext(line);
             var (redacted, count) = ContextCaptureService.RedactSensitiveText(line);
             totalRedacted += count;
-            var pseudo = ReversiblePseudonymizer.Pseudonymize(redacted, blockMap);
+            var pseudo = ReversiblePseudonymizer.Pseudonymize(redacted, blockMap, forceFinanceContext: lineHasFinance);
             if (!string.Equals(pseudo, redacted, StringComparison.Ordinal))
                 totalRedacted++;
             var scrubbed = ContextWindowManager.ScrubTextForCloudHistory(pseudo, isWorkMode: false, blockMap);
