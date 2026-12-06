@@ -680,6 +680,26 @@ public sealed class AssistantDatabase : IDisposable
             upd.ExecuteNonQuery();
         }
 
+        // Stamp legacy target_revision <= 0 memory queue entries to current active revision (or purge if inactive/L3/orphan)
+        using (var stampVecQ = conn.CreateCommand())
+        {
+            stampVecQ.Transaction = tx;
+            stampVecQ.CommandText = """
+                UPDATE vector_index_queue
+                SET target_revision = COALESCE((
+                    SELECT revision FROM memory_items
+                    WHERE id = vector_index_queue.target_id
+                      AND status = 'active'
+                      AND COALESCE(sensitivity_tier, 'L0') != 'L3'
+                ), 0)
+                WHERE target_kind = 'memory' AND COALESCE(target_revision, 0) <= 0;
+
+                DELETE FROM vector_index_queue
+                WHERE target_kind = 'memory' AND COALESCE(target_revision, 0) <= 0;
+                """;
+            stampVecQ.ExecuteNonQuery();
+        }
+
         using var mark = conn.CreateCommand();
         mark.Transaction = tx;
         mark.CommandText = "INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc) VALUES (10, @now);";
@@ -4072,9 +4092,11 @@ public sealed class AssistantDatabase : IDisposable
                 }
             }
 
-            var isStaleOrInactive = !string.Equals(status, "active", StringComparison.OrdinalIgnoreCase)
+            // V8.1.1 P1: Never treat expectedRevision <= 0 as a wildcard!
+            var isStaleOrInactive = expectedRevision <= 0
+                                    || !string.Equals(status, "active", StringComparison.OrdinalIgnoreCase)
                                     || string.Equals(tier, "L3", StringComparison.OrdinalIgnoreCase)
-                                    || (expectedRevision > 0 && currentRevision != expectedRevision);
+                                    || currentRevision != expectedRevision;
             if (isStaleOrInactive)
             {
                 // Clean obsolete queue entries for forgotten/non-active rows or stale revisions
@@ -4087,7 +4109,15 @@ public sealed class AssistantDatabase : IDisposable
                     delQ.Parameters.AddWithValue("@id", memoryId);
                     delQ.ExecuteNonQuery();
                 }
-                else if (expectedRevision > 0 && currentRevision > expectedRevision)
+                else if (expectedRevision <= 0)
+                {
+                    using var delQ = conn.CreateCommand();
+                    delQ.Transaction = tx;
+                    delQ.CommandText = "DELETE FROM vector_index_queue WHERE target_kind = 'memory' AND target_id = @id AND COALESCE(target_revision, 0) <= 0;";
+                    delQ.Parameters.AddWithValue("@id", memoryId);
+                    delQ.ExecuteNonQuery();
+                }
+                else if (currentRevision > expectedRevision)
                 {
                     using var delQ = conn.CreateCommand();
                     delQ.Transaction = tx;
@@ -4130,7 +4160,7 @@ public sealed class AssistantDatabase : IDisposable
                 delQ.CommandText = """
                     DELETE FROM vector_index_queue
                     WHERE target_kind = 'memory' AND target_id = @id
-                      AND (target_revision = 0 OR target_revision <= @rev);
+                      AND target_revision > 0 AND target_revision <= @rev;
                     """;
                 delQ.Parameters.AddWithValue("@id", memoryId);
                 delQ.Parameters.AddWithValue("@rev", currentRevision);
@@ -4641,21 +4671,52 @@ public sealed class AssistantDatabase : IDisposable
         lock (_writeLock)
         {
             using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+
+            var effectiveRevision = targetRevision;
+            if (string.Equals(targetKind, "memory", StringComparison.OrdinalIgnoreCase) && effectiveRevision <= 0)
+            {
+                // V8.1.1 P1: Stamp current active non-L3 memory revision instead of wildcard 0!
+                using var lookup = conn.CreateCommand();
+                lookup.Transaction = tx;
+                lookup.CommandText = """
+                    SELECT revision FROM memory_items
+                    WHERE id = @tid AND status = 'active' AND COALESCE(sensitivity_tier, 'L0') != 'L3'
+                    LIMIT 1;
+                    """;
+                lookup.Parameters.AddWithValue("@tid", targetId);
+                var obj = lookup.ExecuteScalar();
+                if (obj == null || obj == DBNull.Value)
+                {
+                    tx.Commit();
+                    return;
+                }
+                effectiveRevision = Convert.ToInt64(obj, CultureInfo.InvariantCulture);
+                if (effectiveRevision <= 0)
+                {
+                    tx.Commit();
+                    return;
+                }
+            }
+
             using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
             cmd.CommandText = """
                 INSERT INTO vector_index_queue(id, target_kind, target_id, target_revision, attempts, next_retry_utc, created_at_utc)
                 VALUES(@id, @kind, @tid, @rev, 0, @retry, @created)
                 ON CONFLICT(target_kind, target_id) DO UPDATE SET
-                    target_revision = CASE WHEN excluded.target_revision > 0 THEN excluded.target_revision ELSE vector_index_queue.target_revision END,
+                    attempts = CASE WHEN excluded.target_revision > vector_index_queue.target_revision THEN 0 ELSE vector_index_queue.attempts END,
+                    target_revision = MAX(vector_index_queue.target_revision, excluded.target_revision),
                     next_retry_utc = excluded.next_retry_utc;
                 """;
             cmd.Parameters.AddWithValue("@id", Guid.NewGuid().ToString("N")[..12]);
             cmd.Parameters.AddWithValue("@kind", targetKind);
             cmd.Parameters.AddWithValue("@tid", targetId);
-            cmd.Parameters.AddWithValue("@rev", Math.Max(0, targetRevision));
+            cmd.Parameters.AddWithValue("@rev", Math.Max(0, effectiveRevision));
             cmd.Parameters.AddWithValue("@retry", FormatIso(nextRetryUtc ?? now));
             cmd.Parameters.AddWithValue("@created", FormatIso(now));
             cmd.ExecuteNonQuery();
+            tx.Commit();
         }
     }
 
@@ -4692,31 +4753,55 @@ public sealed class AssistantDatabase : IDisposable
         return list;
     }
 
-    public void CompleteVectorIndexQueueItem(string targetKind, string targetId)
+    public void CompleteVectorIndexQueueItem(string targetKind, string targetId, long? expectedRevision = null)
     {
         lock (_writeLock)
         {
             using var conn = OpenConnection();
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "DELETE FROM vector_index_queue WHERE target_kind = @kind AND target_id = @tid;";
+            if (expectedRevision.HasValue)
+            {
+                cmd.CommandText = """
+                    DELETE FROM vector_index_queue
+                    WHERE target_kind = @kind AND target_id = @tid AND target_revision = @rev;
+                    """;
+                cmd.Parameters.AddWithValue("@rev", expectedRevision.Value);
+            }
+            else
+            {
+                cmd.CommandText = "DELETE FROM vector_index_queue WHERE target_kind = @kind AND target_id = @tid;";
+            }
             cmd.Parameters.AddWithValue("@kind", targetKind);
             cmd.Parameters.AddWithValue("@tid", targetId);
             cmd.ExecuteNonQuery();
         }
     }
 
-    public void FailVectorIndexQueueItem(string targetKind, string targetId, TimeSpan backoff)
+    public void FailVectorIndexQueueItem(string targetKind, string targetId, TimeSpan backoff, long? expectedRevision = null)
     {
         lock (_writeLock)
         {
             using var conn = OpenConnection();
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                UPDATE vector_index_queue
-                SET attempts = attempts + 1,
-                    next_retry_utc = @next
-                WHERE target_kind = @kind AND target_id = @tid;
-                """;
+            if (expectedRevision.HasValue)
+            {
+                cmd.CommandText = """
+                    UPDATE vector_index_queue
+                    SET attempts = attempts + 1,
+                        next_retry_utc = @next
+                    WHERE target_kind = @kind AND target_id = @tid AND target_revision = @rev;
+                    """;
+                cmd.Parameters.AddWithValue("@rev", expectedRevision.Value);
+            }
+            else
+            {
+                cmd.CommandText = """
+                    UPDATE vector_index_queue
+                    SET attempts = attempts + 1,
+                        next_retry_utc = @next
+                    WHERE target_kind = @kind AND target_id = @tid;
+                    """;
+            }
             cmd.Parameters.AddWithValue("@next", FormatIso(DateTime.UtcNow.Add(backoff)));
             cmd.Parameters.AddWithValue("@kind", targetKind);
             cmd.Parameters.AddWithValue("@tid", targetId);

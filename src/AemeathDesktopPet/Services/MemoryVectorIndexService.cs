@@ -361,26 +361,33 @@ public sealed class MemoryVectorIndexService
             if (!string.Equals(entry.TargetKind, "memory", StringComparison.OrdinalIgnoreCase))
                 continue;
 
+            // V8.1.1 P1: Reject/clean legacy target_revision <= 0 entries without ever indexing on a wildcard!
+            if (entry.TargetRevision <= 0)
+            {
+                _db.CompleteVectorIndexQueueItem(entry.TargetKind, entry.TargetId, entry.TargetRevision);
+                continue;
+            }
+
             var current = _db.GetMemoryItem(entry.TargetId);
             if (current == null
                 || !string.Equals(current.Status, "active", StringComparison.OrdinalIgnoreCase)
                 || MemorySensitivityHelper.Parse(current.SensitivityTier) == MemorySensitivityTier.L3_VaultSecret)
             {
-                _db.CompleteVectorIndexQueueItem(entry.TargetKind, entry.TargetId);
+                _db.CompleteVectorIndexQueueItem(entry.TargetKind, entry.TargetId, entry.TargetRevision);
                 continue;
             }
 
-            if (entry.TargetRevision > 0 && current.Revision != entry.TargetRevision)
+            if (current.Revision != entry.TargetRevision)
             {
-                // Target moved to a newer revision; drop stale queue record so only current revision indexes
-                _db.CompleteVectorIndexQueueItem(entry.TargetKind, entry.TargetId);
+                // Target moved to a newer revision; drop ONLY this stale revision so a newer queued job survives!
+                _db.CompleteVectorIndexQueueItem(entry.TargetKind, entry.TargetId, entry.TargetRevision);
                 continue;
             }
 
             var textToEmbed = BuildEmbeddableText(current);
             if (string.IsNullOrWhiteSpace(textToEmbed))
             {
-                _db.CompleteVectorIndexQueueItem(entry.TargetKind, entry.TargetId);
+                _db.CompleteVectorIndexQueueItem(entry.TargetKind, entry.TargetId, entry.TargetRevision);
                 continue;
             }
 
@@ -417,10 +424,9 @@ public sealed class MemoryVectorIndexService
                 }
             }
 
-            var expectedRev = entry.TargetRevision > 0 ? entry.TargetRevision : current.Revision;
             var committed = _db.UpsertMemoryVectorsIfRevisionMatches(
                 current.Id,
-                expectedRev,
+                entry.TargetRevision,
                 records,
                 completeQueueItem: neuralOk);
 
@@ -430,7 +436,7 @@ public sealed class MemoryVectorIndexService
             if (!neuralOk)
             {
                 var backoffMinutes = Math.Min(60, 5 * (entry.Attempts + 1));
-                _db.FailVectorIndexQueueItem(entry.TargetKind, entry.TargetId, TimeSpan.FromMinutes(backoffMinutes));
+                _db.FailVectorIndexQueueItem(entry.TargetKind, entry.TargetId, TimeSpan.FromMinutes(backoffMinutes), entry.TargetRevision);
             }
             else
             {

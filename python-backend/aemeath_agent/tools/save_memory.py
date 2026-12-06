@@ -47,9 +47,10 @@ _CN_ID_CHECK_CHARS = "10X98765432"
 
 _L2_PATTERN = re.compile(
     r"(?i)(过敏|哮喘|糖尿病|高血压|医院|焦虑|抑郁|失眠|工资|月薪|年薪|日薪|时薪|薪资|薪水|薪酬|"
-    r"收入|奖金|存款|负债|房贷|月预算|家庭住址|住址|住在|手机号|我叫[\u4e00-\u9fffA-Za-z]{2,8}|"
+    r"收入|奖金|存款|积蓄|负债|欠款|房贷|车贷|信用卡账单|资产|股票持仓|理财|报税|税前|税后|月预算|"
+    r"家庭住址|住址|住在|手机号|我叫[\u4e00-\u9fffA-Za-z]{2,8}|"
     r"allergic|allergy|medical|diagnosis|salary|income|wages?|compensation|bonus(?:es)?|savings|"
-    r"mortgage|debt|home\s{1,3}address|phone\s{1,3}number|"
+    r"net\s{1,3}worth|mortgage|debt|loans?|home\s{1,3}address|phone\s{1,3}number|"
     r"my\s{1,3}(?:real\s{1,3})?name\s{1,3}is|\b1[3-9]\d{9}\b|"
     r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}"
     r"(?:\.[A-Za-z0-9-]{1,63}){0,5}\.[A-Za-z]{2,16}\b)"
@@ -75,9 +76,10 @@ _DINING_SCOPE_RE = re.compile(
     r"\bpeanut\b|\bcoffee\b|\bspicy\b|\bvegetarian\b)"
 )
 _FINANCE_SCOPE_RE = re.compile(
-    r"(?i)(工资|月薪|年薪|日薪|时薪|薪资|薪水|薪酬|收入|奖金|存款|负债|房贷|预算|账单|开销|理财|报销|税务|"
-    r"\b(?:salar(?:y|ies)|income|wages?|compensation|bonus(?:es)?|savings|mortgage|debt|"
-    r"budget|finance|expense|tax)\b)"
+    r"(?i)(工资|月薪|年薪|日薪|时薪|薪资|薪水|薪酬|收入|奖金|存款|积蓄|负债|欠款|房贷|车贷|"
+    r"信用卡账单|资产|股票持仓|报税|税前|税后|预算|账单|开销|理财|报销|税务|"
+    r"\b(?:salar(?:y|ies)|income|wages?|compensation|bonus(?:es)?|savings|net\s{1,3}worth|"
+    r"mortgage|debt|loans?|budget|finance|expense|tax)\b)"
 )
 _IDENTITY_SCOPE_RE = re.compile(
     r"(?i)(家庭住址|住址|住在|手机号|电话|邮箱|身份证|真名|本名|我叫|"
@@ -123,8 +125,10 @@ _AMOUNT_SUFFIX_OPT = (
 )
 _KEYWORD_AMOUNT_RE = re.compile(
     r"(?P<prefix>"
-    r"(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|预算|奖金|存款|"
-    r"\b(?:salar(?:y|ies)|income|budget|wages?|pay|compensation|bonus(?:es)?|savings)\b)"
+    r"(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|预算|奖金|存款|积蓄|"
+    r"负债|欠款|房贷|车贷|资产|信用卡账单|理财|股票持仓|报税|税前|税后|"
+    r"\b(?:net\s{1,3}worth|salar(?:y|ies)|income|budget|wages?|pay|compensation|"
+    r"bonus(?:es)?|savings|mortgage|debt|loans?)\b)"
     r"(?:[ \t]{0,3}(?:[:：=~≈～]|大[约概]|是|为|约|有|达|"
     r"\b(?:is|are|was|of|at|around|about|approx|roughly)\b\.?)){0,3}"
     r"[ \t]{0,3})"

@@ -20,6 +20,11 @@ namespace AemeathDesktopPet.Tests;
 /// </summary>
 public sealed class V811ClosureTests : IDisposable
 {
+    private static readonly JsonSerializerOptions CamelJsonOpts = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+    };
+
     private readonly string _tempDir;
 
     public V811ClosureTests()
@@ -1243,5 +1248,207 @@ public sealed class V811ClosureTests : IDisposable
             Assert.Equal(0, rep2.PeerDevicesRead);
             Assert.Equal(0, rep2.ImportedMessages);
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // 17. Pre-Astra Gap 1: Finance classifier <-> redactor parity (extended keywords + ranges)
+    // -------------------------------------------------------------------------
+    [Fact]
+    public void P0_01_FinanceClassifierRedactorParity_RangesAndExtendedKeywordsMasked()
+    {
+        var cases = new[]
+        {
+            ("月薪 35000-45000", new[] { "35000", "45000" }),
+            ("salary 120k-150k", new[] { "120k", "150k" }),
+            ("年薪 40万~60万", new[] { "40", "60" }),
+            ("信用卡账单 18500", new[] { "18500" }),
+            ("资产 500万", new[] { "500" }),
+            ("股票持仓 250000", new[] { "250000" }),
+            ("理财 80000", new[] { "80000" }),
+            ("报税 12000", new[] { "12000" }),
+            ("net worth is 450k", new[] { "450k" }),
+            ("loan around 30000", new[] { "30000" }),
+            ("loans 45,000", new[] { "45,000" })
+        };
+
+        foreach (var (text, secrets) in cases)
+        {
+            var cls = PrivacySensitivityClassifier.Classify(text, "fact");
+            Assert.Equal(MemorySensitivityTier.L2_SensitivePrivate, cls.Tier);
+
+            var pseudo = ReversiblePseudonymizer.Pseudonymize(text, new PseudonymMap());
+            var summary = ReversiblePseudonymizer.BuildSafeSearchSummary(text, cls.Scopes);
+            foreach (var secret in secrets)
+            {
+                Assert.DoesNotContain(secret, pseudo, StringComparison.OrdinalIgnoreCase);
+                Assert.DoesNotContain(secret, summary, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 18. Pre-Astra Gap 2: Strict revision-guarded vector_index_queue (no 0 wildcard, no clobber)
+    // -------------------------------------------------------------------------
+    [Fact]
+    public void P1_VectorQueue_StrictRevisionMatching_NoZeroWildcardAndPreservesNewerRevision()
+    {
+        var dir = Path.Combine(_tempDir, "p1_vec_queue_strict");
+        Directory.CreateDirectory(dir);
+        using (var db = new AssistantDatabase(dir))
+        {
+            var mgr = new CanonicalMemoryManager(db, () => null);
+            var active = mgr.AddMemory("Use SQLite WAL mode for local state", category: "fact");
+            var forgotten = mgr.AddMemory("Old forgotten item", category: "fact");
+            Assert.NotNull(active);
+            Assert.NotNull(forgotten);
+            db.ForgetMemoryItem(forgotten!.Id, preventRelearn: true);
+
+            // 1. EnqueueVectorIndex with targetRevision=0 stamps active revision (>0) and ignores forgotten rows
+            db.EnqueueVectorIndex("memory", active!.Id, DateTime.UtcNow.AddMinutes(-5), targetRevision: 0);
+            db.EnqueueVectorIndex("memory", forgotten.Id, DateTime.UtcNow.AddMinutes(-5), targetRevision: 0);
+            var due = db.ListDueVectorIndexQueue();
+            var queued = Assert.Single(due);
+            Assert.Equal(active.Id, queued.TargetId);
+            Assert.Equal(active.Revision, queued.TargetRevision);
+
+            // 2. UpsertMemoryVectorsIfRevisionMatches rejects expectedRevision == 0 (never wildcard!)
+            var dummyVec = new MemoryVectorRecord(active.Id, "test-model", 4, "sq8", 1.0f, new byte[] { 1, 2, 3, 4 });
+            Assert.False(db.UpsertMemoryVectorsIfRevisionMatches(active.Id, 0, new[] { dummyVec }, completeQueueItem: true));
+            Assert.Empty(db.ListMemoryVectors("test-model"));
+
+            // 3. Stale expectedRevision in Complete/Fail MUST NOT delete or alter a newer queued revision!
+            var oldRev = active.Revision;
+            Assert.True(mgr.UpdateMemory(active.Id, "Updated SQLite WAL mode guidance"));
+            var updated = db.GetMemoryItem(active.Id)!;
+            Assert.True(updated.Revision > oldRev);
+            db.EnqueueVectorIndex("memory", active.Id, DateTime.UtcNow.AddMinutes(-5), targetRevision: updated.Revision);
+
+            db.CompleteVectorIndexQueueItem("memory", active.Id, expectedRevision: oldRev);
+            db.FailVectorIndexQueueItem("memory", active.Id, TimeSpan.FromHours(1), expectedRevision: oldRev);
+            var surviving = Assert.Single(db.ListDueVectorIndexQueue());
+            Assert.Equal(updated.Revision, surviving.TargetRevision);
+            Assert.Equal(0, surviving.Attempts);
+
+            // 4. Schema v10 migration stamps legacy target_revision=0 active queue rows & purges forgotten ones
+            using (var conn = new SqliteConnection($"Data Source={db.DatabasePath}"))
+            {
+                conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    DELETE FROM schema_migrations WHERE version >= 10;
+                    DELETE FROM vector_index_queue;
+                    INSERT INTO vector_index_queue(id, target_kind, target_id, target_revision, attempts, next_retry_utc, created_at_utc)
+                    VALUES
+                        ('q-legacy-active', 'memory', @activeId, 0, 0, '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z'),
+                        ('q-legacy-forgot', 'memory', @forgotId, 0, 0, '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z');
+                    """;
+                cmd.Parameters.AddWithValue("@activeId", active.Id);
+                cmd.Parameters.AddWithValue("@forgotId", forgotten.Id);
+                cmd.ExecuteNonQuery();
+            }
+        }
+
+        using var migratedDb = new AssistantDatabase(dir);
+        Assert.Equal(10, migratedDb.GetSchemaVersion());
+        var afterMig = migratedDb.ListDueVectorIndexQueue();
+        var stamped = Assert.Single(afterMig);
+        Assert.Equal("q-legacy-active", stamped.Id);
+        Assert.True(stamped.TargetRevision > 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // 19. Pre-Astra Gap 3: E2EE sync excludes L3_VaultSecret reminders & notes on export AND import
+    // -------------------------------------------------------------------------
+    [Fact]
+    public void P0_06_E2eeSync_ExcludesL3VaultSecretRemindersAndNotesOnExportAndImport()
+    {
+        var dirA = Path.Combine(_tempDir, "p0_06_l3_a");
+        var dirB = Path.Combine(_tempDir, "p0_06_l3_b");
+        var syncDir = Path.Combine(_tempDir, "p0_06_l3_sync");
+        Directory.CreateDirectory(syncDir);
+
+        const string pass = "v811-l3-guard-pass";
+        using var hostA = AssistantHost.BuildAndStart(dirA);
+        using var hostB = AssistantHost.BuildAndStart(dirB);
+
+        foreach (var h in new[] { hostA, hostB })
+        {
+            h.Config.Config.Sync.Enabled = true;
+            h.Config.Config.Sync.SyncFolderPath = syncDir;
+            h.Config.Config.Sync.EncryptPayload = true;
+            h.Config.Config.Sync.Passphrase = pass;
+            h.Config.Config.Sync.SyncReminders = true;
+            h.Config.Config.Sync.SyncNotes = true;
+            h.Config.Config.Sync.SyncMemories = true;
+        }
+
+        var l0Rem = hostA.Reminders.CreateReminder("Deploy V8.1.1 release", DateTime.UtcNow.AddHours(1));
+        var l3Rem = hostA.Reminders.CreateReminder("Rotate api_key sk-ant-secret1234567890abcdef", DateTime.UtcNow.AddHours(2));
+
+        hostA.Database.SaveScratchNoteVersion(new ScratchNoteRecord
+        {
+            NoteId = "note-safe-e2ee",
+            Slug = "safe-e2ee",
+            Title = "Release Notes",
+            RelativePath = "notes/safe-e2ee.md",
+            CurrentVersion = 1
+        }, "Normal architecture notes");
+        hostA.Database.SaveScratchNoteVersion(new ScratchNoteRecord
+        {
+            NoteId = "note-l3-e2ee",
+            Slug = "secret-vault-note",
+            Title = "Credentials",
+            RelativePath = "notes/secret-vault-note.md",
+            CurrentVersion = 1
+        }, "Production password and private key: sk-ant-topsecret1234567890");
+
+        // Export from A -> Import on B: L3 reminder & L3 note MUST be excluded even under E2EE!
+        Assert.True(hostA.CrossDeviceSync.SyncNow().Succeeded);
+        Assert.True(hostB.CrossDeviceSync.SyncNow().Succeeded);
+
+        var importedRems = hostB.Database.ListReminders(includeCompleted: true);
+        Assert.Contains(importedRems, r => r.Id == l0Rem.Id);
+        Assert.DoesNotContain(importedRems, r => r.Id == l3Rem.Id);
+
+        var importedNotes = hostB.Database.ListScratchNotesWithLatestContent();
+        Assert.Contains(importedNotes, n => n.Slug == "safe-e2ee");
+        Assert.DoesNotContain(importedNotes, n => n.Slug == "secret-vault-note");
+
+        // Also inject a rogue E2EE peer packet containing an L3 reminder & L3 note -> import MUST reject both!
+        var roguePayload = new SyncSnapshotPayload
+        {
+            Reminders = new List<ReminderItem>
+            {
+                new()
+                {
+                    Id = "rogue-l3-rem",
+                    Title = "My bank password is supersecret",
+                    Notes = "private key backup",
+                    DueAtUtc = DateTime.UtcNow.AddHours(5),
+                    Status = "pending",
+                    CreatedAtUtc = DateTime.UtcNow,
+                    UpdatedAtUtc = DateTime.UtcNow
+                }
+            },
+            ScratchNotes = new List<ScratchNoteSyncEntry>
+            {
+                new(
+                    NoteId: "rogue-l3-note",
+                    Slug: "rogue-l3-note",
+                    Title: "Seed Phrase",
+                    RelativePath: "notes/rogue-l3-note.md",
+                    Version: 1,
+                    Content: "seed phrase for wallet",
+                    UpdatedAtUtc: DateTime.UtcNow)
+            }
+        };
+        var rogueEnv = CrossDeviceSyncService.WrapEnvelope("rogue-l3-peer", "RogueL3", roguePayload, encrypt: true, pass, seq: 1);
+        var rogueJson = JsonSerializer.Serialize(rogueEnv, CamelJsonOpts);
+        File.WriteAllText(Path.Combine(syncDir, "devices", "rogue-l3-peer.jsonl"), rogueJson + "\n");
+
+        var impRogue = hostB.CrossDeviceSync.SyncNow();
+        Assert.True(impRogue.Succeeded);
+        Assert.DoesNotContain(hostB.Database.ListReminders(includeCompleted: true), r => r.Id == "rogue-l3-rem");
+        Assert.DoesNotContain(hostB.Database.ListScratchNotesWithLatestContent(), n => n.Slug == "rogue-l3-note");
     }
 }

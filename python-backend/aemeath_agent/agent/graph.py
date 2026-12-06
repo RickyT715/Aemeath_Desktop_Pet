@@ -79,12 +79,15 @@ def _build_ollama_chat_model(base_url: str, model_name: str) -> Any:
         pass
 
     try:
+        import httpx
         from langchain_openai import ChatOpenAI
 
         return ChatOpenAI(
             model=clean_model,
             base_url=f"{clean_url}/v1",
             api_key="ollama",
+            http_client=httpx.Client(follow_redirects=False),
+            http_async_client=httpx.AsyncClient(follow_redirects=False),
         )
     except ImportError:
         pass

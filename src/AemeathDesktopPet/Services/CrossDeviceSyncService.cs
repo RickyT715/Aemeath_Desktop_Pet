@@ -325,9 +325,9 @@ public sealed class CrossDeviceSyncService
         if (sc.SyncReminders)
         {
             var allReminders = _db.ListReminders(includeCompleted: true);
-            payload.Reminders = sc.EncryptPayload
-                ? allReminders
-                : allReminders.Where(IsPlainSyncSafeReminder).ToList();
+            payload.Reminders = allReminders
+                .Where(r => IsReminderAllowedForSync(r, sc.EncryptPayload))
+                .ToList();
         }
 
         // V8.1.1 P0-06 & A1/A2: NEVER export threads/messages in unencrypted plain sync,
@@ -349,9 +349,9 @@ public sealed class CrossDeviceSyncService
         if (sc.SyncNotes)
         {
             var allNotes = _db.ListScratchNotesWithLatestContent();
-            payload.ScratchNotes = sc.EncryptPayload
-                ? allNotes
-                : allNotes.Where(IsPlainSyncSafeNote).ToList();
+            payload.ScratchNotes = allNotes
+                .Where(n => IsNoteAllowedForSync(n, sc.EncryptPayload))
+                .ToList();
         }
         if (sc.SyncPersona)
         {
@@ -582,13 +582,24 @@ public sealed class CrossDeviceSyncService
         return remote;
     }
 
-    private static bool IsPlainSyncSafeReminder(ReminderItem reminder)
-        => PrivacySensitivityClassifier.Classify($"{reminder.Title}\n{reminder.Notes}", "reminder").Tier
-           == MemorySensitivityTier.L0_General;
+    /// <summary>
+    /// V8.1.1 P0-06: L3 Vault secrets NEVER sync (not even under E2EE); plain sync allows ONLY L0.
+    /// </summary>
+    private static bool IsReminderAllowedForSync(ReminderItem reminder, bool encrypted)
+    {
+        var tier = PrivacySensitivityClassifier.Classify($"{reminder.Title}\n{reminder.Notes}", "reminder").Tier;
+        if (tier == MemorySensitivityTier.L3_VaultSecret)
+            return false;
+        return encrypted || tier == MemorySensitivityTier.L0_General;
+    }
 
-    private static bool IsPlainSyncSafeNote(ScratchNoteSyncEntry note)
-        => PrivacySensitivityClassifier.Classify($"{note.Title}\n{note.Content}", "note").Tier
-           == MemorySensitivityTier.L0_General;
+    private static bool IsNoteAllowedForSync(ScratchNoteSyncEntry note, bool encrypted)
+    {
+        var tier = PrivacySensitivityClassifier.Classify($"{note.Title}\n{note.Content}", "note").Tier;
+        if (tier == MemorySensitivityTier.L3_VaultSecret)
+            return false;
+        return encrypted || tier == MemorySensitivityTier.L0_General;
+    }
 
     private List<ReminderItem> PlanReminderMergeOps(List<ReminderItem>? incoming, bool sourceWasEncrypted)
     {
@@ -603,7 +614,7 @@ public sealed class CrossDeviceSyncService
         {
             if (string.IsNullOrWhiteSpace(remote.Id))
                 continue;
-            if (!sourceWasEncrypted && !IsPlainSyncSafeReminder(remote))
+            if (!IsReminderAllowedForSync(remote, sourceWasEncrypted))
                 continue;
 
             remote.CreatedAtUtc = NormalizeUtc(remote.CreatedAtUtc);
@@ -689,7 +700,7 @@ public sealed class CrossDeviceSyncService
         {
             if (string.IsNullOrWhiteSpace(remote.Slug))
                 continue;
-            if (!sourceWasEncrypted && !IsPlainSyncSafeNote(remote))
+            if (!IsNoteAllowedForSync(remote, sourceWasEncrypted))
                 continue;
 
             var remoteUtc = NormalizeUtc(remote.UpdatedAtUtc);

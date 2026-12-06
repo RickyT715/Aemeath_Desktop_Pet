@@ -23,6 +23,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from aemeath_agent.agent.checkpointer import close_checkpointer
 from aemeath_agent.agent.graph import (
+    _build_ollama_chat_model,
     create_aemeath_agent,
     is_loopback_url,
 )
@@ -33,6 +34,7 @@ from aemeath_agent.bridge.wpf_client import WpfBridgeClient
 from aemeath_agent.config import Settings, get_settings, reset_settings
 from aemeath_agent.main import app
 from aemeath_agent.tools.save_memory import (
+    _classify_sensitivity,
     _mask_l2_pii_summary,
     _sync_to_canonical_db_detailed,
     save_memory,
@@ -1051,3 +1053,71 @@ def test_new2_top_level_tainted_blocks_all_persistent_writes_invoke_and_stream(
             llm_base_url=orig_url,
             incognito_agent=orig_incog,
         )
+
+
+# ---------------------------------------------------------------------------
+# 7. Pre-Astra verifier hardening: extended finance keywords + ChatOpenAI no-redirect
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw_text", "leaked_tokens"),
+    [
+        ("负债 80000", ["80000"]),
+        ("房贷 120万", ["120"]),
+        ("车贷 150000", ["150000"]),
+        ("资产 500万", ["500"]),
+        ("信用卡账单 18500", ["18500"]),
+        ("理财 60000", ["60000"]),
+        ("股票持仓 250000", ["250000"]),
+        ("报税 12000", ["12000"]),
+        ("net worth is 450k", ["450k"]),
+        ("mortgage around 350000", ["350000"]),
+        ("debt 42,000", ["42,000"]),
+        ("loan 15000", ["15000"]),
+        ("月薪 35000-45000", ["35000", "45000"]),
+        ("salary 120k-150k", ["120k", "150k"]),
+    ],
+)
+def test_p0_01_extended_finance_keywords_and_ranges_masked(
+    raw_text: str, leaked_tokens: list[str]
+) -> None:
+    assert _classify_sensitivity(raw_text, "facts") == "L2"
+    masked = _mask_l2_pii_summary(raw_text)
+    assert "[AMOUNT_REDACTED]" in masked
+    for token in leaked_tokens:
+        assert token.lower() not in masked.lower()
+
+
+def test_p0_08_ollama_chat_openai_fallback_disables_redirects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import builtins
+    import types
+
+    captured: dict[str, Any] = {}
+
+    class _FakeChatOpenAI:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+    fake_openai_mod = types.ModuleType("langchain_openai")
+    fake_openai_mod.ChatOpenAI = _FakeChatOpenAI  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "langchain_openai", fake_openai_mod)
+
+    real_import = builtins.__import__
+
+    def _block_ollama_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "langchain_ollama":
+            raise ImportError("simulated missing langchain_ollama")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _block_ollama_import)
+
+    model = _build_ollama_chat_model("http://127.0.0.1:11434", "qwen2.5:7b")
+    assert isinstance(model, _FakeChatOpenAI)
+    assert captured["base_url"] == "http://127.0.0.1:11434/v1"
+    assert captured["http_client"].follow_redirects is False
+    assert captured["http_async_client"].follow_redirects is False
+    captured["http_client"].close()
+
