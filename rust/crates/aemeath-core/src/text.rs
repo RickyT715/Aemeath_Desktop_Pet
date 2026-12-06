@@ -127,7 +127,7 @@ fn summary_en_name_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?P<prefix>(?i:(?:my\s+(?:real\s+)?name\s+is|called|wife\s+is|husband\s+is|doctor\s+is|dr\.?))\s+)(?P<name>[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)",
+            r"(?P<prefix>(?i:(?:my[ \t]+(?:real[ \t]+)?name[ \t]+is[:：]?|called|wife[ \t]+is[:：]?|husband[ \t]+is[:：]?|doctor[ \t]+is[:：]?|dr\.?))[ \t]+)(?P<name>[A-Z][a-z]+(?:[ \t]+[A-Z][a-z]+)?)",
         )
         .unwrap()
     })
@@ -184,13 +184,13 @@ fn summary_finance_unambiguous_keyword_re() -> &'static Regex {
 }
 
 /// O(N) non-regex horizontal whitespace normalizer (parity with C# & Python):
-/// replaces `\t` with `' '` and collapses runs of `' '` to a single `' '` per line,
-/// while preserving `\r` / `\n` line breaks untouched.
+/// replaces horizontal whitespace (`' '`, `'\t'`, NBSP `'\u{00A0}'`, CJK fullwidth space `'\u{3000}'`)
+/// and collapses consecutive runs to a single ASCII `' '` per line, while preserving `\r` / `\n`.
 pub fn collapse_horizontal_whitespace(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut prev_space = false;
     for ch in input.chars() {
-        if ch == ' ' || ch == '\t' {
+        if matches!(ch, ' ' | '\t' | '\u{00A0}' | '\u{3000}') {
             if !prev_space {
                 out.push(' ');
                 prev_space = true;
@@ -362,7 +362,11 @@ pub fn scrub_search_summary_for_v10_with_scopes(summary: &str, row_scopes: &[Str
         text = text[whole_end..].to_string();
     }
 
-    // Evaluate finance context on the raw post-prefix body BEFORE phone/currency rules run
+    // Collapse horizontal whitespace (' ', '\t', NBSP, fullwidth '\u{3000}') before body scrubbing
+    // so "My pay\u{3000}～ 9500", "USD    42000", and "My name    is    Alice Chen" scrub identically!
+    text = collapse_horizontal_whitespace(&text);
+
+    // Evaluate finance context on the collapsed post-prefix body BEFORE phone/currency rules run
     // (so 10-digit amounts like "USD 1000000000" cannot mask out keyword context before secondary scrubbing).
     let force_finance_context = summary_has_finance_keyword_context(&text)
         || preserved_scopes.iter().any(|s| s == "finance")

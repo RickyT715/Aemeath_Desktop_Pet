@@ -3892,7 +3892,10 @@ mod tests {
                     "Scrubbed '{input}' lost '{keep}': {scrubbed}"
                 );
             }
-            assert_eq!(map.restore(&scrubbed), input);
+            assert_eq!(
+                map.restore(&scrubbed),
+                aemeath_core::collapse_horizontal_whitespace(input)
+            );
 
             let summary = ReversiblePseudonymizer::build_safe_search_summary(input, &cls.scopes);
             for bad in &forbidden {
@@ -4609,7 +4612,10 @@ mod tests {
                 "4-space scrubbed leaked '{bad}': {scrubbed_sp}"
             );
         }
-        assert_eq!(map_sp.restore(&scrubbed_sp), four_spaces);
+        assert_eq!(
+            map_sp.restore(&scrubbed_sp),
+            aemeath_core::collapse_horizontal_whitespace(four_spaces)
+        );
         let sum_sp =
             ReversiblePseudonymizer::build_safe_search_summary(four_spaces, &cls_sp.scopes);
         for bad in ["9500", "8200"] {
@@ -4619,15 +4625,85 @@ mod tests {
             );
         }
 
-        // Standalone "健康" -> L0 + ["health"] scope (3-way parity with C# & Python)
+        // Pre-Astra R10 parity: CJK fullwidth space (\u{3000}) and NBSP (\u{00A0}) + multi-space USD/names
+        for (ws_input, forbidden) in [
+            (
+                "My pay\u{3000}～ 9500 (previously 8200)",
+                vec!["9500", "8200"],
+            ),
+            ("My pay\u{00A0}～ 9500", vec!["9500"]),
+            ("USD    42000", vec!["42000"]),
+            ("USD\u{3000}42000", vec!["42000"]),
+        ] {
+            let cls_ws = PrivacySensitivityClassifier::classify(ws_input, "fact");
+            assert_eq!(
+                cls_ws.tier,
+                MemorySensitivityTier::L2SensitivePrivate,
+                "Expected L2 for '{ws_input}'"
+            );
+            assert!(
+                cls_ws.scopes.iter().any(|s| s == "finance"),
+                "Expected finance scope for '{ws_input}': {:?}",
+                cls_ws.scopes
+            );
+            let mut map_ws = PseudonymMap::default();
+            let scrubbed_ws = ReversiblePseudonymizer::pseudonymize(ws_input, &mut map_ws);
+            let sum_ws =
+                ReversiblePseudonymizer::build_safe_search_summary(ws_input, &cls_ws.scopes);
+            let v10_ws =
+                aemeath_core::scrub_search_summary_for_v10_with_scopes(ws_input, &cls_ws.scopes);
+            for bad in &forbidden {
+                assert!(
+                    !scrubbed_ws.contains(bad),
+                    "ws scrubbed leaked '{bad}': {scrubbed_ws}"
+                );
+                assert!(!sum_ws.contains(bad), "ws summary leaked '{bad}': {sum_ws}");
+                assert!(!v10_ws.contains(bad), "ws v10 leaked '{bad}': {v10_ws}");
+            }
+        }
+        for name_input in ["My name    is    Alice Chen", "My name is: Alice Smith"] {
+            let mut map_nm = PseudonymMap::default();
+            let scrubbed_nm = ReversiblePseudonymizer::pseudonymize(name_input, &mut map_nm);
+            assert!(
+                !scrubbed_nm.contains("Alice"),
+                "name scrubbed leaked Alice: {scrubbed_nm}"
+            );
+            let v10_nm = aemeath_core::scrub_search_summary_for_v10(name_input);
+            assert!(!v10_nm.contains("Alice"), "name v10 leaked Alice: {v10_nm}");
+        }
+
+        // Exact 3-way health scope parity: "健康" -> L0 + ["health"]; "我喜欢吃海鲜" -> NOT "health"; "对海鲜过敏" -> L2 + ["health"]
         let health_l0 = PrivacySensitivityClassifier::classify("健康", "fact");
         assert_eq!(health_l0.tier, MemorySensitivityTier::L0General);
         assert!(health_l0.scopes.iter().any(|s| s == "health"));
+        let seafood_like = PrivacySensitivityClassifier::classify("我喜欢吃海鲜", "fact");
+        assert!(
+            !seafood_like.scopes.iter().any(|s| s == "health"),
+            "我喜欢吃海鲜 must NOT get health scope: {:?}",
+            seafood_like.scopes
+        );
+        let seafood_allergy = PrivacySensitivityClassifier::classify("对海鲜过敏", "fact");
+        assert_eq!(
+            seafood_allergy.tier,
+            MemorySensitivityTier::L2SensitivePrivate
+        );
+        assert!(seafood_allergy.scopes.iter().any(|s| s == "health"));
+        let unhealthy_sub = PrivacySensitivityClassifier::classify("unhealthy habits", "fact");
+        assert!(
+            !unhealthy_sub.scopes.iter().any(|s| s == "health"),
+            "word-bounded health regex must not match 'unhealthy': {:?}",
+            unhealthy_sub.scopes
+        );
 
-        // Plain sync MUST exclude both 4-space and fullwidth-digit finance records
+        // Plain sync MUST exclude 4-space, fullwidth-digit, fullwidth-space, and NBSP finance records
         let mgr_plain = make_manager();
         let plain_dir = tempdir().unwrap();
-        for (id, text) in [("r10-4sp", four_spaces), ("r10-fw", fw_text)] {
+        for (id, text) in [
+            ("r10-4sp", four_spaces),
+            ("r10-fw", fw_text),
+            ("r10-fwsp", "My pay\u{3000}～ 9500 (previously 8200)"),
+            ("r10-nbsp", "My pay\u{00A0}～ 9500"),
+        ] {
             mgr_plain
                 .db()
                 .upsert_memory_item(&CanonicalMemoryItem {

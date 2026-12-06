@@ -93,6 +93,14 @@ static HEALTH_L2_SCOPE_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+// Exact 3-way parity with C# `HealthScopeSupplementalRegex` and Python `_HEALTH_SCOPE_RE`
+static HEALTH_SCOPE_SUPPLEMENTAL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:医嘱|用药|医疗|健康|病|药|花生|青霉素|\bhealth\b|\bpeanut\b|\bpenicillin\b)",
+    )
+    .unwrap()
+});
+
 static L2_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)(?:过敏|哮喘|糖尿病|高血压|低血压|高血糖|血压|血糖|心脏病|胃病|偏头痛|病史|病例|体检|诊断|住院|手术|吃药|服药|处方|抑郁症|抑郁|焦虑症|焦虑|双相|失眠|心理咨询|看医生|医生|医院|诊所|怀孕|生理期|痛经|\b(?:allergic|allergy|asthma|diabetes|hypertension|medication|prescription|diagnosis|surgery|hospital|clinic|doctor|therapy|therapist|anxiety|depression|insomnia|migraine|medical(?:[ \t]{1,3}condition)?|chronic[ \t]{1,3}pain)\b|月薪|年薪|日薪|时薪|月预算|每月预算|预算[ \t]*(?:(?:大约是|大概是|约为|大约|大概|左右|是|为|约|有|达|到|至|[:：=~≈～\-–—])[ \t]*){0,4}(?:\r?\n[ \t]*)?(?:(?:(?:^|[^A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)[ \t]*)?\d|工资|薪资|薪水|薪酬|收入|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalar(?:y|ies)\b|\bbonus(?:es)?\b|\bincomes?\b|monthly\s+budgets?|\b(?:budgets?|pay)\b[ \t]*(?:(?:\b(?:is|are|was|were|of|around|about|approx|approximately|roughly|nearly|at|to)\b\.?|[:：=~≈～\-–—])[ \t]*){0,4}(?:\r?\n[ \t]*)?(?:(?:(?:^|[^A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)[ \t]*)?\d|\bnet\s*worth\b|\bsavings?\b|\bmortgages?\b|\bdebts?\b|\bwages?\b|\bearnings?\b|\bcompensation\b|\bloans?\b|(?:(?:^|[^A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)\s*\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s*(?:万元|万块|千元|元|块钱|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?:$|[^A-Za-z]))|住址|家庭住址|住在|门牌号|小区|街道|address|live\s+at|手机号|电话号|微信号|我叫|真名叫|真名是|本名叫|妻子叫|老婆叫|丈夫叫|老公叫|父母|爸爸|妈妈|女儿|儿子|my\s+real\s+name\s+is|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b|\b1[3-9]\d{9}\b)",
@@ -207,7 +215,7 @@ impl PrivacySensitivityClassifier {
         let lower = normalized.to_lowercase();
         let cat_lower = category.trim().to_lowercase();
 
-        let scopes = Self::infer_scopes(&lower, &cat_lower);
+        let scopes = Self::infer_item_scopes(&lower, &cat_lower);
         let scene_key = Self::infer_scene_key(&scopes, &cat_lower);
 
         if L3_SECRET_REGEX.is_match(trimmed)
@@ -258,10 +266,9 @@ impl PrivacySensitivityClassifier {
         }
     }
 
-    /// 12-domain scope inference (`work`, `dining`, `health`, `finance`, `relationship`,
-    /// `schedule`, `hobby`, `location`, `travel`, `shopping`, `fitness`, `general`) with
-    /// safety coupling that strictly yields to Work Mode & Option B in `ContextualIntegrityGate`.
-    pub fn infer_scopes(lower_text: &str, cat_lower: &str) -> Vec<String> {
+    /// Direct item-level scope inference (matching C# `InferScopes` and Python `_infer_scopes`
+    /// without cross-scope query safety coupling, so e.g. "我喜欢吃海鲜" gets `["dining"]`, not `"health"`).
+    pub fn infer_item_scopes(lower_text: &str, cat_lower: &str) -> Vec<String> {
         let mut set = Vec::new();
         let mut push_unique = |s: &str| {
             if !set.iter().any(|x| x == s) {
@@ -307,28 +314,9 @@ impl PrivacySensitivityClassifier {
         ) || cat_lower == "dining"
         {
             push_unique("dining");
-            push_unique("health"); // Safety coupling: dining -> health allergies
         }
         if HEALTH_L2_SCOPE_RE.is_match(lower_text)
-            || Self::contains_any(
-                lower_text,
-                &[
-                    "花生",
-                    "海鲜",
-                    "青霉素",
-                    "健康",
-                    "医疗",
-                    "医嘱",
-                    "用药",
-                    "病",
-                    "药",
-                    "睡眠",
-                    "peanut",
-                    "penicillin",
-                    "health",
-                    "sleep",
-                ],
-            )
+            || HEALTH_SCOPE_SUPPLEMENTAL_RE.is_match(lower_text)
             || cat_lower == "health"
         {
             push_unique("health");
@@ -354,7 +342,6 @@ impl PrivacySensitivityClassifier {
         ) || cat_lower == "fitness"
         {
             push_unique("fitness");
-            push_unique("health"); // Safety coupling: fitness -> health conditions
         }
         if Self::contains_any(
             lower_text,
@@ -433,7 +420,6 @@ impl PrivacySensitivityClassifier {
         ) || cat_lower == "shopping"
         {
             push_unique("shopping");
-            push_unique("finance"); // Coupling: shopping -> budget awareness
         }
         if Self::contains_any(
             lower_text,
@@ -487,8 +473,6 @@ impl PrivacySensitivityClassifier {
         ) || cat_lower == "travel"
         {
             push_unique("travel");
-            push_unique("location");
-            push_unique("schedule");
         }
         if Self::contains_any(
             lower_text,
@@ -503,6 +487,34 @@ impl PrivacySensitivityClassifier {
 
         if set.is_empty() {
             set.push("general".to_string());
+        }
+        set
+    }
+
+    /// 12-domain query scope inference (`work`, `dining`, `health`, `finance`, `relationship`,
+    /// `schedule`, `hobby`, `location`, `travel`, `shopping`, `fitness`, `general`) with
+    /// cross-scope safety coupling (matching C# `InferQueryScopes`) that strictly yields to
+    /// Work Mode & Option B in `ContextualIntegrityGate`.
+    pub fn infer_scopes(lower_text: &str, cat_lower: &str) -> Vec<String> {
+        let normalized = aemeath_core::collapse_horizontal_whitespace(lower_text);
+        let mut set = Self::infer_item_scopes(&normalized, cat_lower);
+        let has_dining_or_fitness = set.iter().any(|s| s == "dining" || s == "fitness");
+        let has_shopping = set.iter().any(|s| s == "shopping");
+        let has_travel = set.iter().any(|s| s == "travel");
+        let mut push_unique = |s: &str| {
+            if !set.iter().any(|x| x == s) {
+                set.push(s.to_string());
+            }
+        };
+        if has_dining_or_fitness {
+            push_unique("health"); // Safety coupling: dining/fitness queries -> health constraints
+        }
+        if has_shopping {
+            push_unique("finance"); // Coupling: shopping -> budget awareness
+        }
+        if has_travel {
+            push_unique("location");
+            push_unique("schedule");
         }
         set
     }
@@ -582,7 +594,7 @@ static CN_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?P<prefix>(?:我叫|真名叫|真名是|本名叫|本名是|名字叫|名字是|妻子叫|老婆叫|丈夫叫|老公叫|伴侣叫|朋友叫|医生叫|联系人(?:是|叫)?))(?P<name>[\u{4e00}-\u{9fff}]{2,4})").unwrap()
 });
 static EN_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?P<prefix>(?i:(?:my[ \t]+(?:real[ \t]+)?name[ \t]+is|called|wife[ \t]+is|husband[ \t]+is|doctor[ \t]+is|dr\.?))[ \t]+)(?P<name>[A-Z][a-z]+(?:[ \t]+[A-Z][a-z]+)?)").unwrap()
+    Regex::new(r"(?P<prefix>(?i:(?:my[ \t]+(?:real[ \t]+)?name[ \t]+is[:：]?|called|wife[ \t]+is[:：]?|husband[ \t]+is[:：]?|doctor[ \t]+is[:：]?|dr\.?))[ \t]+)(?P<name>[A-Z][a-z]+(?:[ \t]+[A-Z][a-z]+)?)").unwrap()
 });
 static CN_ADDR_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:[\u{4e00}-\u{9fff}]{2,6}(?:省|市))?[\u{4e00}-\u{9fff}]{2,8}(?:区|县|镇|街道)[\u{4e00}-\u{9fff}0-9\-]{2,24}(?:路|街|道|巷|小区|花园|大厦|广场|苑|号|栋|单元|室)?").unwrap()
@@ -668,10 +680,11 @@ impl ReversiblePseudonymizer {
         if plaintext.trim().is_empty() {
             return String::new();
         }
-        // Evaluate finance-keyword context on RAW plaintext (horizontal-whitespace-normalized copy)
-        // BEFORE phone/currency rules can transform 10-digit amounts like "USD 1000000000" into "[CONTACT_1]"!
-        let finance_keyword_context = has_finance_keyword_context(plaintext);
-        let mut text = plaintext.to_string();
+        // Collapse horizontal whitespace (' ', '\t', NBSP, CJK fullwidth '\u{3000}') on input
+        // so "My pay\u{3000}～ 9500", "USD    42000", and "My name    is    Alice Chen" mask identically
+        // across Rust, C#, and Python; evaluate finance context BEFORE phone/currency rules run!
+        let mut text = aemeath_core::collapse_horizontal_whitespace(plaintext);
+        let finance_keyword_context = has_finance_keyword_context(&text);
 
         if text.contains('@') {
             text = replace_regex(&EMAIL_RE, &text, |m| {
