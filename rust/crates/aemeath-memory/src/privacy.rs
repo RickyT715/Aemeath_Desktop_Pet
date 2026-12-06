@@ -483,35 +483,10 @@ impl PrivacySensitivityClassifier {
         set
     }
 
-    pub const CANONICAL_SCOPE_TAGS: &'static [&'static str] = &[
-        "work",
-        "dining",
-        "health",
-        "finance",
-        "relationship",
-        "schedule",
-        "hobby",
-        "location",
-        "travel",
-        "shopping",
-        "fitness",
-        "general",
-    ];
+    pub const CANONICAL_SCOPE_TAGS: &'static [&'static str] = aemeath_core::CANONICAL_SCOPE_TAGS;
 
     pub fn filter_canonical_scopes(raw: impl IntoIterator<Item = String>) -> Vec<String> {
-        let mut out = Vec::new();
-        for tag in raw {
-            let norm = tag.trim().to_lowercase();
-            if Self::CANONICAL_SCOPE_TAGS.contains(&norm.as_str())
-                && !out.iter().any(|x| x == &norm)
-            {
-                out.push(norm);
-            }
-        }
-        if out.is_empty() {
-            out.push("general".to_string());
-        }
-        out
+        aemeath_core::filter_canonical_scopes(raw)
     }
 
     pub fn parse_scope_tags(scope_tags_json: &str) -> Vec<String> {
@@ -698,18 +673,11 @@ impl ReversiblePseudonymizer {
                 .into_owned();
         }
 
-        // Run keyword-range amount redaction BEFORE currency/unit amount redaction so mixed ranges
-        // like "月薪 35000元 到 45000" mask BOTH ends cleanly without leaving an unmasked tail!
+        // Run currency-prefixed amount redaction FIRST so patterns like "Salary 35000 USD 42000"
+        // or "In 2026 EUR 500 to 700" mask "USD 42000" / "EUR 500 to 700" before KEYWORD_AMOUNT_RE
+        // or postfixed units can steal the leading currency token; then run KEYWORD_AMOUNT_RE so
+        // mixed ranges like "月薪 35000元 到 45000" mask BOTH ends cleanly before postfix units!
         if text.bytes().any(|b| b.is_ascii_digit()) {
-            text = KEYWORD_AMOUNT_RE
-                .replace_all(&text, |caps: &regex::Captures<'_>| {
-                    format!(
-                        "{}{}",
-                        &caps["prefix"],
-                        map.get_or_create_placeholder("AMOUNT", &caps["val"])
-                    )
-                })
-                .into_owned();
             text = AMOUNT_PREFIX_CODE_RE
                 .replace_all(&text, |caps: &regex::Captures<'_>| {
                     format!(
@@ -722,6 +690,15 @@ impl ReversiblePseudonymizer {
             text = replace_regex(&AMOUNT_PREFIX_SYMBOL_RE, &text, |m| {
                 map.get_or_create_placeholder("AMOUNT", m)
             });
+            text = KEYWORD_AMOUNT_RE
+                .replace_all(&text, |caps: &regex::Captures<'_>| {
+                    format!(
+                        "{}{}",
+                        &caps["prefix"],
+                        map.get_or_create_placeholder("AMOUNT", &caps["val"])
+                    )
+                })
+                .into_owned();
             text = replace_regex(&AMOUNT_POSTFIX_UNIT_RE, &text, |m| {
                 map.get_or_create_placeholder("AMOUNT", m)
             });
@@ -750,10 +727,15 @@ impl ReversiblePseudonymizer {
         let stripped = PLACEHOLDER_STRIP_RE.replace_all(&scrubbed, " ");
         let collapsed = MULTI_SPACE_RE.replace_all(&stripped, " ");
         let trimmed = collapsed.trim();
-        let prefix = if scopes.is_empty() {
+        let canonical = if scopes.is_empty() {
+            Vec::new()
+        } else {
+            PrivacySensitivityClassifier::filter_canonical_scopes(scopes.iter().cloned())
+        };
+        let prefix = if canonical.is_empty() {
             String::new()
         } else {
-            format!("[{}] ", scopes.join(","))
+            format!("[{}] ", canonical.join(","))
         };
         let full = format!("{prefix}{trimmed}").trim().to_string();
         full.chars().take(260).collect()

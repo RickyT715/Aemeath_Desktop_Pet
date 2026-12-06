@@ -226,19 +226,83 @@ fn summary_placeholder_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\[(?:PERSON|ADDRESS|AMOUNT|CONTACT|ORG)_\d+\]").unwrap())
 }
 
+/// Canonical 14-domain scope allowlist (parity with C# `PrivacySensitivityClassifier.CanonicalScopes`).
+pub const CANONICAL_SCOPE_TAGS: &[&str] = &[
+    "work",
+    "dining",
+    "health",
+    "finance",
+    "relationship",
+    "schedule",
+    "hobby",
+    "location",
+    "travel",
+    "shopping",
+    "fitness",
+    "general",
+    "identity",
+    "personal",
+];
+
+/// Filters raw scope tags strictly through `CANONICAL_SCOPE_TAGS` (case-insensitive, deduped,
+/// defaulting to `["general"]` when empty).
+pub fn filter_canonical_scopes(raw: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for tag in raw {
+        let norm = tag.trim().to_lowercase();
+        if CANONICAL_SCOPE_TAGS.contains(&norm.as_str()) && !out.iter().any(|x| x == &norm) {
+            out.push(norm);
+        }
+    }
+    if out.is_empty() {
+        out.push("general".to_string());
+    }
+    out
+}
+
+/// Filters a serialized JSON scope-tag array strictly through `CANONICAL_SCOPE_TAGS`.
+pub fn filter_canonical_scope_tags_json(scope_tags_json: &str) -> String {
+    let parsed = serde_json::from_str::<Vec<String>>(scope_tags_json).unwrap_or_default();
+    let filtered = filter_canonical_scopes(parsed);
+    serde_json::to_string(&filtered).unwrap_or_else(|_| r#"["general"]"#.to_string())
+}
+
+fn summary_leading_scope_prefix_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\s*\[([^\]]+)\]\s*").unwrap())
+}
+
 fn summary_multi_space_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\s{2,}").unwrap())
 }
 
 /// Re-scrubs legacy encrypted `memory_items.search_summary` during Schema v9 -> v10 migration
-/// so previously missed unit-less/range finance amounts and PII are stripped BEFORE recomputing
-/// `entities_json` and `memory_fts`.
+/// so previously missed unit-less/range finance amounts, legacy free-text bracketed scope prefixes
+/// (e.g. `[finance,orchidmarker]`), and PII are stripped BEFORE recomputing `entities_json` and `memory_fts`.
 pub fn scrub_search_summary_for_v10(summary: &str) -> String {
     if summary.trim().is_empty() {
         return String::new();
     }
     let mut text = summary.to_string();
+
+    // P0-09: Re-filter leading bracketed scope prefixes (e.g. "[finance,orchidmarker] ...") strictly
+    // against CANONICAL_SCOPE_TAGS so legacy unsanitized free-text scope tags never enter entities/FTS.
+    let mut preserved_scopes: Vec<String> = Vec::new();
+    while let Some(caps) = summary_leading_scope_prefix_re().captures(&text) {
+        let whole_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
+        let inner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        for token in inner.split(',') {
+            let norm = token.trim().to_lowercase();
+            if CANONICAL_SCOPE_TAGS.contains(&norm.as_str())
+                && !preserved_scopes.iter().any(|x| x == &norm)
+            {
+                preserved_scopes.push(norm);
+            }
+        }
+        text = text[whole_end..].to_string();
+    }
+
     if text.contains('@') {
         text = summary_email_re().replace_all(&text, " ").into_owned();
     }
@@ -275,13 +339,9 @@ pub fn scrub_search_summary_for_v10(summary: &str) -> String {
             })
             .into_owned();
     }
-    // Run keyword-range amount redaction BEFORE currency/unit amount redaction!
+    // Run currency-prefixed amount redaction FIRST (preventing "Salary 35000 USD 42000" token stealing),
+    // THEN keyword-range amount redaction, THEN postfixed units/codes!
     if text.bytes().any(|b| b.is_ascii_digit()) {
-        text = summary_keyword_amount_re()
-            .replace_all(&text, |caps: &regex::Captures<'_>| {
-                format!("{} ", &caps["prefix"])
-            })
-            .into_owned();
         text = summary_amount_prefix_code_re()
             .replace_all(&text, |caps: &regex::Captures<'_>| {
                 format!("{} ", &caps["pre"])
@@ -289,6 +349,11 @@ pub fn scrub_search_summary_for_v10(summary: &str) -> String {
             .into_owned();
         text = summary_amount_prefix_symbol_re()
             .replace_all(&text, " ")
+            .into_owned();
+        text = summary_keyword_amount_re()
+            .replace_all(&text, |caps: &regex::Captures<'_>| {
+                format!("{} ", &caps["prefix"])
+            })
             .into_owned();
         text = summary_amount_postfix_unit_re()
             .replace_all(&text, " ")
@@ -304,5 +369,13 @@ pub fn scrub_search_summary_for_v10(summary: &str) -> String {
         .replace_all(&text, " ")
         .into_owned();
     let collapsed = summary_multi_space_re().replace_all(&text, " ");
-    collapsed.trim().chars().take(260).collect()
+    let body = collapsed.trim();
+    let combined = if preserved_scopes.is_empty() {
+        body.to_string()
+    } else if body.is_empty() {
+        format!("[{}]", preserved_scopes.join(","))
+    } else {
+        format!("[{}] {body}", preserved_scopes.join(","))
+    };
+    combined.trim().chars().take(260).collect()
 }

@@ -18,7 +18,9 @@ pub use paths::{
     resolve_sprites_directory, single_instance_mutex_name,
 };
 pub use text::{
-    extract_entities, scrub_memory_audit_details, scrub_search_summary_for_v10, tokenize_bilingual,
+    extract_entities, filter_canonical_scope_tags_json, filter_canonical_scopes,
+    scrub_memory_audit_details, scrub_search_summary_for_v10, tokenize_bilingual,
+    CANONICAL_SCOPE_TAGS,
 };
 pub use vault::{
     secret_keys, DpapiSecretStore, InMemorySecretStore, SecretStore, VaultHealthStatus,
@@ -1256,6 +1258,189 @@ mod tests {
         assert!(
             !repaired.device_id.trim().is_empty(),
             "DeviceProfile::load_or_create MUST repair empty/whitespace device_id!"
+        );
+    }
+
+    #[test]
+    fn v811_r6_p0_09_p1_02_v10_filters_legacy_summary_scope_prefix_and_touch_reinforce_never_resurrects_or_downgrades(
+    ) {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("assistant.db");
+
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_utc TEXT NOT NULL);
+                INSERT INTO schema_migrations VALUES (9, '2026-01-01T00:00:00Z');
+
+                CREATE TABLE memory_items (
+                    id TEXT PRIMARY KEY,
+                    category TEXT NOT NULL DEFAULT 'fact',
+                    memory_key TEXT NOT NULL DEFAULT '',
+                    content TEXT NOT NULL,
+                    confidence REAL NOT NULL DEFAULT 0.8,
+                    provenance TEXT NOT NULL DEFAULT 'user',
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    prevent_relearn INTEGER NOT NULL DEFAULT 0,
+                    expires_at_utc TEXT,
+                    created_at_utc TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL,
+                    valid_from_utc TEXT NOT NULL DEFAULT '',
+                    valid_until_utc TEXT,
+                    superseded_by_id TEXT NOT NULL DEFAULT '',
+                    memory_type TEXT NOT NULL DEFAULT 'semantic',
+                    importance REAL NOT NULL DEFAULT 0.6,
+                    access_count INTEGER NOT NULL DEFAULT 0,
+                    last_accessed_utc TEXT,
+                    entities_json TEXT NOT NULL DEFAULT '[]',
+                    sensitivity_tier TEXT NOT NULL DEFAULT 'L0',
+                    scope_tags TEXT NOT NULL DEFAULT '["general"]',
+                    scene_key TEXT NOT NULL DEFAULT 'general_profile',
+                    is_encrypted INTEGER NOT NULL DEFAULT 0,
+                    ciphertext_blob BLOB,
+                    nonce_b64 TEXT NOT NULL DEFAULT '',
+                    tag_b64 TEXT NOT NULL DEFAULT '',
+                    search_summary TEXT NOT NULL DEFAULT '',
+                    evidence_quote TEXT NOT NULL DEFAULT '',
+                    content_hash TEXT NOT NULL DEFAULT '',
+                    ttl_days INTEGER,
+                    aad_version INTEGER NOT NULL DEFAULT 0,
+                    stability_days REAL NOT NULL DEFAULT 7.0,
+                    cited_used_count INTEGER NOT NULL DEFAULT 0,
+                    is_pinned INTEGER NOT NULL DEFAULT 0,
+                    polarity INTEGER NOT NULL DEFAULT 1,
+                    speaker_source TEXT NOT NULL DEFAULT 'user',
+                    invalidated_at_utc TEXT,
+                    last_cited_utc TEXT NOT NULL DEFAULT ''
+                );
+
+                INSERT INTO memory_items(id, category, content, revision, status, entities_json, sensitivity_tier, scope_tags, is_encrypted, search_summary, created_at_utc, updated_at_utc) VALUES
+                  ('legacy-free-scope', 'finance', '[Encrypted Private Memory]', 1, 'active', '["orchidmarker","35000","42000"]', 'L2', '["finance","orchidmarker"]', 1, '[finance,orchidmarker] Salary 35000 USD 42000', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z');
+
+                CREATE VIRTUAL TABLE memory_fts USING fts5(memory_id UNINDEXED, content_text);
+                INSERT INTO memory_fts(memory_id, content_text) VALUES
+                  ('legacy-free-scope', 'finance orchidmarker Salary 35000 USD 42000');
+
+                CREATE TABLE audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp_utc TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    details TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE conversation_threads (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    is_pinned INTEGER NOT NULL DEFAULT 0,
+                    is_incognito INTEGER NOT NULL DEFAULT 0,
+                    created_at_utc TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL
+                );
+                CREATE TABLE conversation_messages (
+                    id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    llm_safe_content TEXT NOT NULL DEFAULT '',
+                    provider_label TEXT NOT NULL DEFAULT 'Local',
+                    latency_ms INTEGER NOT NULL DEFAULT 0,
+                    citations_json TEXT NOT NULL DEFAULT '[]',
+                    created_at_utc TEXT NOT NULL
+                );
+                "#,
+            )
+            .unwrap();
+        }
+
+        let db = AssistantDatabase::open(dir.path()).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 10);
+
+        // 1. P0-09: legacy free-text scope "orchidmarker" and dual amounts stripped from scope_tags, summary, entities, and FTS
+        let row = db.get_memory_by_id("legacy-free-scope").unwrap().unwrap();
+        assert_eq!(row.scope_tags, r#"["finance"]"#);
+        for leaked in ["orchidmarker", "35000", "42000"] {
+            assert!(!row.scope_tags.contains(leaked), "{}", row.scope_tags);
+            assert!(
+                !row.search_summary.contains(leaked),
+                "{}",
+                row.search_summary
+            );
+            assert!(!row.entities_json.contains(leaked), "{}", row.entities_json);
+            assert!(db.search_memory_fts(leaked, 10).unwrap().is_empty());
+        }
+        assert!(row.search_summary.starts_with("[finance]"));
+
+        // 2. P1-02 / P0-03: touch_memory_reinforce updates metadata only on active rows, preserves L2 ciphertext,
+        //    and NEVER resurrects superseded or forgotten rows!
+        let enc_item = CanonicalMemoryItem {
+            id: "reinf-l2".into(),
+            category: "finance".into(),
+            memory_key: "finance.salary".into(),
+            content: "[Encrypted Private Memory]".into(),
+            sensitivity_tier: "L2".into(),
+            is_encrypted: true,
+            ciphertext_blob: Some(vec![9, 8, 7]),
+            nonce_b64: "nonce".into(),
+            tag_b64: "tag".into(),
+            status: "active".into(),
+            revision: 2,
+            access_count: 1,
+            created_at_utc: "2026-06-01T00:00:00Z".into(),
+            updated_at_utc: "2026-06-01T00:00:00Z".into(),
+            valid_from_utc: "2026-06-01T00:00:00Z".into(),
+            ..Default::default()
+        };
+        db.upsert_memory_item(&enc_item).unwrap();
+
+        let touched = db
+            .touch_memory_reinforce("reinf-l2", 0.95, 0.9, true)
+            .unwrap()
+            .expect("Active row should reinforce");
+        assert_eq!(touched.revision, 3);
+        assert_eq!(touched.access_count, 2);
+        assert!(touched.is_pinned);
+        assert!(touched.is_encrypted);
+        assert_eq!(touched.sensitivity_tier, "L2");
+        assert_eq!(touched.ciphertext_blob, Some(vec![9, 8, 7]));
+
+        // Supersede reinf-l2 -> touch_memory_reinforce MUST return None and keep it superseded!
+        let replacement = CanonicalMemoryItem {
+            id: "reinf-l2-new".into(),
+            category: "finance".into(),
+            memory_key: "finance.salary".into(),
+            content: "[Encrypted Private Memory]".into(),
+            sensitivity_tier: "L2".into(),
+            is_encrypted: true,
+            status: "active".into(),
+            revision: 1,
+            created_at_utc: "2026-06-02T00:00:00Z".into(),
+            updated_at_utc: "2026-06-02T00:00:00Z".into(),
+            valid_from_utc: "2026-06-02T00:00:00Z".into(),
+            ..Default::default()
+        };
+        db.supersede_and_insert_memory_atomic(&["reinf-l2".into()], &replacement, false)
+            .unwrap();
+        assert!(db
+            .touch_memory_reinforce("reinf-l2", 0.99, 0.99, true)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            db.get_memory_by_id("reinf-l2").unwrap().unwrap().status,
+            "superseded"
+        );
+
+        // Forget reinf-l2-new -> touch_memory_reinforce MUST return None and keep it forgotten!
+        assert!(db.forget_memory_item("reinf-l2-new", true).unwrap());
+        assert!(db
+            .touch_memory_reinforce("reinf-l2-new", 0.99, 0.99, true)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            db.get_memory_by_id("reinf-l2-new").unwrap().unwrap().status,
+            "forgotten"
         );
     }
 }

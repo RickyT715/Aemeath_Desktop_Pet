@@ -730,4 +730,64 @@ mod tests {
             "Bumped INDEXER_VERSION salt MUST force re-indexing of unchanged legacy v4.1 docs!"
         );
     }
+
+    #[test]
+    fn v811_r6_new3_truncated_pem_short_unpadded_line_immediately_after_blank_separator_lf_and_crlf(
+    ) {
+        for (label, sep) in [("lf", "\n"), ("crlf", "\r\n")] {
+            let dir = tempdir().unwrap();
+            let db = Arc::new(AssistantDatabase::open(dir.path()).unwrap());
+            let rag = LocalKnowledgeService::new(db, None, None);
+
+            // Short 4-char unpadded Base64 line `aB3x` IMMEDIATELY after DEK-Info + blank separator!
+            let doc = [
+                "# Short Tail First Line Key",
+                "-----BEGIN RSA PRIVATE KEY-----",
+                "Proc-Type: 4,ENCRYPTED",
+                "DEK-Info: AES-128-CBC,11223344556677889900AABBCCDDEEFF",
+                "",
+                "aB3x",
+                "MIIEpAIBAAKCAQEA_FOLLOWING_SECRET_LINE_9999",
+                "",
+                "Post-block note: safe instructions remain visible.",
+            ]
+            .join(sep);
+            std::fs::write(dir.path().join("short_first.md"), &doc).unwrap();
+
+            let rep = rag.index_folder(dir.path(), Some("ShortFirst")).unwrap();
+            assert_eq!(rep.files_indexed, 1, "{label}");
+            let hits = rag.search_sync("Short Tail First Line Key", 5).unwrap();
+            assert!(!hits.is_empty(), "{label}");
+            for h in &hits {
+                assert!(!h.content.contains("aB3x"), "{label}: {}", h.content);
+                assert!(
+                    !h.content.contains("FOLLOWING_SECRET_LINE_9999"),
+                    "{label}: {}",
+                    h.content
+                );
+            }
+
+            let doc_id = &hits[0].doc_id;
+            let body = rag
+                .expand_chunk_context(doc_id, 6, 7, 0)
+                .unwrap()
+                .expect("Expected lines 6..=7");
+            assert!(!body.content.contains("aB3x"), "{label}: {}", body.content);
+            assert!(
+                !body.content.contains("FOLLOWING_SECRET_LINE_9999"),
+                "{label}: {}",
+                body.content
+            );
+            assert!(body.content.contains("[REDACTED_SECRET]"), "{label}");
+
+            let tail = rag
+                .expand_chunk_context(doc_id, 9, 9, 0)
+                .unwrap()
+                .expect("Expected line 9");
+            assert_eq!(
+                tail.content, "Post-block note: safe instructions remain visible.",
+                "{label}"
+            );
+        }
+    }
 }

@@ -693,11 +693,12 @@ impl AssistantDatabase {
                 [],
             )?;
 
-            // (a) Re-scrub search_summary, recompute entities_json strictly from the scrubbed
+            // (a) Re-scrub search_summary (including legacy free-text bracketed scope prefixes),
+            // canonical-filter scope_tags, recompute entities_json strictly from the scrubbed
             // search_summary, and refresh memory_fts for every encrypted row!
             {
                 let mut enc_stmt = tx.prepare(
-                    "SELECT id, COALESCE(memory_key, ''), COALESCE(category, ''), COALESCE(search_summary, ''), COALESCE(status, ''), COALESCE(sensitivity_tier, 'L0')
+                    "SELECT id, COALESCE(memory_key, ''), COALESCE(category, ''), COALESCE(search_summary, ''), COALESCE(status, ''), COALESCE(sensitivity_tier, 'L0'), COALESCE(scope_tags, '[\"general\"]')
                      FROM memory_items
                      WHERE is_encrypted != 0",
                 )?;
@@ -710,26 +711,29 @@ impl AssistantDatabase {
                             r.get::<_, String>(3)?,
                             r.get::<_, String>(4)?,
                             r.get::<_, String>(5)?,
+                            r.get::<_, String>(6)?,
                         ))
                     })?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 drop(enc_stmt);
 
                 let mut upd_ent = tx.prepare(
-                    "UPDATE memory_items SET search_summary = ?1, entities_json = ?2 WHERE id = ?3",
+                    "UPDATE memory_items SET search_summary = ?1, entities_json = ?2, scope_tags = ?3 WHERE id = ?4",
                 )?;
                 let mut del_fts = tx.prepare("DELETE FROM memory_fts WHERE memory_id = ?1")?;
                 let mut ins_fts =
                     tx.prepare("INSERT INTO memory_fts(memory_id, content_text) VALUES (?1, ?2)")?;
-                for (id, memory_key, category, raw_summary, status, tier) in enc_rows {
+                for (id, memory_key, category, raw_summary, status, tier, raw_scopes) in enc_rows {
                     let scrubbed_summary = crate::text::scrub_search_summary_for_v10(&raw_summary);
+                    let canonical_scopes_json =
+                        crate::text::filter_canonical_scope_tags_json(&raw_scopes);
                     let entities = if scrubbed_summary.trim().is_empty() {
                         Vec::new()
                     } else {
                         crate::text::extract_entities(&scrubbed_summary)
                     };
                     let json = serde_json::to_string(&entities)?;
-                    upd_ent.execute(params![scrubbed_summary, json, id])?;
+                    upd_ent.execute(params![scrubbed_summary, json, canonical_scopes_json, id])?;
                     del_fts.execute(params![id])?;
                     if status == "active"
                         && MemorySensitivityTier::parse(&tier)
@@ -911,6 +915,48 @@ impl AssistantDatabase {
             let _ = upsert_memory_item_in_tx(&tx, item)?;
             tx.commit()?;
             Ok(())
+        })
+    }
+
+    /// P1-02 / P0-03: Atomically reinforces metadata (`revision`, `access_count`, `confidence`,
+    /// `importance`, `is_pinned`, `updated_at_utc`) ONLY while `status = 'active'`.
+    /// Never writes `status`, `content`, `sensitivity_tier`, `is_encrypted`, or ciphertext, so a
+    /// stale reinforcement snapshot can never resurrect a superseded/forgotten row or downgrade L2.
+    pub fn touch_memory_reinforce(
+        &self,
+        id: &str,
+        confidence: f64,
+        importance: f64,
+        pin: bool,
+    ) -> Result<Option<CanonicalMemoryItem>> {
+        let now = Utc::now().to_rfc3339();
+        let conf = confidence.clamp(0.0, 1.0);
+        let imp = importance.clamp(0.0, 1.0);
+        self.with_write_conn(|guard| {
+            let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let changed = tx.execute(
+                "UPDATE memory_items
+                 SET revision = revision + 1,
+                     access_count = access_count + 1,
+                     confidence = MAX(confidence, ?2),
+                     importance = MAX(importance, ?3),
+                     is_pinned = CASE WHEN ?4 != 0 THEN 1 ELSE is_pinned END,
+                     updated_at_utc = ?5
+                 WHERE id = ?1 AND status = 'active'",
+                params![id, conf, imp, i32::from(pin), now],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            let updated = tx
+                .query_row(
+                    &format!("SELECT {MEMORY_COLS} FROM memory_items WHERE id = ?1"),
+                    params![id],
+                    map_memory_row,
+                )
+                .optional()?;
+            tx.commit()?;
+            Ok(updated)
         })
     }
 

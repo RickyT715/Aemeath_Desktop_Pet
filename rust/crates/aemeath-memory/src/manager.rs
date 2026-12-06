@@ -398,17 +398,16 @@ impl CanonicalMemoryManager {
                 && existing.polarity == polarity
                 && token_jaccard(trimmed, &existing.content) >= 0.88;
             if same_hash || same_jaccard {
-                let mut updated = existing.clone();
-                updated.revision += 1;
-                updated.access_count += 1;
-                updated.confidence = updated.confidence.max(confidence).min(1.0);
-                updated.importance = updated.importance.max(importance).min(1.0);
-                if is_pinned {
-                    updated.is_pinned = true;
+                if let Some(updated) = self.db.touch_memory_reinforce(
+                    &existing.id,
+                    confidence,
+                    importance,
+                    is_pinned,
+                )? {
+                    return Ok(Some(updated));
                 }
-                updated.updated_at_utc = Utc::now().to_rfc3339();
-                self.db.upsert_memory_item(&updated)?;
-                return Ok(Some(updated));
+                // Predecessor was concurrently retired/forgotten; do not resurrect or clobber.
+                return Ok(None);
             }
         }
 

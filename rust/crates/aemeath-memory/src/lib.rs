@@ -3845,4 +3845,75 @@ mod tests {
         assert_eq!(imported.scope_tags, r#"["work"]"#);
         assert!(!imported.scope_tags.contains("alice_secret_scope_998877"));
     }
+
+    #[test]
+    fn v811_r6_p0_01_prefix_before_keyword_no_token_stealing_and_newline_salary() {
+        for (input, forbidden, preserved) in [
+            (
+                "Salary 35000 USD 42000",
+                vec!["35000", "42000"],
+                vec!["Salary"],
+            ),
+            (
+                "Salary 35000 USD 42000 EUR 500 £250",
+                vec!["35000", "42000", "500", "250"],
+                vec!["Salary"],
+            ),
+            ("In 2026 USD 42000", vec!["42000"], vec!["2026"]),
+            ("In 2026 $42000", vec!["42000"], vec!["2026"]),
+            ("In 2026 EUR 500 to 700", vec!["500", "700"], vec!["2026"]),
+            ("Room 500 £250", vec!["250"], vec!["Room 500"]),
+            ("My salary:\n42000", vec!["42000"], vec!["My salary:"]),
+            ("My salary:\r\n  42000", vec!["42000"], vec!["My salary:"]),
+            (
+                "月薪 35000元 到 45000",
+                vec!["35000", "45000"],
+                vec!["月薪"],
+            ),
+            ("本次到账12500元", vec!["12500"], vec!["本次到账"]),
+        ] {
+            let cls = PrivacySensitivityClassifier::classify(input, "fact");
+            assert_eq!(
+                cls.tier,
+                MemorySensitivityTier::L2SensitivePrivate,
+                "Expected L2 for '{input}'"
+            );
+            let mut map = PseudonymMap::default();
+            let scrubbed = ReversiblePseudonymizer::pseudonymize(input, &mut map);
+            for bad in &forbidden {
+                assert!(
+                    !scrubbed.contains(bad),
+                    "Scrubbed '{input}' leaked '{bad}': {scrubbed}"
+                );
+            }
+            for keep in &preserved {
+                assert!(
+                    scrubbed.contains(keep),
+                    "Scrubbed '{input}' lost '{keep}': {scrubbed}"
+                );
+            }
+            assert_eq!(map.restore(&scrubbed), input);
+
+            let summary = ReversiblePseudonymizer::build_safe_search_summary(input, &cls.scopes);
+            for bad in &forbidden {
+                assert!(
+                    !summary.contains(bad),
+                    "Summary for '{input}' leaked '{bad}': {summary}"
+                );
+            }
+        }
+
+        // Defense-in-depth: build_safe_search_summary filters raw scopes through canonical allowlist
+        let filtered_summary = ReversiblePseudonymizer::build_safe_search_summary(
+            "Salary 35000 USD 42000",
+            &["finance".to_string(), "orchidmarker".to_string()],
+        );
+        assert!(filtered_summary.starts_with("[finance]"));
+        for bad in ["orchidmarker", "35000", "42000"] {
+            assert!(
+                !filtered_summary.contains(bad),
+                "Filtered summary leaked '{bad}': {filtered_summary}"
+            );
+        }
+    }
 }

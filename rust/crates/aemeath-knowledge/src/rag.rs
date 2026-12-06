@@ -32,8 +32,9 @@ static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----").unwrap(),
         // NEW-3: Truncated PEM private key block missing an END marker (covers legacy encrypted PEM
         // Proc-Type/DEK-Info headers, blank separator lines, and full-line Base64/Base64url body lines
-        // including short unpadded final lines, strictly anchored to line-end so trailing prose is untouched).
-        Regex::new(r"(?m)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[ \t]*\r?$(?:\r?\n[ \t]*[A-Za-z][A-Za-z0-9-]*:[ \t]*[^\r\n]+)*(?:\r?\n[ \t]*[A-Za-z0-9+/=_-]+[ \t]*\r?$|\r?\n(?:[ \t]*\r?\n)+[ \t]*(?:[A-Za-z0-9+/=_-]{16,}|[A-Za-z0-9+/=_-]+={1,2})[ \t]*\r?$)*").unwrap(),
+        // including short unpadded 4+ char lines right after a blank separator, strictly anchored to
+        // line-end so trailing prose with spaces/punctuation is untouched).
+        Regex::new(r"(?m)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[ \t]*\r?$(?:\r?\n[ \t]*[A-Za-z][A-Za-z0-9-]*:[ \t]*[^\r\n]+)*(?:\r?\n[ \t]*[A-Za-z0-9+/=_-]+[ \t]*\r?$|\r?\n(?:[ \t]*\r?\n)+[ \t]*(?:[A-Za-z0-9+/=_-]{4,}|[A-Za-z0-9+/=_-]+={1,2})[ \t]*\r?$)*").unwrap(),
         Regex::new(r"\b(?:sk-ant-|sk-proj-|sk-)[A-Za-z0-9\-_]{16,}\b").unwrap(),
         Regex::new(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b").unwrap(),
         Regex::new(r"\bAIza[0-9A-Za-z\-_]{25,}\b").unwrap(),
