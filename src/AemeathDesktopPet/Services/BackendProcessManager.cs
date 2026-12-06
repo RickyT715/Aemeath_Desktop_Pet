@@ -16,8 +16,10 @@ public class BackendProcessManager : IDisposable
 {
     private readonly Models.BackendConfig _config;
     private readonly Func<Models.AppConfig?>? _getAppConfig;
+    private readonly Func<(int Port, string Token)>? _getWpfBridge;
     private readonly string _dataDir;
     private readonly HttpClient _http;
+    private readonly bool _ownsHttp;
     private readonly Queue<string> _recentStderr = new();
     private readonly object _stderrLock = new();
     private Process? _process;
@@ -34,6 +36,25 @@ public class BackendProcessManager : IDisposable
     public string AuthToken { get; private set; } = "";
     public string? LastError { get; private set; }
 
+    /// <summary>
+    /// V8.1.1 NEW-1: Provider actually instantiated by the live Sidecar agent, reported by Sidecar `/health`
+    /// and `/v1/readiness` ("ollama", "claude", "gemini", "proxy", or "none"). Fail-closed to "none".
+    /// </summary>
+    public string EffectiveProvider { get; private set; } = "none";
+
+    /// <summary>
+    /// V8.1.1 NEW-1: Base URL reported by the live Sidecar `/health` and `/v1/readiness` endpoints.
+    /// </summary>
+    public string EffectiveLlmBaseUrl { get; private set; } = "";
+
+    /// <summary>
+    /// V8.1.1 NEW-1: True ONLY when the live Sidecar truthfully reported provider == "ollama"
+    /// AND a verified loopback llm_base_url (127.0.0.0/8, ::1, localhost). Otherwise treated as CloudLlm!
+    /// </summary>
+    public bool IsVerifiedLocalOllama =>
+        string.Equals(EffectiveProvider, "ollama", StringComparison.OrdinalIgnoreCase)
+        && OllamaChatService.IsLoopbackEndpoint(EffectiveLlmBaseUrl);
+
     public IReadOnlyList<string> RecentStderrLines
     {
         get { lock (_stderrLock) return _recentStderr.ToList(); }
@@ -45,12 +66,73 @@ public class BackendProcessManager : IDisposable
     public BackendProcessManager(
         Models.BackendConfig config,
         Func<Models.AppConfig?>? getAppConfig = null,
-        string? dataDir = null)
+        string? dataDir = null,
+        HttpMessageHandler? httpHandler = null,
+        Func<(int Port, string Token)>? getWpfBridge = null)
     {
         _config = config;
         _getAppConfig = getAppConfig;
+        _getWpfBridge = getWpfBridge;
         _dataDir = AppDataRoot.ResolveDataDirectory(dataDir);
-        _http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+        _ownsHttp = httpHandler == null;
+        // V8.1.1 B6: Disable auto-redirects on WPF -> Sidecar loopback HTTP client (/config/sync carries secrets!)
+        _http = httpHandler != null
+            ? new HttpClient(httpHandler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(5) }
+            : new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }, disposeHandler: true) { Timeout = TimeSpan.FromSeconds(5) };
+    }
+
+    /// <summary>
+    /// Queries Sidecar `GET /health` to refresh the live agent's actual provider and LLM base URL.
+    /// Fail-closed: resets EffectiveProvider to "none" on error or missing fields.
+    /// </summary>
+    public async Task<(string Provider, string LlmBaseUrl)> RefreshHealthProviderAsync(CancellationToken ct = default)
+    {
+        try
+        {
+            using var req = new HttpRequestMessage(
+                HttpMethod.Get,
+                $"http://127.0.0.1:{_config.Port}/health");
+            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+            {
+                EffectiveProvider = "none";
+                EffectiveLlmBaseUrl = "";
+                return (EffectiveProvider, EffectiveLlmBaseUrl);
+            }
+
+            var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(body);
+            ApplyReportedProvider(doc.RootElement);
+            return (EffectiveProvider, EffectiveLlmBaseUrl);
+        }
+        catch
+        {
+            EffectiveProvider = "none";
+            EffectiveLlmBaseUrl = "";
+            return (EffectiveProvider, EffectiveLlmBaseUrl);
+        }
+    }
+
+    internal void MarkReadyForTesting(string? authToken = null, bool isDegraded = false)
+    {
+        IsLive = true;
+        IsReady = true;
+        IsDegraded = isDegraded;
+        if (authToken != null)
+            AuthToken = authToken;
+    }
+
+    private void ApplyReportedProvider(JsonElement root)
+    {
+        var provider = root.TryGetProperty("provider", out var p) && p.ValueKind == JsonValueKind.String
+            ? (p.GetString() ?? "").Trim().ToLowerInvariant()
+            : "";
+        var baseUrl = root.TryGetProperty("llm_base_url", out var u) && u.ValueKind == JsonValueKind.String
+            ? (u.GetString() ?? "").Trim()
+            : "";
+
+        EffectiveProvider = string.IsNullOrWhiteSpace(provider) ? "none" : provider;
+        EffectiveLlmBaseUrl = baseUrl;
     }
 
     public async Task StartAsync()
@@ -67,6 +149,8 @@ public class BackendProcessManager : IDisposable
         IsReady = false;
         IsLive = false;
         IsDegraded = false;
+        EffectiveProvider = "none";
+        EffectiveLlmBaseUrl = "";
 
         if (_process is { HasExited: false })
         {
@@ -119,7 +203,11 @@ public class BackendProcessManager : IDisposable
         };
 
         psi.EnvironmentVariables["AEMEATH_PORT"] = _config.Port.ToString();
-        psi.EnvironmentVariables["AEMEATH_WPF_INTERNAL_PORT"] = _config.InternalPort.ToString();
+        var bridge = _getWpfBridge?.Invoke() ?? (_config.InternalPort, "");
+        psi.EnvironmentVariables["AEMEATH_WPF_INTERNAL_PORT"] =
+            (bridge.Item1 > 0 ? bridge.Item1 : _config.InternalPort).ToString();
+        if (!string.IsNullOrEmpty(bridge.Item2))
+            psi.EnvironmentVariables["AEMEATH_WPF_INTERNAL_TOKEN"] = bridge.Item2;
         psi.EnvironmentVariables["AEMEATH_AUTH_TOKEN"] = AuthToken;
         psi.EnvironmentVariables["AEMEATH_DATA_DIR"] = _dataDir;
 
@@ -133,6 +221,10 @@ public class BackendProcessManager : IDisposable
                 psi.EnvironmentVariables["AEMEATH_GOOGLE_API_KEY"] = appConfig.GeminiApiKey;
             if (!string.IsNullOrEmpty(appConfig.ProxyBaseUrl))
                 psi.EnvironmentVariables["AEMEATH_PROXY_BASE_URL"] = appConfig.ProxyBaseUrl;
+            if (!string.IsNullOrEmpty(appConfig.OllamaChatBaseUrl))
+                psi.EnvironmentVariables["AEMEATH_OLLAMA_CHAT_BASE_URL"] = appConfig.OllamaChatBaseUrl;
+            if (!string.IsNullOrEmpty(appConfig.OllamaChatModel))
+                psi.EnvironmentVariables["AEMEATH_OLLAMA_CHAT_MODEL"] = appConfig.OllamaChatModel;
             if (!string.IsNullOrEmpty(appConfig.VoiceInput.SttApiKey))
                 psi.EnvironmentVariables["AEMEATH_OPENAI_API_KEY"] = appConfig.VoiceInput.SttApiKey;
             psi.EnvironmentVariables["AEMEATH_PERSONA_PROMPT"] =
@@ -199,6 +291,10 @@ public class BackendProcessManager : IDisposable
             var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(body);
             var agentReady = doc.RootElement.TryGetProperty("agent_ready", out var ar) && ar.GetBoolean();
+            if (doc.RootElement.TryGetProperty("provider", out _))
+                ApplyReportedProvider(doc.RootElement);
+            else
+                await RefreshHealthProviderAsync(ct).ConfigureAwait(false);
             IsLive = true;
             IsReady = true;
             IsDegraded = !agentReady;
@@ -227,6 +323,11 @@ public class BackendProcessManager : IDisposable
         if (!IsReady && !IsLive)
             return false;
 
+        // V8.1.1 NEW-1: Invalidate cached local-Ollama status BEFORE pushing /config/sync
+        // so concurrent turns fail closed as CloudLlm until /health confirms the rebuilt provider.
+        EffectiveProvider = "none";
+        EffectiveLlmBaseUrl = "";
+
         try
         {
             var payload = new
@@ -240,6 +341,8 @@ public class BackendProcessManager : IDisposable
                 vision_provider = cfg.ScreenAwareness.VisionProvider,
                 ollama_base_url = cfg.ScreenAwareness.OllamaBaseUrl,
                 ollama_model_name = cfg.ScreenAwareness.OllamaModelName,
+                ollama_chat_base_url = cfg.OllamaChatBaseUrl,
+                ollama_chat_model = cfg.OllamaChatModel,
                 proxy_base_url = cfg.ProxyBaseUrl,
                 persona_prompt = PersonaService.BuildStablePersonaPrompt(cfg.Persona, cfg.CatName),
                 wpf_internal_port = wpfBridgePort,
@@ -256,7 +359,10 @@ public class BackendProcessManager : IDisposable
                 req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", AuthToken);
 
             using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
-            return resp.IsSuccessStatusCode;
+            if (!resp.IsSuccessStatusCode)
+                return false;
+            await RefreshHealthProviderAsync(ct).ConfigureAwait(false);
+            return true;
         }
         catch
         {
@@ -394,6 +500,10 @@ public class BackendProcessManager : IDisposable
                     var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
                     using var doc = JsonDocument.Parse(body);
                     var agentReady = doc.RootElement.TryGetProperty("agent_ready", out var ar) && ar.GetBoolean();
+                    if (doc.RootElement.TryGetProperty("provider", out _))
+                        ApplyReportedProvider(doc.RootElement);
+                    else
+                        await RefreshHealthProviderAsync(_cts?.Token ?? CancellationToken.None).ConfigureAwait(false);
                     IsLive = true;
                     IsDegraded = !agentReady;
                     IsReady = true;
@@ -422,6 +532,8 @@ public class BackendProcessManager : IDisposable
         {
             IsReady = false;
             IsLive = false;
+            EffectiveProvider = "none";
+            EffectiveLlmBaseUrl = "";
             _crashCount++;
 
             var exitCode = -1;
@@ -475,7 +587,8 @@ public class BackendProcessManager : IDisposable
             catch { }
         }
         _process?.Dispose();
-        _http.Dispose();
+        if (_ownsHttp)
+            _http.Dispose();
         GC.SuppressFinalize(this);
     }
 }

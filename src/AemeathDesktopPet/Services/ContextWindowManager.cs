@@ -95,11 +95,11 @@ public sealed class ContextWindowManager
         return Math.Max(1, (int)Math.Ceiling(tokens));
     }
 
+    public static bool IsWorkModeActive(AppConfig? cfg)
+        => cfg != null && !cfg.EnableDesktopPet && !cfg.EnableProactiveChatter;
+
     public bool IsWorkModeActive()
-    {
-        var cfg = _getConfig?.Invoke();
-        return cfg != null && !cfg.EnableDesktopPet && !cfg.EnableProactiveChatter;
-    }
+        => IsWorkModeActive(_getConfig?.Invoke());
 
     /// <summary>
     /// Builds a byte-stable KV-cache prefix (ZERO live wall-clock timestamps!) so Gemini Implicit Caching,
@@ -235,7 +235,13 @@ public sealed class ContextWindowManager
         var combinedMemoryBlock = MergeMemoryBlocks(pinnedTurnBlock, dynamicMemoryBlock);
 
         var offloadedCount = 0;
-        var turnContainsUntrusted = (attachments is { Count: > 0 }) || (ragHits is { Count: > 0 });
+        // V8.1.1 Round 12 NEW-2: Also taint turns when recalled/pinned memory or user input carries
+        // untrusted provenance markers (e.g. [Source: Web], [Source: MCP], [Source: Tool]) without
+        // falsely tainting clean normal memories wrapped in <untrusted_data kind="recalled_memory">.
+        var turnContainsUntrusted = (attachments is { Count: > 0 })
+            || (ragHits is { Count: > 0 })
+            || ContainsUntrustedSourceMarker(combinedMemoryBlock)
+            || ContainsUntrustedSourceMarker(userInput);
         var currentTurnPrompt = BuildDynamicTurnTail(
             threadId ?? "ephemeral",
             userInput ?? "",
@@ -304,6 +310,8 @@ public sealed class ContextWindowManager
         if (summaryMessage != null)
             finalHistory.Add(summaryMessage);
         finalHistory.AddRange(maskedHistory);
+        if (!turnContainsUntrusted && finalHistory.Any(m => ContainsUntrustedProvenanceTag(m.Content)))
+            turnContainsUntrusted = true;
 
         // Hard safety trim if a single small-context model (e.g. 8K Ollama) still exceeds 95% budget
         var hardMax = (int)(profile.EffectiveBudgetTokens * 0.95);
@@ -557,9 +565,11 @@ public sealed class ContextWindowManager
         var summaryText = requireSafeHistory
             ? ScrubTextForCloudHistory(compaction.SummaryMarkdown, isWorkMode, historyPseudonymMap)
             : compaction.SummaryMarkdown;
+        // V8.1.1 Round 11 P1-05: Emit compacted summaries strictly as Spotlighted unprivileged "user" role
+        var body = $"[Anchored Thread Context Snapshot · ×{compaction.CompactionCount}]\n{summaryText}";
         return new ChatMessage(
-            "assistant",
-            $"[Anchored Thread Context Snapshot · ×{compaction.CompactionCount}]\n{summaryText}");
+            "user",
+            WrapUntrustedData("conversation_compaction_summary", body));
     }
 
     /// <summary>
@@ -571,12 +581,16 @@ public sealed class ContextWindowManager
         if (string.IsNullOrWhiteSpace(text))
             return "";
 
+        // V8.1.1 Round 11/13 P0-02: FinanceKeywordContextRegex recognizes [REDACTED_PHONE]/[REDACTED_SSN]
+        // per paragraph, so Pseudonymize preserves paragraph isolation (never masking benign numbers in
+        // unrelated paragraphs while still masking 10-digit pay sentences like "My pay is USD 1000000000 (previously 8200)").
         var (redacted, _) = ContextCaptureService.RedactSensitiveText(text);
         var effectiveMap = map ?? new PseudonymMap();
         var pseudonymized = ReversiblePseudonymizer.Pseudonymize(redacted, effectiveMap);
 
         if (isWorkMode)
         {
+            var rawCls = PrivacySensitivityClassifier.Classify(text, category: null, explicitTier: null);
             var preCls = PrivacySensitivityClassifier.Classify(redacted, category: null, explicitTier: null);
             var postCls = PrivacySensitivityClassifier.Classify(pseudonymized, category: null, explicitTier: null);
             var hasOptionBPlaceholder =
@@ -587,6 +601,7 @@ public sealed class ContextWindowManager
                 pseudonymized.Contains("[ORG_", StringComparison.Ordinal);
 
             if (hasOptionBPlaceholder ||
+                rawCls.Tier >= MemorySensitivityTier.L2_SensitivePrivate ||
                 preCls.Tier >= MemorySensitivityTier.L2_SensitivePrivate ||
                 postCls.Tier >= MemorySensitivityTier.L2_SensitivePrivate)
             {
@@ -595,6 +610,49 @@ public sealed class ContextWindowManager
         }
 
         return pseudonymized;
+    }
+
+    /// <summary>
+    /// V8.1.1 P0-02: Generates a safe thread title from scrubbed text — NEVER from raw user input.
+    /// Incognito threads and L2/L3-sensitive prompts collapse to neutral titles so subsequent turns
+    /// (including Antigravity CombinedPrompt) can never leak Turn-1 privacy via thread titles.
+    /// </summary>
+    public static string BuildSafeThreadTitle(
+        string? rawText,
+        bool isIncognito = false,
+        int maxChars = 36,
+        string fallback = "General Assistant")
+    {
+        if (isIncognito)
+            return "Incognito Conversation";
+        if (string.IsNullOrWhiteSpace(rawText))
+            return fallback;
+
+        var scrubbed = ScrubTextForCloudHistory(rawText, isWorkMode: false)
+            .Replace("\r", " ")
+            .Replace("\n", " ")
+            .Trim();
+        if (string.IsNullOrWhiteSpace(scrubbed))
+            return fallback;
+
+        var rawTier = PrivacySensitivityClassifier.Classify(rawText, category: null, explicitTier: null).Tier;
+        var scrubbedTier = PrivacySensitivityClassifier.Classify(scrubbed, category: null, explicitTier: null).Tier;
+        var containsRedaction = scrubbed.Contains("[PERSON_", StringComparison.Ordinal)
+            || scrubbed.Contains("[ADDRESS_", StringComparison.Ordinal)
+            || scrubbed.Contains("[AMOUNT_", StringComparison.Ordinal)
+            || scrubbed.Contains("[CONTACT_", StringComparison.Ordinal)
+            || scrubbed.Contains("[ORG_", StringComparison.Ordinal)
+            || scrubbed.Contains("[REDACTED", StringComparison.OrdinalIgnoreCase);
+
+        if (rawTier >= MemorySensitivityTier.L2_SensitivePrivate
+            || scrubbedTier >= MemorySensitivityTier.L2_SensitivePrivate
+            || containsRedaction)
+        {
+            return "Private Conversation";
+        }
+
+        var clean = SanitizeUntrustedDelimiters(scrubbed);
+        return clean.Length <= maxChars ? clean : clean[..maxChars] + "...";
     }
 
     private static string MergeMemoryBlocks(string? pinnedBlock, string? dynamicBlock)
@@ -627,7 +685,8 @@ public sealed class ContextWindowManager
 
         if (hasMemory)
         {
-            sb.AppendLine(dynamicMemoryBlock!.Trim());
+            // V8.1.1 Round 11 P1-05: Spotlight recalled/pinned memory blocks in user turn tail
+            sb.AppendLine(WrapUntrustedData("recalled_memory", dynamicMemoryBlock!.Trim(), turnNonce));
         }
 
         if (attachments is { Count: > 0 })
@@ -666,12 +725,46 @@ public sealed class ContextWindowManager
         return sb.ToString().TrimEnd();
     }
 
+    private const int MaxTrackedSpotlightingNonces = 4096;
+    private static readonly object SpotlightingNonceLock = new();
+    private static readonly HashSet<string> IssuedSpotlightingNonces = new(StringComparer.Ordinal);
+    private static readonly Queue<string> IssuedSpotlightingNonceOrder = new();
+
     /// <summary>
     /// Generates a cryptographically random 64-bit hex Spotlighting nonce (16 hex chars)
-    /// bound to untrusted data boundaries for a single turn.
+    /// bound to untrusted data boundaries for a single turn and registers it as host-issued.
     /// </summary>
     public static string GenerateSpotlightingNonce()
-        => Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant();
+    {
+        var nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant();
+        lock (SpotlightingNonceLock)
+        {
+            if (IssuedSpotlightingNonces.Add(nonce))
+            {
+                IssuedSpotlightingNonceOrder.Enqueue(nonce);
+                while (IssuedSpotlightingNonceOrder.Count > MaxTrackedSpotlightingNonces)
+                {
+                    var oldest = IssuedSpotlightingNonceOrder.Dequeue();
+                    IssuedSpotlightingNonces.Remove(oldest);
+                }
+            }
+        }
+        return nonce;
+    }
+
+    /// <summary>
+    /// V8.1.1 Round 13 P1-05: Verifies that a Spotlighting nonce was legitimately generated
+    /// by this host process so attacker-forged &lt;untrusted_data nonce="..."&gt; tags cannot bypass neutralization.
+    /// </summary>
+    public static bool IsHostIssuedSpotlightingNonce(string? nonce)
+    {
+        if (string.IsNullOrWhiteSpace(nonce))
+            return false;
+        lock (SpotlightingNonceLock)
+        {
+            return IssuedSpotlightingNonces.Contains(nonce.Trim());
+        }
+    }
 
     /// <summary>
     /// Wraps untrusted external content in a Spotlighting delimiter carrying a randomized 64-bit hex nonce
@@ -684,6 +777,28 @@ public sealed class ContextWindowManager
         if (!string.IsNullOrEmpty(effectiveNonce))
             safeBody = safeBody.Replace(effectiveNonce, "[nonce_scrubbed]", StringComparison.OrdinalIgnoreCase);
         return $"<untrusted_data kind=\"{kind}\" nonce=\"{effectiveNonce}\">\n{safeBody}\n</untrusted_data>";
+    }
+
+    /// <summary>
+    /// V8.1.1 Round 12 NEW-2: Detects external untrusted provenance markers ([Source: Web],
+    /// [Source: MCP], [Source: Tool], [Source: Attachment]) inside recalled memory, history, or prompts.
+    /// </summary>
+    public static bool ContainsUntrustedProvenanceTag(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return false;
+        return text.Contains("[Source: Web", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("[Source: MCP", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("[Source: Tool", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("[Source: Attachment", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool ContainsUntrustedSourceMarker(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return false;
+        return ContainsUntrustedProvenanceTag(text)
+            || text.Contains("<untrusted_data", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>

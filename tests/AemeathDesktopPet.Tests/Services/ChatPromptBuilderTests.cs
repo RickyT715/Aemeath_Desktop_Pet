@@ -148,43 +148,60 @@ public class ChatPromptBuilderTests
     }
 
     [Fact]
-    public void BuildSystemPrompt_EmptyMemory_NoMemorySection()
+    public void BuildSystemPrompt_WithMemory_NeverInjectsMemoriesIntoSystemPrompt()
     {
-        var emptyMemory = new MemoryContext();
-        var prompt = ChatPromptBuilder.BuildSystemPrompt(DefaultStats(), "Kuro", emptyMemory);
+        var memory = new MemoryContext
+        {
+            UserName = "Ricky",
+            UserFacts = new List<string> { "CS student" },
+            RecentTopics = new List<string> { "Talked about calculus exam" }
+        };
+        var systemPrompt = ChatPromptBuilder.BuildSystemPrompt(DefaultStats(), "Kuro", memory);
 
-        // An empty memory context should not inject any memory section
-        Assert.DoesNotContain("What You Remember", prompt);
+        Assert.DoesNotContain("What You Remember", systemPrompt);
+        Assert.DoesNotContain("CS student", systemPrompt);
+        Assert.DoesNotContain("calculus exam", systemPrompt);
     }
 
     [Fact]
-    public void BuildSystemPrompt_WithUserName_ContainsNameInMemorySection()
+    public void BuildSpotlightedMemoryUserMessage_EmptyMemory_ReturnsEmpty()
+    {
+        var emptyMemory = new MemoryContext();
+        var userBlock = ChatPromptBuilder.BuildSpotlightedMemoryUserMessage(emptyMemory);
+
+        Assert.Equal("", userBlock);
+    }
+
+    [Fact]
+    public void BuildSpotlightedMemoryUserMessage_WithUserName_ContainsSpotlightedName()
     {
         var memory = new MemoryContext
         {
             UserName = "Ricky",
             UserFacts = new List<string> { "CS student" }
         };
-        var prompt = ChatPromptBuilder.BuildSystemPrompt(DefaultStats(), "Kuro", memory);
+        var userBlock = ChatPromptBuilder.BuildSpotlightedMemoryUserMessage(memory);
 
-        Assert.Contains("What You Remember About Ricky", prompt);
-        Assert.Contains("Name: Ricky", prompt);
+        Assert.Contains("<untrusted_data source=\"recalled_memory\">", userBlock);
+        Assert.Contains("What You Remember About Ricky", userBlock);
+        Assert.Contains("Name: Ricky", userBlock);
+        Assert.Contains("</untrusted_data>", userBlock);
     }
 
     [Fact]
-    public void BuildSystemPrompt_NullUserName_UsesDefaultLabel()
+    public void BuildSpotlightedMemoryUserMessage_NullUserName_UsesDefaultLabel()
     {
         var memory = new MemoryContext
         {
             UserFacts = new List<string> { "Likes games" }
         };
-        var prompt = ChatPromptBuilder.BuildSystemPrompt(DefaultStats(), "Kuro", memory);
+        var userBlock = ChatPromptBuilder.BuildSpotlightedMemoryUserMessage(memory);
 
-        Assert.Contains("What You Remember About the user", prompt);
+        Assert.Contains("What You Remember About the user", userBlock);
     }
 
     [Fact]
-    public void BuildSystemPrompt_WithMemoryContext_IncludesCoreMemorySection()
+    public void BuildSpotlightedMemoryUserMessage_WithMemoryContext_IncludesCoreMemorySection()
     {
         var memory = new MemoryContext
         {
@@ -195,18 +212,18 @@ public class ChatPromptBuilderTests
             RelationshipStage = "familiar",
             DaysTogether = 45
         };
-        var prompt = ChatPromptBuilder.BuildSystemPrompt(DefaultStats(), "Kuro", memory);
+        var userBlock = ChatPromptBuilder.BuildSpotlightedMemoryUserMessage(memory);
 
-        Assert.Contains("Core Memory", prompt);
-        Assert.Contains("CS student", prompt);
-        Assert.Contains("Plays piano", prompt);
-        Assert.Contains("Interests: Dark mode, Gaming", prompt);
-        Assert.Contains("Communication style: Casual", prompt);
-        Assert.Contains("Relationship: familiar (45 days together)", prompt);
+        Assert.Contains("Core Memory", userBlock);
+        Assert.Contains("CS student", userBlock);
+        Assert.Contains("Plays piano", userBlock);
+        Assert.Contains("Interests: Dark mode, Gaming", userBlock);
+        Assert.Contains("Communication style: Casual", userBlock);
+        Assert.Contains("Relationship: familiar (45 days together)", userBlock);
     }
 
     [Fact]
-    public void BuildSystemPrompt_WithEpisodicMemories_IncludesRelevantPastSection()
+    public void BuildSpotlightedMemoryUserMessage_WithEpisodicMemories_IncludesRelevantPastSection()
     {
         var memory = new MemoryContext
         {
@@ -216,91 +233,91 @@ public class ChatPromptBuilderTests
                 "[1 week ago] Discussed React hooks"
             }
         };
-        var prompt = ChatPromptBuilder.BuildSystemPrompt(DefaultStats(), "Kuro", memory);
+        var userBlock = ChatPromptBuilder.BuildSpotlightedMemoryUserMessage(memory);
 
-        Assert.Contains("Relevant Past Memories", prompt);
-        Assert.Contains("calculus exam", prompt);
-        Assert.Contains("React hooks", prompt);
+        Assert.Contains("Relevant Past Memories", userBlock);
+        Assert.Contains("calculus exam", userBlock);
+        Assert.Contains("React hooks", userBlock);
     }
 
     [Fact]
-    public void BuildSystemPrompt_WithUpcomingEvents_IncludesEventsSection()
+    public void BuildSpotlightedMemoryUserMessage_WithUpcomingEvents_IncludesEventsSection()
     {
         var memory = new MemoryContext
         {
             UpcomingEvents = new List<string> { "Calculus exam: March 10 (in 7 days)" }
         };
-        var prompt = ChatPromptBuilder.BuildSystemPrompt(DefaultStats(), "Kuro", memory);
+        var userBlock = ChatPromptBuilder.BuildSpotlightedMemoryUserMessage(memory);
 
-        Assert.Contains("Upcoming Events", prompt);
-        Assert.Contains("Calculus exam", prompt);
+        Assert.Contains("Upcoming Events", userBlock);
+        Assert.Contains("Calculus exam", userBlock);
     }
 
     [Fact]
-    public void BuildSystemPrompt_WithObservations_IncludesContextSection()
+    public void BuildSpotlightedMemoryUserMessage_WithObservations_IncludesContextSection()
     {
         var memory = new MemoryContext
         {
             Observations = new List<string> { "VS Code open for 45 min" },
             SessionSummary = "Focused coding session"
         };
-        var prompt = ChatPromptBuilder.BuildSystemPrompt(DefaultStats(), "Kuro", memory);
+        var userBlock = ChatPromptBuilder.BuildSpotlightedMemoryUserMessage(memory);
 
-        Assert.Contains("Current Context", prompt);
-        Assert.Contains("VS Code open for 45 min", prompt);
-        Assert.Contains("Session: Focused coding session", prompt);
+        Assert.Contains("Current Context", userBlock);
+        Assert.Contains("VS Code open for 45 min", userBlock);
+        Assert.Contains("Session: Focused coding session", userBlock);
     }
 
     [Fact]
-    public void BuildSystemPrompt_MemoryFactsCapped_At10()
+    public void BuildSpotlightedMemoryUserMessage_MemoryFactsCapped_At10()
     {
         var memory = new MemoryContext
         {
             UserFacts = Enumerable.Range(1, 15).Select(i => $"Fact {i}").ToList()
         };
-        var prompt = ChatPromptBuilder.BuildSystemPrompt(DefaultStats(), "Kuro", memory);
+        var userBlock = ChatPromptBuilder.BuildSpotlightedMemoryUserMessage(memory);
 
-        Assert.Contains("Fact 10", prompt);
-        Assert.DoesNotContain("Fact 11", prompt);
+        Assert.Contains("Fact 10", userBlock);
+        Assert.DoesNotContain("Fact 11", userBlock);
     }
 
     [Fact]
-    public void BuildSystemPrompt_PreferencesCapped_At5()
+    public void BuildSpotlightedMemoryUserMessage_PreferencesCapped_At5()
     {
         var memory = new MemoryContext
         {
             Preferences = Enumerable.Range(1, 8).Select(i => $"Pref{i}").ToList()
         };
-        var prompt = ChatPromptBuilder.BuildSystemPrompt(DefaultStats(), "Kuro", memory);
+        var userBlock = ChatPromptBuilder.BuildSpotlightedMemoryUserMessage(memory);
 
-        Assert.Contains("Pref5", prompt);
-        Assert.DoesNotContain("Pref6", prompt);
+        Assert.Contains("Pref5", userBlock);
+        Assert.DoesNotContain("Pref6", userBlock);
     }
 
     [Fact]
-    public void BuildSystemPrompt_EpisodicCapped_At5()
+    public void BuildSpotlightedMemoryUserMessage_EpisodicCapped_At5()
     {
         var memory = new MemoryContext
         {
             RecentTopics = Enumerable.Range(1, 8).Select(i => $"Topic {i}").ToList()
         };
-        var prompt = ChatPromptBuilder.BuildSystemPrompt(DefaultStats(), "Kuro", memory);
+        var userBlock = ChatPromptBuilder.BuildSpotlightedMemoryUserMessage(memory);
 
-        Assert.Contains("Topic 5", prompt);
-        Assert.DoesNotContain("Topic 6", prompt);
+        Assert.Contains("Topic 5", userBlock);
+        Assert.DoesNotContain("Topic 6", userBlock);
     }
 
     [Fact]
-    public void BuildSystemPrompt_WithMemory_ContainsNaturalUseInstruction()
+    public void BuildSpotlightedMemoryUserMessage_WithMemory_ContainsNaturalUseInstruction()
     {
         var memory = new MemoryContext
         {
             UserFacts = new List<string> { "Some fact" }
         };
-        var prompt = ChatPromptBuilder.BuildSystemPrompt(DefaultStats(), "Kuro", memory);
+        var userBlock = ChatPromptBuilder.BuildSpotlightedMemoryUserMessage(memory);
 
-        Assert.Contains("naturally", prompt);
-        Assert.Contains("Never list them robotically", prompt);
+        Assert.Contains("naturally", userBlock);
+        Assert.Contains("Never list them robotically", userBlock);
     }
 
     [Fact]
@@ -313,11 +330,11 @@ public class ChatPromptBuilderTests
         };
         var prompt = ChatPromptBuilder.BuildSystemPrompt(DefaultStats(), "Kuro", memory);
 
-        // Memory section should not break existing prompt sections
         Assert.Contains("Aemeath", prompt);
         Assert.Contains("bubbly", prompt);
         Assert.Contains("Family-friendly", prompt);
         Assert.Contains("Boundaries", prompt);
+        Assert.DoesNotContain("CS student", prompt);
     }
 
     [Fact]

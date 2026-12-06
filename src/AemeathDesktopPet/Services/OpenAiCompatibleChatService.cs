@@ -47,7 +47,14 @@ public sealed class OpenAiCompatibleChatService : IChatService, IDisposable
         _getApiKey = getApiKey;
         _getProfile = getProfile;
         _ownsHttp = httpClient == null;
-        _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+        // V8.1.1 P0-08: Disable HTTP auto-redirects so a loopback endpoint in LocalOnly mode
+        // can NEVER bounce a POST body to an external host via 307/308 redirects!
+        _http = httpClient ?? new HttpClient(
+            new HttpClientHandler { AllowAutoRedirect = false },
+            disposeHandler: true)
+        {
+            Timeout = TimeSpan.FromSeconds(60)
+        };
     }
 
     public Task<string> SendMessageAsync(string userMessage, IReadOnlyList<ChatMessage> history)

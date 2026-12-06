@@ -348,6 +348,30 @@ public sealed partial class ContextCaptureService
     }
 
     /// <summary>
+    /// Redacts ONLY multi-line complete and truncated PEM private key blocks before line-by-line
+    /// classification so private key bodies never survive line splitting while preserving raw
+    /// non-PEM tokens (e.g. currency amounts) for accurate pre-redaction L2 classification.
+    /// </summary>
+    internal static (string Redacted, int Count) RedactPemBlocks(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return ("", 0);
+
+        var count = 0;
+        var output = PemPrivateKeyRegex().Replace(text, _ =>
+        {
+            count++;
+            return "[REDACTED_PRIVATE_KEY]";
+        });
+        output = TruncatedPemPrivateKeyRegex().Replace(output, _ =>
+        {
+            count++;
+            return "[REDACTED_PRIVATE_KEY]";
+        });
+        return (output, count);
+    }
+
+    /// <summary>
     /// Redacts PII (emails, SSNs, phone numbers, password assignments) and API key/token patterns
     /// before context is attached, stored in conversation, or sent to any model.
     /// </summary>
@@ -368,6 +392,7 @@ public sealed partial class ContextCaptureService
 
         var output = text;
         output = ReplaceCounted(output, PemPrivateKeyRegex(), "[REDACTED_PRIVATE_KEY]");
+        output = ReplaceCounted(output, TruncatedPemPrivateKeyRegex(), "[REDACTED_PRIVATE_KEY]");
         output = ReplaceCounted(output, DbCredentialUrlRegex(), "$1://[REDACTED_CREDENTIALS]@");
         output = ReplaceCounted(output, SecretTokenRegex(), "[REDACTED_SECRET]");
         output = ReplaceCounted(output, JsonSecretAssignRegex(), "\"$1\": \"[REDACTED_SECRET]\"");
@@ -571,9 +596,16 @@ public sealed partial class ContextCaptureService
     }
 
     [GeneratedRegex(
-        @"-----BEGIN\s+(?:RSA\s+|EC\s+|DSA\s+|OPENSSH\s+|PGP\s+|ENCRYPTED\s+)?PRIVATE\s+KEY-----[\s\S]*?-----END\s+[A-Z ]*PRIVATE\s+KEY-----",
-        RegexOptions.Compiled)]
+        @"-----BEGIN\s+[A-Z0-9 ]{0,32}PRIVATE\s+KEY-----[\s\S]{0,32768}?-----END\s+[A-Z0-9 ]{0,32}PRIVATE\s+KEY-----",
+        RegexOptions.Compiled,
+        matchTimeoutMilliseconds: 250)]
     private static partial Regex PemPrivateKeyRegex();
+
+    [GeneratedRegex(
+        @"-----BEGIN\s+[A-Z0-9 ]{0,32}PRIVATE\s+KEY-----(?:(?:\r?\n|\r)(?:[ \t]{0,8}(?:Proc-Type|DEK-Info|Version|Comment)\s*:[^\r\n]{0,128}|[ \t]{0,8}[A-Za-z0-9+/=]{4,128}[ \t]{0,8}|[ \t]{0,16})(?=\r?\n|\r|$)){0,256}",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase,
+        matchTimeoutMilliseconds: 250)]
+    private static partial Regex TruncatedPemPrivateKeyRegex();
 
     [GeneratedRegex(
         @"\b(postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://[^:\s/@]+:[^@\s]+@",

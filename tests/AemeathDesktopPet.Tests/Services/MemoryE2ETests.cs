@@ -78,15 +78,18 @@ public class MemoryE2ETests : IDisposable
         Assert.Single(context.Observations);
         Assert.Contains("VS Code editing", context.Observations[0]);
 
-        // 5. Inject into ChatPromptBuilder and verify end-to-end prompt content
+        // 5. V8.1.1 P1: Recalled memories stay out of privileged system prompt and move to Spotlighted user data block
         var stats = new AemeathStats { Mood = 80, Energy = 70, Affection = 60 };
-        var prompt = ChatPromptBuilder.BuildSystemPrompt(stats, "Kuro", context);
+        var systemPrompt = ChatPromptBuilder.BuildSystemPrompt(stats, "Kuro", context);
+        Assert.DoesNotContain("Occupation: Developer", systemPrompt);
 
-        Assert.Contains("TestUser", prompt);
-        Assert.Contains("Occupation: Developer", prompt);
-        Assert.Contains("Gaming", prompt);
-        Assert.Contains("Math exam", prompt);
-        Assert.Contains("VS Code editing", prompt);
+        var userMemoryBlock = ChatPromptBuilder.BuildSpotlightedMemoryUserMessage(context);
+        Assert.Contains("<untrusted_data source=\"recalled_memory\">", userMemoryBlock);
+        Assert.Contains("TestUser", userMemoryBlock);
+        Assert.Contains("Occupation: Developer", userMemoryBlock);
+        Assert.Contains("Gaming", userMemoryBlock);
+        Assert.Contains("Math exam", userMemoryBlock);
+        Assert.Contains("VS Code editing", userMemoryBlock);
     }
 
     [Fact]

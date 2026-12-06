@@ -185,7 +185,7 @@ def test_v81_sidecar_04_agent_invoke_isolates_work_and_incognito_threads(
 
         assert len(captured_calls) == 2
         work_call, incog_call = captured_calls
-        assert work_call["config_thread_id"] == "work::thread-work-01"
+        assert work_call["config_thread_id"] == "work::cloud::thread-work-01"
         assert work_call["ctx_work_mode"] is True
         assert work_call["ctx_incognito"] is False
         assert work_call["save_outcome"] == "saved"
@@ -677,4 +677,3 @@ def test_v81_sidecar_04_external_mcp_and_work_feishu_strict_l0_scope_parity(
         )
         hit_ids = {h["id"] for h in hits}
         assert hit_ids == {"l0_work", "l0_gen"}, f"Unexpected {dest} hits: {hit_ids}"
-

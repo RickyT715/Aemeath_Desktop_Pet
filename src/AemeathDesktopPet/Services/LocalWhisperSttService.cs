@@ -28,7 +28,24 @@ public sealed class LocalWhisperSttService : ISpeechToTextService, IDisposable
     {
         _getBaseUrl = getBaseUrl;
         _ownsHttp = httpClient == null;
-        _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        // V8.1.1 Round 3: Disable auto-redirects so LocalOnly loopback audio POSTs can NEVER
+        // be redirected off loopback via 307/308!
+        _http = httpClient ?? new HttpClient(
+            new HttpClientHandler { AllowAutoRedirect = false },
+            disposeHandler: true)
+        {
+            Timeout = TimeSpan.FromSeconds(30)
+        };
+    }
+
+    internal LocalWhisperSttService(Func<string> getBaseUrl, HttpMessageHandler httpHandler)
+    {
+        _getBaseUrl = getBaseUrl;
+        _ownsHttp = true;
+        _http = new HttpClient(httpHandler, disposeHandler: false)
+        {
+            Timeout = TimeSpan.FromSeconds(30)
+        };
     }
 
     public async Task<string> TranscribeAsync(byte[] audioWav, string language = "en")

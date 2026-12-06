@@ -23,7 +23,7 @@ public class ProxyApiService : IChatService, IDisposable
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
     };
 
-    public ProxyApiService(Func<AppConfig> getConfig, Func<AemeathStats> getStats)
+    public ProxyApiService(Func<AppConfig> getConfig, Func<AemeathStats> getStats, HttpMessageHandler? httpHandler = null)
     {
         _getConfig = getConfig;
         _getStats = getStats;
@@ -34,11 +34,17 @@ public class ProxyApiService : IChatService, IDisposable
         var baseUri = Uri.TryCreate(rawUrl, UriKind.Absolute, out var parsed)
             ? parsed
             : new Uri("http://localhost:42069");
-        _http = new HttpClient
-        {
-            BaseAddress = baseUri,
-            Timeout = TimeSpan.FromSeconds(30)
-        };
+        _http = httpHandler != null
+            ? new HttpClient(httpHandler, disposeHandler: false)
+            {
+                BaseAddress = baseUri,
+                Timeout = TimeSpan.FromSeconds(30)
+            }
+            : new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }, disposeHandler: true)
+            {
+                BaseAddress = baseUri,
+                Timeout = TimeSpan.FromSeconds(30)
+            };
     }
 
     public bool IsAvailable => !string.IsNullOrWhiteSpace(_getConfig().ProxyBaseUrl);
@@ -253,12 +259,19 @@ public class ProxyApiService : IChatService, IDisposable
     {
         var config = _getConfig();
         var stats = _getStats();
-        var systemPrompt = ChatPromptBuilder.BuildSystemPrompt(stats, config, memoryContext);
+        var systemPrompt = ChatPromptBuilder.BuildSystemPrompt(stats, config, memory: null);
+        var memoryUserBlock = ChatPromptBuilder.BuildSpotlightedMemoryUserMessage(memoryContext);
+        var combinedUserText = string.IsNullOrWhiteSpace(memoryUserBlock)
+            ? userMessage
+            : $"{memoryUserBlock}\n\n{userMessage}";
 
         var messages = new List<object>();
+        var isWorkMode = ContextWindowManager.IsWorkModeActive(config);
+        var historyMap = new PseudonymMap();
         foreach (var msg in history)
         {
-            messages.Add(new { role = msg.Role, content = msg.Content });
+            var safeHist = ContextWindowManager.ScrubTextForCloudHistory(msg.Content, isWorkMode, historyMap);
+            messages.Add(new { role = msg.Role, content = safeHist });
         }
 
         if (screenshot is { Length: > 0 })
@@ -266,13 +279,13 @@ public class ProxyApiService : IChatService, IDisposable
             var contentParts = new object[]
             {
                 new { type = "image", source = new { type = "base64", media_type = ScreenCaptureService.DetectImageMimeType(screenshot), data = Convert.ToBase64String(screenshot) } },
-                new { type = "text", text = userMessage }
+                new { type = "text", text = combinedUserText }
             };
             messages.Add(new { role = "user", content = contentParts });
         }
         else
         {
-            messages.Add(new { role = "user", content = userMessage });
+            messages.Add(new { role = "user", content = combinedUserText });
         }
 
         var model = string.IsNullOrWhiteSpace(config.ProxyModel)

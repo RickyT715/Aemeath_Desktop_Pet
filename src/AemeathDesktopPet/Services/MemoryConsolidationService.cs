@@ -324,25 +324,43 @@ public sealed class MemoryConsolidationService
     /// <summary>
     /// Builds a compact Working Brief (Cline Memory Bank / Letta Working Memory style)
     /// summarizing active Open Loops + top pinned L0/L1 semantic/procedural memories.
+    /// V8.1.1 B5: Drops L3 Vault titles always and scrubs/omits L2 sensitive reminder &amp; approval
+    /// titles when building outbound cloud or Work Mode briefs.
     /// </summary>
-    public string BuildWorkingBrief(int maxMemories = 6, bool includePinnedMemories = true)
+    public string BuildWorkingBrief(
+        int maxMemories = 6,
+        bool includePinnedMemories = true,
+        bool isWorkMode = false,
+        bool scrubForCloud = false)
     {
         var sb = new StringBuilder();
         var due = _reminders.GetDueReminders(DateTime.UtcNow);
         var pendingTasks = _db.ListTasks(AssistantTaskState.WaitingApproval).Take(5).ToList();
 
-        if (due.Count > 0 || pendingTasks.Count > 0)
+        var openLoopLines = new List<string>();
+        foreach (var r in due.Take(4))
+        {
+            var safeTitle = SanitizeWorkingBriefTitle(r.Title, isWorkMode, scrubForCloud);
+            if (!string.IsNullOrWhiteSpace(safeTitle))
+                openLoopLines.Add($"- [Due Reminder] {safeTitle} ({r.DueDisplayLocal})");
+        }
+        foreach (var t in pendingTasks.Take(4))
+        {
+            var safeTitle = SanitizeWorkingBriefTitle(t.Title, isWorkMode, scrubForCloud);
+            if (!string.IsNullOrWhiteSpace(safeTitle))
+                openLoopLines.Add($"- [Pending Approval] {safeTitle} ({t.CapabilityId})");
+        }
+
+        if (openLoopLines.Count > 0)
         {
             sb.AppendLine("## Active Open Loops");
-            foreach (var r in due.Take(4))
-                sb.AppendLine($"- [Due Reminder] {r.Title} ({r.DueDisplayLocal})");
-            foreach (var t in pendingTasks.Take(4))
-                sb.AppendLine($"- [Pending Approval] {t.Title} ({t.CapabilityId})");
+            foreach (var line in openLoopLines)
+                sb.AppendLine(line);
         }
 
         if (includePinnedMemories && maxMemories > 0)
         {
-            var pinned = _memory.FormatForPrompt(maxItems: maxMemories);
+            var pinned = _memory.FormatForPrompt(maxItems: maxMemories, isWorkMode: isWorkMode);
             if (!string.IsNullOrWhiteSpace(pinned))
             {
                 if (sb.Length > 0)
@@ -352,5 +370,29 @@ public sealed class MemoryConsolidationService
         }
 
         return sb.ToString().Trim();
+    }
+
+    private static string? SanitizeWorkingBriefTitle(string? rawTitle, bool isWorkMode, bool scrubForCloud)
+    {
+        var trimmed = (rawTitle ?? "").Trim();
+        if (string.IsNullOrEmpty(trimmed))
+            return null;
+
+        var rawTier = PrivacySensitivityClassifier.Classify(trimmed, null, null).Tier;
+        if (rawTier == MemorySensitivityTier.L3_VaultSecret)
+            return null;
+
+        if (!scrubForCloud && !isWorkMode)
+        {
+            var (redacted, _) = ContextCaptureService.RedactSensitiveText(trimmed);
+            return ContextWindowManager.SanitizeUntrustedDelimiters(redacted);
+        }
+
+        var scrubbed = ContextWindowManager.ScrubTextForCloudHistory(trimmed, isWorkMode: isWorkMode);
+        var scrubbedTier = PrivacySensitivityClassifier.Classify(scrubbed, null, null).Tier;
+        if (rawTier >= MemorySensitivityTier.L2_SensitivePrivate || scrubbedTier >= MemorySensitivityTier.L2_SensitivePrivate)
+            return isWorkMode ? null : "[Sensitive personal item omitted]";
+
+        return ContextWindowManager.SanitizeUntrustedDelimiters(scrubbed);
     }
 }

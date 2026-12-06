@@ -27,18 +27,62 @@ class WpfBridgeClient:
         return {}
 
     async def _get(self, path: str) -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=False) as client:
             response = await client.get(f"{self.base_url}{path}", headers=self._headers())
             response.raise_for_status()
             return response.json()
 
     async def _post(self, path: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=False) as client:
             response = await client.post(
                 f"{self.base_url}{path}", json=data or {}, headers=self._headers()
             )
             response.raise_for_status()
             return response.json()
+
+    def _post_sync(self, path: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
+        with httpx.Client(timeout=self.timeout, follow_redirects=False) as client:
+            response = client.post(
+                f"{self.base_url}{path}", json=data or {}, headers=self._headers()
+            )
+            response.raise_for_status()
+            return response.json()
+
+    async def propose_memory(
+        self,
+        content: str,
+        category: str = "fact",
+        tags: list[str] | None = None,
+        source: str = "sidecar",
+    ) -> dict[str, Any]:
+        """Delegate a memory proposal to the WPF host for encrypted L2 persistence."""
+        return await self._post(
+            "/internal/memory/propose",
+            {
+                "content": content,
+                "category": category,
+                "tags": list(tags) if tags else [],
+                "source": source,
+            },
+        )
+
+    def propose_memory_sync(
+        self,
+        content: str,
+        category: str = "fact",
+        tags: list[str] | None = None,
+        source: str = "sidecar",
+    ) -> dict[str, Any]:
+        """Synchronous variant of propose_memory for sync LangChain tools."""
+        return self._post_sync(
+            "/internal/memory/propose",
+            {
+                "content": content,
+                "category": category,
+                "tags": list(tags) if tags else [],
+                "source": source,
+            },
+        )
 
     async def get_stats(self) -> dict[str, Any]:
         """Get pet mood, energy, and affection stats."""

@@ -14,6 +14,7 @@ public class TtsVoiceService : ITtsService, IDisposable
 {
     private readonly Func<TtsConfig> _getConfig;
     private readonly EnvironmentDetector _environment;
+    private readonly Func<ExecutionProfile>? _getProfile;
     private readonly Func<TtsConfig, ITtsProvider>? _providerFactory;
     private ITtsProvider? _provider;
 
@@ -26,21 +27,28 @@ public class TtsVoiceService : ITtsService, IDisposable
     private volatile bool _disposed;
     private double _volume = 0.7;
 
-    public bool IsAvailable => _provider?.IsAvailable ?? false;
+    public bool IsAvailable =>
+        _provider is { IsAvailable: true }
+        && IsAllowedUnderCurrentProfile(_provider, _getConfig());
 
-    public TtsVoiceService(Func<TtsConfig> getConfig, EnvironmentDetector environment)
-        : this(getConfig, environment, null)
+    public TtsVoiceService(
+        Func<TtsConfig> getConfig,
+        EnvironmentDetector environment,
+        Func<ExecutionProfile>? getProfile = null)
+        : this(getConfig, environment, providerFactory: null, getProfile: getProfile)
     {
     }
 
     internal TtsVoiceService(
         Func<TtsConfig> getConfig,
         EnvironmentDetector environment,
-        Func<TtsConfig, ITtsProvider>? providerFactory)
+        Func<TtsConfig, ITtsProvider>? providerFactory,
+        Func<ExecutionProfile>? getProfile = null)
     {
         _getConfig = getConfig;
         _environment = environment;
         _providerFactory = providerFactory;
+        _getProfile = getProfile;
         _volume = getConfig().Volume;
         RecreateProvider();
     }
@@ -52,8 +60,34 @@ public class TtsVoiceService : ITtsService, IDisposable
         _provider = _providerFactory != null ? _providerFactory(config) : CreateProvider(config);
     }
 
-    private ITtsProvider CreateProvider(TtsConfig config)
+    private bool IsAllowedUnderCurrentProfile(ITtsProvider? provider, TtsConfig config)
     {
+        if (_getProfile?.Invoke() != ExecutionProfile.LocalOnly)
+            return true;
+
+        // V8.1.1 Round 5 P0-08: Under LocalOnly, block ALL cloud TTS providers (OpenAI, ElevenLabs, FishAudio, EdgeTts);
+        // permit ONLY strictly loopback LocalTtsProvider or loopback GptSovitsTtsProvider!
+        if (provider is LocalTtsProvider)
+            return OllamaChatService.IsLoopbackEndpoint(config.LocalTtsUrl);
+        if (provider is GptSovitsTtsProvider)
+            return OllamaChatService.IsLoopbackEndpoint(config.GptsovitsUrl);
+        return false;
+    }
+
+    private ITtsProvider? CreateProvider(TtsConfig config)
+    {
+        if (_getProfile?.Invoke() == ExecutionProfile.LocalOnly)
+        {
+            return config.Provider switch
+            {
+                "local_tts" when OllamaChatService.IsLoopbackEndpoint(config.LocalTtsUrl)
+                    => new LocalTtsProvider(() => _getConfig()),
+                "gptsovits" when OllamaChatService.IsLoopbackEndpoint(config.GptsovitsUrl)
+                    => new GptSovitsTtsProvider(() => _getConfig()),
+                _ => null,
+            };
+        }
+
         return config.Provider switch
         {
             "gptsovits" => new GptSovitsTtsProvider(() => _getConfig()),
@@ -72,6 +106,9 @@ public class TtsVoiceService : ITtsService, IDisposable
 
         var config = _getConfig();
         if (!config.Enabled)
+            return;
+
+        if (!IsAllowedUnderCurrentProfile(_provider, config))
             return;
 
         // Auto-mute: skip if fullscreen app is active
@@ -122,7 +159,7 @@ public class TtsVoiceService : ITtsService, IDisposable
 
     private async Task SynthesizeAndPlayAsync(string text)
     {
-        if (_provider == null || !_provider.IsAvailable)
+        if (_provider == null || !_provider.IsAvailable || !IsAllowedUnderCurrentProfile(_provider, _getConfig()))
             return;
 
         _cts?.Dispose();

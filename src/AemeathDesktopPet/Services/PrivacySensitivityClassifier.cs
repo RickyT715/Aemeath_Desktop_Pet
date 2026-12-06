@@ -18,36 +18,105 @@ public sealed record PrivacyClassificationResult(
 /// </summary>
 public static class PrivacySensitivityClassifier
 {
+    private static readonly TimeSpan RegexMatchTimeout = TimeSpan.FromMilliseconds(250);
+
     private static readonly Regex L3SecretRegex = new(
         @"(?i)(?:密码|口令|银行卡号|信用卡号|身份证号|护照号|社保号|助记词|私钥|秘钥|验证码|支付密码|pin\s*code|password|passcode|api[\s_-]?key|access[\s_-]?token|secret[\s_-]?key|credit[\s_-]?card|debit[\s_-]?card|ssn|social\s+security|passport\s*(?:no|number)|seed\s+phrase|private\s+key|sk-(?:ant-|proj-)?[a-zA-Z0-9_\-]{12,}|AIza[0-9A-Za-z\-_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|github_pat_[A-Za-z0-9_]{22,}|ghp_[A-Za-z0-9]{20,})",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
     private static readonly Regex CandidateCardNumberRegex = new(
         @"(?<!\d)\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4}(?!\d)",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
     private static readonly Regex CandidateCnIdRegex = new(
         @"(?<!\d)\d{17}[\dXx](?!\d)",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
     private static readonly int[] CnIdWeights = { 7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2 };
     private const string CnIdCheckChars = "10X98765432";
 
     private static readonly Regex L2HealthRegex = new(
-        @"(?i)(?:过敏|哮喘|糖尿病|高血压|心脏病|胃病|抑郁|焦虑|失眠|体检|病例|诊断|住院|手术|吃药|服药|处方|抑郁症|双相|心理咨询|看医生|医院|诊所|怀孕|生理期|痛经|allergic|allergy|asthma|diabetes|hypertension|medication|prescription|diagnosis|surgery|hospital|therapy|therapist|anxiety|depression|insomnia|medical\s+condition|chronic\s+pain)",
-        RegexOptions.Compiled);
+        @"(?i)(?:过敏|哮喘|糖尿病|高血压|低血压|高血糖|血压|血糖|心脏病|胃病|偏头痛|病史|病例|体检|诊断|住院|手术|吃药|服药|处方|抑郁症|抑郁|焦虑症|焦虑|双相|失眠|心理咨询|看医生|医生|医院|诊所|怀孕|生理期|痛经|\b(?:allergic|allergy|asthma|diabetes|hypertension|medication|prescription|diagnosis|surgery|hospital|clinic|doctor|therapy|therapist|anxiety|depression|insomnia|migraine|medical(?:[ \t]{1,3}condition)?|chronic[ \t]{1,3}pain)\b)",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
+
+    // Non-L2 health scope terms (matching Python save_memory._HEALTH_SCOPE_RE and Rust privacy.rs)
+    private static readonly Regex HealthScopeSupplementalRegex = new(
+        @"(?i)(?:医嘱|用药|医疗|健康|病|药|花生|青霉素|\bhealth\b|\bpeanut\b|\bpenicillin\b)",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
+
+    // Finance paragraph continuation cues for multi-line outbound skill scrubbing (P0-02)
+    private static readonly Regex FinanceContinuationCueRegex = new(
+        @"(?i)(?:工资|薪资|薪水|薪酬|月薪|年薪|日薪|时薪|收入|预算|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|房租|贷款|透支|余额|报销|学费|银行卡|信用卡|\b(?:salar(?:y|ies)|pay|incomes?|budgets?|bonus(?:es)?|wages?|earnings?|compensation|savings?|debts?|mortgages?|loans?|net[ \t]{1,3}worth)\b)",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
+
+    /// <summary>
+    /// O(N) non-regex horizontal whitespace normalizer: replaces tabs/NBSP/fullwidth spaces with ASCII space
+    /// and collapses consecutive horizontal spaces to a single space while strictly preserving newlines.
+    /// </summary>
+    public static string CollapseHorizontalWhitespace(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return "";
+
+        var sb = new System.Text.StringBuilder(text.Length);
+        var prevSpace = false;
+        foreach (var ch in text)
+        {
+            if (ch == '\r' || ch == '\n')
+            {
+                sb.Append(ch);
+                prevSpace = false;
+                continue;
+            }
+            if (ch == ' ' || ch == '\t' || ch == '\u00A0' || ch == '\u3000')
+            {
+                if (!prevSpace)
+                {
+                    sb.Append(' ');
+                    prevSpace = true;
+                }
+                continue;
+            }
+            sb.Append(ch);
+            prevSpace = false;
+        }
+        return sb.ToString();
+    }
+
+    internal static bool HasFinanceContinuationCue(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return false;
+        var norm = CollapseHorizontalWhitespace(text);
+        return L2FinanceRegex.IsMatch(norm) || FinanceContinuationCueRegex.IsMatch(norm);
+    }
 
     private static readonly Regex L2FinanceRegex = new(
-        @"(?i)(?:工资|月薪|年薪|薪资|收入|存款|积蓄|负债|欠款|房贷|车贷|信用卡账单|月预算|预算\s*(?:是|为|约)?\s*\d|资产|股票持仓|理财|报税|税前|税后|salary|income|net\s+worth|savings|debt|mortgage|loan|monthly\s+budget|budget\s+is\s+\$?\d|(?:RMB|USD|CNY|¥|￥|\$)\s*\d[\d,]*|\d+(?:\.\d+)?\s*(?:万元|万块|千元|美元))",
-        RegexOptions.Compiled);
+        @"(?i)(?:工资|月薪|年薪|日薪|时薪|薪资|薪水|薪酬|收入|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|信用卡账单|月预算|"
+        + @"预算(?:[ \t]{0,3}(?:大约是|大概是|约为|大约|大概|左右|是|为|约|有|达|到|至|[:：=~≈～\-–—])){0,3}[ \t]{0,3}(?:(?:\r?\n|\r)[ \t]{0,3})?(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}(?:\d|\[REDACTED_(?:PHONE|SSN)\])|"
+        + @"资产|股票持仓|理财|报税|税前|税后|银行账户|"
+        + @"\b(?:salar(?:y|ies)|incomes?|wages?|earnings?|compensation|bonus(?:es)?|net[ \t]{1,3}worth|savings?|debts?|mortgages?|loans?|monthly[ \t]{1,3}budgets?)\b|"
+        + @"\b(?:budgets?|pay)\b(?:[ \t]{0,3}(?:\b(?:is|are|was|were|of|around|about|approx|approximately|roughly|nearly|at|to)\b\.?|[:：=~≈～\-–—])){0,3}[ \t]{0,3}(?:(?:\r?\n|\r)[ \t]{0,3})?(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}(?:\d|\[REDACTED_(?:PHONE|SSN)\])|"
+        + @"(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)[ \t]{0,3}(?:\d(?:[,，]?\d){0,15}|\[REDACTED_(?:PHONE|SSN)\])|"
+        + @"(?<![\d,，])\d(?:[,，]?\d){0,15}(?:[.．]\d{1,4})?[ \t]{0,3}(?:万元|万块|千元|元|块钱|美元|欧元|英镑|日元|港币|人民币|\$|¥|￥|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])))",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
     private static readonly Regex L2AddressContactRegex = new(
-        @"(?i)(?:家庭住址|住址|地址是|住在|现居|搬家到|小区|街道|门牌号|手机号|电话号码|联系电话|微信号|身份证|home\s+address|my\s+address|live\s+at\s+\d|live\s+in\s+[\w\s]+(?:street|ave|road|district)|phone\s+number|\b1[3-9]\d{9}\b|\b[\w.+-]+@[\w-]+\.[\w.-]+\b)",
-        RegexOptions.Compiled);
+        @"(?i)(?:家庭住址|住址|地址是|住在|现居|搬家到|小区|街道|门牌号|手机号|电话号码|联系电话|微信号|身份证|home\s+address|my\s+address|live\s+at\s+\d|live\s+in\s+[\w\s]{1,40}(?:street|ave|road|district)|phone\s+number|\b1[3-9]\d{9}\b|\b[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){0,5}\.[A-Za-z]{2,16}\b)",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
     private static readonly Regex L2RelationshipIdentityRegex = new(
         @"(?i)(?:我叫[\u4e00-\u9fffA-Za-z]{2,8}|我姓[\u4e00-\u9fff]|真名(?:叫|是)|本名(?:叫|是)|妻子|丈夫|老婆|老公|伴侣|女朋友|男朋友|前任|父亲|母亲|爸爸|妈妈|女儿|儿子|家人|离婚|吵架|分手|抑郁|难过|压力很大|my\s+(?:real\s+)?name\s+is|my\s+(?:wife|husband|partner|girlfriend|boyfriend|daughter|son|mom|dad|mother|father)|family\s+issue|breakup|divorce)",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
     private static readonly Regex L1PreferenceRegex = new(
         @"(?i)(?:喜欢|不喜欢|讨厌|偏好|习惯|爱吃|不吃|忌口|吃素|清淡|不辣|微辣|重辣|戒糖|无糖|少糖|咖啡|美式|拿铁|奶茶|茶|作息|早起|早睡|熬夜|夜猫子|运动|健身|跑步|游戏|动漫|电影|音乐|看书|猫咪|狗狗|宠物|旅行|旅游|\bprefer\b|\bpreference\b|\bfavorite\b|\bfavourite\b|\blove\s+(?:eating|drinking|playing|listening|watching)\b|\bhate\b|\bdislike\b|\bdon't\s+eat\b|\bvegetarian\b|\bvegan\b|\bspicy\b|\bcoffee\b|\btea\b|\bnight\s+owl\b|\bearly\s+bird\b|\bhobby\b|\bhobbies\b|\bmusic\b|\banime\b|\bgaming\b|\bworkout\b|\bsleep\s+around\b)",
@@ -185,12 +254,32 @@ public static class PrivacySensitivityClassifier
         return false;
     }
 
+    internal static bool HasUnifiedFinanceSignal(string normalized)
+    {
+        if (string.IsNullOrEmpty(normalized))
+            return false;
+        if (L2FinanceRegex.IsMatch(normalized))
+            return true;
+
+        foreach (var (part, isSep) in ReversiblePseudonymizer.SplitParagraphsWithSeparators(normalized))
+        {
+            if (isSep)
+                continue;
+            if (ReversiblePseudonymizer.HasFinanceKeywordContext(part)
+                && ReversiblePseudonymizer.HasFinanceAmount(part))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public static PrivacyClassificationResult Classify(
         string content,
         string? category = null,
         string? explicitTier = null)
     {
-        var text = (content ?? "").Trim();
+        var text = CollapseHorizontalWhitespace((content ?? "").Trim());
         var cat = (category ?? "").Trim().ToLowerInvariant();
         var scopes = InferScopes(text, cat);
 
@@ -202,7 +291,7 @@ public static class PrivacySensitivityClassifier
             autoTier = MemorySensitivityTier.L3_VaultSecret;
         }
         else if (L2HealthRegex.IsMatch(text)
-                 || L2FinanceRegex.IsMatch(text)
+                 || HasUnifiedFinanceSignal(text)
                  || L2AddressContactRegex.IsMatch(text)
                  || L2RelationshipIdentityRegex.IsMatch(text)
                  || cat is "health" or "finance" or "private" or "medical")
@@ -252,8 +341,117 @@ public static class PrivacySensitivityClassifier
         return new PrivacyClassificationResult(tier, scopes, sceneKey, memType, defaultImp);
     }
 
+    /// <summary>
+    /// V8.1.1 Round 11 ROOT FIX: Classifies BOTH the raw input (BEFORE ContextCaptureService.RedactSensitiveText
+    /// replaces 10-digit currency amounts with [REDACTED_PHONE]) AND the redacted output, taking
+    /// max(rawTier, safeTier) and union(rawScopes, safeScopes) so finance/health/PII classification
+    /// and scope inference can never be downgraded by pre-classification phone redaction.
+    /// </summary>
+    public static PrivacyClassificationResult ClassifyRawAndRedacted(
+        string rawContent,
+        string redactedContent,
+        string? category = null,
+        string? explicitTier = null)
+    {
+        var rawCls = Classify(rawContent, category, explicitTier);
+        var safeCls = Classify(redactedContent, category, explicitTier);
+        var mergedTier = (MemorySensitivityTier)Math.Max((int)rawCls.Tier, (int)safeCls.Tier);
+
+        var mergedScopes = UnionCanonicalScopes(rawCls.Scopes, safeCls.Scopes);
+
+        var cat = (category ?? "").Trim().ToLowerInvariant();
+        var sceneKey = DetermineSceneKey(mergedTier, mergedScopes, cat);
+        var memType = !string.Equals(rawCls.SuggestedMemoryType, "semantic", StringComparison.OrdinalIgnoreCase)
+            ? rawCls.SuggestedMemoryType
+            : safeCls.SuggestedMemoryType;
+        var defaultImp = Math.Max(rawCls.DefaultImportance, safeCls.DefaultImportance);
+        return new PrivacyClassificationResult(mergedTier, mergedScopes, sceneKey, memType, defaultImp);
+    }
+
+    private static readonly HashSet<string> CanonicalScopeAllowlist = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "work", "dining", "health", "finance", "relationship", "schedule",
+        "hobby", "location", "travel", "shopping", "fitness", "identity",
+        "personal", "general"
+    };
+
+    private static readonly HashSet<string> CanonicalCategoryAllowlist = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "fact", "preference", "episode", "profile", "constraint",
+        "goal", "skill", "event", "general"
+    };
+
+    /// <summary>
+    /// V8.1.1 Round 3: Restricts persisted proposal/memory category to the fixed canonical allowlist
+    /// so free-text categories from LLM extractors or Sidecar proposals can NEVER leak PII into
+    /// plaintext `pending_memory_proposals.category` or `memory_items.category` columns.
+    /// </summary>
+    public static string NormalizeCanonicalCategory(string? rawCategory)
+    {
+        var normalized = (rawCategory ?? "").Trim().ToLowerInvariant();
+        var mapped = normalized switch
+        {
+            "facts" => "fact",
+            "preferences" => "preference",
+            "episodes" => "episode",
+            "profiles" => "profile",
+            "constraints" => "constraint",
+            "goals" => "goal",
+            "skills" => "skill",
+            "events" => "event",
+            _ => normalized
+        };
+        return CanonicalCategoryAllowlist.Contains(mapped) ? mapped : "fact";
+    }
+
+    /// <summary>
+    /// V8.1.1 B6: Restricts scope tags to the canonical domain allowlist so free-text tags
+    /// (e.g. from Sidecar proposals) can NEVER leak PII into plaintext `scope_tags` or `search_summary`.
+    /// </summary>
+    public static List<string> FilterCanonicalScopes(IEnumerable<string>? rawScopes)
+    {
+        var result = new List<string>();
+        if (rawScopes == null)
+            return result;
+
+        foreach (var raw in rawScopes)
+        {
+            var normalized = (raw ?? "").Trim().ToLowerInvariant();
+            if (CanonicalScopeAllowlist.Contains(normalized) && !result.Contains(normalized, StringComparer.Ordinal))
+                result.Add(normalized);
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// V8.1.1 Round 12: Unions two canonical scope lists, dropping "general" whenever any specific
+    /// canonical scope is present (so caller ["general"] can never erase inferred ["finance"]/["health"]).
+    /// </summary>
+    public static List<string> UnionCanonicalScopes(
+        IEnumerable<string>? first,
+        IEnumerable<string>? second)
+    {
+        var merged = new List<string>();
+        foreach (var s in FilterCanonicalScopes(first))
+        {
+            if (!merged.Contains(s, StringComparer.OrdinalIgnoreCase))
+                merged.Add(s);
+        }
+        foreach (var s in FilterCanonicalScopes(second))
+        {
+            if (!merged.Contains(s, StringComparer.OrdinalIgnoreCase))
+                merged.Add(s);
+        }
+        if (merged.Count > 1)
+            merged.RemoveAll(s => string.Equals(s, "general", StringComparison.OrdinalIgnoreCase));
+        if (merged.Count == 0)
+            merged.Add("general");
+        return merged;
+    }
+
     public static List<string> InferScopes(string text, string? category = null)
     {
+        var normalized = CollapseHorizontalWhitespace(text ?? "");
         var scopes = new List<string>();
         void Add(string s)
         {
@@ -262,27 +460,27 @@ public static class PrivacySensitivityClassifier
         }
 
         var cat = (category ?? "").Trim().ToLowerInvariant();
-        if (WorkScopeRegex.IsMatch(text) || cat is "work" or "project")
+        if (WorkScopeRegex.IsMatch(normalized) || cat is "work" or "project")
             Add("work");
-        if (DiningScopeRegex.IsMatch(text) || cat is "dining" or "food")
+        if (DiningScopeRegex.IsMatch(normalized) || cat is "dining" or "food")
             Add("dining");
-        if (L2HealthRegex.IsMatch(text) || cat is "health" or "medical")
+        if (L2HealthRegex.IsMatch(normalized) || HealthScopeSupplementalRegex.IsMatch(normalized) || cat is "health" or "medical")
             Add("health");
-        if (L2FinanceRegex.IsMatch(text) || cat is "finance")
+        if (HasUnifiedFinanceSignal(normalized) || cat is "finance")
             Add("finance");
-        if (L2RelationshipIdentityRegex.IsMatch(text) || cat is "relationship")
+        if (L2RelationshipIdentityRegex.IsMatch(normalized) || cat is "relationship")
             Add("relationship");
-        if (ScheduleScopeRegex.IsMatch(text) || cat is "schedule" or "routine" or "event")
+        if (ScheduleScopeRegex.IsMatch(normalized) || cat is "schedule" or "routine" or "event")
             Add("schedule");
-        if (HobbyScopeRegex.IsMatch(text) || cat is "hobby")
+        if (HobbyScopeRegex.IsMatch(normalized) || cat is "hobby")
             Add("hobby");
-        if (L2AddressContactRegex.IsMatch(text) || cat is "location")
+        if (L2AddressContactRegex.IsMatch(normalized) || cat is "location")
             Add("location");
-        if (TravelScopeRegex.IsMatch(text) || cat is "travel")
+        if (TravelScopeRegex.IsMatch(normalized) || cat is "travel")
             Add("travel");
-        if (ShoppingScopeRegex.IsMatch(text) || cat is "shopping")
+        if (ShoppingScopeRegex.IsMatch(normalized) || cat is "shopping")
             Add("shopping");
-        if (FitnessScopeRegex.IsMatch(text) || cat is "fitness")
+        if (FitnessScopeRegex.IsMatch(normalized) || cat is "fitness")
             Add("fitness");
 
         if (scopes.Count == 0)
@@ -341,8 +539,11 @@ public static class PrivacySensitivityClassifier
         try
         {
             var parsed = JsonSerializer.Deserialize<List<string>>(scopeTagsJson);
-            if (parsed is { Count: > 0 })
-                return parsed.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim().ToLowerInvariant()).Distinct().ToList();
+            // V8.1.1 Round 5 P0-09: Filter parsed scope tags strictly through the canonical domain allowlist
+            // so unsanitized free-text peer scopes can NEVER leak into search_summary or plaintext memory_fts!
+            var filtered = FilterCanonicalScopes(parsed);
+            if (filtered.Count > 0)
+                return filtered;
         }
         catch
         {
@@ -354,11 +555,7 @@ public static class PrivacySensitivityClassifier
 
     public static string SerializeScopeTags(IEnumerable<string> scopes)
     {
-        var clean = scopes
-            .Where(s => !string.IsNullOrWhiteSpace(s))
-            .Select(s => s.Trim().ToLowerInvariant())
-            .Distinct()
-            .ToList();
+        var clean = FilterCanonicalScopes(scopes);
         if (clean.Count == 0)
             clean.Add("general");
         return JsonSerializer.Serialize(clean);

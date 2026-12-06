@@ -327,7 +327,7 @@ public sealed class Qwen3EmbeddingProvider : ILocalEmbeddingProvider, IDisposabl
         _ownsHttp = httpHandler == null;
         _http = httpHandler != null
             ? new HttpClient(httpHandler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(15) }
-            : new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+            : new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }, disposeHandler: true) { Timeout = TimeSpan.FromSeconds(15) };
     }
 
     public static string FormatQwen3Query(string query, string instruction = DefaultQueryInstruction)
@@ -508,7 +508,7 @@ public sealed class Qwen3RerankerProvider : ILocalRerankerProvider, IDisposable
         _ownsHttp = httpHandler == null;
         _http = httpHandler != null
             ? new HttpClient(httpHandler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(10) }
-            : new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+            : new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }, disposeHandler: true) { Timeout = TimeSpan.FromSeconds(10) };
     }
 
     public async Task<List<(int Index, double Score)>?> RerankAsync(

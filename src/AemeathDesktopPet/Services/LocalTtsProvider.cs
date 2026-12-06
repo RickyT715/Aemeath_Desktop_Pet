@@ -38,7 +38,12 @@ public sealed class LocalTtsProvider : ITtsProvider
     {
         _getConfig = getConfig;
         _ownsHttp = httpClient == null;
-        _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        _http = httpClient ?? new HttpClient(
+            new HttpClientHandler { AllowAutoRedirect = false },
+            disposeHandler: true)
+        {
+            Timeout = TimeSpan.FromSeconds(30)
+        };
     }
 
     public async Task<byte[]?> SynthesizeAsync(string text, CancellationToken ct = default)

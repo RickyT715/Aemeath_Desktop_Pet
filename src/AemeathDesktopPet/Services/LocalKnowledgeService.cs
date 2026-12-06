@@ -49,8 +49,8 @@ public sealed partial class LocalKnowledgeService : IDisposable
     private const int ChunkOverlap = 4;
     private const int VectorDimensions = 128;
     private const string LocalVectorModel = "local-trigram-128";
-    // V8.1 P0-09: versioned hash salt ensures V7/V8 indexed documents automatically re-index with redacted breadcrumbs
-    private const string IndexerContentHashVersion = "rag-v4.1-redacted-bc:";
+    // V8.1.1 Round 5/12 NEW-3: versioned hash salt ensures unchanged files automatically re-index with LF/CRLF/CR truncated-PEM scrubber
+    private const string IndexerContentHashVersion = "rag-v4.3-trunc-pem-cr:";
 
     private static readonly HashSet<string> SupportedExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -431,9 +431,10 @@ public sealed partial class LocalKnowledgeService : IDisposable
             if (string.IsNullOrEmpty(rawText))
                 return null;
 
-            // V8.1 P0-09: ALWAYS redact sensitive values BEFORE splitting lines & computing heading breadcrumbs!
+            // V8.1 P0-09 & V8.1.1 Round 12 NEW-3: ALWAYS redact sensitive values BEFORE splitting lines
+            // (handling LF, CRLF, and lone CR line breaks!) & computing heading breadcrumbs!
             var (redactedDoc, _) = ContextCaptureService.RedactSensitiveText(rawText);
-            var lines = redactedDoc.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+            var lines = redactedDoc.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').Split('\n');
             if (lines.Length == 0)
                 return null;
 
@@ -766,11 +767,12 @@ public sealed partial class LocalKnowledgeService : IDisposable
 
             var docId = existing.DocId ?? Guid.NewGuid().ToString("N")[..12];
             var relPath = Path.GetRelativePath(root.FolderPath, filePath).Replace('\\', '/');
-            // V8.1 P0-09: Redact sensitive values BEFORE splitting lines & computing heading breadcrumbs,
+            // V8.1 P0-09 & V8.1.1 Round 12 NEW-3: Redact sensitive values BEFORE splitting lines
+            // (handling LF, CRLF, and lone CR!) & computing heading breadcrumbs,
             // so secrets in Markdown headings NEVER leak into section_breadcrumb, FTS5, vectors, or citations!
             var (redactedDocText, docRedacted) = ContextCaptureService.RedactSensitiveText(rawText);
             redactedTotal += docRedacted;
-            var lines = redactedDocText.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+            var lines = redactedDocText.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').Split('\n');
             var lineBreadcrumbs = string.Equals(ext, ".md", StringComparison.OrdinalIgnoreCase)
                                   || string.Equals(ext, ".txt", StringComparison.OrdinalIgnoreCase)
                 ? ComputeLineBreadcrumbs(lines)

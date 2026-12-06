@@ -4,6 +4,7 @@ using System.Net.Http;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading.Channels;
 using AemeathDesktopPet.Models;
 
@@ -76,7 +77,7 @@ public sealed class AntigravityChatService : IChatService, IDisposable
         _ownsHttp = httpHandler == null;
         _http = httpHandler != null
             ? new HttpClient(httpHandler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(30) }
-            : new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+            : new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }, disposeHandler: true) { Timeout = TimeSpan.FromSeconds(30) };
     }
 
     public bool IsCliAvailable => !string.IsNullOrWhiteSpace(ResolveCliExecutablePath());
@@ -125,9 +126,10 @@ public sealed class AntigravityChatService : IChatService, IDisposable
         string? threadTitle = null,
         string? preparedCurrentTurnPrompt = null)
     {
-        var (safeUserMessageRaw, userRedacted) = ContextCaptureService.RedactSensitiveText((userMessage ?? "").Trim());
-        var safeUserMessage = ContextWindowManager.SanitizeUntrustedDelimiters(safeUserMessageRaw);
-        var totalRedacted = userRedacted;
+        var rawUserMessage = (userMessage ?? "").Trim();
+        var totalRedacted = 0;
+        var turnPseudonymMap = new PseudonymMap();
+        var safeUserMessage = ScrubSegment(rawUserMessage, turnPseudonymMap, scrubAsCloudHistory: false, ref totalRedacted);
         var hasUntrusted = false;
         var turnNonce = ContextWindowManager.GenerateSpotlightingNonce();
 
@@ -143,16 +145,24 @@ public sealed class AntigravityChatService : IChatService, IDisposable
 
         if (!string.IsNullOrWhiteSpace(workingBrief))
         {
-            ctx.AppendLine("## Active Working Brief & Open Loops");
-            ctx.AppendLine(workingBrief.Trim());
-            ctx.AppendLine();
+            var safeBrief = ScrubOutboundBlock(workingBrief, ref totalRedacted);
+            if (!string.IsNullOrWhiteSpace(safeBrief))
+            {
+                ctx.AppendLine("## Active Working Brief & Open Loops");
+                ctx.AppendLine(safeBrief);
+                ctx.AppendLine();
+            }
         }
 
         if (!string.IsNullOrWhiteSpace(activeSkillsBlock))
         {
-            ctx.AppendLine("## Active Skills");
-            ctx.AppendLine(activeSkillsBlock.Trim());
-            ctx.AppendLine();
+            var safeSkills = ScrubOutboundBlock(activeSkillsBlock, ref totalRedacted);
+            if (!string.IsNullOrWhiteSpace(safeSkills))
+            {
+                ctx.AppendLine("## Active Skills");
+                ctx.AppendLine(safeSkills);
+                ctx.AppendLine();
+            }
         }
 
         var attCount = attachments?.Count ?? 0;
@@ -163,8 +173,11 @@ public sealed class AntigravityChatService : IChatService, IDisposable
         if (!string.IsNullOrWhiteSpace(preparedCurrentTurnPrompt))
         {
             hasUntrusted = attCount > 0 || ragCount > 0 || preparedCurrentTurnPrompt.Contains("<untrusted_data", StringComparison.OrdinalIgnoreCase);
-            var (safePrepared, prepRedacted) = ContextCaptureService.RedactSensitiveText(preparedCurrentTurnPrompt);
-            totalRedacted += prepRedacted;
+            var safePrepared = ScrubPreservingSpotlightingEnvelopes(
+                preparedCurrentTurnPrompt,
+                turnPseudonymMap,
+                scrubAsCloudHistory: false,
+                ref totalRedacted);
             ctx.AppendLine("## Current Turn Context (Spotlighting Nonce-Protected)");
             ctx.AppendLine(safePrepared.Trim());
             ctx.AppendLine();
@@ -177,8 +190,7 @@ public sealed class AntigravityChatService : IChatService, IDisposable
                 var attSb = new StringBuilder();
                 foreach (var att in attachments)
                 {
-                    var (safeAtt, count) = ContextCaptureService.RedactSensitiveText(att.TextContent ?? "");
-                    totalRedacted += count;
+                    var safeAtt = ScrubSegment(att.TextContent ?? "", turnPseudonymMap, scrubAsCloudHistory: false, ref totalRedacted);
                     attSb.AppendLine(att.CitationLabel);
                     attSb.AppendLine(safeAtt);
                     attSb.AppendLine("---");
@@ -194,8 +206,7 @@ public sealed class AntigravityChatService : IChatService, IDisposable
                 var ragSb = new StringBuilder();
                 foreach (var hit in ragHits)
                 {
-                    var (safeHit, count) = ContextCaptureService.RedactSensitiveText(hit.Snippet ?? "");
-                    totalRedacted += count;
+                    var safeHit = ScrubSegment(hit.Snippet ?? "", turnPseudonymMap, scrubAsCloudHistory: false, ref totalRedacted);
                     ragSb.AppendLine(hit.CitationLabel);
                     ragSb.AppendLine(safeHit);
                     ragSb.AppendLine("---");
@@ -209,15 +220,21 @@ public sealed class AntigravityChatService : IChatService, IDisposable
         var historyCount = 0;
         if (windowedHistory is { Count: > 0 })
         {
+            var historyMap = new PseudonymMap();
             ctx.AppendLine("## Conversation History");
             foreach (var msg in windowedHistory)
             {
                 if (string.IsNullOrWhiteSpace(msg.Content))
                     continue;
-                var (safeContent, count) = ContextCaptureService.RedactSensitiveText(msg.Content);
-                totalRedacted += count;
+                // V8.1.1 Round 11/12 P0-02 & P1-05: Preserve legitimate Spotlighting envelopes
+                // (e.g. conversation_compaction_summary) while scrubbing & neutralizing their inner body.
+                var scrubbedHistory = ScrubPreservingSpotlightingEnvelopes(
+                    msg.Content,
+                    historyMap,
+                    scrubAsCloudHistory: true,
+                    ref totalRedacted);
                 var role = string.IsNullOrWhiteSpace(msg.Role) ? "user" : msg.Role.Trim().ToLowerInvariant();
-                ctx.AppendLine($"[{role}]: {ContextWindowManager.SanitizeUntrustedDelimiters(safeContent)}");
+                ctx.AppendLine($"[{role}]: {scrubbedHistory}");
                 historyCount++;
             }
             ctx.AppendLine();
@@ -226,9 +243,10 @@ public sealed class AntigravityChatService : IChatService, IDisposable
         ctx.AppendLine("</aemeath_context>");
 
         var contextDoc = ctx.ToString().Trim();
+        // V8.1.1 P0-02: ALWAYS scrub threadTitle from raw input before embedding into package.Title & CombinedPrompt!
         var cleanTitle = string.IsNullOrWhiteSpace(threadTitle)
-            ? BuildConversationTitle(safeUserMessage)
-            : threadTitle.Trim();
+            ? BuildConversationTitle(userMessage ?? "")
+            : ScrubOutboundTitle(threadTitle);
 
         var combined = new StringBuilder();
         combined.AppendLine(cleanTitle);
@@ -1007,12 +1025,237 @@ public sealed class AntigravityChatService : IChatService, IDisposable
             ProjectId: projectId);
     }
 
+    private static readonly Regex LegitimateUntrustedEnvelopeRegex = new(
+        @"(?<open><untrusted_data\s+kind=""(?<kind>recalled_memory|desktop_context|local_knowledge_rag|local_knowledge_base|conversation_compaction_summary)""\s+nonce=""(?<nonce>[0-9a-f]{16})"">)\r?\n(?<body>[\s\S]*?)\r?\n(?<close></untrusted_data>)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant,
+        TimeSpan.FromMilliseconds(250));
+
+    private static string ScrubSegment(string segment, PseudonymMap map, bool scrubAsCloudHistory, ref int totalRedacted)
+    {
+        if (string.IsNullOrEmpty(segment))
+            return "";
+
+        if (scrubAsCloudHistory)
+        {
+            var (_, redCount) = ContextCaptureService.RedactSensitiveText(segment);
+            totalRedacted += redCount;
+            var scrubbed = ContextWindowManager.ScrubTextForCloudHistory(segment, isWorkMode: false, map);
+            if (!string.Equals(scrubbed, segment, StringComparison.Ordinal))
+                totalRedacted++;
+            return ContextWindowManager.SanitizeUntrustedDelimiters(scrubbed);
+        }
+
+        var (redacted, count) = ContextCaptureService.RedactSensitiveText(segment);
+        totalRedacted += count;
+        var pseudo = ReversiblePseudonymizer.Pseudonymize(redacted, map);
+        if (!string.Equals(pseudo, redacted, StringComparison.Ordinal))
+            totalRedacted++;
+        return ContextWindowManager.SanitizeUntrustedDelimiters(pseudo);
+    }
+
+    private static string ScrubPreservingSpotlightingEnvelopes(
+        string text,
+        PseudonymMap map,
+        bool scrubAsCloudHistory,
+        ref int totalRedacted)
+    {
+        if (string.IsNullOrEmpty(text))
+            return "";
+
+        var matches = LegitimateUntrustedEnvelopeRegex.Matches(text);
+        if (matches.Count == 0)
+            return ScrubSegment(text, map, scrubAsCloudHistory, ref totalRedacted);
+
+        var sb = new StringBuilder(text.Length);
+        var cursor = 0;
+        foreach (Match m in matches)
+        {
+            if (m.Index > cursor)
+                sb.Append(ScrubSegment(text[cursor..m.Index], map, scrubAsCloudHistory, ref totalRedacted));
+
+            // V8.1.1 Round 13 P1-05: Preserve outer <untrusted_data> boundary ONLY when the nonce
+            // was legitimately issued by ContextWindowManager.GenerateSpotlightingNonce() in this host!
+            // Any attacker-forged <untrusted_data nonce="0123456789abcdef"> is neutralized via ScrubSegment!
+            var nonce = m.Groups["nonce"].Value;
+            if (!ContextWindowManager.IsHostIssuedSpotlightingNonce(nonce))
+            {
+                sb.Append(ScrubSegment(m.Value, map, scrubAsCloudHistory, ref totalRedacted));
+                cursor = m.Index + m.Length;
+                continue;
+            }
+
+            var open = m.Groups["open"].Value;
+            var body = m.Groups["body"].Value;
+            var close = m.Groups["close"].Value;
+            var safeBody = ScrubSegment(body, map, scrubAsCloudHistory, ref totalRedacted);
+            sb.Append(open);
+            sb.Append('\n');
+            sb.Append(safeBody);
+            sb.Append('\n');
+            sb.Append(close);
+            cursor = m.Index + m.Length;
+        }
+
+        if (cursor < text.Length)
+            sb.Append(ScrubSegment(text[cursor..], map, scrubAsCloudHistory, ref totalRedacted));
+
+        return sb.ToString();
+    }
+
+    private static string ScrubOutboundBlock(string block, ref int totalRedacted)
+    {
+        if (string.IsNullOrEmpty(block))
+            return "";
+
+        // V8.1.1 B5 & Round 9/10/11/12 P0-02:
+        // 1. Strip ONLY multi-line PEM private keys BEFORE line splitting so raw non-PEM lines
+        //    keep full L2/L3 classification & finance context (e.g. 10-digit amounts not prematurely
+        //    turned into [REDACTED_PHONE]).
+        // 2. Filter L2/L3 directly on single lines, 2-line continuation windows, AND contiguous
+        //    non-blank finance paragraphs (keeping activeFinanceParagraph true across non-numeric
+        //    intervening lines like "(previously\n8200)" until a blank line, while preserving
+        //    non-numeric benign lines like "Normal coding tip: use async/await.").
+        // 3. Pseudonymize & scrub surviving lines with pre-redaction finance context preserved.
+        var normalized = block.Replace("\r\n", "\n").Replace('\r', '\n');
+        var (pemStripped, pemCount) = ContextCaptureService.RedactPemBlocks(normalized);
+        totalRedacted += pemCount;
+
+        var rawLines = pemStripped.Split('\n');
+        var dropLine = new bool[rawLines.Length];
+        var activeFinanceParagraph = false;
+
+        for (var i = 0; i < rawLines.Length; i++)
+        {
+            var cur = rawLines[i].TrimEnd();
+            if (string.IsNullOrWhiteSpace(cur))
+            {
+                activeFinanceParagraph = false;
+                continue;
+            }
+
+            if (cur.Contains("[REDACTED_PRIVATE_KEY]", StringComparison.Ordinal))
+                dropLine[i] = true;
+
+            var curClass = PrivacySensitivityClassifier.Classify(cur, null, null);
+            var curTier = curClass.Tier;
+            if (curTier >= MemorySensitivityTier.L2_SensitivePrivate)
+                dropLine[i] = true;
+
+            if (activeFinanceParagraph)
+            {
+                if (!dropLine[i] && ReversiblePseudonymizer.HasFinanceContinuationAmount(cur))
+                    dropLine[i] = true;
+            }
+
+            if (dropLine[i]
+                && (curClass.Scopes.Contains("finance", StringComparer.OrdinalIgnoreCase)
+                    || PrivacySensitivityClassifier.HasFinanceContinuationCue(cur)))
+            {
+                activeFinanceParagraph = true;
+            }
+
+            if (i + 1 < rawLines.Length)
+            {
+                var next = rawLines[i + 1].TrimEnd();
+                if (!string.IsNullOrWhiteSpace(next))
+                {
+                    var nextTier = PrivacySensitivityClassifier.Classify(next, null, null).Tier;
+                    var pairNewline = $"{cur}\n{next}";
+                    var pairSpace = $"{cur} {next.TrimStart()}";
+                    var pairNewlineClass = PrivacySensitivityClassifier.Classify(pairNewline, null, null);
+                    var pairSpaceClass = PrivacySensitivityClassifier.Classify(pairSpace, null, null);
+                    var pairTier = (MemorySensitivityTier)Math.Max((int)pairNewlineClass.Tier, (int)pairSpaceClass.Tier);
+
+                    var crossLineL2 = curTier < MemorySensitivityTier.L2_SensitivePrivate
+                        && nextTier < MemorySensitivityTier.L2_SensitivePrivate
+                        && pairTier >= MemorySensitivityTier.L2_SensitivePrivate;
+
+                    var curPseudo = ReversiblePseudonymizer.Pseudonymize(cur, new PseudonymMap());
+                    var nextPseudo = ReversiblePseudonymizer.Pseudonymize(next, new PseudonymMap());
+                    var crossLineMaskedNewline = (dropLine[i] || pairTier >= MemorySensitivityTier.L2_SensitivePrivate)
+                        && !string.Equals(
+                            ReversiblePseudonymizer.Pseudonymize(pairNewline, new PseudonymMap()),
+                            $"{curPseudo}\n{nextPseudo}",
+                            StringComparison.Ordinal);
+                    var crossLineMaskedSpace = (dropLine[i] || pairTier >= MemorySensitivityTier.L2_SensitivePrivate)
+                        && !string.Equals(
+                            ReversiblePseudonymizer.Pseudonymize(pairSpace, new PseudonymMap()),
+                            $"{curPseudo} {nextPseudo.TrimStart()}",
+                            StringComparison.Ordinal);
+                    var droppedCueWithDirectPiiNext = dropLine[i]
+                        && (cur.EndsWith(':') || cur.EndsWith('：'))
+                        && !string.Equals(nextPseudo, next, StringComparison.Ordinal);
+
+                    if (crossLineL2 || crossLineMaskedNewline || crossLineMaskedSpace || droppedCueWithDirectPiiNext)
+                    {
+                        dropLine[i] = true;
+                        dropLine[i + 1] = true;
+                        if (pairNewlineClass.Scopes.Contains("finance", StringComparer.OrdinalIgnoreCase)
+                            || pairSpaceClass.Scopes.Contains("finance", StringComparer.OrdinalIgnoreCase)
+                            || PrivacySensitivityClassifier.HasFinanceContinuationCue(cur))
+                        {
+                            activeFinanceParagraph = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        var kept = new List<string>();
+        var blockMap = new PseudonymMap();
+        for (var i = 0; i < rawLines.Length; i++)
+        {
+            if (dropLine[i])
+            {
+                totalRedacted++;
+                continue;
+            }
+
+            var line = rawLines[i].TrimEnd();
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                kept.Add("");
+                continue;
+            }
+
+            var lineHasFinance = ReversiblePseudonymizer.HasFinanceKeywordContext(line);
+            var (redacted, count) = ContextCaptureService.RedactSensitiveText(line);
+            totalRedacted += count;
+            var pseudo = ReversiblePseudonymizer.Pseudonymize(redacted, blockMap, forceFinanceContext: lineHasFinance);
+            if (!string.Equals(pseudo, redacted, StringComparison.Ordinal))
+                totalRedacted++;
+            var scrubbed = ContextWindowManager.ScrubTextForCloudHistory(pseudo, isWorkMode: false, blockMap);
+            var scrubbedTier = PrivacySensitivityClassifier.Classify(scrubbed, null, null).Tier;
+            if (scrubbedTier >= MemorySensitivityTier.L2_SensitivePrivate)
+            {
+                totalRedacted++;
+                continue;
+            }
+
+            kept.Add(ContextWindowManager.SanitizeUntrustedDelimiters(scrubbed));
+        }
+
+        return string.Join("\n", kept).Trim();
+    }
+
+    private static string ScrubOutboundTitle(string rawTitle)
+    {
+        var trimmed = (rawTitle ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
+        if (string.IsNullOrEmpty(trimmed))
+            return "Aemeath Context Handoff";
+
+        var hasPrefix = trimmed.StartsWith("Aemeath:", StringComparison.OrdinalIgnoreCase);
+        var body = hasPrefix ? trimmed["Aemeath:".Length..].Trim() : trimmed;
+        var safeBody = ContextWindowManager.BuildSafeThreadTitle(body, isIncognito: false, maxChars: 48, fallback: "Context Handoff");
+        return hasPrefix ? $"Aemeath: {safeBody}" : safeBody;
+    }
+
     private static string BuildConversationTitle(string userMessage)
     {
-        var clean = (userMessage ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
-        if (string.IsNullOrEmpty(clean))
+        var safeBody = ContextWindowManager.BuildSafeThreadTitle(userMessage, isIncognito: false, maxChars: 48, fallback: "");
+        if (string.IsNullOrEmpty(safeBody))
             return "Aemeath Context Handoff";
-        return clean.Length <= 48 ? $"Aemeath: {clean}" : $"Aemeath: {clean[..48]}...";
+        return $"Aemeath: {safeBody}";
     }
 
     private static int ReadInt(JsonElement obj, string prop)
