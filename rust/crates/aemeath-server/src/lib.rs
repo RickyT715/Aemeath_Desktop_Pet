@@ -322,6 +322,44 @@ mod tests {
             db_check.get_memory_by_id(&m2.id).unwrap().unwrap().status,
             "active"
         );
+
+        // 4. P0-10 parity: unique substring-only hit on the single remaining memory (m2)
+        // MUST return confirmation_required with deleted_count=0 (NEVER auto-tombstone!)
+        let unique_substr: serde_json::Value = client
+            .delete(format!("http://{addr}/memory/forget"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({"query": "拿铁"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(unique_substr["status"], "confirmation_required");
+        assert_eq!(unique_substr["deleted_count"], 0);
+        assert_eq!(unique_substr["candidates"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            db_check.get_memory_by_id(&m2.id).unwrap().unwrap().status,
+            "active"
+        );
+
+        // 5. Exact normalized content match DOES tombstone m2!
+        let exact_content: serde_json::Value = client
+            .delete(format!("http://{addr}/memory/forget"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({"query": m2.content}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(exact_content["status"], "forgotten");
+        assert_eq!(exact_content["deleted_count"], 1);
+        assert_eq!(
+            db_check.get_memory_by_id(&m2.id).unwrap().unwrap().status,
+            "forgotten"
+        );
     }
 
     #[tokio::test]

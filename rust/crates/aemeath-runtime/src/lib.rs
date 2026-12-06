@@ -463,6 +463,55 @@ mod tests {
         let rolled = router.try_handle("t1", "/rollover", &cfg).unwrap();
         assert!(rolled.handled);
         assert_eq!(rolled.action_tag, "reminders_rolled_over");
+
+        // P0-10 parity: unique substring-only hit MUST NOT tombstone (returns candidate for confirmation)!
+        let unique_item = memory
+            .add_or_evolve_memory(
+                "Team deploys Rust binaries with cargo workspace",
+                "work",
+                "semantic",
+                "",
+                None,
+                "user_explicit",
+                0.95,
+                0.85,
+            )
+            .unwrap()
+            .unwrap();
+        let substr_res = router
+            .try_handle("t1", "forget cargo workspace", &cfg)
+            .unwrap();
+        assert!(substr_res.handled);
+        assert_eq!(
+            substr_res.action_tag, "forget_needs_confirmation",
+            "Unique substring-only hit must ask for confirmation, NEVER auto-tombstone!"
+        );
+        assert!(substr_res.reply.contains(&unique_item.id));
+        assert_eq!(
+            db.get_memory_by_id(&unique_item.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "active"
+        );
+
+        // Exact normalized content match (different casing + extra spaces) DOES tombstone!
+        let exact_content_res = router
+            .try_handle(
+                "t1",
+                "forget   TEAM   DEPLOYS RUST BINARIES WITH CARGO WORKSPACE ",
+                &cfg,
+            )
+            .unwrap();
+        assert!(exact_content_res.handled);
+        assert_eq!(exact_content_res.action_tag, "memory_forgotten");
+        assert_eq!(
+            db.get_memory_by_id(&unique_item.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "forgotten"
+        );
         assert!(rolled.reply.contains("rem-router-rollover"));
     }
 

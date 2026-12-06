@@ -14,13 +14,15 @@ pub use crypto::{
 pub use extraction::{ExtractionOutcome, PreferenceExtractionService};
 pub use manager::{
     extract_entities, stanford_tripartite_score, token_jaccard, tokenize_bilingual,
-    CanonicalMemoryManager, MemoryRecallTelemetry, RecallResult, SlotKeyResolver,
+    CanonicalMemoryManager, ForgetTargetResolution, MemoryRecallTelemetry, RecallResult,
+    SlotKeyResolver,
 };
 pub use migration::{LegacyMemoryMigrationService, MigrationReport, V7_MIGRATION_MARKER};
 pub use privacy::{
-    has_scope_overlap, is_valid_cn_national_id, is_valid_luhn, strip_external_markdown_images,
-    ClassificationResult, ContextualIntegrityGate, MemoryEgressDecision, PreparedMemoryPromptBlock,
-    PrivacySensitivityClassifier, PseudonymMap, ReversiblePseudonymizer,
+    derive_safe_thread_title, has_scope_overlap, is_valid_cn_national_id, is_valid_luhn,
+    strip_external_markdown_images, ClassificationResult, ContextualIntegrityGate,
+    MemoryEgressDecision, PreparedMemoryPromptBlock, PrivacySensitivityClassifier, PseudonymMap,
+    ReversiblePseudonymizer,
 };
 pub use sync::{build_envelope_aad, CrossDeviceSyncService, SyncReport};
 pub use vector::{
@@ -33,7 +35,8 @@ pub use vector::{
 mod tests {
     use super::*;
     use aemeath_core::{
-        AssistantDatabase, InMemorySecretStore, MemoryEgressDestination, MemorySensitivityTier,
+        AssistantDatabase, CanonicalMemoryItem, InMemorySecretStore, MemoryEgressDestination,
+        MemorySensitivityTier,
     };
     use std::sync::Arc;
     use tempfile::tempdir;
@@ -753,16 +756,61 @@ mod tests {
         let mut key = [0u8; 32];
         let _ = pbkdf2::<Hmac<Sha256>>(passphrase.as_bytes(), &salt, 100_000, &mut key);
         let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
-        let mut buf = serde_json::to_vec(&csharp_e2ee_payload).unwrap();
-        let tag = cipher
-            .encrypt_in_place_detached(Nonce::from_slice(&nonce), b"", &mut buf)
+        // P0-07 First-Packet Rule: legacy V1 unauthenticated E2EE envelope (seq=0, envelopeAadVersion=0)
+        // MUST BE REJECTED even when last_seq == 0!
+        let mut legacy_buf = serde_json::to_vec(&csharp_e2ee_payload).unwrap();
+        let legacy_tag = cipher
+            .encrypt_in_place_detached(Nonce::from_slice(&nonce), b"", &mut legacy_buf)
             .unwrap();
-
-        let csharp_e2ee_env = serde_json::json!({
+        let legacy_v1_env = serde_json::json!({
             "schemaVersion": 1,
             "deviceId": "csharp-win11-e2ee",
             "deviceName": "Laptop-CSharp",
             "exportedAtUtc": "2026-12-03T11:00:00Z",
+            "seq": 0,
+            "envelopeAadVersion": 0,
+            "encrypted": true,
+            "payloadJson": "",
+            "saltBase64": B64.encode(salt),
+            "nonceBase64": B64.encode(nonce),
+            "ciphertextBase64": B64.encode(&legacy_buf),
+            "tagBase64": B64.encode(legacy_tag)
+        });
+        std::fs::write(
+            e2ee_devices.join("csharp-win11-e2ee.jsonl"),
+            format!("{legacy_v1_env}\n"),
+        )
+        .unwrap();
+
+        let mgr_e2ee = make_manager();
+        let sync_e2ee = CrossDeviceSyncService::new(mgr_e2ee.clone());
+        let rep_legacy = sync_e2ee
+            .sync_now(e2ee_dir.path(), "rust-peer-b", Some(passphrase))
+            .unwrap();
+        assert_eq!(rep_legacy.rejected_invalid_envelopes, 1);
+        assert_eq!(rep_legacy.imported_memories, 0);
+        assert_eq!(
+            mgr_e2ee
+                .db()
+                .get_sync_peer_cursor("csharp-win11-e2ee")
+                .unwrap(),
+            0
+        );
+
+        // Authenticated Wire v2 C# E2EE envelope (schemaVersion=2, seq=1, envelopeAadVersion=1 + Header AAD)
+        let mut buf = serde_json::to_vec(&csharp_e2ee_payload).unwrap();
+        let aad = build_envelope_aad("csharp-win11-e2ee", 2, 1, true);
+        let tag = cipher
+            .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut buf)
+            .unwrap();
+
+        let csharp_e2ee_env = serde_json::json!({
+            "schemaVersion": 2,
+            "deviceId": "csharp-win11-e2ee",
+            "deviceName": "Laptop-CSharp",
+            "exportedAtUtc": "2026-12-03T11:00:00Z",
+            "seq": 1,
+            "envelopeAadVersion": 1,
             "encrypted": true,
             "payloadJson": "",
             "saltBase64": B64.encode(salt),
@@ -776,14 +824,20 @@ mod tests {
         )
         .unwrap();
 
-        let mgr_e2ee = make_manager();
-        let sync_e2ee = CrossDeviceSyncService::new(mgr_e2ee.clone());
         let rep_e2ee = sync_e2ee
             .sync_now(e2ee_dir.path(), "rust-peer-b", Some(passphrase))
             .unwrap();
         assert_eq!(rep_e2ee.rejected_unencrypted_l2, 0);
+        assert_eq!(rep_e2ee.rejected_invalid_envelopes, 0);
         assert_eq!(rep_e2ee.imported_memories, 1);
         assert_eq!(rep_e2ee.imported_reminders, 1);
+        assert_eq!(
+            mgr_e2ee
+                .db()
+                .get_sync_peer_cursor("csharp-win11-e2ee")
+                .unwrap(),
+            1
+        );
 
         let imported_l2 = mgr_e2ee
             .db()
@@ -2215,5 +2269,871 @@ mod tests {
         assert_eq!(r_aad0.rejected_invalid_envelopes, 1);
         assert_eq!(r_aad0.imported_memories, 0);
         assert_eq!(db.get_sync_peer_cursor("peer-b").unwrap(), 1);
+    }
+
+    #[test]
+    fn v811_p0_07_e2ee_first_packet_rule_rejects_seq0_and_aad0_without_sticking_cursor() {
+        use aes_gcm::aead::{AeadInPlace, KeyInit};
+        use aes_gcm::{Aes256Gcm, Nonce};
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine;
+        use hmac::Hmac;
+        use pbkdf2::pbkdf2;
+        use sha2::Sha256;
+
+        let dir = tempdir().unwrap();
+        let devices = dir.path().join("devices");
+        std::fs::create_dir_all(&devices).unwrap();
+        let pass = "first-packet-rule-2026";
+
+        let salt = [0x42u8; 16];
+        let nonce = [0x24u8; 12];
+        let mut key = [0u8; 32];
+        let _ = pbkdf2::<Hmac<Sha256>>(pass.as_bytes(), &salt, 100_000, &mut key);
+        let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+
+        let payload = serde_json::json!({
+            "memories": [{
+                "id": "fp-mem-1",
+                "category": "work",
+                "content": "Valid Wire v2 memory",
+                "sensitivityTier": "L0",
+                "status": "active",
+                "createdAtUtc": "2026-01-01T00:00:00Z",
+                "updatedAtUtc": "2026-06-01T00:00:00Z",
+                "validFromUtc": "2026-01-01T00:00:00Z"
+            }],
+            "reminders": [],
+            "threads": [],
+            "messages": []
+        });
+
+        let write_env = |seq: i64, aad_ver: i32| {
+            let mut buf = serde_json::to_vec(&payload).unwrap();
+            let aad = if aad_ver >= 1 {
+                build_envelope_aad("peer-fp", 2, seq, true)
+            } else {
+                Vec::new()
+            };
+            let tag = cipher
+                .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut buf)
+                .unwrap();
+            let env = serde_json::json!({
+                "schemaVersion": 2,
+                "deviceId": "peer-fp",
+                "deviceName": "PeerFP",
+                "exportedAtUtc": "2026-06-01T00:00:00Z",
+                "seq": seq,
+                "envelopeAadVersion": aad_ver,
+                "encrypted": true,
+                "payloadJson": "",
+                "saltBase64": B64.encode(salt),
+                "nonceBase64": B64.encode(nonce),
+                "ciphertextBase64": B64.encode(&buf),
+                "tagBase64": B64.encode(tag)
+            });
+            std::fs::write(devices.join("peer-fp.jsonl"), format!("{env}\n")).unwrap();
+        };
+
+        let mgr = make_manager();
+        let sync = CrossDeviceSyncService::new(mgr.clone());
+
+        // Case 1: first packet (last_seq==0) with seq=0 & aad_version=0 -> REJECTED
+        write_env(0, 0);
+        let r1 = sync.sync_now(dir.path(), "local-dev", Some(pass)).unwrap();
+        assert_eq!(r1.rejected_invalid_envelopes, 1);
+        assert_eq!(r1.imported_memories, 0);
+        assert_eq!(mgr.db().get_sync_peer_cursor("peer-fp").unwrap(), 0);
+
+        // Case 2: first packet with seq=1 & aad_version=0 -> REJECTED
+        write_env(1, 0);
+        let r2 = sync.sync_now(dir.path(), "local-dev", Some(pass)).unwrap();
+        assert_eq!(r2.rejected_invalid_envelopes, 1);
+        assert_eq!(r2.imported_memories, 0);
+        assert_eq!(mgr.db().get_sync_peer_cursor("peer-fp").unwrap(), 0);
+
+        // Case 3: first packet with seq=0 & aad_version=1 -> REJECTED
+        write_env(0, 1);
+        let r3 = sync.sync_now(dir.path(), "local-dev", Some(pass)).unwrap();
+        assert_eq!(r3.rejected_invalid_envelopes, 1);
+        assert_eq!(r3.imported_memories, 0);
+        assert_eq!(mgr.db().get_sync_peer_cursor("peer-fp").unwrap(), 0);
+
+        // Case 4: valid first packet (seq=1, aad_version=1) -> ACCEPTED & cursor advances cleanly to 1!
+        write_env(1, 1);
+        let r4 = sync.sync_now(dir.path(), "local-dev", Some(pass)).unwrap();
+        assert_eq!(r4.rejected_invalid_envelopes, 0);
+        assert_eq!(r4.imported_memories, 1);
+        assert_eq!(mgr.db().get_sync_peer_cursor("peer-fp").unwrap(), 1);
+    }
+
+    #[test]
+    fn v811_p0_06_sync_p1_threads_messages_incognito_superseded_timestamps_and_plain_l0_reminders()
+    {
+        let dir_plain = tempdir().unwrap();
+        let dir_e2ee = tempdir().unwrap();
+        let pass = "sync-p1-threads-2026";
+
+        let mgr_a = make_manager();
+        let db_a = mgr_a.db();
+
+        // Seed superseded L0 -> active L0 with distinct createdAtUtc / validFromUtc vs updatedAtUtc
+        let orig_created = "2026-01-15T08:00:00Z";
+        let orig_valid_from = "2026-01-16T09:00:00Z";
+        let later_updated = "2026-06-20T12:00:00Z";
+        let active_m = CanonicalMemoryItem {
+            id: "sync-active-1".into(),
+            category: "work".into(),
+            memory_key: "stack.compiler".into(),
+            content: "Workspace uses Rust 1.100".into(),
+            sensitivity_tier: "L0".into(),
+            scope_tags: r#"["work"]"#.into(),
+            status: "active".into(),
+            created_at_utc: orig_created.into(),
+            updated_at_utc: later_updated.into(),
+            valid_from_utc: orig_valid_from.into(),
+            revision: 2,
+            ..Default::default()
+        };
+        let superseded_m = CanonicalMemoryItem {
+            id: "sync-superseded-1".into(),
+            category: "work".into(),
+            memory_key: "stack.compiler".into(),
+            content: "Workspace uses Rust 1.82".into(),
+            sensitivity_tier: "L0".into(),
+            scope_tags: r#"["work"]"#.into(),
+            status: "superseded".into(),
+            superseded_by_id: "sync-active-1".into(),
+            created_at_utc: orig_created.into(),
+            updated_at_utc: later_updated.into(),
+            valid_from_utc: orig_valid_from.into(),
+            valid_until_utc: Some(later_updated.into()),
+            invalidated_at_utc: Some(later_updated.into()),
+            revision: 2,
+            ..Default::default()
+        };
+        db_a.upsert_memory_item(&superseded_m).unwrap();
+        db_a.upsert_memory_item(&active_m).unwrap();
+
+        // Seed 3 reminders: L0 work (plain-ok), L1 coffee (plain-blocked), L2 medical/salary (plain-blocked)
+        db_a.upsert_reminder(&aemeath_core::Reminder {
+            id: "rem-l0".into(),
+            title: "Team architecture review".into(),
+            notes: "Prepare benchmark report".into(),
+            due_at_utc: "2026-07-01T10:00:00Z".into(),
+            recurrence: String::new(),
+            status: "pending".into(),
+            snoozed_until_utc: None,
+            source: "manual".into(),
+            created_at_utc: orig_created.into(),
+            updated_at_utc: later_updated.into(),
+        })
+        .unwrap();
+        db_a.upsert_reminder(&aemeath_core::Reminder {
+            id: "rem-l1".into(),
+            title: "买冰美式咖啡".into(),
+            notes: "喜欢喝拿铁".into(),
+            due_at_utc: "2026-07-01T11:00:00Z".into(),
+            recurrence: String::new(),
+            status: "pending".into(),
+            snoozed_until_utc: None,
+            source: "manual".into(),
+            created_at_utc: orig_created.into(),
+            updated_at_utc: later_updated.into(),
+        })
+        .unwrap();
+        db_a.upsert_reminder(&aemeath_core::Reminder {
+            id: "rem-l2".into(),
+            title: "去协和医院复查血压".into(),
+            notes: "月薪 35000 报销".into(),
+            due_at_utc: "2026-07-01T12:00:00Z".into(),
+            recurrence: String::new(),
+            status: "pending".into(),
+            snoozed_until_utc: None,
+            source: "manual".into(),
+            created_at_utc: orig_created.into(),
+            updated_at_utc: later_updated.into(),
+        })
+        .unwrap();
+
+        // Seed threads:
+        // 1) Normal thread with 2 messages (one written while toggled incognito, then toggled off!)
+        db_a.upsert_thread(&aemeath_core::ConversationThread {
+            id: "th-normal".into(),
+            title: "Rust Planning".into(),
+            is_pinned: true,
+            is_incognito: true,
+            created_at_utc: orig_created.into(),
+            updated_at_utc: later_updated.into(),
+        })
+        .unwrap();
+        db_a.append_message(&aemeath_core::ConversationMessage {
+            id: "msg-toggled-incog".into(),
+            thread_id: "th-normal".into(),
+            role: "user".into(),
+            content: "Secret message written while incognito was ON".into(),
+            llm_safe_content: "Secret message written while incognito was ON".into(),
+            is_incognito: false, // stamped to true by thread state!
+            provider_label: "User".into(),
+            latency_ms: 0,
+            citations_json: "[]".into(),
+            created_at_utc: "2026-06-20T12:00:01Z".into(),
+        })
+        .unwrap();
+        db_a.set_thread_incognito("th-normal", false).unwrap();
+        db_a.append_message(&aemeath_core::ConversationMessage {
+            id: "msg-public-1".into(),
+            thread_id: "th-normal".into(),
+            role: "user".into(),
+            content: "How is Rust performance?".into(),
+            llm_safe_content: "How is Rust performance?".into(),
+            is_incognito: false,
+            provider_label: "User".into(),
+            latency_ms: 0,
+            citations_json: "[]".into(),
+            created_at_utc: "2026-06-20T12:01:00Z".into(),
+        })
+        .unwrap();
+        db_a.append_message(&aemeath_core::ConversationMessage {
+            id: "msg-public-2".into(),
+            thread_id: "th-normal".into(),
+            role: "assistant".into(),
+            content: "Cold boot is ~25ms.".into(),
+            llm_safe_content: "Cold boot is ~25ms.".into(),
+            is_incognito: false,
+            provider_label: "Local".into(),
+            latency_ms: 15,
+            citations_json: "[]".into(),
+            created_at_utc: "2026-06-20T12:01:05Z".into(),
+        })
+        .unwrap();
+
+        // 2) Active incognito thread (MUST NEVER be exported even in E2EE)
+        db_a.upsert_thread(&aemeath_core::ConversationThread {
+            id: "th-incognito".into(),
+            title: "Private".into(),
+            is_pinned: false,
+            is_incognito: true,
+            created_at_utc: orig_created.into(),
+            updated_at_utc: later_updated.into(),
+        })
+        .unwrap();
+        db_a.append_message(&aemeath_core::ConversationMessage {
+            id: "msg-incog-only".into(),
+            thread_id: "th-incognito".into(),
+            role: "user".into(),
+            content: "Never sync this incognito thread".into(),
+            llm_safe_content: "Never sync this incognito thread".into(),
+            is_incognito: false,
+            provider_label: "User".into(),
+            latency_ms: 0,
+            citations_json: "[]".into(),
+            created_at_utc: "2026-06-20T12:02:00Z".into(),
+        })
+        .unwrap();
+
+        // Plain export: ZERO threads, ZERO messages, ONLY L0 reminder (`rem-l0`)!
+        let sync_a = CrossDeviceSyncService::new(mgr_a.clone());
+        let plain_rep = sync_a
+            .sync_now(dir_plain.path(), "dev-a-plain", None)
+            .unwrap();
+        assert_eq!(plain_rep.exported_threads, 0);
+        assert_eq!(plain_rep.exported_messages, 0);
+        assert_eq!(plain_rep.exported_reminders, 1);
+        let plain_raw =
+            std::fs::read_to_string(dir_plain.path().join("devices").join("dev-a-plain.jsonl"))
+                .unwrap();
+        assert!(plain_raw.contains("rem-l0"));
+        assert!(!plain_raw.contains("rem-l1"));
+        assert!(!plain_raw.contains("rem-l2"));
+        assert!(!plain_raw.contains("th-normal"));
+        assert!(!plain_raw.contains("msg-public-1"));
+        assert!(plain_raw.contains("supersededById"));
+
+        // E2EE export -> import on Device B
+        let e2ee_rep_a = sync_a
+            .sync_now(dir_e2ee.path(), "dev-a-e2ee", Some(pass))
+            .unwrap();
+        assert_eq!(e2ee_rep_a.exported_threads, 1);
+        assert_eq!(e2ee_rep_a.exported_messages, 2);
+        assert_eq!(e2ee_rep_a.exported_reminders, 3);
+
+        let mgr_b = make_manager();
+        let sync_b = CrossDeviceSyncService::new(mgr_b.clone());
+        let e2ee_rep_b = sync_b
+            .sync_now(dir_e2ee.path(), "dev-b-e2ee", Some(pass))
+            .unwrap();
+        assert_eq!(e2ee_rep_b.imported_memories, 2);
+        assert_eq!(e2ee_rep_b.imported_reminders, 3);
+        assert_eq!(e2ee_rep_b.imported_threads, 1);
+        assert_eq!(e2ee_rep_b.imported_messages, 2);
+
+        // Verify supersededById + createdAtUtc + validFromUtc preserved (NEVER overwritten with updatedAtUtc!)
+        let imp_sup = mgr_b
+            .db()
+            .get_memory_by_id("sync-superseded-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(imp_sup.status, "superseded");
+        assert_eq!(imp_sup.superseded_by_id, "sync-active-1");
+        assert_eq!(imp_sup.created_at_utc, orig_created);
+        assert_eq!(imp_sup.valid_from_utc, orig_valid_from);
+        assert_eq!(imp_sup.updated_at_utc, later_updated);
+        assert_ne!(imp_sup.created_at_utc, imp_sup.updated_at_utc);
+
+        let imp_act = mgr_b
+            .db()
+            .get_memory_by_id("sync-active-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(imp_act.created_at_utc, orig_created);
+        assert_eq!(imp_act.valid_from_utc, orig_valid_from);
+
+        // Verify threads + messages on Device B: incognito thread AND toggled-off incognito msg ABSENT!
+        assert!(mgr_b.db().get_thread("th-incognito").unwrap().is_none());
+        let imp_th = mgr_b.db().get_thread("th-normal").unwrap().unwrap();
+        assert_eq!(imp_th.title, "Rust Planning");
+        assert!(imp_th.is_pinned);
+        assert!(!imp_th.is_incognito);
+        let imp_msgs = mgr_b.db().list_messages("th-normal").unwrap();
+        assert_eq!(imp_msgs.len(), 2);
+        assert!(imp_msgs.iter().all(|m| m.id != "msg-toggled-incog"));
+        assert!(imp_msgs.iter().any(|m| m.id == "msg-public-1"));
+        assert!(imp_msgs.iter().any(|m| m.id == "msg-public-2"));
+    }
+
+    #[test]
+    fn v811_p1_atomic_supersede_aborts_on_zero_rows_and_concurrent_double_supersede_leaves_one_active(
+    ) {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(AssistantDatabase::open(dir.path()).unwrap());
+        let now = chrono::Utc::now().to_rfc3339();
+
+        // Part A: Explicit concurrent double-supersede of the SAME predecessor row ->
+        // exactly ONE succeeds and inserts; the loser sees 0 rows retired and ABORTS (no insert)!
+        let original = CanonicalMemoryItem {
+            id: "slot-v1".into(),
+            category: "finance".into(),
+            memory_key: "finance.monthly_budget".into(),
+            content: "Monthly budget is 3000 RMB".into(),
+            status: "active".into(),
+            created_at_utc: now.clone(),
+            updated_at_utc: now.clone(),
+            valid_from_utc: now.clone(),
+            ..Default::default()
+        };
+        db.upsert_memory_item(&original).unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for idx in 0..2 {
+            let db_c = Arc::clone(&db);
+            let bar_c = Arc::clone(&barrier);
+            let ts = now.clone();
+            handles.push(thread::spawn(move || {
+                let candidate = CanonicalMemoryItem {
+                    id: format!("slot-v2-competitor-{idx}"),
+                    category: "finance".into(),
+                    memory_key: "finance.monthly_budget".into(),
+                    content: format!("Monthly budget is {}000 RMB", 4 + idx),
+                    status: "active".into(),
+                    created_at_utc: ts.clone(),
+                    updated_at_utc: ts.clone(),
+                    valid_from_utc: ts,
+                    ..Default::default()
+                };
+                bar_c.wait();
+                db_c.supersede_and_insert_memory_atomic(&["slot-v1".to_string()], &candidate, false)
+            }));
+        }
+
+        let results: Vec<bool> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap().is_ok())
+            .collect();
+        assert_eq!(
+            results.iter().filter(|&&ok| ok).count(),
+            1,
+            "Exactly ONE concurrent double-supersede must succeed; loser MUST abort without inserting!"
+        );
+        let active_in_slot: Vec<CanonicalMemoryItem> = db
+            .list_memories(true)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.memory_key == "finance.monthly_budget")
+            .collect();
+        assert_eq!(
+            active_in_slot.len(),
+            1,
+            "Exactly ONE active row must exist in finance.monthly_budget!"
+        );
+        let all_in_slot: Vec<CanonicalMemoryItem> = db
+            .list_memories(false)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.memory_key == "finance.monthly_budget")
+            .collect();
+        assert_eq!(
+            all_in_slot.len(),
+            2,
+            "Aborted competitor MUST NOT have inserted a row (only slot-v1 + 1 winner)!"
+        );
+
+        // Part B: 4 concurrent `CanonicalMemoryManager::add_or_evolve_memory` calls on the SAME slot
+        // -> slot selection inside IMMEDIATE tx guarantees EXACTLY ONE active row at the end!
+        let dir2 = tempdir().unwrap();
+        let db2 = Arc::new(AssistantDatabase::open(dir2.path()).unwrap());
+        let store2 = Arc::new(InMemorySecretStore::new());
+        let crypto2 = Arc::new(MemoryCryptoService::new(store2));
+        let vectors2 = Arc::new(MemoryVectorIndexService::new(db2.clone(), None));
+        let mgr2 = Arc::new(CanonicalMemoryManager::new(db2.clone(), crypto2, vectors2));
+
+        let bar4 = Arc::new(Barrier::new(4));
+        let mut h4 = Vec::new();
+        for idx in 0..4 {
+            let mgr_c = Arc::clone(&mgr2);
+            let b_c = Arc::clone(&bar4);
+            h4.push(thread::spawn(move || {
+                b_c.wait();
+                mgr_c
+                    .add_or_evolve_memory(
+                        &format!("My monthly budget is {}000 RMB", 5 + idx),
+                        "finance",
+                        "belief",
+                        "finance.monthly_budget",
+                        None,
+                        "user_explicit",
+                        0.95,
+                        0.9,
+                    )
+                    .unwrap()
+            }));
+        }
+        for h in h4 {
+            assert!(h.join().unwrap().is_some());
+        }
+        let active_after_4: Vec<CanonicalMemoryItem> = db2
+            .list_memories(true)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.memory_key == "finance.monthly_budget")
+            .collect();
+        assert_eq!(
+            active_after_4.len(),
+            1,
+            "Concurrent add_or_evolve_memory on same slot must leave EXACTLY 1 active row!"
+        );
+    }
+
+    #[tokio::test]
+    async fn v811_p1_vector_queue_no_wildcard_zero_revision_completion_and_guarded_rebuild() {
+        let mgr = make_manager();
+        let db = mgr.db();
+        let now = chrono::Utc::now().to_rfc3339();
+
+        let mut item = CanonicalMemoryItem {
+            id: "vq-rev-mem".into(),
+            category: "work".into(),
+            content: "Vector revision guard test".into(),
+            revision: 2,
+            status: "active".into(),
+            created_at_utc: now.clone(),
+            updated_at_utc: now.clone(),
+            valid_from_utc: now.clone(),
+            ..Default::default()
+        };
+        db.upsert_memory_item(&item).unwrap();
+
+        // 1. enqueue_vector_index stamps current active revision (2), NEVER 0!
+        db.enqueue_vector_index("memory", &item.id).unwrap();
+        let jobs = db.list_due_vector_index_jobs(10).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].target_revision, 2);
+
+        // 2. target_revision=0 is NO LONGER a wildcard!
+        let vec_f32 = LocalSemanticHashEmbedder::embed(&item.content);
+        let (blob, scale) = VectorMathSq8::quantize_sq8(&vec_f32);
+        let rec = aemeath_core::MemoryVectorRecord {
+            memory_id: item.id.clone(),
+            model: FALLBACK_MODEL_ID.to_string(),
+            dimensions: vec_f32.len() as i32,
+            vector_blob: blob,
+            quantization: "sq8".to_string(),
+            scale,
+        };
+        assert!(
+            !db.upsert_memory_vector_if_revision_matches(&rec, 0, false)
+                .unwrap(),
+            "target_revision=0 must NEVER act as a wildcard!"
+        );
+        assert_eq!(db.count_memory_vectors().unwrap(), 0);
+
+        // 3. Stale rev=1 completion MUST NOT delete the newer rev=2 queue row!
+        assert!(!db
+            .upsert_memory_vector_if_revision_matches(&rec, 1, true)
+            .unwrap());
+        let jobs_after_stale = db.list_due_vector_index_jobs(10).unwrap();
+        assert_eq!(
+            jobs_after_stale.len(),
+            1,
+            "Completing stale rev=1 MUST NOT delete rev=2 queue row!"
+        );
+        assert_eq!(jobs_after_stale[0].target_revision, 2);
+
+        // Also direct complete_vector_index_job with rev=1 leaves rev=2 intact
+        assert!(!db.complete_vector_index_job("memory", &item.id, 1).unwrap());
+        assert_eq!(db.list_due_vector_index_jobs(10).unwrap().len(), 1);
+
+        // Matching rev=2 succeeds and deletes rev=2 queue row!
+        assert!(db
+            .upsert_memory_vector_if_revision_matches(&rec, 2, true)
+            .unwrap());
+        assert_eq!(db.count_memory_vectors().unwrap(), 1);
+        assert!(db.list_due_vector_index_jobs(10).unwrap().is_empty());
+
+        // 4. Full rebuild batch write guarded by `status='active' AND revision`:
+        // snapshot two active items, forget one BEFORE batch write -> forgotten vector NEVER resurrected!
+        let keep_item = CanonicalMemoryItem {
+            id: "vq-keep".into(),
+            category: "work".into(),
+            content: "Active memory kept during rebuild".into(),
+            revision: 1,
+            status: "active".into(),
+            created_at_utc: now.clone(),
+            updated_at_utc: now.clone(),
+            valid_from_utc: now,
+            ..Default::default()
+        };
+        db.upsert_memory_item(&keep_item).unwrap();
+
+        // Snapshot before concurrent forget
+        let snapshot_batch = vec![
+            (rec.clone(), item.revision),
+            (
+                aemeath_core::MemoryVectorRecord {
+                    memory_id: keep_item.id.clone(),
+                    model: FALLBACK_MODEL_ID.to_string(),
+                    dimensions: rec.dimensions,
+                    vector_blob: rec.vector_blob.clone(),
+                    quantization: "sq8".to_string(),
+                    scale: rec.scale,
+                },
+                keep_item.revision,
+            ),
+        ];
+
+        // Concurrent forget happens before rebuild commits its batch
+        db.forget_memory_item(&item.id, true).unwrap();
+        let written = db
+            .upsert_memory_vectors_if_revision_matches(&snapshot_batch)
+            .unwrap();
+        assert_eq!(written, 1);
+
+        let all_vecs = db.list_memory_vectors_by_model(FALLBACK_MODEL_ID).unwrap();
+        assert!(all_vecs.iter().all(|v| v.memory_id != item.id));
+        assert!(all_vecs.iter().any(|v| v.memory_id == keep_item.id));
+        // Double-check raw memory_vectors table has zero rows for forgotten item
+        let raw_count: i64 = db
+            .with_read_conn(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM memory_vectors WHERE memory_id = ?1",
+                    rusqlite::params![item.id],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .unwrap();
+        assert_eq!(
+            raw_count, 0,
+            "Guarded full rebuild MUST NOT resurrect vectors for concurrently forgotten memories!"
+        );
+
+        // Bump keep_item to revision=3 and verify stale rev=1 snapshot is also skipped
+        item.id = keep_item.id.clone();
+        let mut bumped = keep_item;
+        bumped.revision = 3;
+        db.upsert_memory_item(&bumped).unwrap();
+        db.delete_memory_vectors(&bumped.id).unwrap();
+        let written_stale = db
+            .upsert_memory_vectors_if_revision_matches(&snapshot_batch)
+            .unwrap();
+        assert_eq!(written_stale, 0);
+    }
+
+    #[test]
+    fn v811_p0_01_unitless_salary_budget_redaction_and_safe_thread_title() {
+        let mut map = PseudonymMap::default();
+        let masked_zh =
+            ReversiblePseudonymizer::pseudonymize("我的月薪 35000，年薪：50万", &mut map);
+        assert!(!masked_zh.contains("35000"));
+        assert!(!masked_zh.contains("50万"));
+        assert!(masked_zh.contains("[AMOUNT_"));
+        assert_eq!(map.restore(&masked_zh), "我的月薪 35000，年薪：50万");
+
+        let mut map_en = PseudonymMap::default();
+        let masked_en = ReversiblePseudonymizer::pseudonymize(
+            "My salary is 120k and budget around 3000",
+            &mut map_en,
+        );
+        assert!(!masked_en.contains("120k"));
+        assert!(!masked_en.contains("3000"));
+        assert!(masked_en.contains("[AMOUNT_"));
+
+        let title = derive_safe_thread_title("我叫林晓明，月薪 35000，讨论下月预算");
+        assert!(!title.contains("林晓明"));
+        assert!(!title.contains("35000"));
+        assert_eq!(
+            derive_safe_thread_title("my api key is sk-proj-supersecret1234567890"),
+            "Private Conversation"
+        );
+    }
+
+    #[test]
+    fn v811_interop_decodes_real_csharp_golden_fixtures_plain_and_e2ee_asserting_every_field() {
+        const CSHARP_PLAIN: &str =
+            include_str!("../../../../tests/fixtures/sync-interop/csharp_writer_plain_v2.jsonl");
+        const CSHARP_E2EE: &str =
+            include_str!("../../../../tests/fixtures/sync-interop/csharp_writer_e2ee_v2.jsonl");
+        const PASS: &str = "aemeath-interop-fixture-2026";
+
+        // 1. Decode real C# plain Wire v2 fixture with real Rust CrossDeviceSyncService reader
+        let plain_dir = tempdir().unwrap();
+        let plain_devices = plain_dir.path().join("devices");
+        std::fs::create_dir_all(&plain_devices).unwrap();
+        std::fs::write(
+            plain_devices.join("csharp-fixture-plain.jsonl"),
+            CSHARP_PLAIN,
+        )
+        .unwrap();
+
+        let mgr_plain = make_manager();
+        let sync_plain = CrossDeviceSyncService::new(mgr_plain.clone());
+        let rep_plain = sync_plain
+            .sync_now(plain_dir.path(), "rust-reader-plain", None)
+            .unwrap();
+        assert_eq!(rep_plain.rejected_invalid_envelopes, 0);
+        assert_eq!(rep_plain.rejected_unencrypted_l2, 0);
+        assert_eq!(rep_plain.imported_memories, 2);
+        assert_eq!(rep_plain.imported_tombstones, 1);
+        assert_eq!(rep_plain.imported_reminders, 1);
+        assert_eq!(rep_plain.imported_threads, 0);
+        assert_eq!(rep_plain.imported_messages, 0);
+        assert_eq!(
+            mgr_plain
+                .db()
+                .get_sync_peer_cursor("csharp-fixture-plain")
+                .unwrap(),
+            1
+        );
+
+        let act = mgr_plain
+            .db()
+            .get_memory_by_id("cs-mem-active-1")
+            .unwrap()
+            .expect("Expected cs-mem-active-1");
+        assert_eq!(act.status, "active");
+        assert_eq!(act.category, "fact");
+        assert_eq!(act.memory_type, "semantic");
+        assert_eq!(act.memory_key, "project_runtime");
+        assert_eq!(act.content, "Project targets .NET 8 and SQLite WAL mode");
+        assert_eq!(act.sensitivity_tier, "L0");
+        assert_eq!(act.revision, 2);
+        assert_eq!(act.superseded_by_id, "");
+        assert_eq!(act.created_at_utc, "2026-12-01T09:30:00Z");
+        assert_eq!(act.valid_from_utc, "2026-12-01T09:30:00Z");
+        assert_eq!(act.updated_at_utc, "2026-12-02T14:15:00Z");
+        assert!(act.scope_tags.contains("\"work\""));
+
+        let sup = mgr_plain
+            .db()
+            .get_memory_by_id("cs-mem-superseded-1")
+            .unwrap()
+            .expect("Expected cs-mem-superseded-1");
+        assert_eq!(sup.status, "superseded");
+        assert_eq!(sup.superseded_by_id, "cs-mem-active-1");
+        assert_eq!(sup.content, "Project targets .NET 6");
+        assert_eq!(sup.created_at_utc, "2026-11-01T08:00:00Z");
+        assert_eq!(sup.valid_from_utc, "2026-11-01T08:00:00Z");
+        assert_eq!(sup.valid_until_utc.as_deref(), Some("2026-12-01T09:30:00Z"));
+        assert_eq!(
+            sup.invalidated_at_utc.as_deref(),
+            Some("2026-12-01T09:30:00Z")
+        );
+        assert_eq!(sup.updated_at_utc, "2026-12-02T14:15:00Z");
+
+        let tomb = mgr_plain
+            .db()
+            .get_memory_by_id("cs-mem-tombstone-1")
+            .unwrap()
+            .expect("Expected cs-mem-tombstone-1");
+        assert_eq!(tomb.status, "forgotten");
+        assert!(tomb.prevent_relearn);
+        assert!(tomb.content.is_empty());
+        assert!(tomb.memory_key.is_empty());
+        assert!(tomb.scene_key.is_empty());
+        assert_eq!(tomb.scope_tags, "[]");
+        assert!(tomb.superseded_by_id.is_empty());
+        assert!(!tomb.content_hash.is_empty());
+
+        let rems = mgr_plain.db().list_reminders(true).unwrap();
+        assert_eq!(rems.len(), 1);
+        assert_eq!(rems[0].id, "cs-rem-1");
+        assert_eq!(rems[0].title, "Review V8.1.1 release checklist");
+        assert_eq!(rems[0].notes, "Verify cross-edition sync fixtures");
+        assert_eq!(rems[0].due_at_utc, "2026-12-10T10:00:00Z");
+        assert_eq!(rems[0].status, "pending");
+        assert!(mgr_plain.db().list_threads().unwrap().is_empty());
+
+        // 2. Decode real C# E2EE Wire v2 fixture (PBKDF2 100k + AES-256-GCM + Header AAD)
+        let e2ee_dir = tempdir().unwrap();
+        let e2ee_devices = e2ee_dir.path().join("devices");
+        std::fs::create_dir_all(&e2ee_devices).unwrap();
+        std::fs::write(e2ee_devices.join("csharp-fixture-e2ee.jsonl"), CSHARP_E2EE).unwrap();
+
+        let mgr_e2ee = make_manager();
+        let sync_e2ee = CrossDeviceSyncService::new(mgr_e2ee.clone());
+        let rep_e2ee = sync_e2ee
+            .sync_now(e2ee_dir.path(), "rust-reader-e2ee", Some(PASS))
+            .unwrap();
+        assert_eq!(rep_e2ee.rejected_invalid_envelopes, 0);
+        assert_eq!(rep_e2ee.rejected_unencrypted_envelopes, 0);
+        assert_eq!(rep_e2ee.rejected_replayed_envelopes, 0);
+        assert_eq!(rep_e2ee.imported_memories, 2);
+        assert_eq!(rep_e2ee.imported_tombstones, 1);
+        assert_eq!(rep_e2ee.imported_reminders, 1);
+        assert_eq!(rep_e2ee.imported_threads, 1);
+        assert_eq!(rep_e2ee.imported_messages, 2);
+        assert_eq!(
+            mgr_e2ee
+                .db()
+                .get_sync_peer_cursor("csharp-fixture-e2ee")
+                .unwrap(),
+            1
+        );
+
+        let sup_e = mgr_e2ee
+            .db()
+            .get_memory_by_id("cs-mem-superseded-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(sup_e.superseded_by_id, "cs-mem-active-1");
+        assert_eq!(sup_e.created_at_utc, "2026-11-01T08:00:00Z");
+        assert_eq!(sup_e.valid_from_utc, "2026-11-01T08:00:00Z");
+
+        // Threads + messages decoded cleanly, incognito thread + toggled-off incognito msg absent!
+        assert!(mgr_e2ee
+            .db()
+            .get_thread("cs-thread-incog-1")
+            .unwrap()
+            .is_none());
+        let th = mgr_e2ee
+            .db()
+            .get_thread("cs-thread-1")
+            .unwrap()
+            .expect("Expected cs-thread-1");
+        assert!(!th.is_incognito);
+        assert!(!th.title.is_empty());
+        let msgs = mgr_e2ee.db().list_messages("cs-thread-1").unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs.iter().any(|m| m.id == "cs-msg-1" && !m.is_incognito));
+        assert!(msgs.iter().any(|m| m.id == "cs-msg-2" && !m.is_incognito));
+        assert!(msgs.iter().all(|m| m.id != "cs-msg-incog-toggled"));
+
+        // Replay blocked by cursor
+        let rep_replay = sync_e2ee
+            .sync_now(e2ee_dir.path(), "rust-reader-e2ee", Some(PASS))
+            .unwrap();
+        assert_eq!(rep_replay.rejected_replayed_envelopes, 1);
+        assert_eq!(rep_replay.imported_memories, 0);
+        assert_eq!(rep_replay.imported_messages, 0);
+
+        // Reset cursor -> idempotent re-import produces 0 new rows across all entity types!
+        mgr_e2ee
+            .db()
+            .with_write_conn(|c| {
+                c.execute(
+                    "DELETE FROM sync_peer_cursors WHERE device_id = 'csharp-fixture-e2ee'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let rep_idem = sync_e2ee
+            .sync_now(e2ee_dir.path(), "rust-reader-e2ee", Some(PASS))
+            .unwrap();
+        assert_eq!(rep_idem.imported_memories, 0);
+        assert_eq!(rep_idem.imported_tombstones, 0);
+        assert_eq!(rep_idem.imported_reminders, 0);
+        assert_eq!(rep_idem.imported_threads, 0);
+        assert_eq!(rep_idem.imported_messages, 0);
+    }
+
+    #[test]
+    fn v811_interop_decodes_real_rust_golden_fixtures_plain_and_e2ee() {
+        const RUST_PLAIN: &str =
+            include_str!("../../../../tests/fixtures/sync-interop/rust_writer_plain_v2.jsonl");
+        const RUST_E2EE: &str =
+            include_str!("../../../../tests/fixtures/sync-interop/rust_writer_e2ee_v2.jsonl");
+        const PASS: &str = "aemeath-interop-fixture-2026";
+
+        let plain_dir = tempdir().unwrap();
+        std::fs::create_dir_all(plain_dir.path().join("devices")).unwrap();
+        std::fs::write(
+            plain_dir
+                .path()
+                .join("devices")
+                .join("rust-fixture-plain.jsonl"),
+            RUST_PLAIN,
+        )
+        .unwrap();
+        let mgr_p = make_manager();
+        let rep_p = CrossDeviceSyncService::new(mgr_p.clone())
+            .sync_now(plain_dir.path(), "rust-self-plain", None)
+            .unwrap();
+        assert_eq!(rep_p.imported_memories, 2);
+        assert_eq!(rep_p.imported_tombstones, 1);
+        assert_eq!(rep_p.imported_reminders, 1);
+        assert_eq!(rep_p.imported_threads, 0);
+        assert_eq!(rep_p.imported_messages, 0);
+
+        let e2ee_dir = tempdir().unwrap();
+        std::fs::create_dir_all(e2ee_dir.path().join("devices")).unwrap();
+        std::fs::write(
+            e2ee_dir
+                .path()
+                .join("devices")
+                .join("rust-fixture-e2ee.jsonl"),
+            RUST_E2EE,
+        )
+        .unwrap();
+        let mgr_e = make_manager();
+        let rep_e = CrossDeviceSyncService::new(mgr_e.clone())
+            .sync_now(e2ee_dir.path(), "rust-self-e2ee", Some(PASS))
+            .unwrap();
+        assert_eq!(rep_e.imported_memories, 2);
+        assert_eq!(rep_e.imported_tombstones, 1);
+        assert_eq!(rep_e.imported_reminders, 1);
+        assert_eq!(rep_e.imported_threads, 1);
+        assert_eq!(rep_e.imported_messages, 2);
+        assert_eq!(
+            mgr_e
+                .db()
+                .get_memory_by_id("rust-mem-superseded-1")
+                .unwrap()
+                .unwrap()
+                .superseded_by_id,
+            "rust-mem-active-1"
+        );
+        assert!(mgr_e
+            .db()
+            .get_thread("rust-thread-incog-1")
+            .unwrap()
+            .is_none());
+        let msgs = mgr_e.db().list_messages("rust-thread-1").unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs.iter().all(|m| m.id != "rust-msg-incog-toggled"));
     }
 }

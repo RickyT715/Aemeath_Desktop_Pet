@@ -940,27 +940,34 @@ impl MemoryVectorIndexService {
                 continue;
             }
             let Some(item) = self.db.get_memory_by_id(&job.target_id)? else {
-                let _ = self
-                    .db
-                    .complete_vector_index_job(&job.target_kind, &job.target_id);
+                let _ = self.db.complete_vector_index_job(
+                    &job.target_kind,
+                    &job.target_id,
+                    job.target_revision,
+                );
                 continue;
             };
             let is_valid = item.status == "active"
                 && MemorySensitivityTier::parse(&item.sensitivity_tier)
                     != MemorySensitivityTier::L3VaultSecret
-                && (job.target_revision <= 0 || item.revision == job.target_revision);
+                && job.target_revision > 0
+                && item.revision == job.target_revision;
             if !is_valid {
-                let _ = self
-                    .db
-                    .complete_vector_index_job(&job.target_kind, &job.target_id);
+                let _ = self.db.complete_vector_index_job(
+                    &job.target_kind,
+                    &job.target_id,
+                    job.target_revision,
+                );
                 continue;
             }
 
             let text = Self::build_embeddable_text(&item);
             if text.trim().is_empty() {
-                let _ = self
-                    .db
-                    .complete_vector_index_job(&job.target_kind, &job.target_id);
+                let _ = self.db.complete_vector_index_job(
+                    &job.target_kind,
+                    &job.target_id,
+                    job.target_revision,
+                );
                 continue;
             }
 
@@ -1001,7 +1008,12 @@ impl MemoryVectorIndexService {
                         }
                     }
                     Err(_) => {
-                        let _ = self.db.fail_vector_index_job(&job.id, 5, 30);
+                        let _ = self.db.fail_vector_index_job_for_revision(
+                            &job.id,
+                            job.target_revision,
+                            5,
+                            30,
+                        );
                     }
                 }
             } else if self.db.upsert_memory_vector_if_revision_matches(
@@ -1017,7 +1029,7 @@ impl MemoryVectorIndexService {
 
     pub fn reindex_all_sync(&self) -> Result<usize> {
         let active = self.db.list_memories(true)?;
-        let mut batch = Vec::with_capacity(active.len());
+        let mut batch: Vec<(MemoryVectorRecord, i32)> = Vec::with_capacity(active.len());
         for item in &active {
             if MemorySensitivityTier::parse(&item.sensitivity_tier)
                 == MemorySensitivityTier::L3VaultSecret
@@ -1031,18 +1043,19 @@ impl MemoryVectorIndexService {
             }
             let vec = LocalSemanticHashEmbedder::embed(&text);
             let (blob, scale) = VectorMathSq8::quantize_sq8(&vec);
-            batch.push(MemoryVectorRecord {
-                memory_id: item.id.clone(),
-                model: FALLBACK_MODEL_ID.to_string(),
-                dimensions: vec.len() as i32,
-                vector_blob: blob,
-                quantization: "sq8".to_string(),
-                scale,
-            });
+            batch.push((
+                MemoryVectorRecord {
+                    memory_id: item.id.clone(),
+                    model: FALLBACK_MODEL_ID.to_string(),
+                    dimensions: vec.len() as i32,
+                    vector_blob: blob,
+                    quantization: "sq8".to_string(),
+                    scale,
+                },
+                item.revision,
+            ));
         }
-        let count = batch.len();
-        self.db.upsert_memory_vectors(&batch)?;
-        Ok(count)
+        self.db.upsert_memory_vectors_if_revision_matches(&batch)
     }
 
     /// Synchronous cosine top-K vector search over SQ8 vectors.

@@ -337,7 +337,7 @@ async fn memory_status(
         "vector_count": vectors,
         "pending_l2_proposals": pending.len(),
         "l3_vault_entries": vault.len(),
-        "schema_version": st.db.schema_version().unwrap_or(9)
+        "schema_version": st.db.schema_version().unwrap_or(10)
     })))
 }
 
@@ -397,55 +397,56 @@ async fn memory_forget(
         ));
     }
 
-    // P0-10 Safe Forget: disable graph expansion & fuzzy top-10 mass tombstoning!
-    let candidates = st.memory.find_forget_candidates(query).map_err(|e| {
+    // P0-10 Safe Forget: never tombstone from a substring-only unique hit (exact ID or exact
+    // normalized content only; otherwise return candidate list with deleted_count = 0).
+    let resolution = st.memory.resolve_forget_target(query).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"status": "error", "error": e.to_string()})),
         )
     })?;
 
-    if candidates.is_empty() {
-        return Ok(Json(json!({
+    match resolution {
+        aemeath_memory::ForgetTargetResolution::NotFound => Ok(Json(json!({
             "status": "not_found",
             "deleted_count": 0,
             "candidates": []
-        })));
+        }))),
+        aemeath_memory::ForgetTargetResolution::ExactMatch(item) => {
+            let id = item.id;
+            let deleted = usize::from(st.db.forget_memory_item(&id, true).unwrap_or(false));
+            Ok(Json(json!({
+                "status": "forgotten",
+                "deleted_count": deleted,
+                "forgotten_id": id
+            })))
+        }
+        aemeath_memory::ForgetTargetResolution::NeedsConfirmation(candidates) => {
+            let candidate_list: Vec<Value> = candidates
+                .iter()
+                .map(|m| {
+                    let preview: String = if m.is_encrypted {
+                        m.search_summary.chars().take(120).collect()
+                    } else {
+                        m.content.chars().take(120).collect()
+                    };
+                    json!({
+                        "id": m.id,
+                        "category": m.category,
+                        "tier": m.sensitivity_tier,
+                        "preview": preview
+                    })
+                })
+                .collect();
+
+            Ok(Json(json!({
+                "status": "confirmation_required",
+                "deleted_count": 0,
+                "message": "Non-exact or ambiguous match; re-submit with explicit memory_id or memory_ids to confirm erasure.",
+                "candidates": candidate_list
+            })))
+        }
     }
-
-    if candidates.len() == 1 {
-        let id = candidates[0].id.clone();
-        let deleted = usize::from(st.db.forget_memory_item(&id, true).unwrap_or(false));
-        return Ok(Json(json!({
-            "status": "forgotten",
-            "deleted_count": deleted,
-            "forgotten_id": id
-        })));
-    }
-
-    let candidate_list: Vec<Value> = candidates
-        .iter()
-        .map(|m| {
-            let preview: String = if m.is_encrypted {
-                m.search_summary.chars().take(120).collect()
-            } else {
-                m.content.chars().take(120).collect()
-            };
-            json!({
-                "id": m.id,
-                "category": m.category,
-                "tier": m.sensitivity_tier,
-                "preview": preview
-            })
-        })
-        .collect();
-
-    Ok(Json(json!({
-        "status": "confirmation_required",
-        "deleted_count": 0,
-        "message": "Multiple memories matched; re-submit with explicit memory_id or memory_ids to confirm erasure.",
-        "candidates": candidate_list
-    })))
 }
 
 #[derive(Deserialize)]

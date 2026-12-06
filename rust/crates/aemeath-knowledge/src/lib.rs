@@ -85,6 +85,7 @@ mod tests {
                 role: if i % 2 == 0 { "user" } else { "assistant" }.into(),
                 content: format!("Turn {i}: working on Rust performance benchmarks"),
                 llm_safe_content: format!("Turn {i}: working on Rust performance benchmarks"),
+                is_incognito: false,
                 provider_label: "Local".into(),
                 latency_ms: 12,
                 citations_json: "[]".into(),
@@ -377,6 +378,7 @@ mod tests {
             role: "assistant".into(),
             content: "提醒林晓明避开花生，朝阳区建国路88号附近餐厅，预算35000元".into(),
             llm_safe_content: String::new(),
+            is_incognito: false,
             provider_label: "Cloud".into(),
             latency_ms: 10,
             citations_json: "[]".into(),
@@ -389,6 +391,7 @@ mod tests {
             role: "user".into(),
             content: "今天工作任务是什么？".into(),
             llm_safe_content: "今天工作任务是什么？".into(),
+            is_incognito: false,
             provider_label: "User".into(),
             latency_ms: 0,
             citations_json: "[]".into(),
@@ -432,6 +435,7 @@ mod tests {
             role: "user".into(),
             content: "初始对话".into(),
             llm_safe_content: "初始对话".into(),
+            is_incognito: false,
             provider_label: "User".into(),
             latency_ms: 0,
             citations_json: "[]".into(),
@@ -455,6 +459,7 @@ mod tests {
             role: "assistant".into(),
             content: "工作压力导致血压150/90，建议去协和医院复查".into(),
             llm_safe_content: "工作压力导致血压150/90，建议去[ORG_1]复查".into(),
+            is_incognito: false,
             provider_label: "Cloud".into(),
             latency_ms: 10,
             citations_json: "[]".into(),
@@ -467,6 +472,7 @@ mod tests {
             role: "assistant".into(),
             content: "已记下邮箱 alice@example.com".into(),
             llm_safe_content: "已记下邮箱 [CONTACT_1]".into(),
+            is_incognito: false,
             provider_label: "Cloud".into(),
             latency_ms: 10,
             citations_json: "[]".into(),
@@ -479,6 +485,7 @@ mod tests {
             role: "user".into(),
             content: "查看今天的项目代码评审".into(),
             llm_safe_content: "查看今天的项目代码评审".into(),
+            is_incognito: false,
             provider_label: "User".into(),
             latency_ms: 0,
             citations_json: "[]".into(),
@@ -506,5 +513,55 @@ mod tests {
         // Message carrying [CONTACT_1] is redacted in Work Mode
         assert!(wm_win.messages[2].1.contains("Work Mode"));
         assert!(!wm_win.messages[2].1.contains("[CONTACT_1]"));
+    }
+
+    #[test]
+    fn v811_new3_expand_lines_redacts_pem_block_before_middle_line_slicing() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(AssistantDatabase::open(dir.path()).unwrap());
+        let rag = LocalKnowledgeService::new(db, None, None);
+
+        let pem_doc = [
+            "# Deployment Key Runbook",
+            "Intro line before certificate material.",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "MIIEpAIBAAKCAQEA_MIDDLE_SECRET_LINE_ALPHA_111111",
+            "MIIEpAIBAAKCAQEA_MIDDLE_SECRET_LINE_BETA_2222222",
+            "MIIEpAIBAAKCAQEA_MIDDLE_SECRET_LINE_GAMMA_333333",
+            "-----END RSA PRIVATE KEY-----",
+            "Post-key note: rotate credentials quarterly.",
+        ]
+        .join("\n");
+        std::fs::write(dir.path().join("keys.md"), &pem_doc).unwrap();
+        let rep = rag.index_folder(dir.path(), Some("KeyDocs")).unwrap();
+        assert_eq!(rep.files_indexed, 1);
+        assert!(rep.secrets_redacted >= 1);
+
+        let hits = rag.search_sync("Deployment Key Runbook", 5).unwrap();
+        assert!(!hits.is_empty());
+        let doc_id = &hits[0].doc_id;
+
+        // Request ONLY lines 4..=5 (strictly interior to the PEM block, excluding BEGIN/END markers!)
+        let expanded = rag
+            .expand_chunk_context(doc_id, 4, 5, 0)
+            .unwrap()
+            .expect("Expected expanded middle PEM lines");
+        assert_eq!(expanded.start_line, 4);
+        assert_eq!(expanded.end_line, 5);
+        assert!(
+            !expanded.content.contains("MIDDLE_SECRET_LINE"),
+            "kb.expand_lines MUST redact the whole document BEFORE slicing so PEM middle lines never leak! Got: {}",
+            expanded.content
+        );
+        assert!(expanded.content.contains("[REDACTED_SECRET]"));
+
+        // Also test clamping when requesting beyond EOF
+        let clamped = rag
+            .expand_chunk_context(doc_id, 7, 99, 0)
+            .unwrap()
+            .expect("Expected clamped tail");
+        assert_eq!(clamped.end_line, 8);
+        assert!(clamped.content.contains("rotate credentials quarterly"));
+        assert!(!clamped.content.contains("MIDDLE_SECRET_LINE"));
     }
 }

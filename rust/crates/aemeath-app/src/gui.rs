@@ -896,7 +896,7 @@ impl AemeathGuiApp {
 
         ui.horizontal(|ui| {
             ui.label(format!(
-                "Schema v9 | Active: {active_count} | SQ8 Vectors: {vec_count} | Pending L2: {} | L3 Vault: {}",
+                "Schema v10 | Active: {active_count} | SQ8 Vectors: {vec_count} | Pending L2: {} | L3 Vault: {}",
                 pending_l2.len(),
                 vault_items.len()
             ));

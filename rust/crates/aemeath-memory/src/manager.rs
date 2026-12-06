@@ -373,7 +373,7 @@ impl CanonicalMemoryManager {
                 "memory",
                 "redirect_l3_vault",
                 "isolated",
-                &format!("Stored secret in isolated knowledge_vault id={}", entry.id),
+                &format!("memory_id={} tier=L3", entry.id),
             );
             return Ok(None);
         }
@@ -478,20 +478,9 @@ impl CanonicalMemoryManager {
         }
 
         // 3. Bi-temporal single-transaction atomic supersession:
-        //    Only supersede active rows with the EXACT same canonical slot/memory_key and different content_hash!
-        let superseded_old_ids: Vec<String> = if !resolved_key.is_empty() {
-            active_items
-                .iter()
-                .filter(|existing| {
-                    existing.memory_key.eq_ignore_ascii_case(&resolved_key)
-                        && existing.content_hash != content_hash
-                })
-                .map(|existing| existing.id.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
-
+        //    Active same-slot predecessors are selected & retired INSIDE the IMMEDIATE SQLite
+        //    write transaction (never stale outside-tx selection!) so concurrent updates on the
+        //    same slot never leave two active rows.
         // P0-09 Fix: For encrypted L2 memories, extract `entities_json` strictly from redacted `safe_summary`!
         let entities = if tier == MemorySensitivityTier::L2SensitivePrivate {
             extract_entities(&safe_summary)
@@ -546,12 +535,9 @@ impl CanonicalMemoryManager {
                 .prepare_for_encrypted_storage(&item, &safe_summary)?;
         }
 
-        // Single SQLite transaction: check -> retire old (invalidated_at_utc) -> insert new -> link -> enqueue vector!
-        self.db.supersede_and_insert_memory_atomic(
-            &superseded_old_ids,
-            &item,
-            self.vectors.has_ollama(),
-        )?;
+        // Single IMMEDIATE SQLite transaction: select active same-slot rows -> retire (abort on 0 rows) -> insert new -> link -> enqueue vector!
+        self.db
+            .supersede_and_insert_memory_atomic(&[], &item, self.vectors.has_ollama())?;
         self.vectors.index_memory_sync(&item)?;
 
         Ok(Some(item))
@@ -832,39 +818,35 @@ impl CanonicalMemoryManager {
         })
     }
 
-    /// High-precision forget target resolver (P0-10):
-    /// Disables graph expansion, scope-only fallback, and low-threshold vector fuzzing.
-    /// Returns exact ID match, exact key match, exact content match, or high-precision lexical matches.
-    pub fn find_forget_candidates(&self, target: &str) -> Result<Vec<CanonicalMemoryItem>> {
+    /// P0-10 Safe Forget target resolver:
+    /// - Returns `ExactMatch` ONLY for an exact active `memory_id` or a unique exact normalized
+    ///   plaintext content match (never from a substring-only, lexical, or key-only hit!).
+    /// - Any substring/lexical/key/ambiguous match returns `NeedsConfirmation(candidates)` so the
+    ///   caller MUST ask the user to confirm by explicit `forget <id>` without tombstoning.
+    pub fn resolve_forget_target(&self, target: &str) -> Result<ForgetTargetResolution> {
         let trimmed = target.trim();
         if trimmed.is_empty() {
-            return Ok(Vec::new());
+            return Ok(ForgetTargetResolution::NotFound);
         }
 
         // 1. Exact ID match
         if let Some(exact) = self.db.get_memory_by_id(trimmed)? {
-            if exact.status == "active" {
-                return Ok(vec![exact]);
+            if exact.status == "active"
+                && MemorySensitivityTier::parse(&exact.sensitivity_tier)
+                    != MemorySensitivityTier::L3VaultSecret
+            {
+                return Ok(ForgetTargetResolution::ExactMatch(Box::new(exact)));
             }
         }
 
         let active = self.db.list_memories(true)?;
+        let q_norm = normalize_exact_content(trimmed);
         let q_lower = trimmed.to_lowercase();
-
-        // 2. Exact memory_key match
-        let key_matches: Vec<CanonicalMemoryItem> = active
-            .iter()
-            .filter(|m| !m.memory_key.is_empty() && m.memory_key.eq_ignore_ascii_case(trimmed))
-            .cloned()
-            .collect();
-        if !key_matches.is_empty() {
-            return Ok(key_matches);
-        }
-
-        // 3. Exact normalized content match (takes precedence over broader substring matches)
-        let mut exact_text_matches = Vec::new();
-        let mut high_prec_matches: Vec<(f64, CanonicalMemoryItem)> = Vec::new();
         let q_tokens = tokenize_bilingual(&q_lower);
+
+        // 2. Exact normalized plaintext content match ONLY
+        let mut exact_text_matches = Vec::new();
+        let mut candidate_matches: Vec<(f64, CanonicalMemoryItem)> = Vec::new();
 
         for item in &active {
             if MemorySensitivityTier::parse(&item.sensitivity_tier)
@@ -873,36 +855,66 @@ impl CanonicalMemoryManager {
                 continue;
             }
             let plaintext = self.crypto.resolve_plaintext_content(item);
-            let plain_lower = plaintext.trim().to_lowercase();
-            let summary_lower = item.search_summary.trim().to_lowercase();
-
-            if plain_lower == q_lower || (!summary_lower.is_empty() && summary_lower == q_lower) {
+            let plain_norm = normalize_exact_content(&plaintext);
+            if !plain_norm.is_empty() && plain_norm == q_norm {
                 exact_text_matches.push(item.clone());
                 continue;
             }
 
+            let key_hit =
+                !item.memory_key.is_empty() && item.memory_key.eq_ignore_ascii_case(trimmed);
+            let plain_lower = plaintext.trim().to_lowercase();
+            let summary_lower = item.search_summary.trim().to_lowercase();
             let substr_hit = q_lower.chars().count() >= 2
                 && (plain_lower.contains(&q_lower)
                     || (!summary_lower.is_empty() && summary_lower.contains(&q_lower)));
             let jaccard = fast_jaccard_with_query_tokens(&q_tokens, &plain_lower)
                 .max(fast_jaccard_with_query_tokens(&q_tokens, &summary_lower));
 
-            if substr_hit || jaccard >= 0.55 {
-                let score = if substr_hit { 1.0 + jaccard } else { jaccard };
-                high_prec_matches.push((score, item.clone()));
+            if key_hit || substr_hit || jaccard >= 0.55 {
+                let score = if key_hit {
+                    2.0 + jaccard
+                } else if substr_hit {
+                    1.0 + jaccard
+                } else {
+                    jaccard
+                };
+                candidate_matches.push((score, item.clone()));
             }
         }
 
-        if !exact_text_matches.is_empty() {
-            return Ok(exact_text_matches);
+        if exact_text_matches.len() == 1 {
+            return Ok(ForgetTargetResolution::ExactMatch(Box::new(
+                exact_text_matches.into_iter().next().unwrap(),
+            )));
+        }
+        if exact_text_matches.len() > 1 {
+            return Ok(ForgetTargetResolution::NeedsConfirmation(
+                exact_text_matches,
+            ));
         }
 
-        high_prec_matches.sort_by(|a, b| b.0.total_cmp(&a.0));
-        Ok(high_prec_matches
-            .into_iter()
-            .take(10)
-            .map(|(_, m)| m)
-            .collect())
+        if candidate_matches.is_empty() {
+            return Ok(ForgetTargetResolution::NotFound);
+        }
+
+        candidate_matches.sort_by(|a, b| b.0.total_cmp(&a.0));
+        Ok(ForgetTargetResolution::NeedsConfirmation(
+            candidate_matches
+                .into_iter()
+                .take(10)
+                .map(|(_, m)| m)
+                .collect(),
+        ))
+    }
+
+    /// High-precision forget candidate list (compatibility wrapper over `resolve_forget_target`).
+    pub fn find_forget_candidates(&self, target: &str) -> Result<Vec<CanonicalMemoryItem>> {
+        match self.resolve_forget_target(target)? {
+            ForgetTargetResolution::NotFound => Ok(Vec::new()),
+            ForgetTargetResolution::ExactMatch(item) => Ok(vec![*item]),
+            ForgetTargetResolution::NeedsConfirmation(items) => Ok(items),
+        }
     }
 
     /// Recalls and runs Nissenbaum Contextual Integrity Gate + Option B Pseudonymizer for a target destination.
@@ -1067,46 +1079,18 @@ pub fn token_jaccard(a: &str, b: &str) -> f64 {
     }
 }
 
-pub fn tokenize_bilingual(text: &str) -> HashSet<String> {
-    let mut set = HashSet::new();
-    let lower = text.to_lowercase();
-    let chars: Vec<char> = lower.chars().collect();
-    let mut ascii = String::new();
-    for i in 0..chars.len() {
-        let ch = chars[i];
-        if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
-            if ascii.len() >= 2 {
-                set.insert(std::mem::take(&mut ascii));
-            } else {
-                ascii.clear();
-            }
-            set.insert(ch.to_string());
-            if i + 1 < chars.len() && ('\u{4E00}'..='\u{9FFF}').contains(&chars[i + 1]) {
-                let mut bg = String::with_capacity(8);
-                bg.push(ch);
-                bg.push(chars[i + 1]);
-                set.insert(bg);
-            }
-        } else if ch.is_alphanumeric() {
-            ascii.push(ch);
-        } else if ascii.len() >= 2 {
-            set.insert(std::mem::take(&mut ascii));
-        } else {
-            ascii.clear();
-        }
-    }
-    if ascii.len() >= 2 {
-        set.insert(ascii);
-    }
-    set
+pub use aemeath_core::{extract_entities, tokenize_bilingual};
+
+#[derive(Debug, Clone)]
+pub enum ForgetTargetResolution {
+    NotFound,
+    ExactMatch(Box<CanonicalMemoryItem>),
+    NeedsConfirmation(Vec<CanonicalMemoryItem>),
 }
 
-pub fn extract_entities(text: &str) -> Vec<String> {
-    let mut entities: Vec<String> = tokenize_bilingual(text)
-        .into_iter()
-        .filter(|t| t.chars().count() >= 2)
-        .take(12)
-        .collect();
-    entities.sort();
-    entities
+fn normalize_exact_content(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }

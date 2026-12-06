@@ -2,7 +2,7 @@ use crate::models::*;
 use crate::paths::compute_normalized_content_hash;
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 const READ_POOL_SIZE: usize = 4;
 
-/// Canonical host-authoritative SQLite store (`assistant.db`) in WAL mode (Schema v9).
+/// Canonical host-authoritative SQLite store (`assistant.db`) in WAL mode (Schema v10).
 /// Uses a serialized Writer connection + 4-connection WAL ReadPool (on disk) with `PRAGMA mmap_size=0`,
 /// `PRAGMA secure_delete=ON` on every connection, and `PRAGMA data_version` cache freshness.
 /// Byte-for-byte schema-compatible with C# `AssistantDatabase.cs` and Python `aemeath_agent`.
@@ -390,6 +390,7 @@ impl AssistantDatabase {
                 role TEXT NOT NULL,
                 content TEXT NOT NULL,
                 llm_safe_content TEXT NOT NULL DEFAULT '',
+                is_incognito INTEGER NOT NULL DEFAULT 0,
                 provider_label TEXT NOT NULL DEFAULT 'Local',
                 latency_ms INTEGER NOT NULL DEFAULT 0,
                 citations_json TEXT NOT NULL DEFAULT '[]',
@@ -672,6 +673,91 @@ impl AssistantDatabase {
             }
         }
 
+        // Additive Schema v10 migration (v9 -> v10):
+        // - conversation_messages.is_incognito stamped permanently at write time + backfill from incognito threads
+        // - (a) recompute entities_json for every is_encrypted=1 row strictly from search_summary
+        // - (b) scrub legacy plaintext audit_log.details for memory actions to memory_id/tier-only text
+        // - clean/stamp legacy vector_index_queue rows with target_revision <= 0
+        if current_ver < 10 {
+            ensure_table_columns_exist(
+                &tx,
+                "conversation_messages",
+                &[("is_incognito", "INTEGER NOT NULL DEFAULT 0")],
+            )?;
+
+            tx.execute(
+                "UPDATE conversation_messages
+                 SET is_incognito = 1
+                 WHERE is_incognito = 0
+                   AND thread_id IN (SELECT id FROM conversation_threads WHERE is_incognito != 0)",
+                [],
+            )?;
+
+            // (a) Recompute entities_json for every encrypted row strictly from search_summary
+            {
+                let mut enc_stmt = tx.prepare(
+                    "SELECT id, search_summary FROM memory_items WHERE is_encrypted != 0",
+                )?;
+                let enc_rows: Vec<(String, String)> = enc_stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .filter_map(Result::ok)
+                    .collect();
+                drop(enc_stmt);
+
+                let mut upd_ent =
+                    tx.prepare("UPDATE memory_items SET entities_json = ?1 WHERE id = ?2")?;
+                for (id, summary) in enc_rows {
+                    let entities = if summary.trim().is_empty() {
+                        Vec::new()
+                    } else {
+                        crate::text::extract_entities(&summary)
+                    };
+                    let json =
+                        serde_json::to_string(&entities).unwrap_or_else(|_| "[]".to_string());
+                    upd_ent.execute(params![json, id])?;
+                }
+            }
+
+            // (b) Scrub legacy plaintext audit_log.details for memory actions
+            {
+                let mut audit_stmt = tx.prepare(
+                    "SELECT id, details FROM audit_log WHERE LOWER(category) LIKE 'memory%'",
+                )?;
+                let audit_rows: Vec<(i64, String)> = audit_stmt
+                    .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+                    .filter_map(Result::ok)
+                    .collect();
+                drop(audit_stmt);
+
+                let mut upd_audit =
+                    tx.prepare("UPDATE audit_log SET details = ?1 WHERE id = ?2")?;
+                for (id, details) in audit_rows {
+                    let scrubbed = crate::text::scrub_memory_audit_details(&details);
+                    if scrubbed != details {
+                        upd_audit.execute(params![scrubbed, id])?;
+                    }
+                }
+            }
+
+            // Stamp or prune any legacy target_revision <= 0 memory queue jobs
+            tx.execute(
+                "DELETE FROM vector_index_queue
+                 WHERE target_kind = 'memory'
+                   AND target_revision <= 0
+                   AND target_id NOT IN (SELECT id FROM memory_items WHERE status = 'active')",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE vector_index_queue
+                 SET target_revision = COALESCE(
+                     (SELECT MAX(revision, 1) FROM memory_items WHERE id = vector_index_queue.target_id AND status = 'active'),
+                     1
+                 )
+                 WHERE target_kind = 'memory' AND target_revision <= 0",
+                [],
+            )?;
+        }
+
         tx.execute_batch(
             r#"
             CREATE INDEX IF NOT EXISTS idx_kb_vec_model ON knowledge_chunk_vectors(model);
@@ -688,7 +774,7 @@ impl AssistantDatabase {
             "#,
         )?;
 
-        for v in 1..=9 {
+        for v in 1..=10 {
             tx.execute(
                 "INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc) VALUES (?1, ?2)",
                 params![v, now],
@@ -797,10 +883,17 @@ impl AssistantDatabase {
         })
     }
 
-    /// Atomically checks active predecessor rows, retires them as `superseded` (setting `invalidated_at_utc`,
+    /// Atomically selects/verifies active predecessor rows INSIDE an `IMMEDIATE` SQLite write
+    /// transaction, retires them as `superseded` (setting `invalidated_at_utc` + bumping `revision`,
     /// wiping their FTS5, vectors, and queued vector jobs), inserts the new memory item + FTS5,
-    /// writes `supersedes` graph edges, and optionally enqueues `vector_index_queue` with `target_revision`
-    /// ALL inside a single SQLite transaction (zero dual-active or dual-empty window!).
+    /// writes `supersedes` graph edges, and optionally enqueues `vector_index_queue` with
+    /// `target_revision` — ALL inside ONE transaction.
+    ///
+    /// - When `supersede_ids` is non-empty, EVERY specified predecessor MUST still be `status='active'`;
+    ///   if any retire `UPDATE` affects 0 rows, the transaction aborts and NO row is inserted!
+    /// - When `new_item.memory_key` is non-empty, any remaining active row in the same canonical slot
+    ///   is selected INSIDE the transaction and retired atomically (aborting on 0 rows affected) so
+    ///   concurrent double-supersedes NEVER leave two active rows in the same slot.
     pub fn supersede_and_insert_memory_atomic(
         &self,
         supersede_ids: &[String],
@@ -809,31 +902,59 @@ impl AssistantDatabase {
     ) -> Result<Vec<String>> {
         let now = Utc::now().to_rfc3339();
         self.with_write_conn(|guard| {
-            let tx = guard.transaction()?;
+            let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut retired_ids = Vec::new();
-            for old_id in supersede_ids {
+            let mut target_ids: Vec<String> = supersede_ids.to_vec();
+
+            // Select active same-slot predecessors INSIDE the write transaction
+            if !new_item.memory_key.trim().is_empty() {
+                let mut slot_stmt = tx.prepare(
+                    "SELECT id FROM memory_items
+                     WHERE status = 'active'
+                       AND LOWER(memory_key) = LOWER(?1)
+                       AND id != ?2",
+                )?;
+                let slot_ids: Vec<String> = slot_stmt
+                    .query_map(params![new_item.memory_key, new_item.id], |r| {
+                        r.get::<_, String>(0)
+                    })?
+                    .filter_map(Result::ok)
+                    .collect();
+                drop(slot_stmt);
+                for sid in slot_ids {
+                    if !target_ids.iter().any(|x| x == &sid) {
+                        target_ids.push(sid);
+                    }
+                }
+            }
+
+            for old_id in &target_ids {
                 let changed = tx.execute(
                     "UPDATE memory_items
                      SET status='superseded',
                          valid_until_utc=?1,
                          invalidated_at_utc=?1,
                          superseded_by_id=?2,
-                         updated_at_utc=?1
+                         updated_at_utc=?1,
+                         revision=revision+1
                      WHERE id=?3 AND status='active'",
                     params![now, new_item.id, old_id],
                 )?;
-                if changed > 0 {
-                    tx.execute("DELETE FROM memory_fts WHERE memory_id=?1", params![old_id])?;
-                    tx.execute(
-                        "DELETE FROM memory_vectors WHERE memory_id=?1",
-                        params![old_id],
-                    )?;
-                    tx.execute(
-                        "DELETE FROM vector_index_queue WHERE target_kind='memory' AND target_id=?1",
-                        params![old_id],
-                    )?;
-                    retired_ids.push(old_id.clone());
+                if changed == 0 {
+                    anyhow::bail!(
+                        "Atomic supersede aborted: predecessor '{old_id}' is no longer active (0 rows retired)"
+                    );
                 }
+                tx.execute("DELETE FROM memory_fts WHERE memory_id=?1", params![old_id])?;
+                tx.execute(
+                    "DELETE FROM memory_vectors WHERE memory_id=?1",
+                    params![old_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM vector_index_queue WHERE target_kind='memory' AND target_id=?1",
+                    params![old_id],
+                )?;
+                retired_ids.push(old_id.clone());
             }
 
             upsert_memory_item_in_tx(&tx, new_item)?;
@@ -852,13 +973,14 @@ impl AssistantDatabase {
                 && MemorySensitivityTier::parse(&new_item.sensitivity_tier)
                     != MemorySensitivityTier::L3VaultSecret
             {
+                let stamped_rev = new_item.revision.max(1);
                 tx.execute(
                     "INSERT INTO vector_index_queue(id, target_kind, target_id, attempts, next_retry_utc, created_at_utc, target_revision)
                      VALUES (?1, 'memory', ?2, 0, ?3, ?3, ?4)
                      ON CONFLICT(target_kind, target_id) DO UPDATE SET
                        target_revision = MAX(vector_index_queue.target_revision, excluded.target_revision),
                        next_retry_utc = excluded.next_retry_utc",
-                    params![uuid::Uuid::new_v4().to_string(), new_item.id, now, new_item.revision],
+                    params![uuid::Uuid::new_v4().to_string(), new_item.id, now, stamped_rev],
                 )?;
             }
 
@@ -1101,11 +1223,15 @@ impl AssistantDatabase {
             return Ok(());
         }
         self.with_write_conn(|guard| {
-            let tx = guard.transaction()?;
+            let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
             {
                 let mut stmt = tx.prepare(
                     "INSERT INTO memory_vectors(memory_id, model, dimensions, vector_blob, quantization, scale)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6
+                     WHERE EXISTS (
+                         SELECT 1 FROM memory_items
+                         WHERE id = ?1 AND status = 'active' AND sensitivity_tier != 'L3'
+                     )
                      ON CONFLICT(memory_id, model) DO UPDATE SET
                        dimensions=excluded.dimensions,
                        vector_blob=excluded.vector_blob,
@@ -1128,9 +1254,71 @@ impl AssistantDatabase {
         })
     }
 
+    /// Transactionally batch-writes memory vectors ONLY for rows that are STILL `status = 'active'`,
+    /// non-L3, and match their snapshotted `expected_revision` (`> 0`). Used by full vector rebuilds
+    /// so a concurrent `forget` or supersede can NEVER have its vectors resurrected!
+    pub fn upsert_memory_vectors_if_revision_matches(
+        &self,
+        records: &[(MemoryVectorRecord, i32)],
+    ) -> Result<usize> {
+        if records.is_empty() {
+            return Ok(0);
+        }
+        self.with_write_conn(|guard| {
+            let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut written = 0usize;
+            {
+                let mut check_stmt = tx.prepare(
+                    "SELECT status, revision, sensitivity_tier FROM memory_items WHERE id = ?1",
+                )?;
+                let mut upsert_stmt = tx.prepare(
+                    "INSERT INTO memory_vectors(memory_id, model, dimensions, vector_blob, quantization, scale)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(memory_id, model) DO UPDATE SET
+                       dimensions=excluded.dimensions,
+                       vector_blob=excluded.vector_blob,
+                       quantization=excluded.quantization,
+                       scale=excluded.scale",
+                )?;
+                for (rec, expected_rev) in records {
+                    if *expected_rev <= 0 {
+                        continue;
+                    }
+                    let state: Option<(String, i32, String)> = check_stmt
+                        .query_row(params![rec.memory_id], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                        })
+                        .optional()?;
+                    let valid = matches!(
+                        state,
+                        Some((status, rev, tier))
+                            if status == "active"
+                                && rev == *expected_rev
+                                && MemorySensitivityTier::parse(&tier)
+                                    != MemorySensitivityTier::L3VaultSecret
+                    );
+                    if valid {
+                        upsert_stmt.execute(params![
+                            rec.memory_id,
+                            rec.model,
+                            rec.dimensions,
+                            rec.vector_blob,
+                            rec.quantization,
+                            rec.scale as f64
+                        ])?;
+                        written += 1;
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(written)
+        })
+    }
+
     /// Transactionally writes a memory vector ONLY if the target memory is still `status = 'active'`,
-    /// non-L3, and matches `target_revision` (when `target_revision > 0`). Prevents async embeddings
-    /// that finish after a forget/supersede from resurrecting stale or tombstoned vectors!
+    /// non-L3, and strictly matches `target_revision` (`target_revision > 0`; `0` is NEVER a wildcard!).
+    /// When `complete_queue_job` is true, deletes ONLY the matching `(target_kind='memory', target_id, target_revision)`
+    /// queue row so a newer revision's job is never erased by a stale worker.
     pub fn upsert_memory_vector_if_revision_matches(
         &self,
         rec: &MemoryVectorRecord,
@@ -1138,7 +1326,7 @@ impl AssistantDatabase {
         complete_queue_job: bool,
     ) -> Result<bool> {
         self.with_write_conn(|guard| {
-            let tx = guard.transaction()?;
+            let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let state: Option<(String, i32, String)> = tx
                 .query_row(
                     "SELECT status, revision, sensitivity_tier FROM memory_items WHERE id = ?1",
@@ -1152,7 +1340,8 @@ impl AssistantDatabase {
                     status == "active"
                         && MemorySensitivityTier::parse(&tier)
                             != MemorySensitivityTier::L3VaultSecret
-                        && (target_revision <= 0 || rev == target_revision)
+                        && target_revision > 0
+                        && rev == target_revision
                 }
                 None => false,
             };
@@ -1179,8 +1368,11 @@ impl AssistantDatabase {
 
             if complete_queue_job {
                 tx.execute(
-                    "DELETE FROM vector_index_queue WHERE target_kind='memory' AND target_id=?1",
-                    params![rec.memory_id],
+                    "DELETE FROM vector_index_queue
+                     WHERE target_kind = 'memory'
+                       AND target_id = ?1
+                       AND target_revision = ?2",
+                    params![rec.memory_id, target_revision],
                 )?;
             }
 
@@ -1555,6 +1747,8 @@ impl AssistantDatabase {
         })
     }
 
+    /// Enqueues a vector index job, stamping the target memory's current active `revision`
+    /// atomically at enqueue time (`target_revision` is NEVER left as wildcard `0`).
     pub fn enqueue_vector_index(&self, target_kind: &str, target_id: &str) -> Result<()> {
         self.enqueue_vector_index_with_revision(target_kind, target_id, 0)
     }
@@ -1568,14 +1762,31 @@ impl AssistantDatabase {
         let now = Utc::now().to_rfc3339();
         let id = uuid::Uuid::new_v4().to_string();
         self.with_write_conn(|guard| {
-            guard.execute(
+            let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let effective_revision = if target_kind == "memory" && target_revision <= 0 {
+                let current_rev: Option<i32> = tx
+                    .query_row(
+                        "SELECT revision FROM memory_items WHERE id = ?1 AND status = 'active' AND sensitivity_tier != 'L3'",
+                        params![target_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(rev) = current_rev else {
+                    return Ok(());
+                };
+                rev.max(1)
+            } else {
+                target_revision
+            };
+            tx.execute(
                 "INSERT INTO vector_index_queue(id, target_kind, target_id, attempts, next_retry_utc, created_at_utc, target_revision)
                  VALUES (?1, ?2, ?3, 0, ?4, ?4, ?5)
                  ON CONFLICT(target_kind, target_id) DO UPDATE SET
                    target_revision = MAX(vector_index_queue.target_revision, excluded.target_revision),
                    next_retry_utc = excluded.next_retry_utc",
-                params![id, target_kind, target_id, now, target_revision],
+                params![id, target_kind, target_id, now, effective_revision],
             )?;
+            tx.commit()?;
             Ok(())
         })
     }
@@ -1714,13 +1925,19 @@ impl AssistantDatabase {
         })
     }
 
-    pub fn complete_vector_index_job(&self, target_kind: &str, target_id: &str) -> Result<()> {
+    pub fn complete_vector_index_job(
+        &self,
+        target_kind: &str,
+        target_id: &str,
+        target_revision: i32,
+    ) -> Result<bool> {
         self.with_write_conn(|guard| {
-            guard.execute(
-                "DELETE FROM vector_index_queue WHERE target_kind=?1 AND target_id=?2",
-                params![target_kind, target_id],
+            let changed = guard.execute(
+                "DELETE FROM vector_index_queue
+                 WHERE target_kind = ?1 AND target_id = ?2 AND target_revision = ?3",
+                params![target_kind, target_id, target_revision],
             )?;
-            Ok(())
+            Ok(changed > 0)
         })
     }
 
@@ -1749,6 +1966,41 @@ impl AssistantDatabase {
                 guard.execute(
                     "UPDATE vector_index_queue SET attempts=?1, next_retry_utc=?2 WHERE id=?3",
                     params![cur + 1, next_retry, id],
+                )?;
+                Ok(true)
+            }
+        })
+    }
+
+    pub fn fail_vector_index_job_for_revision(
+        &self,
+        id: &str,
+        target_revision: i32,
+        max_attempts: i32,
+        retry_delay_secs: i64,
+    ) -> Result<bool> {
+        let next_retry = (Utc::now() + Duration::seconds(retry_delay_secs.max(1))).to_rfc3339();
+        self.with_write_conn(|guard| {
+            let attempts: Option<i32> = guard
+                .query_row(
+                    "SELECT attempts FROM vector_index_queue WHERE id=?1 AND target_revision=?2",
+                    params![id, target_revision],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(cur) = attempts else {
+                return Ok(false);
+            };
+            if cur + 1 >= max_attempts {
+                guard.execute(
+                    "DELETE FROM vector_index_queue WHERE id=?1 AND target_revision=?2",
+                    params![id, target_revision],
+                )?;
+                Ok(false)
+            } else {
+                guard.execute(
+                    "UPDATE vector_index_queue SET attempts=?1, next_retry_utc=?2 WHERE id=?3 AND target_revision=?4",
+                    params![cur + 1, next_retry, id, target_revision],
                 )?;
                 Ok(true)
             }
@@ -1867,20 +2119,25 @@ impl AssistantDatabase {
         })
     }
 
-    /// Atomically commits a peer cross-device sync envelope (memories, tombstones, reminders)
-    /// together with the peer's monotonic `sync_peer_cursors` entry in ONE SQLite transaction.
+    /// Atomically commits a peer cross-device sync envelope (memories, tombstones, reminders,
+    /// non-incognito threads/messages) together with the peer's monotonic `sync_peer_cursors`
+    /// entry in ONE SQLite transaction. Returns the number of newly inserted conversation messages.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_sync_import_atomic(
         &self,
         peer_device_id: &str,
         peer_seq: i64,
+        require_authenticated_seq: bool,
         memories_to_upsert: &[CanonicalMemoryItem],
         forget_ids: &[(String, bool)],
         reminders_to_upsert: &[Reminder],
-    ) -> Result<()> {
+        threads_to_upsert: &[ConversationThread],
+        messages_to_upsert: &[ConversationMessage],
+    ) -> Result<usize> {
         let now = Utc::now().to_rfc3339();
         let mut had_forget = false;
-        self.with_write_conn(|guard| {
-            let tx = guard.transaction()?;
+        let inserted_messages = self.with_write_conn(|guard| {
+            let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
             let last_seq: i64 = tx
                 .query_row(
@@ -1890,9 +2147,12 @@ impl AssistantDatabase {
                 )
                 .optional()?
                 .unwrap_or(0);
-            if peer_seq < 0 || (last_seq > 0 && peer_seq <= last_seq) {
+            if peer_seq < 0
+                || (require_authenticated_seq && peer_seq < 1)
+                || (last_seq > 0 && peer_seq <= last_seq)
+            {
                 anyhow::bail!(
-                    "Replayed/downgraded sync envelope rejected for '{peer_device_id}': seq {peer_seq} <= last_seq {last_seq}"
+                    "Replayed/downgraded sync envelope rejected for '{peer_device_id}': seq {peer_seq} (last_seq={last_seq}, e2ee_strict={require_authenticated_seq})"
                 );
             }
 
@@ -1922,6 +2182,77 @@ impl AssistantDatabase {
                 )?;
             }
 
+            for t in threads_to_upsert {
+                if t.is_incognito {
+                    continue;
+                }
+                let local_incog: bool = tx
+                    .query_row(
+                        "SELECT is_incognito FROM conversation_threads WHERE id = ?1",
+                        params![t.id],
+                        |r| Ok(r.get::<_, i32>(0)? != 0),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                if local_incog {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO conversation_threads(id, title, is_pinned, is_incognito, created_at_utc, updated_at_utc)
+                     VALUES (?1, ?2, ?3, 0, ?4, ?5)
+                     ON CONFLICT(id) DO UPDATE SET
+                       title = excluded.title,
+                       is_pinned = excluded.is_pinned,
+                       updated_at_utc = excluded.updated_at_utc
+                     WHERE conversation_threads.is_incognito = 0",
+                    params![t.id, t.title, i32::from(t.is_pinned), t.created_at_utc, t.updated_at_utc],
+                )?;
+            }
+
+            let mut msg_inserted = 0usize;
+            for m in messages_to_upsert {
+                if m.is_incognito {
+                    continue;
+                }
+                let thread_incog: Option<bool> = tx
+                    .query_row(
+                        "SELECT is_incognito FROM conversation_threads WHERE id = ?1",
+                        params![m.thread_id],
+                        |r| Ok(r.get::<_, i32>(0)? != 0),
+                    )
+                    .optional()?;
+                if thread_incog == Some(true) {
+                    continue;
+                }
+                if thread_incog.is_none() {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO conversation_threads(id, title, is_pinned, is_incognito, created_at_utc, updated_at_utc)
+                         VALUES (?1, 'Conversation', 0, 0, ?2, ?2)",
+                        params![m.thread_id, m.created_at_utc],
+                    )?;
+                }
+                let changed = tx.execute(
+                    "INSERT OR IGNORE INTO conversation_messages(
+                         id, thread_id, role, content, llm_safe_content, is_incognito,
+                         provider_label, latency_ms, citations_json, created_at_utc
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9)",
+                    params![
+                        m.id,
+                        m.thread_id,
+                        m.role,
+                        m.content,
+                        m.llm_safe_content,
+                        m.provider_label,
+                        m.latency_ms,
+                        m.citations_json,
+                        m.created_at_utc
+                    ],
+                )?;
+                if changed > 0 {
+                    msg_inserted += 1;
+                }
+            }
+
             if peer_seq > 0 {
                 tx.execute(
                     "INSERT INTO sync_peer_cursors(device_id, last_seq, updated_at_utc)
@@ -1934,13 +2265,13 @@ impl AssistantDatabase {
             }
 
             tx.commit()?;
-            Ok(())
+            Ok(msg_inserted)
         })?;
 
         if had_forget {
             let _ = self.wal_checkpoint_truncate();
         }
-        Ok(())
+        Ok(inserted_messages)
     }
 
     pub fn list_tasks(&self, state_filter: Option<&str>) -> Result<Vec<AssistantTask>> {
@@ -2171,18 +2502,37 @@ impl AssistantDatabase {
 
     pub fn append_message(&self, m: &ConversationMessage) -> Result<()> {
         self.with_write_conn(|guard| {
-            let tx = guard.transaction()?;
+            let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
                 "INSERT OR IGNORE INTO conversation_threads(id, title, is_pinned, is_incognito, created_at_utc, updated_at_utc)
                  VALUES (?1, 'Conversation', 0, 0, ?2, ?2)",
                 params![m.thread_id, m.created_at_utc],
             )?;
+            let thread_is_incognito: bool = tx
+                .query_row(
+                    "SELECT is_incognito FROM conversation_threads WHERE id = ?1",
+                    params![m.thread_id],
+                    |r| Ok(r.get::<_, i32>(0)? != 0),
+                )
+                .optional()?
+                .unwrap_or(false);
+            let stamped_incognito = m.is_incognito || thread_is_incognito;
             tx.execute(
-                "INSERT INTO conversation_messages(id, thread_id, role, content, llm_safe_content, provider_label, latency_ms, citations_json, created_at_utc)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                "INSERT INTO conversation_messages(
+                     id, thread_id, role, content, llm_safe_content, is_incognito,
+                     provider_label, latency_ms, citations_json, created_at_utc
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                 params![
-                    m.id, m.thread_id, m.role, m.content, m.llm_safe_content, m.provider_label,
-                    m.latency_ms, m.citations_json, m.created_at_utc
+                    m.id,
+                    m.thread_id,
+                    m.role,
+                    m.content,
+                    m.llm_safe_content,
+                    i32::from(stamped_incognito),
+                    m.provider_label,
+                    m.latency_ms,
+                    m.citations_json,
+                    m.created_at_utc
                 ],
             )?;
             tx.execute(
@@ -2197,7 +2547,7 @@ impl AssistantDatabase {
     pub fn list_messages(&self, thread_id: &str) -> Result<Vec<ConversationMessage>> {
         self.with_read_conn(|guard| {
             let mut stmt = guard.prepare(
-                "SELECT id, thread_id, role, content, llm_safe_content, provider_label, latency_ms, citations_json, created_at_utc
+                "SELECT id, thread_id, role, content, llm_safe_content, is_incognito, provider_label, latency_ms, citations_json, created_at_utc
                  FROM conversation_messages WHERE thread_id=?1 ORDER BY created_at_utc ASC",
             )?;
             let rows = stmt.query_map(params![thread_id], |r| {
@@ -2207,10 +2557,11 @@ impl AssistantDatabase {
                     role: r.get(2)?,
                     content: r.get(3)?,
                     llm_safe_content: r.get(4)?,
-                    provider_label: r.get(5)?,
-                    latency_ms: r.get(6)?,
-                    citations_json: r.get(7)?,
-                    created_at_utc: r.get(8)?,
+                    is_incognito: r.get::<_, i32>(5)? != 0,
+                    provider_label: r.get(6)?,
+                    latency_ms: r.get(7)?,
+                    citations_json: r.get(8)?,
+                    created_at_utc: r.get(9)?,
                 })
             })?;
             Ok(rows.filter_map(Result::ok).collect())
@@ -2668,9 +3019,9 @@ fn forget_memory_item_in_tx(
     prevent_relearn: bool,
     now: &str,
 ) -> Result<bool> {
-    let existing: Option<(String, bool, String, String, String, String)> = tx
+    let existing: Option<(String, bool, String, String, String, String, String)> = tx
         .query_row(
-            "SELECT content, is_encrypted, content_hash, scene_key, memory_key, search_summary
+            "SELECT content, is_encrypted, content_hash, scene_key, memory_key, search_summary, sensitivity_tier
              FROM memory_items WHERE id=?1",
             params![id],
             |r| {
@@ -2681,6 +3032,7 @@ fn forget_memory_item_in_tx(
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             },
         )
@@ -2693,19 +3045,22 @@ fn forget_memory_item_in_tx(
         old_scene_key,
         old_memory_key,
         old_search_summary,
+        old_tier,
     )) = existing
     else {
         return Ok(false);
     };
 
+    let delete_hash = if !old_hash.trim().is_empty() {
+        old_hash.clone()
+    } else if !old_encrypted && !old_content.trim().is_empty() {
+        compute_normalized_content_hash(&old_content)
+    } else {
+        String::new()
+    };
+
     let final_hash = if prevent_relearn {
-        if !old_hash.trim().is_empty() {
-            old_hash
-        } else if !old_encrypted && !old_content.trim().is_empty() {
-            compute_normalized_content_hash(&old_content)
-        } else {
-            String::new()
-        }
+        delete_hash.clone()
     } else {
         String::new()
     };
@@ -2742,7 +3097,8 @@ fn forget_memory_item_in_tx(
              scope_tags='[]',
              content_hash=?2,
              invalidated_at_utc=?3,
-             updated_at_utc=?3
+             updated_at_utc=?3,
+             revision=revision+1
          WHERE id=?4",
         params![i32::from(prevent_relearn), final_hash, now, id],
     )?;
@@ -2790,6 +3146,25 @@ fn forget_memory_item_in_tx(
         "DELETE FROM vector_index_queue WHERE target_kind='memory' AND target_id=?1",
         params![id],
     )?;
+
+    // P1 Zero-Residue: durably enqueue Sidecar/remote delete retry INSIDE the forget transaction
+    // BEFORE any network call so a mid-flight crash never loses propagation!
+    if changed > 0 {
+        tx.execute(
+            "INSERT INTO pending_sidecar_deletes(memory_id, content_hash, queued_at_utc, attempts, last_error)
+             VALUES (?1, ?2, ?3, 0, '')
+             ON CONFLICT(memory_id) DO UPDATE SET
+               content_hash = excluded.content_hash,
+               queued_at_utc = excluded.queued_at_utc",
+            params![id, delete_hash, now],
+        )?;
+        let tier_code = MemorySensitivityTier::parse(&old_tier).code();
+        tx.execute(
+            "INSERT INTO audit_log(timestamp_utc, category, action, outcome, details)
+             VALUES (?1, 'memory', 'forget', 'completed', ?2)",
+            params![now, format!("memory_id={id} tier={tier_code}")],
+        )?;
+    }
 
     for scene_key in affected_scenes {
         rebuild_scene_in_tx(tx, &scene_key, now)?;

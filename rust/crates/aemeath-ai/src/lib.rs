@@ -863,4 +863,44 @@ mod tests {
             "kb.expand_lines MUST taint turn so subsequent save_memory is blocked by CaMeL!"
         );
     }
+
+    #[tokio::test]
+    async fn v811_p0_02_thread_title_derived_from_scrubbed_text_only() {
+        let (_dir, db, _mem, agent) = make_test_agent();
+        let cfg = AppConfig::default();
+
+        // Trigger a local-intent turn with PII & unit-less salary on a brand-new default thread
+        let _ = agent
+            .invoke(
+                &AgentInvokeRequest {
+                    message: "记住 我叫林晓明，月薪 35000，住在朝阳区建国路88号".into(),
+                    thread_id: "scrubbed-title-thread".into(),
+                    context: serde_json::json!({}),
+                    screenshot: None,
+                },
+                &cfg,
+            )
+            .await
+            .unwrap();
+
+        let thread = db
+            .get_thread("scrubbed-title-thread")
+            .unwrap()
+            .expect("Expected thread row");
+        assert!(
+            !thread.title.contains("林晓明"),
+            "Raw name leaked into title: {}",
+            thread.title
+        );
+        assert!(
+            !thread.title.contains("35000"),
+            "Unit-less salary leaked into title: {}",
+            thread.title
+        );
+        assert!(
+            !thread.title.contains("建国路"),
+            "Raw address leaked into title: {}",
+            thread.title
+        );
+    }
 }

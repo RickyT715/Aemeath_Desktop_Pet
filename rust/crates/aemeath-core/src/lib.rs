@@ -3,6 +3,7 @@ pub mod config;
 pub mod db;
 pub mod models;
 pub mod paths;
+pub mod text;
 pub mod vault;
 
 pub use backup::{BackupManifest, DataBackupService};
@@ -13,6 +14,7 @@ pub use paths::{
     atomic_write_bytes, compute_normalized_content_hash, resolve_data_directory,
     resolve_sprites_directory, single_instance_mutex_name,
 };
+pub use text::{extract_entities, scrub_memory_audit_details, tokenize_bilingual};
 pub use vault::{
     secret_keys, DpapiSecretStore, InMemorySecretStore, SecretStore, VaultHealthStatus,
 };
@@ -26,7 +28,7 @@ mod tests {
     fn schema_v8_initializes_all_tables_and_fts5() {
         let dir = tempdir().unwrap();
         let db = AssistantDatabase::open(dir.path()).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 9);
+        assert_eq!(db.schema_version().unwrap(), 10);
         assert_eq!(db.read_pool_size(), 4);
 
         let table_count: i64 = db
@@ -41,7 +43,7 @@ mod tests {
             .unwrap();
         assert!(
             table_count >= 32,
-            "Expected >=32 Schema v9 tables, got {table_count}"
+            "Expected >=32 Schema v10 tables, got {table_count}"
         );
     }
 
@@ -139,7 +141,7 @@ mod tests {
             DataBackupService::verify_and_restore(backup_dir.path(), restore_dir.path()).unwrap();
         assert!(restored >= 2);
         let restored_db = AssistantDatabase::open(restore_dir.path()).unwrap();
-        assert_eq!(restored_db.schema_version().unwrap(), 9);
+        assert_eq!(restored_db.schema_version().unwrap(), 10);
     }
 
     #[test]
@@ -175,9 +177,9 @@ mod tests {
             .unwrap();
         }
 
-        // Open with V9 AssistantDatabase -> triggers idempotent additive Schema v7 -> v9 migration
+        // Open with V10 AssistantDatabase -> triggers idempotent additive Schema v7 -> v10 migration
         let db = AssistantDatabase::open(dir.path()).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 9);
+        assert_eq!(db.schema_version().unwrap(), 10);
 
         let migrated = db.get_memory_by_id("v7-row-1").unwrap().unwrap();
         assert_eq!(migrated.content, "Legacy V7 Rust row");
@@ -358,7 +360,7 @@ mod tests {
         }
 
         let db = AssistantDatabase::open(dir.path()).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 9);
+        assert_eq!(db.schema_version().unwrap(), 10);
 
         // PRAGMA secure_delete = ON on writer + all 4 WAL readers + :memory:
         let writer_sd: i32 = db
@@ -407,5 +409,246 @@ mod tests {
         assert_eq!(jobs[0].target_revision, 3);
 
         db.wal_checkpoint_truncate().unwrap();
+    }
+
+    #[test]
+    fn v811_schema_v10_migration_scrubs_encrypted_entities_audit_and_incognito_messages() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("assistant.db");
+
+        // Build a realistic legacy Schema v9 DB (missing conversation_messages.is_incognito,
+        // leaking plaintext entities on encrypted L2 rows, plaintext memory audit_log rows,
+        // and legacy target_revision=0 vector queue rows).
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_utc TEXT NOT NULL);
+                INSERT INTO schema_migrations VALUES (9, '2026-06-01T00:00:00Z');
+
+                CREATE TABLE memory_items (
+                    id TEXT PRIMARY KEY,
+                    category TEXT NOT NULL,
+                    memory_key TEXT NOT NULL DEFAULT '',
+                    content TEXT NOT NULL,
+                    confidence REAL NOT NULL DEFAULT 0.85,
+                    provenance TEXT NOT NULL DEFAULT 'user',
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    prevent_relearn INTEGER NOT NULL DEFAULT 0,
+                    expires_at_utc TEXT NULL,
+                    created_at_utc TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL,
+                    valid_from_utc TEXT NOT NULL DEFAULT '',
+                    valid_until_utc TEXT NULL,
+                    superseded_by_id TEXT NOT NULL DEFAULT '',
+                    memory_type TEXT NOT NULL DEFAULT 'semantic',
+                    importance REAL NOT NULL DEFAULT 0.65,
+                    access_count INTEGER NOT NULL DEFAULT 0,
+                    last_accessed_utc TEXT NULL,
+                    entities_json TEXT NOT NULL DEFAULT '[]',
+                    sensitivity_tier TEXT NOT NULL DEFAULT 'L0',
+                    scope_tags TEXT NOT NULL DEFAULT '["general"]',
+                    scene_key TEXT NOT NULL DEFAULT '',
+                    is_encrypted INTEGER NOT NULL DEFAULT 0,
+                    ciphertext_blob BLOB NULL,
+                    nonce_b64 TEXT NOT NULL DEFAULT '',
+                    tag_b64 TEXT NOT NULL DEFAULT '',
+                    search_summary TEXT NOT NULL DEFAULT '',
+                    evidence_quote TEXT NOT NULL DEFAULT '',
+                    content_hash TEXT NOT NULL DEFAULT '',
+                    ttl_days INTEGER NULL,
+                    aad_version INTEGER NOT NULL DEFAULT 0,
+                    stability_days REAL NOT NULL DEFAULT 14.0,
+                    cited_used_count INTEGER NOT NULL DEFAULT 0,
+                    is_pinned INTEGER NOT NULL DEFAULT 0,
+                    polarity INTEGER NOT NULL DEFAULT 1,
+                    speaker_source TEXT NOT NULL DEFAULT 'user',
+                    invalidated_at_utc TEXT NULL,
+                    last_cited_utc TEXT NOT NULL DEFAULT ''
+                );
+
+                INSERT INTO memory_items(id, category, content, revision, status, entities_json, sensitivity_tier, is_encrypted, search_summary, created_at_utc, updated_at_utc)
+                VALUES
+                  ('enc-1', 'health', '[Encrypted Private Memory]', 2, 'active', '["林晓明","35000","建国路88号"]', 'L2', 1, '[health,finance] 月薪 过敏', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z'),
+                  ('enc-empty', 'health', '[Encrypted Private Memory]', 1, 'active', '["leaked_secret_entity"]', 'L2', 1, '', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z'),
+                  ('plain-1', 'work', 'Uses Rust workspace', 3, 'active', '["rust","workspace"]', 'L0', 0, '', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z'),
+                  ('gone-1', 'work', '', 1, 'forgotten', '[]', 'L0', 0, '', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z');
+
+                CREATE TABLE audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp_utc TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    details TEXT NOT NULL DEFAULT ''
+                );
+                INSERT INTO audit_log(timestamp_utc, category, action, outcome, details) VALUES
+                  ('2026-06-01T00:00:00Z', 'memory', 'edit', 'completed', 'id=mem-abc tier=L2 content=我叫林晓明月薪35000'),
+                  ('2026-06-01T00:00:01Z', 'memory', 'proposal_approved', 'completed', 'proposal=prop-99 raw plaintext secret'),
+                  ('2026-06-01T00:00:02Z', 'memory_extract', 'save', 'completed', 'Legacy plaintext without id or tier: 林晓明'),
+                  ('2026-06-01T00:00:03Z', 'sync', 'peer_import', 'ok', 'device=peer-1 imported=3');
+
+                CREATE TABLE conversation_threads (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    is_pinned INTEGER NOT NULL DEFAULT 0,
+                    is_incognito INTEGER NOT NULL DEFAULT 0,
+                    created_at_utc TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL
+                );
+                INSERT INTO conversation_threads VALUES
+                  ('t-incog', 'Secret', 0, 1, '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z'),
+                  ('t-norm', 'Normal', 0, 0, '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z');
+
+                CREATE TABLE conversation_messages (
+                    id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    llm_safe_content TEXT NOT NULL DEFAULT '',
+                    provider_label TEXT NOT NULL DEFAULT 'Local',
+                    latency_ms INTEGER NOT NULL DEFAULT 0,
+                    citations_json TEXT NOT NULL DEFAULT '[]',
+                    created_at_utc TEXT NOT NULL
+                );
+                INSERT INTO conversation_messages VALUES
+                  ('msg-incog-1', 't-incog', 'user', 'Private incognito secret', 'Private incognito secret', 'User', 0, '[]', '2026-06-01T00:00:01Z'),
+                  ('msg-norm-1', 't-norm', 'user', 'Normal chat', 'Normal chat', 'User', 0, '[]', '2026-06-01T00:00:02Z');
+
+                CREATE TABLE vector_index_queue (
+                    id TEXT PRIMARY KEY,
+                    target_kind TEXT NOT NULL,
+                    target_id TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_retry_utc TEXT NOT NULL,
+                    created_at_utc TEXT NOT NULL,
+                    target_revision INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(target_kind, target_id)
+                );
+                INSERT INTO vector_index_queue VALUES
+                  ('vq-1', 'memory', 'plain-1', 0, '2020-01-01T00:00:00Z', '2026-06-01T00:00:00Z', 0),
+                  ('vq-2', 'memory', 'gone-1', 0, '2020-01-01T00:00:00Z', '2026-06-01T00:00:00Z', 0);
+                "#,
+            )
+            .unwrap();
+        }
+
+        let db = AssistantDatabase::open(dir.path()).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 10);
+
+        // (a) Encrypted rows' entities_json recomputed strictly from search_summary
+        let enc1 = db.get_memory_by_id("enc-1").unwrap().unwrap();
+        assert!(!enc1.entities_json.contains("林晓明"));
+        assert!(!enc1.entities_json.contains("35000"));
+        assert!(!enc1.entities_json.contains("建国路"));
+        assert!(enc1.entities_json.contains("health") || enc1.entities_json.contains("月薪"));
+        let enc_empty = db.get_memory_by_id("enc-empty").unwrap().unwrap();
+        assert_eq!(enc_empty.entities_json, "[]");
+        // Non-encrypted row untouched
+        let plain1 = db.get_memory_by_id("plain-1").unwrap().unwrap();
+        assert_eq!(plain1.entities_json, r#"["rust","workspace"]"#);
+
+        // (b) Audit log memory rows scrubbed to exact shared contract; non-memory untouched
+        let logs = db.list_audit_logs(20).unwrap();
+        let edit_log = logs.iter().find(|l| l.action == "edit").unwrap();
+        assert_eq!(edit_log.details, "memory_id=mem-abc tier=L2");
+        let prop_log = logs
+            .iter()
+            .find(|l| l.action == "proposal_approved")
+            .unwrap();
+        assert_eq!(prop_log.details, "memory_id=prop-99");
+        let ext_log = logs
+            .iter()
+            .find(|l| l.category == "memory_extract")
+            .unwrap();
+        assert_eq!(ext_log.details, "[redacted]");
+        let sync_log = logs.iter().find(|l| l.category == "sync").unwrap();
+        assert_eq!(sync_log.details, "device=peer-1 imported=3");
+
+        // (c) Backfilled message incognito flag stays permanently stamped even after toggling thread off!
+        let incog_msgs = db.list_messages("t-incog").unwrap();
+        assert_eq!(incog_msgs.len(), 1);
+        assert!(incog_msgs[0].is_incognito);
+        let norm_msgs = db.list_messages("t-norm").unwrap();
+        assert!(!norm_msgs[0].is_incognito);
+
+        db.set_thread_incognito("t-incog", false).unwrap();
+        db.append_message(&ConversationMessage {
+            id: "msg-after-off".into(),
+            thread_id: "t-incog".into(),
+            role: "user".into(),
+            content: "Normal after toggle off".into(),
+            llm_safe_content: "Normal after toggle off".into(),
+            is_incognito: false,
+            provider_label: "User".into(),
+            latency_ms: 0,
+            citations_json: "[]".into(),
+            created_at_utc: "2026-06-01T00:05:00Z".into(),
+        })
+        .unwrap();
+        let after_msgs = db.list_messages("t-incog").unwrap();
+        assert_eq!(after_msgs.len(), 2);
+        assert!(
+            after_msgs
+                .iter()
+                .find(|m| m.id == "msg-incog-1")
+                .unwrap()
+                .is_incognito,
+            "is_incognito on historical message MUST NEVER be cleared when thread toggles off!"
+        );
+        assert!(
+            !after_msgs
+                .iter()
+                .find(|m| m.id == "msg-after-off")
+                .unwrap()
+                .is_incognito
+        );
+
+        // (d) Legacy target_revision=0 queue rows stamped / pruned
+        let jobs = db.list_due_vector_index_jobs(10).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].target_id, "plain-1");
+        assert_eq!(jobs[0].target_revision, 3);
+    }
+
+    #[test]
+    fn v811_zero_residue_forget_enqueues_sidecar_delete_and_metadata_audit_in_tx() {
+        let db = AssistantDatabase::open_in_memory().unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        let secret_text = "Confidential medical diagnosis XYZ-9876";
+        let item = CanonicalMemoryItem {
+            id: "mem-zero-res".into(),
+            category: "health".into(),
+            content: secret_text.into(),
+            sensitivity_tier: "L2".into(),
+            created_at_utc: now.clone(),
+            updated_at_utc: now.clone(),
+            valid_from_utc: now,
+            ..Default::default()
+        };
+        db.upsert_memory_item(&item).unwrap();
+
+        assert!(db.forget_memory_item("mem-zero-res", true).unwrap());
+
+        // Sidecar delete retry MUST already be durably enqueued inside the forget transaction!
+        let pending = db.list_pending_sidecar_deletes(10).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].memory_id, "mem-zero-res");
+        assert_eq!(
+            pending[0].content_hash,
+            compute_normalized_content_hash(secret_text)
+        );
+        assert_eq!(pending[0].attempts, 0);
+
+        // Audit log row MUST carry memory_id + tier ONLY, zero plaintext!
+        let logs = db.list_audit_logs(10).unwrap();
+        let forget_log = logs
+            .iter()
+            .find(|l| l.category == "memory" && l.action == "forget")
+            .expect("Expected forget audit log row");
+        assert_eq!(forget_log.details, "memory_id=mem-zero-res tier=L2");
+        assert!(!forget_log.details.contains("XYZ-9876"));
+        assert!(!forget_log.details.contains("diagnosis"));
     }
 }

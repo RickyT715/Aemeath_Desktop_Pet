@@ -3,8 +3,9 @@ use crate::privacy::{
     ContextualIntegrityGate, PrivacySensitivityClassifier, ReversiblePseudonymizer,
 };
 use aemeath_core::{
-    atomic_write_bytes, compute_normalized_content_hash, CanonicalMemoryItem, EgressDecisionKind,
-    MemoryEgressDestination, MemorySensitivityTier, Reminder,
+    atomic_write_bytes, compute_normalized_content_hash, CanonicalMemoryItem, ConversationMessage,
+    ConversationThread, EgressDecisionKind, MemoryEgressDestination, MemorySensitivityTier,
+    Reminder,
 };
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce, Tag};
@@ -64,17 +65,26 @@ struct SyncPayload {
     memories: Vec<SyncMemoryRecord>,
     #[serde(default)]
     reminders: Vec<SyncReminderRecord>,
+    #[serde(default)]
+    threads: Vec<SyncThreadRecord>,
+    #[serde(default)]
+    messages: Vec<SyncMessageRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SyncMemoryRecord {
     id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     category: String,
-    #[serde(default, alias = "memory_key")]
+    #[serde(default, alias = "memory_key", deserialize_with = "de_null_string")]
     memory_key: String,
-    #[serde(default, alias = "plaintextContent", alias = "plaintext_content")]
+    #[serde(
+        default,
+        alias = "plaintextContent",
+        alias = "plaintext_content",
+        deserialize_with = "de_null_string"
+    )]
     content: String,
     #[serde(default = "default_tier", alias = "sensitivity_tier")]
     sensitivity_tier: String,
@@ -85,7 +95,7 @@ struct SyncMemoryRecord {
         alias = "scope_tags_json"
     )]
     scope_tags_json: String,
-    #[serde(default, alias = "scene_key")]
+    #[serde(default, alias = "scene_key", deserialize_with = "de_null_string")]
     scene_key: String,
     #[serde(default = "default_mem_type", alias = "memory_type")]
     memory_type: String,
@@ -97,14 +107,34 @@ struct SyncMemoryRecord {
     status: String,
     #[serde(default, alias = "prevent_relearn")]
     prevent_relearn: bool,
-    #[serde(default, alias = "content_hash")]
+    #[serde(default, alias = "content_hash", deserialize_with = "de_null_string")]
     content_hash: String,
-    #[serde(default, alias = "updated_at_utc")]
+    #[serde(default, alias = "created_at_utc", deserialize_with = "de_null_string")]
+    created_at_utc: String,
+    #[serde(default, alias = "updated_at_utc", deserialize_with = "de_null_string")]
     updated_at_utc: String,
+    #[serde(default, alias = "valid_from_utc", deserialize_with = "de_null_string")]
+    valid_from_utc: String,
+    #[serde(default, alias = "valid_until_utc")]
+    valid_until_utc: Option<String>,
+    #[serde(
+        default,
+        alias = "superseded_by_id",
+        deserialize_with = "de_null_string"
+    )]
+    superseded_by_id: String,
     #[serde(default = "default_revision")]
     revision: i32,
     #[serde(default, alias = "is_pinned")]
     is_pinned: bool,
+    #[serde(default = "default_polarity")]
+    polarity: i32,
+    #[serde(default, alias = "ttl_days")]
+    ttl_days: Option<i32>,
+    #[serde(default, alias = "access_count")]
+    access_count: i32,
+    #[serde(default, alias = "last_accessed_utc")]
+    last_accessed_utc: Option<String>,
     #[serde(default, alias = "cited_used_count")]
     cited_used_count: i32,
     #[serde(default = "default_speaker", alias = "speaker_source")]
@@ -117,63 +147,189 @@ struct SyncMemoryRecord {
     stability_days: f64,
     #[serde(default, alias = "last_cited_utc")]
     last_cited_utc: Option<String>,
+    #[serde(default = "default_provenance", deserialize_with = "de_null_string")]
+    provenance: String,
+    #[serde(default, alias = "search_summary", deserialize_with = "de_null_string")]
+    search_summary: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SyncReminderRecord {
     id: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     notes: String,
-    #[serde(alias = "due_at_utc")]
+    #[serde(alias = "due_at_utc", deserialize_with = "de_null_string")]
     due_at_utc: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     recurrence: String,
     #[serde(default = "default_pending")]
     status: String,
     #[serde(default, alias = "snoozed_until_utc")]
     snoozed_until_utc: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     source: String,
-    #[serde(default, alias = "created_at_utc")]
+    #[serde(default, alias = "created_at_utc", deserialize_with = "de_null_string")]
     created_at_utc: String,
-    #[serde(default, alias = "updated_at_utc")]
+    #[serde(default, alias = "updated_at_utc", deserialize_with = "de_null_string")]
     updated_at_utc: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncThreadRecord {
+    id: String,
+    #[serde(default, deserialize_with = "de_null_string")]
+    title: String,
+    #[serde(default, alias = "is_pinned")]
+    is_pinned: bool,
+    #[serde(default, alias = "is_incognito")]
+    is_incognito: bool,
+    #[serde(default, alias = "created_at_utc", deserialize_with = "de_null_string")]
+    created_at_utc: String,
+    #[serde(default, alias = "updated_at_utc", deserialize_with = "de_null_string")]
+    updated_at_utc: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncMessageRecord {
+    id: String,
+    #[serde(default, alias = "thread_id", deserialize_with = "de_null_string")]
+    thread_id: String,
+    #[serde(default, deserialize_with = "de_null_string")]
+    role: String,
+    #[serde(default, deserialize_with = "de_null_string")]
+    content: String,
+    #[serde(
+        default,
+        alias = "llm_safe_content",
+        deserialize_with = "de_null_string"
+    )]
+    llm_safe_content: String,
+    #[serde(default, alias = "is_incognito")]
+    is_incognito: bool,
+    #[serde(default, alias = "provider_label", deserialize_with = "de_null_string")]
+    provider_label: String,
+    #[serde(default, alias = "latency_ms")]
+    latency_ms: i64,
+    #[serde(
+        default = "default_citations",
+        alias = "citations_json",
+        deserialize_with = "de_null_string"
+    )]
+    citations_json: String,
+    #[serde(default, alias = "created_at_utc", deserialize_with = "de_null_string")]
+    created_at_utc: String,
 }
 
 impl From<Reminder> for SyncReminderRecord {
     fn from(r: Reminder) -> Self {
+        let now_fb = Utc::now().to_rfc3339();
+        let updated = ensure_rfc3339(&r.updated_at_utc, &now_fb);
+        let created = ensure_rfc3339(&r.created_at_utc, &updated);
+        let due = ensure_rfc3339(&r.due_at_utc, &updated);
         Self {
             id: r.id,
             title: r.title,
             notes: r.notes,
-            due_at_utc: r.due_at_utc,
+            due_at_utc: due,
             recurrence: r.recurrence,
             status: r.status,
             snoozed_until_utc: normalize_opt_ts(r.snoozed_until_utc),
             source: r.source,
-            created_at_utc: r.created_at_utc,
-            updated_at_utc: r.updated_at_utc,
+            created_at_utc: created,
+            updated_at_utc: updated,
         }
     }
 }
 
 impl From<SyncReminderRecord> for Reminder {
     fn from(r: SyncReminderRecord) -> Self {
+        let now_fb = Utc::now().to_rfc3339();
+        let updated = ensure_rfc3339(&r.updated_at_utc, &now_fb);
+        let created = ensure_rfc3339(&r.created_at_utc, &updated);
+        let due = ensure_rfc3339(&r.due_at_utc, &updated);
         Self {
             id: r.id,
             title: r.title,
             notes: r.notes,
-            due_at_utc: r.due_at_utc,
+            due_at_utc: due,
             recurrence: r.recurrence,
             status: r.status,
             snoozed_until_utc: normalize_opt_ts(r.snoozed_until_utc),
             source: r.source,
-            created_at_utc: r.created_at_utc,
-            updated_at_utc: r.updated_at_utc,
+            created_at_utc: created,
+            updated_at_utc: updated,
         }
     }
+}
+
+impl From<ConversationThread> for SyncThreadRecord {
+    fn from(t: ConversationThread) -> Self {
+        let now_fb = Utc::now().to_rfc3339();
+        let updated = ensure_rfc3339(&t.updated_at_utc, &now_fb);
+        let created = ensure_rfc3339(&t.created_at_utc, &updated);
+        Self {
+            id: t.id,
+            title: t.title,
+            is_pinned: t.is_pinned,
+            is_incognito: t.is_incognito,
+            created_at_utc: created,
+            updated_at_utc: updated,
+        }
+    }
+}
+
+impl From<ConversationMessage> for SyncMessageRecord {
+    fn from(m: ConversationMessage) -> Self {
+        let now_fb = Utc::now().to_rfc3339();
+        let created = ensure_rfc3339(&m.created_at_utc, &now_fb);
+        Self {
+            id: m.id,
+            thread_id: m.thread_id,
+            role: m.role,
+            content: m.content,
+            llm_safe_content: m.llm_safe_content,
+            is_incognito: m.is_incognito,
+            provider_label: m.provider_label,
+            latency_ms: m.latency_ms,
+            citations_json: if m.citations_json.trim().is_empty() {
+                "[]".to_string()
+            } else {
+                m.citations_json
+            },
+            created_at_utc: created,
+        }
+    }
+}
+
+fn de_null_string<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn ensure_rfc3339(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn default_polarity() -> i32 {
+    1
+}
+fn default_provenance() -> String {
+    "cross_device_sync".to_string()
+}
+fn default_citations() -> String {
+    "[]".to_string()
 }
 
 fn default_tier() -> String {
@@ -267,9 +423,13 @@ pub fn build_envelope_aad(
 pub struct SyncReport {
     pub exported_memories: usize,
     pub exported_reminders: usize,
+    pub exported_threads: usize,
+    pub exported_messages: usize,
     pub imported_memories: usize,
     pub imported_tombstones: usize,
     pub imported_reminders: usize,
+    pub imported_threads: usize,
+    pub imported_messages: usize,
     pub rejected_unencrypted_l2: usize,
     pub rejected_unencrypted_envelopes: usize,
     pub rejected_replayed_envelopes: usize,
@@ -365,9 +525,10 @@ impl CrossDeviceSyncService {
                 continue;
             }
 
-            // Replay / downgrade check via persisted sync_peer_cursors:
-            // Always consult last_seq so a peer that has already synced Wire v2 (seq >= 1)
-            // CANNOT be downgraded/replayed with an older V1 envelope (seq == 0, aad_version == 0).
+            // Replay / downgrade check via persisted sync_peer_cursors + P0-07 E2EE first-packet rule:
+            // When local E2EE is enabled, reject ANY envelope with `envelopeAadVersion < 1` OR `seq < 1`
+            // REGARDLESS of `last_seq` (first packet included!) so legacy seq=0 / unauthenticated-header
+            // packets are never accepted and never leave the cursor stuck at 0.
             let last_seq = self.memory.db().get_sync_peer_cursor(&env.device_id)?;
             if env.seq < 0 || (last_seq > 0 && env.seq <= last_seq) {
                 report.rejected_replayed_envelopes += 1;
@@ -382,15 +543,15 @@ impl CrossDeviceSyncService {
                 );
                 continue;
             }
-            if encrypt_e2ee && last_seq > 0 && env.envelope_aad_version < 1 {
+            if encrypt_e2ee && (env.envelope_aad_version < ENVELOPE_AAD_VERSION_V1 || env.seq < 1) {
                 report.rejected_invalid_envelopes += 1;
                 let _ = self.memory.db().append_audit_log(
                     "sync",
-                    "reject_downgraded_aad_envelope",
+                    "reject_unauthenticated_e2ee_envelope",
                     "blocked",
                     &format!(
-                        "Rejected downgraded E2EE envelope from '{}' (envelope_aad_version={} after last_seq={})",
-                        env.device_id, env.envelope_aad_version, last_seq
+                        "Rejected E2EE envelope from '{}' failing first-packet auth rule (seq={}, envelope_aad_version={}, last_seq={})",
+                        env.device_id, env.seq, env.envelope_aad_version, last_seq
                     ),
                 );
                 continue;
@@ -449,6 +610,7 @@ impl CrossDeviceSyncService {
         }
 
         // 2. Export local snapshot in Wire Format v2 (C#-compatible camelCase)
+        let now_export_fb = Utc::now().to_rfc3339();
         let all_memories = self.memory.db().list_memories(false)?;
         let mut export_memories = Vec::new();
         for item in &all_memories {
@@ -457,7 +619,11 @@ impl CrossDeviceSyncService {
                 continue; // L3 NEVER leaves local device in any status
             }
 
-            // Forgotten tombstones: minimal identity ONLY (zero plaintext, zero scene/scope/key metadata)
+            let updated_ts = ensure_rfc3339(&item.updated_at_utc, &now_export_fb);
+            let created_ts = ensure_rfc3339(&item.created_at_utc, &updated_ts);
+            let valid_from_ts = ensure_rfc3339(&item.valid_from_utc, &created_ts);
+
+            // Forgotten tombstones: minimal identity ONLY (zero plaintext, zero scene/scope/key/superseded metadata)
             if item.status.eq_ignore_ascii_case("forgotten") {
                 export_memories.push(SyncMemoryRecord {
                     id: item.id.clone(),
@@ -477,15 +643,25 @@ impl CrossDeviceSyncService {
                     status: "forgotten".to_string(),
                     prevent_relearn: item.prevent_relearn,
                     content_hash: item.content_hash.clone(),
-                    updated_at_utc: item.updated_at_utc.clone(),
+                    created_at_utc: created_ts,
+                    updated_at_utc: updated_ts,
+                    valid_from_utc: valid_from_ts,
+                    valid_until_utc: normalize_opt_ts(item.valid_until_utc.clone()),
+                    superseded_by_id: String::new(),
                     revision: item.revision,
                     is_pinned: false,
+                    polarity: 1,
+                    ttl_days: None,
+                    access_count: 0,
+                    last_accessed_utc: None,
                     cited_used_count: 0,
                     speaker_source: "user".to_string(),
                     invalidated_at_utc: normalize_opt_ts(item.invalidated_at_utc.clone()),
                     expires_at_utc: None,
                     stability_days: 14.0,
                     last_cited_utc: None,
+                    provenance: "tombstone".to_string(),
+                    search_summary: String::new(),
                 });
                 continue;
             }
@@ -535,31 +711,82 @@ impl CrossDeviceSyncService {
                 status: item.status.clone(),
                 prevent_relearn: item.prevent_relearn,
                 content_hash,
-                updated_at_utc: item.updated_at_utc.clone(),
+                created_at_utc: created_ts,
+                updated_at_utc: updated_ts,
+                valid_from_utc: valid_from_ts,
+                valid_until_utc: normalize_opt_ts(item.valid_until_utc.clone()),
+                superseded_by_id: item.superseded_by_id.clone(),
                 revision: item.revision,
                 is_pinned: item.is_pinned,
+                polarity: item.polarity,
+                ttl_days: item.ttl_days,
+                access_count: item.access_count,
+                last_accessed_utc: normalize_opt_ts(item.last_accessed_utc.clone()),
                 cited_used_count: item.cited_used_count,
                 speaker_source: item.speaker_source.clone(),
                 invalidated_at_utc: normalize_opt_ts(item.invalidated_at_utc.clone()),
                 expires_at_utc: normalize_opt_ts(item.expires_at_utc.clone()),
                 stability_days: item.stability_days,
                 last_cited_utc: normalize_opt_ts(Some(item.last_cited_utc.clone())),
+                provenance: item.provenance.clone(),
+                search_summary: if encrypt_e2ee {
+                    item.search_summary.clone()
+                } else {
+                    String::new()
+                },
             });
         }
 
+        // P0-06 Reminder Gate: Plain sync exports reminders ONLY when classified as L0;
+        // E2EE exports all non-L3 reminders.
         let reminders: Vec<SyncReminderRecord> = self
             .memory
             .db()
             .list_reminders(true)?
             .into_iter()
+            .filter(|r| reminder_allowed_for_sync(&r.title, &r.notes, encrypt_e2ee))
             .map(SyncReminderRecord::from)
             .collect();
+
+        // P0-06 / Sync P1: Threads + Messages are exported ONLY under E2EE, strictly excluding
+        // any incognito thread AND any message permanently stamped `is_incognito = 1`.
+        let mut export_threads: Vec<SyncThreadRecord> = Vec::new();
+        let mut export_messages: Vec<SyncMessageRecord> = Vec::new();
+        if encrypt_e2ee {
+            let non_incog_threads: Vec<ConversationThread> = self
+                .memory
+                .db()
+                .list_threads()?
+                .into_iter()
+                .filter(|t| !t.is_incognito)
+                .take(100)
+                .collect();
+            for t in non_incog_threads {
+                let msgs: Vec<ConversationMessage> = self
+                    .memory
+                    .db()
+                    .list_messages(&t.id)?
+                    .into_iter()
+                    .filter(|m| !m.is_incognito)
+                    .collect();
+                let start = msgs.len().saturating_sub(200);
+                for m in msgs.into_iter().skip(start) {
+                    export_messages.push(SyncMessageRecord::from(m));
+                }
+                export_threads.push(SyncThreadRecord::from(t));
+            }
+        }
+
         report.exported_memories = export_memories.len();
         report.exported_reminders = reminders.len();
+        report.exported_threads = export_threads.len();
+        report.exported_messages = export_messages.len();
 
         let payload_json_str = serde_json::to_string(&SyncPayload {
             memories: export_memories,
             reminders,
+            threads: export_threads,
+            messages: export_messages,
         })?;
         let seq = self.memory.db().next_local_sync_seq(device_id)?;
         let exported_at = Utc::now().to_rfc3339();
@@ -664,6 +891,16 @@ impl CrossDeviceSyncService {
                         report.imported_tombstones += 1;
                     }
                 } else {
+                    let created_ts = if !m.created_at_utc.trim().is_empty() {
+                        m.created_at_utc.trim().to_string()
+                    } else {
+                        m.updated_at_utc.clone()
+                    };
+                    let valid_from_ts = if !m.valid_from_utc.trim().is_empty() {
+                        m.valid_from_utc.trim().to_string()
+                    } else {
+                        created_ts.clone()
+                    };
                     let tomb = CanonicalMemoryItem {
                         id: m.id.clone(),
                         category: m.category,
@@ -675,7 +912,11 @@ impl CrossDeviceSyncService {
                         scope_tags: "[]".to_string(),
                         scene_key: String::new(),
                         content_hash: m.content_hash.clone(),
+                        created_at_utc: created_ts,
                         updated_at_utc: m.updated_at_utc.clone(),
+                        valid_from_utc: valid_from_ts,
+                        valid_until_utc: normalize_opt_ts(m.valid_until_utc),
+                        superseded_by_id: String::new(),
                         revision: m.revision.max(1),
                         invalidated_at_utc: normalize_opt_ts(m.invalidated_at_utc)
                             .or(Some(m.updated_at_utc)),
@@ -742,32 +983,71 @@ impl CrossDeviceSyncService {
                 }
             }
 
+            let existing_local = local_by_id.get(&m.id);
+            let created_at_utc = if !m.created_at_utc.trim().is_empty() {
+                m.created_at_utc.trim().to_string()
+            } else if let Some(local) = existing_local {
+                if !local.created_at_utc.trim().is_empty() {
+                    local.created_at_utc.clone()
+                } else {
+                    m.updated_at_utc.clone()
+                }
+            } else {
+                m.updated_at_utc.clone()
+            };
+            let valid_from_utc = if !m.valid_from_utc.trim().is_empty() {
+                m.valid_from_utc.trim().to_string()
+            } else if let Some(local) = existing_local {
+                if !local.valid_from_utc.trim().is_empty() {
+                    local.valid_from_utc.clone()
+                } else {
+                    created_at_utc.clone()
+                }
+            } else {
+                created_at_utc.clone()
+            };
+
             let scopes = PrivacySensitivityClassifier::parse_scope_tags(&m.scope_tags_json);
-            let entities = crate::manager::extract_entities(&m.content);
+            let entities = if effective_tier == MemorySensitivityTier::L2SensitivePrivate {
+                Vec::new()
+            } else {
+                crate::manager::extract_entities(&m.content)
+            };
             let mut item = CanonicalMemoryItem {
                 id: m.id.clone(),
                 category: m.category,
                 memory_key: m.memory_key,
                 content: m.content.clone(),
                 confidence: m.confidence,
-                provenance: "cross_device_sync".to_string(),
+                provenance: if m.provenance.trim().is_empty() {
+                    "cross_device_sync".to_string()
+                } else {
+                    m.provenance
+                },
                 revision: m.revision.max(1),
                 status: m.status,
                 prevent_relearn: m.prevent_relearn,
                 expires_at_utc: normalize_opt_ts(m.expires_at_utc),
-                created_at_utc: m.updated_at_utc.clone(),
-                updated_at_utc: m.updated_at_utc.clone(),
-                valid_from_utc: m.updated_at_utc,
+                created_at_utc,
+                updated_at_utc: m.updated_at_utc,
+                valid_from_utc,
+                valid_until_utc: normalize_opt_ts(m.valid_until_utc),
+                superseded_by_id: m.superseded_by_id,
                 memory_type: m.memory_type,
                 importance: m.importance,
+                access_count: m.access_count.max(0),
+                last_accessed_utc: normalize_opt_ts(m.last_accessed_utc),
                 entities_json: serde_json::to_string(&entities)?,
                 sensitivity_tier: effective_tier.code().to_string(),
                 scope_tags: m.scope_tags_json,
                 scene_key: m.scene_key,
+                search_summary: m.search_summary,
                 content_hash: computed_hash,
+                ttl_days: m.ttl_days,
                 stability_days: m.stability_days.max(1.0),
                 cited_used_count: m.cited_used_count.max(0),
                 is_pinned: m.is_pinned,
+                polarity: if m.polarity == 0 { 1 } else { m.polarity },
                 speaker_source: if m.speaker_source.trim().is_empty() {
                     "user".to_string()
                 } else {
@@ -796,7 +1076,7 @@ impl CrossDeviceSyncService {
             report.imported_memories += 1;
         }
 
-        // Reminders LWW merge (parsed UTC timestamp comparison -> idempotent!)
+        // Reminders LWW merge (parsed UTC timestamp comparison -> idempotent; plain sync admits L0 only!)
         let local_reminders: HashMap<String, Reminder> = db
             .list_reminders(true)?
             .into_iter()
@@ -805,6 +1085,9 @@ impl CrossDeviceSyncService {
         let mut reminders_to_upsert: Vec<Reminder> = Vec::new();
         for rem_rec in peer.reminders {
             if rem_rec.id.trim().is_empty() {
+                continue;
+            }
+            if !reminder_allowed_for_sync(&rem_rec.title, &rem_rec.notes, envelope_encrypted) {
                 continue;
             }
             let rem: Reminder = rem_rec.into();
@@ -820,14 +1103,112 @@ impl CrossDeviceSyncService {
             }
         }
 
+        // Threads + Messages merge (E2EE ONLY; strictly exclude incognito threads and `is_incognito=1` messages!)
+        let mut threads_to_upsert: Vec<ConversationThread> = Vec::new();
+        let mut messages_to_upsert: Vec<ConversationMessage> = Vec::new();
+        if envelope_encrypted {
+            let mut local_threads: HashMap<String, ConversationThread> = db
+                .list_threads()?
+                .into_iter()
+                .map(|t| (t.id.clone(), t))
+                .collect();
+            let mut incognito_thread_ids: HashSet<String> = local_threads
+                .values()
+                .filter(|t| t.is_incognito)
+                .map(|t| t.id.clone())
+                .collect();
+
+            for remote in peer.threads {
+                if remote.id.trim().is_empty() {
+                    continue;
+                }
+                if remote.is_incognito {
+                    incognito_thread_ids.insert(remote.id);
+                    continue;
+                }
+                if incognito_thread_ids.contains(&remote.id) {
+                    continue;
+                }
+                let local = local_threads.get(&remote.id);
+                let should_apply = match local {
+                    None => true,
+                    Some(existing) => {
+                        is_remote_time_newer(&remote.updated_at_utc, &existing.updated_at_utc)
+                    }
+                };
+                if should_apply {
+                    let created_at_utc = if !remote.created_at_utc.trim().is_empty() {
+                        remote.created_at_utc.trim().to_string()
+                    } else if let Some(existing) = local {
+                        existing.created_at_utc.clone()
+                    } else {
+                        remote.updated_at_utc.clone()
+                    };
+                    let thread = ConversationThread {
+                        id: remote.id.clone(),
+                        title: if remote.title.trim().is_empty() {
+                            "Conversation".to_string()
+                        } else {
+                            remote.title
+                        },
+                        is_pinned: remote.is_pinned,
+                        is_incognito: false,
+                        created_at_utc,
+                        updated_at_utc: remote.updated_at_utc,
+                    };
+                    local_threads.insert(thread.id.clone(), thread.clone());
+                    threads_to_upsert.push(thread);
+                    report.imported_threads += 1;
+                }
+            }
+
+            for remote_msg in peer.messages {
+                if remote_msg.id.trim().is_empty() || remote_msg.thread_id.trim().is_empty() {
+                    continue;
+                }
+                if remote_msg.is_incognito || incognito_thread_ids.contains(&remote_msg.thread_id) {
+                    continue;
+                }
+                let now_fb = Utc::now().to_rfc3339();
+                messages_to_upsert.push(ConversationMessage {
+                    id: remote_msg.id,
+                    thread_id: remote_msg.thread_id,
+                    role: if remote_msg.role.trim().is_empty() {
+                        "assistant".to_string()
+                    } else {
+                        remote_msg.role
+                    },
+                    content: remote_msg.content,
+                    llm_safe_content: remote_msg.llm_safe_content,
+                    is_incognito: false,
+                    provider_label: if remote_msg.provider_label.trim().is_empty() {
+                        "Local".to_string()
+                    } else {
+                        remote_msg.provider_label
+                    },
+                    latency_ms: remote_msg.latency_ms,
+                    citations_json: if remote_msg.citations_json.trim().is_empty() {
+                        "[]".to_string()
+                    } else {
+                        remote_msg.citations_json
+                    },
+                    created_at_utc: ensure_rfc3339(&remote_msg.created_at_utc, &now_fb),
+                });
+            }
+        }
+
         // Commit ALL peer updates + sync_peer_cursors atomically in ONE SQLite transaction!
-        db.apply_sync_import_atomic(
+        let inserted_msgs = db.apply_sync_import_atomic(
             peer_device_id,
             peer_seq,
+            envelope_encrypted,
             &memories_to_upsert,
             &forget_ids,
             &reminders_to_upsert,
+            &threads_to_upsert,
+            &messages_to_upsert,
         )?;
+        report.imported_messages += inserted_msgs;
 
         for item in &active_imported_for_vectors {
             let _ = self.memory.vectors().index_memory_sync(item);
@@ -837,7 +1218,30 @@ impl CrossDeviceSyncService {
     }
 }
 
+fn reminder_allowed_for_sync(title: &str, notes: &str, encrypt_e2ee: bool) -> bool {
+    let combined = format!("{title} {notes}");
+    let tier = PrivacySensitivityClassifier::classify(&combined, "schedule").tier;
+    if tier == MemorySensitivityTier::L3VaultSecret {
+        return false;
+    }
+    if !encrypt_e2ee {
+        return tier == MemorySensitivityTier::L0General;
+    }
+    true
+}
+
 fn decrypt_envelope_payload(env: &SyncEnvelope, passphrase: &str) -> Result<Vec<u8>> {
+    // P0-07 First-Packet Defense-in-Depth: NEVER decrypt an E2EE envelope with unauthenticated AAD or seq < 1!
+    if env.envelope_aad_version < ENVELOPE_AAD_VERSION_V1 {
+        bail!(
+            "Rejected E2EE envelope with unauthenticated envelopeAadVersion={}",
+            env.envelope_aad_version
+        );
+    }
+    if env.seq < 1 {
+        bail!("Rejected E2EE envelope with invalid seq={}", env.seq);
+    }
+
     let salt = B64
         .decode(env.salt_base64.trim())
         .map_err(|e| anyhow!("Invalid salt base64: {e}"))?;
@@ -875,11 +1279,7 @@ fn decrypt_envelope_payload(env: &SyncEnvelope, passphrase: &str) -> Result<Vec<
     let cipher =
         Aes256Gcm::new_from_slice(&key).map_err(|e| anyhow!("E2EE decrypt init failed: {e}"))?;
 
-    let aad = if env.envelope_aad_version >= ENVELOPE_AAD_VERSION_V1 {
-        build_envelope_aad(&env.device_id, env.schema_version, env.seq, env.encrypted)
-    } else {
-        Vec::new()
-    };
+    let aad = build_envelope_aad(&env.device_id, env.schema_version, env.seq, env.encrypted);
 
     cipher
         .decrypt_in_place_detached(

@@ -6,9 +6,9 @@ use aemeath_core::{
 };
 use aemeath_knowledge::{wrap_untrusted_data, ContextWindowManager, LocalKnowledgeService};
 use aemeath_memory::{
-    strip_external_markdown_images, tokenize_bilingual, CanonicalMemoryManager,
-    ContextualIntegrityGate, PreferenceExtractionService, PrivacySensitivityClassifier,
-    PseudonymMap, ReversiblePseudonymizer,
+    derive_safe_thread_title, strip_external_markdown_images, tokenize_bilingual,
+    CanonicalMemoryManager, ContextualIntegrityGate, PreferenceExtractionService,
+    PrivacySensitivityClassifier, PseudonymMap, ReversiblePseudonymizer,
 };
 use aemeath_runtime::LocalIntentRouter;
 use anyhow::Result;
@@ -160,7 +160,8 @@ impl NativeReactAgent {
             req.thread_id.trim()
         };
 
-        // Persist user turn with both local `content` and scrubbed `llm_safe_content` (P0-02)
+        // Persist user turn with both local `content` and scrubbed `llm_safe_content` (P0-02).
+        // `append_message` atomically stamps `is_incognito` from the thread state.
         let now_iso = Utc::now().to_rfc3339();
         let mut user_safe_map = PseudonymMap::default();
         let user_llm_safe = ReversiblePseudonymizer::pseudonymize(&req.message, &mut user_safe_map);
@@ -170,11 +171,26 @@ impl NativeReactAgent {
             role: "user".into(),
             content: req.message.clone(),
             llm_safe_content: user_llm_safe,
+            is_incognito: false,
             provider_label: "User".into(),
             latency_ms: 0,
             citations_json: "[]".into(),
-            created_at_utc: now_iso,
+            created_at_utc: now_iso.clone(),
         });
+
+        // P0-02 parity: auto-derive thread titles strictly from scrubbed text only (never raw PII/L2/L3).
+        if !req.message.trim().starts_with('/') {
+            if let Ok(Some(mut thread)) = self.db.get_thread(thread_id) {
+                let is_default_title = thread.title.trim().is_empty()
+                    || thread.title == "Conversation"
+                    || thread.title == "New Conversation";
+                if is_default_title && !thread.is_incognito {
+                    thread.title = derive_safe_thread_title(&req.message);
+                    thread.updated_at_utc = now_iso;
+                    let _ = self.db.upsert_thread(&thread);
+                }
+            }
+        }
 
         // 1. Fast offline local intent router (/incognito, /compact, reminders, brief, planner, save note, remember/forget, /kb, /antigravity)
         let local = self.router.try_handle(thread_id, &req.message, config)?;
@@ -985,6 +1001,7 @@ impl NativeReactAgent {
             role: "assistant".into(),
             content: reply.to_string(),
             llm_safe_content: llm_safe_reply.to_string(),
+            is_incognito: false,
             provider_label: provider.to_string(),
             latency_ms,
             citations_json,

@@ -525,6 +525,12 @@ static EN_ADDR_RE: LazyLock<Regex> = LazyLock::new(|| {
 static AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s*(?:万元|万块|千元|元|块钱|人民币|美元|RMB|USD|CNY))").unwrap()
 });
+static KEYWORD_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?P<prefix>(?i:(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|每月预算|预算|奖金|存款|负债|房贷|车贷|\bsalary\b|\bincome\b|\bbudget\b|\bwages?\b|\bpay\b|\bcompensation\b|\bbonus\b|\bsavings\b|\bmortgage\b|\bdebt\b))\s*(?:(?:是|为|约|大概|大约|左右|[:：=]|(?i:\b(?:is|of|around|about)\b))\s*){0,3})(?P<val>(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kKmMwW]|万元|万块|万|千元|千|元|块钱|块))?)",
+    )
+    .unwrap()
+});
 static CN_ORG_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[\u{4e00}-\u{9fff}]{2,10}(?:医院|诊所|银行|有限公司|股份有限公司|集团)").unwrap()
 });
@@ -594,6 +600,15 @@ impl ReversiblePseudonymizer {
             text = replace_regex(&AMOUNT_RE, &text, |m| {
                 map.get_or_create_placeholder("AMOUNT", m)
             });
+            text = KEYWORD_AMOUNT_RE
+                .replace_all(&text, |caps: &regex::Captures<'_>| {
+                    format!(
+                        "{}{}",
+                        &caps["prefix"],
+                        map.get_or_create_placeholder("AMOUNT", &caps["val"])
+                    )
+                })
+                .into_owned();
         }
         text = replace_regex(&CN_ORG_RE, &text, |m| {
             map.get_or_create_placeholder("ORG", m)
@@ -617,6 +632,32 @@ impl ReversiblePseudonymizer {
         };
         let full = format!("{prefix}{trimmed}").trim().to_string();
         full.chars().take(260).collect()
+    }
+}
+
+/// Derives a safe conversation thread title strictly from scrubbed text (P0-02 parity).
+/// Never exposes L3 secrets or raw PII/financial values in thread titles.
+pub fn derive_safe_thread_title(raw_input: &str) -> String {
+    let trimmed = raw_input.trim();
+    if trimmed.is_empty() {
+        return "Conversation".to_string();
+    }
+    let classified = PrivacySensitivityClassifier::classify(trimmed, "");
+    if classified.tier == MemorySensitivityTier::L3VaultSecret {
+        return "Private Conversation".to_string();
+    }
+    let mut map = PseudonymMap::default();
+    let scrubbed = ReversiblePseudonymizer::pseudonymize(trimmed, &mut map);
+    let single_line = scrubbed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.is_empty() {
+        return "Conversation".to_string();
+    }
+    const MAX_CHARS: usize = 36;
+    if single_line.chars().count() <= MAX_CHARS {
+        single_line
+    } else {
+        let head: String = single_line.chars().take(MAX_CHARS - 3).collect();
+        format!("{}...", head.trim_end())
     }
 }
 

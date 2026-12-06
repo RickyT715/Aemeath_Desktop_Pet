@@ -165,7 +165,7 @@ async fn e2e_compiled_exe_server_only_http_sse_and_bearer_auth() {
     assert!(sse_text.contains("\"type\":\"token\""));
     assert!(sse_text.contains("\"type\":\"done\""));
 
-    // Verify Schema v9 live status & /incognito thread isolation over HTTP
+    // Verify Schema v10 live status & /incognito thread isolation over HTTP
     let status: serde_json::Value = client
         .get(format!("{base}/memory/status"))
         .bearer_auth(token)
@@ -175,7 +175,7 @@ async fn e2e_compiled_exe_server_only_http_sse_and_bearer_auth() {
         .json()
         .await
         .unwrap();
-    assert_eq!(status["schema_version"], 9);
+    assert_eq!(status["schema_version"], 10);
 
     let inc_reply: serde_json::Value = client
         .post(format!("{base}/agent/invoke"))

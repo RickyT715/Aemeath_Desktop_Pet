@@ -28,7 +28,7 @@ const ALLOWED_EXTS: &[&str] = &[
 
 static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     vec![
-        Regex::new(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END [^-]+-----").unwrap(),
+        Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----").unwrap(),
         Regex::new(r"\b(?:sk-ant-|sk-proj-|sk-)[A-Za-z0-9\-_]{16,}\b").unwrap(),
         Regex::new(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b").unwrap(),
         Regex::new(r"\bAIza[0-9A-Za-z\-_]{25,}\b").unwrap(),
@@ -38,7 +38,8 @@ static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 });
 
 /// Redacts live secrets/API keys/PEM blocks before text enters SQLite, breadcrumbs, or prompts.
-/// Preserves newline counts inside multi-line matches so line citations stay exact.
+/// Replaces every line inside a multi-line secret with `[REDACTED_SECRET]` so line counts stay
+/// exact AND requesting middle lines of a PEM block can never leak raw bytes or empty lines.
 pub fn redact_secrets(text: &str) -> (String, i32) {
     let mut out = text.to_string();
     let mut count = 0i32;
@@ -52,7 +53,7 @@ pub fn redact_secrets(text: &str) -> (String, i32) {
                     if nl == 0 {
                         "[REDACTED_SECRET]".to_string()
                     } else {
-                        format!("[REDACTED_SECRET]{}", "\n".repeat(nl))
+                        vec!["[REDACTED_SECRET]"; nl + 1].join("\n")
                     }
                 })
                 .into_owned();
@@ -575,8 +576,11 @@ impl LocalKnowledgeService {
             bail!("Refused to expand chunk excluded by .aemeathignore");
         }
 
+        // NEW-3 Fix: Redact the WHOLE document FIRST so multi-line PEM blocks match even when
+        // only interior/middle lines are requested, THEN split, clamp, and slice!
         let raw = std::fs::read_to_string(&canon_file)?;
-        let lines: Vec<&str> = raw.lines().collect();
+        let (redacted_full, _) = redact_secrets(&raw);
+        let lines: Vec<&str> = redacted_full.lines().collect();
         if lines.is_empty() {
             return Ok(None);
         }
@@ -592,8 +596,7 @@ impl LocalKnowledgeService {
             .max(end_line)
             .saturating_add(pad)
             .clamp(lo as i32, total_lines) as usize;
-        let slice = lines[(lo - 1)..hi].join("\n");
-        let (clean, _) = redact_secrets(&slice);
+        let clean = lines[(lo - 1)..hi].join("\n");
 
         Ok(Some(ExpandedChunkContext {
             doc_id: doc_id.to_string(),
