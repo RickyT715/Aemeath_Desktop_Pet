@@ -7,12 +7,14 @@ pub struct Particle {
     pub y: f64,
     pub vx: f64,
     pub vy: f64,
+    pub gravity: f64,
     pub glyph: &'static str,
     pub age: f64,
     pub lifetime: f64,
 }
 
-/// 20 FPS Ambient Particle System (max 12 particles, glyphs `♪ ♥ ✦ Z 🐾 •`).
+/// 20 FPS Ambient Particle System (max 12 particles; upward glyphs `♪ ♥ ✦ Z ♨ ★ ! 🐾 •`
+/// plus downward-gravity weather glyphs `❄ 💧`).
 #[derive(Default)]
 pub struct ParticleSystem {
     pub particles: Vec<Particle>,
@@ -22,24 +24,76 @@ impl ParticleSystem {
     pub const MAX_PARTICLES: usize = 12;
 
     pub fn spawn(&mut self, x: f64, y: f64, glyph: &'static str) {
+        let downward = matches!(glyph, "❄" | "💧");
+        self.spawn_directional(x, y, glyph, downward);
+    }
+
+    /// Spawns a directional particle: downward weather (`❄`, `💧`) accelerates with positive gravity,
+    /// while upward emotes (`♨`, `★`, `!`, `♪`, `♥`, `✦`, `Z`) float smoothly upward.
+    pub fn spawn_directional(&mut self, x: f64, y: f64, glyph: &'static str, downward: bool) {
         if self.particles.len() >= Self::MAX_PARTICLES {
             self.particles.remove(0);
         }
         let mut rng = rand::thread_rng();
+        let (vx, vy, gravity, lifetime) = if downward {
+            match glyph {
+                "💧" => (
+                    rng.gen_range(-8.0..8.0),
+                    rng.gen_range(50.0..80.0),
+                    40.0,
+                    rng.gen_range(1.0..1.8),
+                ),
+                _ => (
+                    rng.gen_range(-14.0..14.0),
+                    rng.gen_range(25.0..45.0),
+                    15.0,
+                    rng.gen_range(1.6..2.8),
+                ),
+            }
+        } else {
+            match glyph {
+                "♨" => (
+                    rng.gen_range(-8.0..8.0),
+                    rng.gen_range(-28.0..-12.0),
+                    0.0,
+                    rng.gen_range(1.5..2.6),
+                ),
+                "★" => (
+                    rng.gen_range(-42.0..42.0),
+                    rng.gen_range(-58.0..-22.0),
+                    0.0,
+                    rng.gen_range(1.2..2.2),
+                ),
+                "!" => (
+                    rng.gen_range(-6.0..6.0),
+                    rng.gen_range(-36.0..-18.0),
+                    0.0,
+                    rng.gen_range(0.9..1.5),
+                ),
+                _ => (
+                    rng.gen_range(-18.0..18.0),
+                    rng.gen_range(-42.0..-16.0),
+                    0.0,
+                    rng.gen_range(1.2..2.4),
+                ),
+            }
+        };
         self.particles.push(Particle {
             x,
             y,
-            vx: rng.gen_range(-18.0..18.0),
-            vy: rng.gen_range(-42.0..-16.0),
+            vx,
+            vy,
+            gravity,
             glyph,
             age: 0.0,
-            lifetime: rng.gen_range(1.2..2.4),
+            lifetime,
         });
     }
 
     pub fn step(&mut self, dt: f64) {
         for p in &mut self.particles {
             p.age += dt;
+            p.vy += p.gravity * dt;
             p.x += p.vx * dt;
             p.y += p.vy * dt;
         }

@@ -170,7 +170,84 @@ mod tests {
                 params: serde_json::json!({}),
             })
             .unwrap();
-        assert_eq!(list.result.unwrap()["tools"].as_array().unwrap().len(), 8);
+        let tools = list.result.unwrap()["tools"].as_array().unwrap().clone();
+        assert_eq!(tools.len(), 8);
+        let play_tool = tools
+            .iter()
+            .find(|t| t["name"] == "play_animation")
+            .expect("play_animation tool listed");
+        assert!(
+            play_tool["description"]
+                .as_str()
+                .unwrap()
+                .contains("41 pet animation states"),
+            "Expected 41 pet animation states description, got {}",
+            play_tool["description"]
+        );
+
+        // Verify all 41 PetState names + friendly aliases work over MCP play_animation
+        for ps in PetState::ALL {
+            let resp = mcp
+                .handle_request(&JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(serde_json::json!(100)),
+                    method: "tools/call".into(),
+                    params: serde_json::json!({
+                        "name": "play_animation",
+                        "arguments": {"state": ps.as_str()}
+                    }),
+                })
+                .unwrap();
+            let body = resp.result.unwrap()["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(
+                body.contains(ps.as_str()),
+                "Failed MCP state {}",
+                ps.as_str()
+            );
+            assert_eq!(*state.pet_state.lock().unwrap(), ps);
+        }
+        for (alias, expected) in [
+            ("fly", PetState::FlyRight),
+            ("happy", PetState::PetHappy),
+            ("dance", PetState::IdolDance),
+            ("code", PetState::TypeOnLaptop),
+            ("type", PetState::TypeOnLaptop),
+            ("drink", PetState::SipDrink),
+            ("tea", PetState::SipDrink),
+            ("coffee", PetState::SipDrink),
+            ("hack", PetState::HologramHack),
+            ("bye", PetState::WaveGoodbye),
+            ("blush", PetState::ShyBlush),
+            ("shy", PetState::ShyBlush),
+            ("read", PetState::ReadBook),
+            ("yawn", PetState::StretchYawn),
+            ("stretch", PetState::StretchYawn),
+        ] {
+            let resp = mcp
+                .handle_request(&JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(serde_json::json!(101)),
+                    method: "tools/call".into(),
+                    params: serde_json::json!({
+                        "name": "play_animation",
+                        "arguments": {"state": alias}
+                    }),
+                })
+                .unwrap();
+            let body = resp.result.unwrap()["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(
+                body.contains(expected.as_str()),
+                "Failed MCP alias {alias} -> {}",
+                expected.as_str()
+            );
+            assert_eq!(*state.pet_state.lock().unwrap(), expected);
+        }
 
         let search = mcp
             .handle_request(&JsonRpcRequest {

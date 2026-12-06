@@ -153,6 +153,13 @@ enum ContextAttachMode {
     File,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingFarewellAction {
+    HidePetOnly,
+    EnterWorkMode,
+    CloseApp,
+}
+
 /// Cached UI projection refreshed ONLY on user mutation or 1-second timer tick,
 /// eliminating all per-frame 30 FPS SQLite, RAG, vault, and decryption queries.
 pub(crate) struct CachedTabData {
@@ -290,6 +297,9 @@ pub struct AemeathGuiApp {
     pet_texture: Option<TextureHandle>,
     speech_bubble: String,
     last_frame_time: Instant,
+    last_synced_host_state: PetState,
+    pending_farewell: Option<(PendingFarewellAction, Instant)>,
+    allow_immediate_close: bool,
 
     // Dismissible notice banner
     notice_text: String,
@@ -396,6 +406,9 @@ impl AemeathGuiApp {
             pet_texture: None,
             speech_bubble: current_time_greeting().to_string(),
             last_frame_time: Instant::now(),
+            last_synced_host_state: PetState::Idle,
+            pending_farewell: None,
+            allow_immediate_close: false,
             notice_text: String::new(),
             notice_severity: NoticeSeverity::Info,
             reminder_input: String::new(),
@@ -756,6 +769,14 @@ impl AemeathGuiApp {
     }
 
     fn handle_toggle_work_mode(&mut self) {
+        let (work_now_before, pet_enabled, enable_shutdown_wave) = {
+            let c = self.host.config.lock().unwrap();
+            (c.work_mode, c.pet_enabled, c.enable_shutdown_wave)
+        };
+        if !work_now_before && pet_enabled && enable_shutdown_wave && !self.self_test_mode {
+            self.request_pet_farewell(PendingFarewellAction::EnterWorkMode, None);
+            return;
+        }
         let work_now = toggle_work_mode_atomic(&self.host);
         if work_now {
             self.set_notice(
@@ -875,20 +896,196 @@ impl AemeathGuiApp {
         self.cache.mark_dirty();
     }
 
-    fn step_pet_simulation(&mut self, dt: f64) {
-        let mut stats = self.host.stats.lock().unwrap();
-        if let Some(next) = self.behavior.tick(dt, &stats) {
-            self.anim.set_state(next);
-            *self.host.pet_state.lock().unwrap() = next;
-            if next == PetState::Sing {
-                stats.total_songs += 1;
-                self.particles.spawn(90.0, 40.0, "♪");
-            } else if next == PetState::PaperPlane {
-                stats.total_planes += 1;
-                self.plane.launch(90.0, 80.0, true);
+    fn spawn_particles_for_state(&mut self, state: PetState) {
+        match state {
+            PetState::Sing => self.particles.spawn(90.0, 40.0, "♪"),
+            PetState::IdolDance => {
+                self.particles.spawn(80.0, 36.0, "♪");
+                self.particles.spawn(102.0, 32.0, "✦");
+            }
+            PetState::SipDrink => self.particles.spawn(92.0, 56.0, "♨"),
+            PetState::Celebrate => {
+                for i in 0..5 {
+                    self.particles.spawn(60.0 + (i as f64) * 16.0, 44.0, "★");
+                }
+            }
+            PetState::WeatherReact => {
+                self.particles.spawn(75.0, 20.0, "💧");
+                self.particles.spawn(105.0, 18.0, "❄");
+            }
+            PetState::ReactNotification => self.particles.spawn(92.0, 24.0, "!"),
+            PetState::ShyBlush => {
+                for i in 0..3 {
+                    self.particles.spawn(74.0 + (i as f64) * 12.0, 36.0, "♥");
+                }
+            }
+            PetState::WaveGoodbye => {
+                self.particles.spawn(80.0, 32.0, "♥");
+                self.particles.spawn(100.0, 28.0, "✦");
+            }
+            PetState::HologramHack => {
+                self.particles.spawn(88.0, 42.0, "✦");
+                if !self.behavior.context.reduce_motion {
+                    self.glitch.trigger(0.3);
+                }
+            }
+            PetState::ReadBook | PetState::TypeOnLaptop => {
+                self.particles.spawn(90.0, 46.0, "✦");
+            }
+            PetState::SleepyNod | PetState::Sleep => self.particles.spawn(98.0, 30.0, "Z"),
+            PetState::PomodoroBreak => self.particles.spawn(88.0, 38.0, "♥"),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn apply_pet_state(
+        &mut self,
+        state: PetState,
+        duration_secs: f64,
+        override_priority: bool,
+    ) -> bool {
+        if !self
+            .behavior
+            .force_state_with_override(state, duration_secs, override_priority)
+        {
+            return false;
+        }
+        self.anim.play_state(state, true);
+        *self.host.pet_state.lock().unwrap() = state;
+        self.last_synced_host_state = state;
+        if state == PetState::Sing {
+            self.host.stats.lock().unwrap().total_songs += 1;
+        } else if state == PetState::PaperPlane {
+            self.host.stats.lock().unwrap().total_planes += 1;
+            self.plane.launch(90.0, 80.0, true);
+        }
+        self.spawn_particles_for_state(state);
+        true
+    }
+
+    pub(crate) fn trigger_celebrate(&mut self, bubble: &str) {
+        if !self.host.config.lock().unwrap().pet_enabled {
+            return;
+        }
+        if self.apply_pet_state(PetState::Celebrate, 2.2, false) {
+            {
+                let mut st = self.host.stats.lock().unwrap();
+                st.mood += 5.0;
+                st.affection += 2.0;
+                st.clamp();
+            }
+            self.host.save_stats();
+            self.speech_bubble = bubble.to_string();
+        }
+    }
+
+    pub(crate) fn request_pet_farewell(
+        &mut self,
+        action: PendingFarewellAction,
+        ctx: Option<&egui::Context>,
+    ) {
+        let (pet_enabled, enable_shutdown_wave) = {
+            let c = self.host.config.lock().unwrap();
+            (c.pet_enabled, c.enable_shutdown_wave)
+        };
+        if !pet_enabled
+            || !enable_shutdown_wave
+            || self.self_test_mode
+            || self.pending_farewell.is_some()
+        {
+            self.complete_farewell_action(action, ctx);
+            return;
+        }
+        self.pending_farewell = Some((action, Instant::now()));
+        let _ = self.apply_pet_state(PetState::WaveGoodbye, 1.2, true);
+        self.speech_bubble = "See you soon~ ✦".to_string();
+    }
+
+    fn complete_farewell_action(
+        &mut self,
+        action: PendingFarewellAction,
+        ctx: Option<&egui::Context>,
+    ) {
+        self.pending_farewell = None;
+        self.behavior.transition_to(PetState::Idle, 5.0);
+        self.anim.set_state(PetState::Idle);
+        *self.host.pet_state.lock().unwrap() = PetState::Idle;
+        self.last_synced_host_state = PetState::Idle;
+
+        match action {
+            PendingFarewellAction::HidePetOnly => {
+                {
+                    self.host.config.lock().unwrap().pet_enabled = false;
+                }
+                self.host.save_config();
+                self.cache.mark_dirty();
+            }
+            PendingFarewellAction::EnterWorkMode => {
+                if !self.host.config.lock().unwrap().work_mode {
+                    let _ = toggle_work_mode_atomic(&self.host);
+                }
+                self.set_notice(
+                    NoticeSeverity::Info,
+                    "Switched to Work PC Mode (Pet, Black Cat & Capture Off; Planner/Feishu Active).",
+                );
+                self.cache.mark_dirty();
+            }
+            PendingFarewellAction::CloseApp => {
+                self.allow_immediate_close = true;
+                if let Some(c) = ctx {
+                    c.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             }
         }
-        drop(stats);
+    }
+
+    pub(crate) fn step_pet_simulation(&mut self, dt: f64, ctx: Option<&egui::Context>) {
+        // Sync config flags & wall clock into BehaviorEngine context
+        {
+            let cfg = self.host.config.lock().unwrap();
+            self.behavior.suppress_singing = cfg.suppress_singing;
+            self.behavior.context.reduce_motion = cfg.reduce_motion;
+            self.behavior.context.enable_black_cat = cfg.black_cat_enabled;
+            self.behavior.context.refresh_from_local_clock();
+        }
+
+        // Bidirectional sync: pick up external `*self.host.pet_state` mutations (e.g. MCP play_animation)
+        let external_state = *self.host.pet_state.lock().unwrap();
+        if external_state != self.last_synced_host_state {
+            let dur = if external_state.is_one_shot() {
+                2.5
+            } else {
+                8.0
+            };
+            let _ = self.apply_pet_state(external_state, dur, true);
+        }
+
+        // Failsafe completion for WaveGoodbye (never hangs hide/close beyond 1.3s)
+        if let Some((action, started)) = self.pending_farewell {
+            if self.anim.is_finished() || started.elapsed() >= Duration::from_millis(1300) {
+                self.complete_farewell_action(action, ctx);
+                return;
+            }
+        }
+
+        let next_opt = {
+            let mut stats = self.host.stats.lock().unwrap();
+            self.behavior.apply_sleep_energy_regen(dt, &mut stats);
+            self.anim.set_mood(stats.mood);
+            self.behavior.tick(dt, &stats)
+        };
+        if let Some(next) = next_opt {
+            self.anim.play_state(next, true);
+            *self.host.pet_state.lock().unwrap() = next;
+            self.last_synced_host_state = next;
+            if next == PetState::Sing {
+                self.host.stats.lock().unwrap().total_songs += 1;
+            } else if next == PetState::PaperPlane {
+                self.host.stats.lock().unwrap().total_planes += 1;
+                self.plane.launch(90.0, 80.0, true);
+            }
+            self.spawn_particles_for_state(next);
+        }
 
         let _ = self.physics.step(self.behavior.state, dt);
         self.particles.step(dt);
@@ -898,7 +1095,10 @@ impl AemeathGuiApp {
     }
 
     fn render_pet_viewport(&mut self, ctx: &egui::Context) {
-        let pet_enabled = self.host.config.lock().unwrap().pet_enabled;
+        let (pet_enabled, keep_above_fullscreen) = {
+            let c = self.host.config.lock().unwrap();
+            (c.pet_enabled, c.keep_pet_above_fullscreen)
+        };
         if !pet_enabled {
             return;
         }
@@ -908,9 +1108,14 @@ impl AemeathGuiApp {
             .elapsed()
             .as_secs_f64()
             .clamp(0.001, 0.05);
-        self.step_pet_simulation(dt);
+        self.step_pet_simulation(dt, Some(ctx));
+        if !self.host.config.lock().unwrap().pet_enabled {
+            return;
+        }
 
-        if let Some((frame, mirror)) = self.anim.tick_and_current_frame(dt) {
+        let mut completed_one_shot = false;
+        if let Some((frame, mirror, completed)) = self.anim.tick_frame_with_status(dt) {
+            completed_one_shot = completed;
             let mut rgba = frame.rgba.clone();
             if mirror {
                 let w = frame.width as usize;
@@ -932,15 +1137,31 @@ impl AemeathGuiApp {
             self.pet_texture = Some(ctx.load_texture("aemeath_pet", image, TextureOptions::LINEAR));
         }
 
+        // Smoothly return one-shot animations to Idle (or finish WaveGoodbye hide/close)
+        if completed_one_shot {
+            if let Some((action, _)) = self.pending_farewell {
+                self.complete_farewell_action(action, Some(ctx));
+                return;
+            }
+            if let Some(next) = self.behavior.on_animation_completed() {
+                self.anim.set_state(next);
+                *self.host.pet_state.lock().unwrap() = next;
+                self.last_synced_host_state = next;
+            }
+        }
+
         let palette = ThemePalette::for_mode(self.theme_mode);
         let vp_id = ViewportId::from_hash_of("aemeath_pet_overlay");
-        let builder = ViewportBuilder::default()
+        let mut builder = ViewportBuilder::default()
             .with_title("Aemeath Pet")
             .with_inner_size([210.0, 230.0])
             .with_decorations(false)
             .with_transparent(true)
-            .with_always_on_top()
             .with_taskbar(false);
+        // Never hide pet on fullscreen; keep topmost when keep_pet_above_fullscreen is enabled (default true)
+        if keep_above_fullscreen {
+            builder = builder.with_always_on_top();
+        }
 
         ctx.show_viewport_immediate(vp_id, builder, |pet_ctx, _class| {
             let frame = egui::Frame::none().fill(Color32::TRANSPARENT);
@@ -968,31 +1189,72 @@ impl AemeathGuiApp {
                                 .fit_to_exact_size(egui::vec2(170.0, 170.0))
                                 .sense(egui::Sense::click_and_drag()),
                         );
-                        if resp.clicked() {
+                        // Parity Gap #4: continuous 2.0s hover triggers PetHappy
+                        let hover_triggered = {
                             let mut st = self.host.stats.lock().unwrap();
-                            st.record_pet();
-                            self.behavior.transition_to(PetState::Wave, 2.5);
-                            self.anim.set_state(PetState::Wave);
-                            self.speech_bubble = "嘿嘿，我在呢！".to_string();
-                            self.particles.spawn(85.0, 30.0, "♥");
+                            self.behavior.update_hover(resp.hovered(), dt, &mut st)
+                        };
+                        if hover_triggered {
+                            self.anim.play_state(PetState::PetHappy, true);
+                            *self.host.pet_state.lock().unwrap() = PetState::PetHappy;
+                            self.last_synced_host_state = PetState::PetHappy;
+                            self.speech_bubble = "嘿嘿~ 好舒服！".to_string();
+                            for i in 0..3 {
+                                self.particles.spawn(75.0 + (i as f64) * 12.0, 32.0, "✦");
+                            }
+                            self.host.save_stats();
+                        }
+                        if resp.clicked() {
+                            if let Some((action, _)) = self.pending_farewell {
+                                self.complete_farewell_action(action, Some(ctx));
+                            } else {
+                                let now_secs = self.boot_instant.elapsed().as_secs_f64();
+                                let next_state = {
+                                    let mut st = self.host.stats.lock().unwrap();
+                                    self.behavior.record_pet_click(now_secs, &mut st)
+                                };
+                                self.anim.play_state(next_state, true);
+                                *self.host.pet_state.lock().unwrap() = next_state;
+                                self.last_synced_host_state = next_state;
+                                if next_state == PetState::ShyBlush {
+                                    self.speech_bubble = "呜…不要一直摸头啦…！".to_string();
+                                    self.spawn_particles_for_state(PetState::ShyBlush);
+                                } else {
+                                    self.speech_bubble = "嘿嘿，我在呢！".to_string();
+                                    self.particles.spawn(85.0, 30.0, "♥");
+                                }
+                                self.host.save_stats();
+                            }
                         }
                         if resp.dragged() {
                             pet_ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                            self.behavior.transition_to(PetState::Drag, 1.0);
+                            let _ = self.apply_pet_state(PetState::Drag, 1.0, false);
                         }
                         if resp.drag_stopped() {
-                            self.behavior.transition_to(PetState::Landing, 1.5);
-                            self.anim.set_state(PetState::Landing);
+                            let _ = self.apply_pet_state(PetState::Landing, 1.5, true);
                         }
                         resp.context_menu(|ui| {
                             if ui.button("Wave / 打招呼").clicked() {
-                                self.behavior.transition_to(PetState::Wave, 2.5);
-                                self.anim.set_state(PetState::Wave);
+                                let _ = self.apply_pet_state(PetState::Wave, 1.5, false);
                                 ui.close_menu();
                             }
                             if ui.button("Sing / 听歌").clicked() {
-                                self.behavior.transition_to(PetState::Sing, 8.0);
-                                self.anim.set_state(PetState::Sing);
+                                let _ = self.apply_pet_state(PetState::Sing, 10.0, false);
+                                ui.close_menu();
+                            }
+                            if ui.button("Idol Dance / 偶像舞蹈").clicked() {
+                                let _ = self.apply_pet_state(PetState::IdolDance, 10.0, false);
+                                self.speech_bubble = "Fleet Snowfluff 闪亮登场~ ♪".to_string();
+                                ui.close_menu();
+                            }
+                            if ui.button("Sip Tea / 喝茶").clicked() {
+                                let _ = self.apply_pet_state(PetState::SipDrink, 8.0, false);
+                                self.speech_bubble = "喝一口暖暖的茶休息一下~ ♨".to_string();
+                                ui.close_menu();
+                            }
+                            if ui.button("Read Book / 看书").clicked() {
+                                let _ = self.apply_pet_state(PetState::ReadBook, 12.0, false);
+                                self.speech_bubble = "翻翻星炬学院笔记… ✦".to_string();
                                 ui.close_menu();
                             }
                             if ui.button("Glitch / 故障特效").clicked() {
@@ -1000,8 +1262,10 @@ impl AemeathGuiApp {
                                 ui.close_menu();
                             }
                             if ui.button("Work Mode (Hide Pet / 关闭桌宠)").clicked() {
-                                let _ = toggle_work_mode_atomic(&self.host);
-                                self.cache.mark_dirty();
+                                self.request_pet_farewell(
+                                    PendingFarewellAction::EnterWorkMode,
+                                    Some(ctx),
+                                );
                                 ui.close_menu();
                             }
                         });
@@ -1132,12 +1396,19 @@ impl AemeathGuiApp {
                         )
                         .clicked()
                     {
-                        {
-                            let mut c = self.host.config.lock().unwrap();
-                            c.pet_enabled = !c.pet_enabled;
+                        if cfg_snap.pet_enabled {
+                            self.request_pet_farewell(
+                                PendingFarewellAction::HidePetOnly,
+                                Some(ctx),
+                            );
+                        } else {
+                            {
+                                let mut c = self.host.config.lock().unwrap();
+                                c.pet_enabled = true;
+                            }
+                            self.host.save_config();
+                            self.cache.mark_dirty();
                         }
-                        self.host.save_config();
-                        self.cache.mark_dirty();
                     }
 
                     // Active thread Incognito toggle pill
@@ -1430,6 +1701,20 @@ impl AemeathGuiApp {
 
 impl eframe::App for AemeathGuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_immediate_close
+            && !self.self_test_mode
+        {
+            let (pet_enabled, enable_shutdown_wave) = {
+                let c = self.host.config.lock().unwrap();
+                (c.pet_enabled, c.enable_shutdown_wave)
+            };
+            if pet_enabled && enable_shutdown_wave {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.request_pet_farewell(PendingFarewellAction::CloseApp, Some(ctx));
+            }
+        }
+
         self.render_pet_viewport(ctx);
         self.last_frame_time = Instant::now();
 
@@ -1828,6 +2113,7 @@ impl AemeathGuiApp {
                                 .host
                                 .db
                                 .update_reminder_status(&rem.id, "completed", None);
+                            self.trigger_celebrate("太棒啦，又完成了一项计划！★");
                             mutated = true;
                         }
                         if ui.small_button("+15m").clicked() {
@@ -2778,6 +3064,7 @@ impl AemeathGuiApp {
                                             Ok(r) => {
                                                 self.task_payload_editors.remove(&t.id);
                                                 self.set_notice(NoticeSeverity::Success, r.summary);
+                                                self.trigger_celebrate("任务完成啦！★");
                                                 self.cache.mark_dirty();
                                             }
                                             Err(e) => {
@@ -3807,6 +4094,24 @@ impl AemeathGuiApp {
                     &mut cfg.vision.skip_fullscreen,
                     "Defer reminder popups / screen capture during fullscreen apps (never hides pet)",
                 );
+                ui.checkbox(
+                    &mut cfg.keep_pet_above_fullscreen,
+                    "Keep pet visible above borderless fullscreen games & video",
+                );
+                ui.checkbox(
+                    &mut cfg.auto_click_through_in_fullscreen,
+                    "Auto click-through in fullscreen games (pet stays visible)",
+                );
+                ui.checkbox(&mut cfg.enable_window_perching, "Enable Window Title-Bar Perching");
+                ui.checkbox(
+                    &mut cfg.enable_coding_companion_reactions,
+                    "Enable Coding Companion Laptop Reactions",
+                );
+                ui.checkbox(&mut cfg.enable_shutdown_wave, "Play Wave Goodbye Before Hide/Quit");
+                ui.checkbox(
+                    &mut cfg.enable_weather_reactions,
+                    "Enable Opt-In Weather Umbrella Reactions",
+                );
                 ui.checkbox(&mut cfg.black_cat_enabled, "Enable Black Cat Companion");
                 ui.add_space(6.0);
                 if ui.add(primary_button("Save Settings", p)).clicked() {
@@ -4125,5 +4430,57 @@ mod tests {
             app.cache.kb_search_count, 1,
             "Knowledge tab must NOT invoke rag.search_sync on every frame!"
         );
+    }
+
+    #[test]
+    fn gui_pet_bidirectional_sync_celebrate_and_wave_goodbye_lifecycle() {
+        let dir = tempdir().unwrap();
+        let host = AppHost::initialize(Some(dir.path()), true).unwrap();
+        let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let ctx = egui::Context::default();
+
+        let mut app = AemeathGuiApp::from_ctx(&ctx, host.clone(), rt, false, Instant::now());
+
+        // 1. Default fullscreen safeguard: keep_pet_above_fullscreen == true, pet_enabled == true
+        assert!(host.config.lock().unwrap().keep_pet_above_fullscreen);
+        assert!(host.config.lock().unwrap().pet_enabled);
+
+        // 2. External MCP mutation of `*host.pet_state` syncs into BehaviorEngine + AnimationEngine
+        *host.pet_state.lock().unwrap() = PetState::IdolDance;
+        app.step_pet_simulation(0.016, None);
+        assert_eq!(app.behavior.state, PetState::IdolDance);
+        assert_eq!(app.anim.current_state, PetState::IdolDance);
+
+        // 3. Task/Reminder completion triggers Celebrate + 5 confetti particles when pet is enabled
+        app.trigger_celebrate("任务完成啦！★");
+        assert_eq!(app.behavior.state, PetState::Celebrate);
+        assert_eq!(*host.pet_state.lock().unwrap(), PetState::Celebrate);
+        assert!(app.particles.particles.iter().any(|p| p.glyph == "★"));
+
+        // 4. WaveGoodbye farewell plays first when pet_enabled && enable_shutdown_wave
+        app.request_pet_farewell(PendingFarewellAction::HidePetOnly, None);
+        assert_eq!(app.behavior.state, PetState::WaveGoodbye);
+        assert!(app.pending_farewell.is_some());
+        assert!(host.config.lock().unwrap().pet_enabled);
+
+        // Second click during WaveGoodbye skips straight to immediate hide
+        app.request_pet_farewell(PendingFarewellAction::HidePetOnly, None);
+        assert!(app.pending_farewell.is_none());
+        assert!(!host.config.lock().unwrap().pet_enabled);
+
+        // 5. Work Mode / Pet-Off safety: trigger_celebrate is a clean no-op when !pet_enabled
+        app.trigger_celebrate("Should no-op while pet is hidden");
+        assert_eq!(app.behavior.state, PetState::Idle);
+
+        // 6. Disabling enable_shutdown_wave skips WaveGoodbye immediately when hiding pet
+        {
+            let mut c = host.config.lock().unwrap();
+            c.pet_enabled = true;
+            c.enable_shutdown_wave = false;
+        }
+        app.request_pet_farewell(PendingFarewellAction::HidePetOnly, None);
+        assert!(app.pending_farewell.is_none());
+        assert!(!host.config.lock().unwrap().pet_enabled);
+        assert_eq!(app.behavior.state, PetState::Idle);
     }
 }

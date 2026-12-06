@@ -16,6 +16,7 @@ pub struct PhysicsEngine {
     pub work_right: f64,
     pub work_bottom: f64,
     pub elapsed_secs: f64,
+    pub perched_window_top: Option<f64>,
 }
 
 impl Default for PhysicsEngine {
@@ -32,6 +33,7 @@ impl Default for PhysicsEngine {
             work_right: 1920.0,
             work_bottom: 1040.0,
             elapsed_secs: 0.0,
+            perched_window_top: None,
         }
     }
 }
@@ -51,6 +53,46 @@ impl PhysicsEngine {
     pub const MIN_BOUNCE_VEL: f64 = 50.0;
     pub const DRAG_SMOOTHING: f64 = 0.3;
     pub const GROUND_FRICTION: f64 = 0.8;
+    pub const WINDOW_BAR_DANGLE_OFFSET: f64 = 18.0;
+    pub const TASKBAR_PEEK_VISIBLE_RATIO: f64 = 0.55;
+
+    /// Computes clamped Y anchor for `SitWindowBar` / `LieOnWindow` so boots dangle 18px over title bar.
+    pub fn window_bar_anchor_y(&self, window_top: f64) -> f64 {
+        let max_y = (self.work_bottom - self.sprite_height).max(self.work_top);
+        (window_top - self.sprite_height + Self::WINDOW_BAR_DANGLE_OFFSET)
+            .clamp(self.work_top, max_y)
+    }
+
+    /// Computes Y anchor for `HideTaskbar` (`peek_bottom.gif`) peeking above the taskbar.
+    pub fn taskbar_peek_anchor_y(&self) -> f64 {
+        (self.work_bottom - self.sprite_height * Self::TASKBAR_PEEK_VISIBLE_RATIO)
+            .max(self.work_top)
+    }
+
+    /// Anchors Aemeath onto a non-fullscreen window title bar. Returns `false` if `window_top`
+    /// belongs to a fullscreen window (`<= work_top + 2.0`).
+    pub fn anchor_to_window_bar(&mut self, window_top: f64) -> bool {
+        if window_top <= self.work_top + 2.0 {
+            return false;
+        }
+        self.perched_window_top = Some(window_top);
+        self.vx = 0.0;
+        self.vy = 0.0;
+        self.y = self.window_bar_anchor_y(window_top);
+        true
+    }
+
+    /// Anchors Aemeath to the bottom taskbar peek position (`HideTaskbar`).
+    pub fn anchor_to_taskbar(&mut self) {
+        self.perched_window_top = None;
+        self.vx = 0.0;
+        self.vy = 0.0;
+        self.y = self.taskbar_peek_anchor_y();
+    }
+
+    pub fn clear_window_perch(&mut self) {
+        self.perched_window_top = None;
+    }
 
     pub fn update_drag(&mut self, target_x: f64, target_y: f64, dt: f64) {
         let dt_clamped = dt.clamp(0.001, 0.05);
@@ -69,19 +111,43 @@ impl PhysicsEngine {
 
         match state {
             PetState::Drag => return PhysicsEvent::None,
+            PetState::SitWindowBar | PetState::LieOnWindow => {
+                self.vx = 0.0;
+                self.vy = 0.0;
+                let max_x = (self.work_right - self.sprite_width).max(self.work_left);
+                self.x = self.x.clamp(self.work_left, max_x);
+                if let Some(window_top) = self.perched_window_top {
+                    self.y = self.window_bar_anchor_y(window_top);
+                } else {
+                    let max_y = (self.work_bottom - self.sprite_height).max(self.work_top);
+                    self.y = self.y.clamp(self.work_top, max_y);
+                }
+                return PhysicsEvent::None;
+            }
+            PetState::HideTaskbar => {
+                self.vx = 0.0;
+                self.vy = 0.0;
+                let max_x = (self.work_right - self.sprite_width).max(self.work_left);
+                self.x = self.x.clamp(self.work_left, max_x);
+                self.y = self.taskbar_peek_anchor_y();
+                return PhysicsEvent::None;
+            }
             PetState::FlyRight => {
+                self.perched_window_top = None;
                 self.vx = Self::FLY_SPEED;
                 self.vy = (self.elapsed_secs * 2.0 * std::f64::consts::TAU).sin() * 24.0 * 0.3;
                 self.x += self.vx * dt;
                 self.y += self.vy * dt;
             }
             PetState::FlyLeft => {
+                self.perched_window_top = None;
                 self.vx = -Self::FLY_SPEED;
                 self.vy = (self.elapsed_secs * 2.0 * std::f64::consts::TAU).sin() * 24.0 * 0.3;
                 self.x += self.vx * dt;
                 self.y += self.vy * dt;
             }
             PetState::Thrown | PetState::Fall => {
+                self.perched_window_top = None;
                 self.vy += Self::GRAVITY * dt;
                 self.x += self.vx * dt;
                 self.y += self.vy * dt;

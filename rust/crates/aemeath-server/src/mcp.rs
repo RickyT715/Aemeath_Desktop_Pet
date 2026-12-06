@@ -109,7 +109,7 @@ impl McpPetServer {
                     "tools": [
                         {"name": "get_pet_status", "description": "Get Aemeath current pet state, mood, energy, affection"},
                         {"name": "feed_pet", "description": "Feed Aemeath to boost mood and energy"},
-                        {"name": "play_animation", "description": "Trigger one of the 26 pet animation states"},
+                        {"name": "play_animation", "description": "Trigger one of the 41 pet animation states"},
                         {"name": "send_message", "description": "Send a message to Aemeath speech bubble"},
                         {"name": "get_daily_brief", "description": "Get today's reminders, calendar events, and pending approvals"},
                         {"name": "search_knowledge_base", "description": "Search local RAG v3 knowledge base with line citations"},
@@ -160,7 +160,11 @@ impl McpPetServer {
                 json!({"status": "fed", "mood": st.mood, "energy": st.energy}).to_string()
             }
             "play_animation" => {
-                let target = args.get("state").and_then(|v| v.as_str()).unwrap_or("Wave");
+                let target = args
+                    .get("state")
+                    .or_else(|| args.get("animation"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Wave");
                 if let Some(ps) = PetState::parse(target) {
                     *self.pet_state.lock().unwrap() = ps;
                     json!({"status": "ok", "state": ps.as_str()}).to_string()

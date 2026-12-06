@@ -71,6 +71,26 @@ fn e2e_compiled_exe_mcp_server_stdio_jsonrpc_protocol() {
         .unwrap()
         .contains("Sing"));
 
+    let anim_alias = send_and_read(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"play_animation","arguments":{"state":"dance"}}}),
+    );
+    assert!(anim_alias["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("IdolDance"));
+
+    let anim_new = send_and_read(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"play_animation","arguments":{"state":"Celebrate"}}}),
+    );
+    assert!(anim_new["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Celebrate"));
+
     let note = send_and_read(
         &mut stdin,
         &mut reader,

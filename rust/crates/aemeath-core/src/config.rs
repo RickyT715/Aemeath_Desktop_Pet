@@ -240,10 +240,26 @@ pub struct AppConfig {
     pub theme: String,
     #[serde(default)]
     pub reduce_motion: bool,
+    #[serde(default = "default_true")]
+    pub keep_pet_above_fullscreen: bool,
+    #[serde(default)]
+    pub auto_click_through_in_fullscreen: bool,
+    #[serde(default = "default_true")]
+    pub enable_window_perching: bool,
+    #[serde(default = "default_true")]
+    pub enable_coding_companion_reactions: bool,
+    #[serde(default = "default_true")]
+    pub enable_shutdown_wave: bool,
+    #[serde(default)]
+    pub enable_weather_reactions: bool,
 }
 
 fn default_theme() -> String {
     "dark".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -283,6 +299,12 @@ impl Default for AppConfig {
             rag_allowed_roots: Vec::new(),
             theme: default_theme(),
             reduce_motion: false,
+            keep_pet_above_fullscreen: true,
+            auto_click_through_in_fullscreen: false,
+            enable_window_perching: true,
+            enable_coding_companion_reactions: true,
+            enable_shutdown_wave: true,
+            enable_weather_reactions: false,
         }
     }
 }
@@ -404,5 +426,29 @@ impl DeviceProfile {
         self.mode = "home".to_string();
         self.enabled_plugins
             .insert("builtin-activity-tracker".to_string(), true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_config_defaults_and_legacy_json_compatibility() {
+        let legacy: AppConfig = serde_json::from_str(r#"{"pet_enabled": true}"#).unwrap();
+        assert!(legacy.keep_pet_above_fullscreen);
+        assert!(!legacy.auto_click_through_in_fullscreen);
+        assert!(legacy.enable_window_perching);
+        assert!(legacy.enable_coding_companion_reactions);
+        assert!(legacy.enable_shutdown_wave);
+        assert!(!legacy.enable_weather_reactions);
+
+        let def = AppConfig::default();
+        assert!(def.keep_pet_above_fullscreen);
+        assert!(!def.auto_click_through_in_fullscreen);
+        assert!(def.enable_window_perching);
+        assert!(def.enable_coding_companion_reactions);
+        assert!(def.enable_shutdown_wave);
+        assert!(!def.enable_weather_reactions);
     }
 }

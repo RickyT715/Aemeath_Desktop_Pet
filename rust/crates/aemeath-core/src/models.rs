@@ -1,6 +1,17 @@
 use serde::{Deserialize, Serialize};
 
-/// All 26 states for Aemeath's behavior FSM (exact parity with C# `Models/PetState.cs`).
+/// Formal 5-level preemption priority tiers shared with C# `Models/PetState.cs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum StatePriority {
+    ContextualAmbient = 0,
+    ReactiveEvent = 1,
+    ActiveSession = 2,
+    DirectPhysicsInput = 3,
+    CriticalLifecycle = 4,
+}
+
+/// All 41 states for Aemeath's behavior FSM (exact parity with C# `Models/PetState.cs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PetState {
     Idle,
@@ -29,10 +40,25 @@ pub enum PetState {
     ClingEdge,
     Speaking,
     ScreenComment,
+    StretchYawn,
+    ReadBook,
+    TypeOnLaptop,
+    SipDrink,
+    IdolDance,
+    HologramHack,
+    WaveGoodbye,
+    Celebrate,
+    PomodoroFocus,
+    PomodoroBreak,
+    WeatherReact,
+    ShyBlush,
+    SleepyNod,
+    SitWindowBar,
+    ReactNotification,
 }
 
 impl PetState {
-    pub const ALL: [PetState; 26] = [
+    pub const ALL: [PetState; 41] = [
         Self::Idle,
         Self::FlyLeft,
         Self::FlyRight,
@@ -59,6 +85,21 @@ impl PetState {
         Self::ClingEdge,
         Self::Speaking,
         Self::ScreenComment,
+        Self::StretchYawn,
+        Self::ReadBook,
+        Self::TypeOnLaptop,
+        Self::SipDrink,
+        Self::IdolDance,
+        Self::HologramHack,
+        Self::WaveGoodbye,
+        Self::Celebrate,
+        Self::PomodoroFocus,
+        Self::PomodoroBreak,
+        Self::WeatherReact,
+        Self::ShyBlush,
+        Self::SleepyNod,
+        Self::SitWindowBar,
+        Self::ReactNotification,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -89,14 +130,74 @@ impl PetState {
             Self::ClingEdge => "ClingEdge",
             Self::Speaking => "Speaking",
             Self::ScreenComment => "ScreenComment",
+            Self::StretchYawn => "StretchYawn",
+            Self::ReadBook => "ReadBook",
+            Self::TypeOnLaptop => "TypeOnLaptop",
+            Self::SipDrink => "SipDrink",
+            Self::IdolDance => "IdolDance",
+            Self::HologramHack => "HologramHack",
+            Self::WaveGoodbye => "WaveGoodbye",
+            Self::Celebrate => "Celebrate",
+            Self::PomodoroFocus => "PomodoroFocus",
+            Self::PomodoroBreak => "PomodoroBreak",
+            Self::WeatherReact => "WeatherReact",
+            Self::ShyBlush => "ShyBlush",
+            Self::SleepyNod => "SleepyNod",
+            Self::SitWindowBar => "SitWindowBar",
+            Self::ReactNotification => "ReactNotification",
         }
     }
 
     pub fn parse(name: &str) -> Option<Self> {
         let lower = name.trim().to_lowercase();
+        match lower.as_str() {
+            "fly" => return Some(Self::FlyRight),
+            "happy" => return Some(Self::PetHappy),
+            "dance" => return Some(Self::IdolDance),
+            "code" | "type" => return Some(Self::TypeOnLaptop),
+            "drink" | "tea" | "coffee" => return Some(Self::SipDrink),
+            "hack" => return Some(Self::HologramHack),
+            "bye" => return Some(Self::WaveGoodbye),
+            "blush" | "shy" => return Some(Self::ShyBlush),
+            "read" => return Some(Self::ReadBook),
+            "yawn" | "stretch" => return Some(Self::StretchYawn),
+            _ => {}
+        }
+        let compact = lower.replace(['_', '-', ' '], "");
         Self::ALL
             .into_iter()
-            .find(|s| s.as_str().to_lowercase() == lower)
+            .find(|s| s.as_str().to_lowercase() == lower || s.as_str().to_lowercase() == compact)
+    }
+
+    pub fn state_priority(&self) -> StatePriority {
+        match self {
+            Self::WaveGoodbye => StatePriority::CriticalLifecycle,
+            Self::Drag | Self::Thrown | Self::Fall | Self::Landing => {
+                StatePriority::DirectPhysicsInput
+            }
+            Self::Chat | Self::Speaking | Self::ScreenComment => StatePriority::ActiveSession,
+            Self::Wave
+            | Self::PetHappy
+            | Self::ShyBlush
+            | Self::Celebrate
+            | Self::ReactNotification
+            | Self::PaperPlane
+            | Self::PetCat
+            | Self::HologramHack => StatePriority::ReactiveEvent,
+            _ => StatePriority::ContextualAmbient,
+        }
+    }
+
+    /// Numeric preemption priority (`0..=4`):
+    /// `0=ContextualAmbient`, `1=ReactiveEvent`, `2=ActiveSession`,
+    /// `3=DirectPhysicsInput`, `4=CriticalLifecycle`.
+    pub fn priority(&self) -> u8 {
+        self.state_priority() as u8
+    }
+
+    /// Returns `true` for the 10 one-shot animations that complete on their final frame.
+    pub fn is_one_shot(&self) -> bool {
+        !self.animation_info().looping
     }
 
     pub fn animation_info(&self) -> AnimationInfo {
@@ -131,7 +232,7 @@ impl PetState {
                 fps: 9.0,
                 mirror: false,
             },
-            Self::Sigh | Self::Sleep => AnimationInfo {
+            Self::Sigh => AnimationInfo {
                 gif_file: "sign.gif",
                 looping: true,
                 fps: 9.0,
@@ -143,6 +244,120 @@ impl PetState {
                 fps: 25.0,
                 mirror: false,
             },
+            Self::PlayGame => AnimationInfo {
+                gif_file: "play_game.gif",
+                looping: true,
+                fps: 10.0,
+                mirror: false,
+            },
+            Self::Sleep => AnimationInfo {
+                gif_file: "sleep_curl.gif",
+                looping: true,
+                fps: 6.0,
+                mirror: false,
+            },
+            Self::LieOnWindow => AnimationInfo {
+                gif_file: "lie_on_window.gif",
+                looping: true,
+                fps: 8.0,
+                mirror: false,
+            },
+            Self::HideTaskbar => AnimationInfo {
+                gif_file: "peek_bottom.gif",
+                looping: true,
+                fps: 8.0,
+                mirror: false,
+            },
+            Self::StretchYawn => AnimationInfo {
+                gif_file: "stretch_yawn.gif",
+                looping: false,
+                fps: 9.0,
+                mirror: false,
+            },
+            Self::ReadBook => AnimationInfo {
+                gif_file: "read_book.gif",
+                looping: true,
+                fps: 9.0,
+                mirror: false,
+            },
+            Self::TypeOnLaptop => AnimationInfo {
+                gif_file: "type_laptop.gif",
+                looping: true,
+                fps: 12.0,
+                mirror: false,
+            },
+            Self::SipDrink => AnimationInfo {
+                gif_file: "sip_drink.gif",
+                looping: true,
+                fps: 9.0,
+                mirror: false,
+            },
+            Self::IdolDance => AnimationInfo {
+                gif_file: "idol_dance.gif",
+                looping: true,
+                fps: 12.0,
+                mirror: false,
+            },
+            Self::HologramHack => AnimationInfo {
+                gif_file: "hologram_hack.gif",
+                looping: true,
+                fps: 12.0,
+                mirror: false,
+            },
+            Self::WaveGoodbye => AnimationInfo {
+                gif_file: "wave_goodbye.gif",
+                looping: false,
+                fps: 9.0,
+                mirror: false,
+            },
+            Self::Celebrate => AnimationInfo {
+                gif_file: "celebrate.gif",
+                looping: false,
+                fps: 10.0,
+                mirror: false,
+            },
+            Self::PomodoroFocus => AnimationInfo {
+                gif_file: "pomodoro_focus.gif",
+                looping: true,
+                fps: 8.0,
+                mirror: false,
+            },
+            Self::PomodoroBreak => AnimationInfo {
+                gif_file: "pomodoro_break.gif",
+                looping: true,
+                fps: 9.0,
+                mirror: false,
+            },
+            Self::WeatherReact => AnimationInfo {
+                gif_file: "weather_react.gif",
+                looping: true,
+                fps: 9.0,
+                mirror: false,
+            },
+            Self::ShyBlush => AnimationInfo {
+                gif_file: "shy_blush.gif",
+                looping: false,
+                fps: 9.0,
+                mirror: false,
+            },
+            Self::SleepyNod => AnimationInfo {
+                gif_file: "sleepy_nod.gif",
+                looping: true,
+                fps: 8.0,
+                mirror: false,
+            },
+            Self::SitWindowBar => AnimationInfo {
+                gif_file: "sit_window_bar.gif",
+                looping: true,
+                fps: 8.0,
+                mirror: false,
+            },
+            Self::ReactNotification => AnimationInfo {
+                gif_file: "react_notification.gif",
+                looping: false,
+                fps: 10.0,
+                mirror: false,
+            },
             _ => AnimationInfo {
                 gif_file: "normal.gif",
                 looping: true,
@@ -150,6 +365,16 @@ impl PetState {
                 mirror: false,
             },
         }
+    }
+
+    /// Returns `animation_info()` with the high-mood (`mood > 80.0`) `laugh_flying.gif` override
+    /// for `FlyRight` and `FlyLeft` matching C# `BehaviorEngine.cs`.
+    pub fn animation_info_for_mood(&self, mood: f64) -> AnimationInfo {
+        let mut info = self.animation_info();
+        if mood > 80.0 && matches!(self, Self::FlyRight | Self::FlyLeft) {
+            info.gif_file = "laugh_flying.gif";
+        }
+        info
     }
 }
 
@@ -801,4 +1026,132 @@ pub struct PluginDescriptor {
     pub kind: String, // "builtin" | "external"
     pub work_pc_safe: bool,
     pub enabled: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+
+    #[test]
+    fn all_41_pet_states_roundtrip_str_and_serde() {
+        assert_eq!(PetState::ALL.len(), 41);
+        let mut seen = HashSet::new();
+        for state in PetState::ALL {
+            let name = state.as_str();
+            assert!(seen.insert(name), "Duplicate PetState name: {name}");
+            assert_eq!(PetState::parse(name), Some(state));
+            assert_eq!(PetState::parse(&name.to_lowercase()), Some(state));
+
+            let json = serde_json::to_string(&state).unwrap();
+            assert_eq!(json, format!("\"{name}\""));
+            let back: PetState = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, state);
+
+            let info = state.animation_info();
+            assert!(info.gif_file.ends_with(".gif"));
+            assert!(info.fps > 0.0);
+        }
+
+        // Friendly aliases
+        assert_eq!(PetState::parse("fly"), Some(PetState::FlyRight));
+        assert_eq!(PetState::parse("happy"), Some(PetState::PetHappy));
+        assert_eq!(PetState::parse("dance"), Some(PetState::IdolDance));
+        assert_eq!(PetState::parse("code"), Some(PetState::TypeOnLaptop));
+        assert_eq!(PetState::parse("type"), Some(PetState::TypeOnLaptop));
+        assert_eq!(PetState::parse("drink"), Some(PetState::SipDrink));
+        assert_eq!(PetState::parse("tea"), Some(PetState::SipDrink));
+        assert_eq!(PetState::parse("coffee"), Some(PetState::SipDrink));
+        assert_eq!(PetState::parse("hack"), Some(PetState::HologramHack));
+        assert_eq!(PetState::parse("bye"), Some(PetState::WaveGoodbye));
+        assert_eq!(PetState::parse("blush"), Some(PetState::ShyBlush));
+        assert_eq!(PetState::parse("shy"), Some(PetState::ShyBlush));
+        assert_eq!(PetState::parse("read"), Some(PetState::ReadBook));
+        assert_eq!(PetState::parse("yawn"), Some(PetState::StretchYawn));
+        assert_eq!(PetState::parse("stretch"), Some(PetState::StretchYawn));
+        assert_eq!(PetState::parse("nonexistent_state"), None);
+
+        // High-mood laugh_flying.gif override
+        assert_eq!(
+            PetState::FlyRight.animation_info_for_mood(85.0).gif_file,
+            "laugh_flying.gif"
+        );
+        assert!(!PetState::FlyRight.animation_info_for_mood(85.0).mirror);
+        assert_eq!(
+            PetState::FlyLeft.animation_info_for_mood(85.0).gif_file,
+            "laugh_flying.gif"
+        );
+        assert!(PetState::FlyLeft.animation_info_for_mood(85.0).mirror);
+        assert_eq!(
+            PetState::FlyRight.animation_info_for_mood(80.0).gif_file,
+            "normal_flying.gif"
+        );
+
+        // Priority tiers
+        assert_eq!(PetState::WaveGoodbye.priority(), 4);
+        assert_eq!(PetState::Drag.priority(), 3);
+        assert_eq!(PetState::Landing.priority(), 3);
+        assert_eq!(PetState::Chat.priority(), 2);
+        assert_eq!(PetState::Celebrate.priority(), 1);
+        assert_eq!(PetState::ShyBlush.priority(), 1);
+        assert_eq!(PetState::Idle.priority(), 0);
+        assert_eq!(PetState::PomodoroFocus.priority(), 0);
+    }
+
+    #[test]
+    fn pet_state_matches_csharp_enum_names_and_order() {
+        let candidates = [
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../src/AemeathDesktopPet/Models/PetState.cs"),
+            PathBuf::from("../../src/AemeathDesktopPet/Models/PetState.cs"),
+        ];
+        let Some(cs_path) = candidates.into_iter().find(|p| p.is_file()) else {
+            return;
+        };
+        let src = std::fs::read_to_string(&cs_path).expect("read PetState.cs");
+        let enum_start = src
+            .find("public enum PetState")
+            .expect("public enum PetState declaration");
+        let after_decl = &src[enum_start..];
+        let open = after_decl.find('{').expect("enum opening brace");
+        let body_and_rest = &after_decl[open + 1..];
+        let close = body_and_rest.find('}').expect("enum closing brace");
+        let body = &body_and_rest[..close];
+
+        let mut cs_names = Vec::new();
+        for raw_line in body.lines() {
+            let line = raw_line.split("//").next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            for part in line.split(',') {
+                let ident = part.split('=').next().unwrap_or("").trim();
+                if !ident.is_empty() {
+                    cs_names.push(ident.to_string());
+                }
+            }
+        }
+
+        assert!(
+            cs_names.len() >= 26,
+            "Expected at least 26 C# PetState members, got {}",
+            cs_names.len()
+        );
+        for (idx, cs_name) in cs_names.iter().enumerate() {
+            assert_eq!(
+                PetState::ALL[idx].as_str(),
+                cs_name,
+                "PetState mismatch at ordinal {idx}: Rust={} vs C#={cs_name}",
+                PetState::ALL[idx].as_str()
+            );
+        }
+        if cs_names.iter().any(|n| n == "ReactNotification") {
+            assert_eq!(
+                cs_names.len(),
+                PetState::ALL.len(),
+                "Expanded C# PetState.cs must match all 41 Rust PetState variants"
+            );
+        }
+    }
 }
