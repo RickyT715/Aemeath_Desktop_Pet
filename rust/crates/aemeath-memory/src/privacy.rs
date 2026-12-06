@@ -86,9 +86,16 @@ static CN_ID_CANDIDATE_RE: LazyLock<Regex> =
 static CARD_CANDIDATE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4})\b").unwrap());
 
+static HEALTH_L2_SCOPE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:过敏|哮喘|糖尿病|高血压|低血压|高血糖|血压|血糖|心脏病|胃病|偏头痛|病史|病例|体检|诊断|住院|手术|吃药|服药|处方|抑郁症|抑郁|焦虑症|焦虑|双相|失眠|心理咨询|看医生|医生|医院|诊所|怀孕|生理期|痛经|\b(?:allergic|allergy|asthma|diabetes|hypertension|medication|prescription|diagnosis|surgery|hospital|clinic|doctor|therapy|therapist|anxiety|depression|insomnia|migraine|medical(?:[ \t]{1,3}condition)?|chronic[ \t]{1,3}pain)\b)",
+    )
+    .unwrap()
+});
+
 static L2_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:过敏|allergic|allergy|病史|住院|处方|服药|吃药|手术|诊断|血压|血糖|抑郁|焦虑症|医生|医院|诊所|哮喘|糖尿病|高血压|失眠|\basthma\b|\bdiabetes\b|\bhypertension\b|\binsomnia\b|月薪|年薪|日薪|时薪|月预算|每月预算|预算[ \t]*(?:(?:是|为|有|达|约|大约|大概|左右|：|:|=|[-~～–—])[ \t]*){0,4}(?:\r?\n[ \t]*)?(?:(?:(?:^|[^A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)[ \t]*)?\d|工资|薪资|薪水|薪酬|收入|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalar(?:y|ies)\b|\bbonus(?:es)?\b|\bincomes?\b|monthly\s+budgets?|\b(?:budgets?|pay)\b[ \t]*(?:(?:\b(?:is|are|was|were|of|around|about|approximately|roughly|nearly|at)\b|\bapprox(?:\.|\b)|[:=\-~～–—])[ \t]*){0,4}(?:\r?\n[ \t]*)?(?:(?:(?:^|[^A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)[ \t]*)?\d|\bnet\s*worth\b|\bsavings?\b|\bmortgages?\b|\bdebts?\b|\bwages?\b|\bearnings?\b|\bcompensation\b|\bloans?\b|(?:(?:^|[^A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)\s*\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s*(?:万元|万块|千元|元|块钱|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?:$|[^A-Za-z]))|住址|家庭住址|住在|门牌号|小区|街道|address|live\s+at|手机号|电话号|微信号|我叫|真名叫|真名是|本名叫|妻子叫|老婆叫|丈夫叫|老公叫|父母|爸爸|妈妈|女儿|儿子|my\s+real\s+name\s+is|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b|\b1[3-9]\d{9}\b)",
+        r"(?i)(?:过敏|哮喘|糖尿病|高血压|低血压|高血糖|血压|血糖|心脏病|胃病|偏头痛|病史|病例|体检|诊断|住院|手术|吃药|服药|处方|抑郁症|抑郁|焦虑症|焦虑|双相|失眠|心理咨询|看医生|医生|医院|诊所|怀孕|生理期|痛经|\b(?:allergic|allergy|asthma|diabetes|hypertension|medication|prescription|diagnosis|surgery|hospital|clinic|doctor|therapy|therapist|anxiety|depression|insomnia|migraine|medical(?:[ \t]{1,3}condition)?|chronic[ \t]{1,3}pain)\b|月薪|年薪|日薪|时薪|月预算|每月预算|预算[ \t]*(?:(?:大约是|大概是|约为|大约|大概|左右|是|为|约|有|达|到|至|[:：=~≈～\-–—])[ \t]*){0,4}(?:\r?\n[ \t]*)?(?:(?:(?:^|[^A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)[ \t]*)?\d|工资|薪资|薪水|薪酬|收入|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalar(?:y|ies)\b|\bbonus(?:es)?\b|\bincomes?\b|monthly\s+budgets?|\b(?:budgets?|pay)\b[ \t]*(?:(?:\b(?:is|are|was|were|of|around|about|approx|approximately|roughly|nearly|at|to)\b\.?|[:：=~≈～\-–—])[ \t]*){0,4}(?:\r?\n[ \t]*)?(?:(?:(?:^|[^A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)[ \t]*)?\d|\bnet\s*worth\b|\bsavings?\b|\bmortgages?\b|\bdebts?\b|\bwages?\b|\bearnings?\b|\bcompensation\b|\bloans?\b|(?:(?:^|[^A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)\s*\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s*(?:万元|万块|千元|元|块钱|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?:$|[^A-Za-z]))|住址|家庭住址|住在|门牌号|小区|街道|address|live\s+at|手机号|电话号|微信号|我叫|真名叫|真名是|本名叫|妻子叫|老婆叫|丈夫叫|老公叫|父母|爸爸|妈妈|女儿|儿子|my\s+real\s+name\s+is|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b|\b1[3-9]\d{9}\b)",
     )
     .unwrap()
 });
@@ -300,36 +307,14 @@ impl PrivacySensitivityClassifier {
             push_unique("dining");
             push_unique("health"); // Safety coupling: dining -> health allergies
         }
-        if Self::contains_any(
-            lower_text,
-            &[
-                "过敏",
-                "花生",
-                "海鲜",
-                "健康",
-                "医疗",
-                "医院",
-                "药",
-                "睡眠",
-                "失眠",
-                "体检",
-                "血压",
-                "血糖",
-                "哮喘",
-                "糖尿病",
-                "高血压",
-                "allergy",
-                "peanut",
-                "health",
-                "doctor",
-                "sleep",
-                "medical",
-                "asthma",
-                "diabetes",
-                "hypertension",
-                "insomnia",
-            ],
-        ) || cat_lower == "health"
+        if HEALTH_L2_SCOPE_RE.is_match(lower_text)
+            || Self::contains_any(
+                lower_text,
+                &[
+                    "花生", "海鲜", "健康", "医疗", "药", "睡眠", "peanut", "health", "sleep",
+                ],
+            )
+            || cat_lower == "health"
         {
             push_unique("health");
         }
@@ -582,7 +567,7 @@ static CN_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?P<prefix>(?:我叫|真名叫|真名是|本名叫|本名是|名字叫|名字是|妻子叫|老婆叫|丈夫叫|老公叫|伴侣叫|朋友叫|医生叫|联系人(?:是|叫)?))(?P<name>[\u{4e00}-\u{9fff}]{2,4})").unwrap()
 });
 static EN_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?P<prefix>(?i:(?:my\s+(?:real\s+)?name\s+is|called|wife\s+is|husband\s+is|doctor\s+is|dr\.?))\s+)(?P<name>[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)").unwrap()
+    Regex::new(r"(?P<prefix>(?i:(?:my[ \t]+(?:real[ \t]+)?name[ \t]+is|called|wife[ \t]+is|husband[ \t]+is|doctor[ \t]+is|dr\.?))[ \t]+)(?P<name>[A-Z][a-z]+(?:[ \t]+[A-Z][a-z]+)?)").unwrap()
 });
 static CN_ADDR_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:[\u{4e00}-\u{9fff}]{2,6}(?:省|市))?[\u{4e00}-\u{9fff}]{2,8}(?:区|县|镇|街道)[\u{4e00}-\u{9fff}0-9\-]{2,24}(?:路|街|道|巷|小区|花园|大厦|广场|苑|号|栋|单元|室)?").unwrap()
@@ -629,12 +614,23 @@ static AMOUNT_SUFFIX_CODE_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static KEYWORD_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?P<prefix>(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|每月预算|预算|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalar(?:y|ies)\b|\bbonus(?:es)?\b|\bincomes?\b|\bbudgets?\b|\bwages?\b|\bearnings?\b|\bpay\b|\bcompensation\b|\bsavings?\b|\bmortgages?\b|\bdebts?\b|\bnet\s*worth\b|\bloans?\b)[ \t]*(?:(?:是|为|有|达|约|大概|大约|左右|[:：=]|[-~～–—]|到|至|\b(?:is|are|was|were|of|around|about|approximately|roughly|nearly|at|to)\b|\bapprox(?:\.|\b))[ \t]*){0,4}(?:\r?\n[ \t]*)?)(?P<val>(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|\$|¥|￥|€|£)[ \t]*\d[\d,]*(?:\.\d+)?(?:[ \t]*(?:[kmw]\b|万|千))?|\d[\d,]*(?:\.\d+)?(?:[ \t]*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?)(?:[ \t]*(?:[-~～–—]|到|至|\bto\b)[ \t]*(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|\$|¥|￥|€|£)[ \t]*\d[\d,]*(?:\.\d+)?(?:[ \t]*(?:[kmw]\b|万|千))?|\d[\d,]*(?:\.\d+)?(?:[ \t]*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?))?)",
+        r"(?i)(?P<prefix>(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|每月预算|预算|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalar(?:y|ies)\b|\bbonus(?:es)?\b|\bincomes?\b|\bbudgets?\b|\bwages?\b|\bearnings?\b|\bpay\b|\bcompensation\b|\bsavings?\b|\bmortgages?\b|\bdebts?\b|\bnet\s*worth\b|\bloans?\b)[ \t]*(?:(?:大约是|大概是|约为|大约|大概|左右|是|为|有|达|约|到|至|[:：=~≈～\-–—]|\b(?:is|are|was|were|of|around|about|approx|approximately|roughly|nearly|at|to)\b\.?)[ \t]*){0,4}(?:\r?\n[ \t]*)?)(?P<val>(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|\$|¥|￥|€|£)[ \t]*\d[\d,]*(?:\.\d+)?(?:[ \t]*(?:[kmw]\b|万|千))?|\d[\d,]*(?:\.\d+)?(?:[ \t]*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?)(?:[ \t]*(?:[-~～–—]|到|至|\bto\b)[ \t]*(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|\$|¥|￥|€|£)[ \t]*\d[\d,]*(?:\.\d+)?(?:[ \t]*(?:[kmw]\b|万|千))?|\d[\d,]*(?:\.\d+)?(?:[ \t]*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?))?)",
     )
     .unwrap()
 });
-// Secondary standalone >=2-digit numeric amounts inside finance-keyword / finance-scoped text
-// (e.g. "My pay is 9500 (previously 8200)") while preserving ISO dates (`2026-12-06`) and placeholders (`[AMOUNT_1]`).
+// Unambiguous finance-keyword context (excluding bare "pay", which requires filler+amount via KEYWORD_AMOUNT_RE
+// so "pay attention to Room 500" stays untouched while "My pay is USD 9500 (previously 8200)" matches on ORIGINAL text).
+static FINANCE_UNAMBIGUOUS_KEYWORD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|每月预算|预算|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalar(?:y|ies)\b|\bbonus(?:es)?\b|\bincomes?\b|\bbudgets?\b|\bwages?\b|\bearnings?\b|\bcompensation\b|\bsavings?\b|\bmortgages?\b|\bdebts?\b|\bnet\s*worth\b|\bloans?\b)",
+    )
+    .unwrap()
+});
+fn has_finance_keyword_context(raw: &str) -> bool {
+    KEYWORD_AMOUNT_RE.is_match(raw) || FINANCE_UNAMBIGUOUS_KEYWORD_RE.is_match(raw)
+}
+// Secondary standalone >=2-digit numeric amounts inside finance-keyword text
+// (e.g. "My pay is USD 9500 (previously 8200)") while preserving ISO dates (`2026-12-06`) and placeholders (`[AMOUNT_1]`).
 static FINANCE_STANDALONE_NUM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?P<pre>^|[^0-9A-Za-z\-/_])(?P<val>\d[\d,]*\d(?:\.\d+)?)(?P<post>$|[^0-9A-Za-z\-/_])",
@@ -706,10 +702,11 @@ impl ReversiblePseudonymizer {
                 .into_owned();
         }
 
-        // Run currency-prefixed amount redaction FIRST in a bounded multi-pass loop so tightly adjacent
-        // ranges like "EUR 500 to 700USD 42000" mask BOTH amounts; then run KEYWORD_AMOUNT_RE so mixed
-        // ranges like "月薪 35000元 到 45000" mask BOTH ends cleanly before postfix units!
+        // Evaluate finance-keyword context on the ORIGINAL text BEFORE AMOUNT_PREFIX_CODE_RE replaces
+        // "USD 9500", so "My pay is USD 9500 (previously 8200)" masks BOTH USD 9500 AND 8200 while
+        // non-keyword inputs like "In 2026 USD 42000" and "Room 500 £250" keep 2026 / Room 500!
         if text.bytes().any(|b| b.is_ascii_digit()) {
+            let finance_keyword_context = has_finance_keyword_context(&text);
             for _ in 0..4 {
                 let next = AMOUNT_PREFIX_CODE_RE
                     .replace_all(&text, |caps: &regex::Captures<'_>| {
@@ -728,10 +725,8 @@ impl ReversiblePseudonymizer {
             text = replace_regex(&AMOUNT_PREFIX_SYMBOL_RE, &text, |m| {
                 map.get_or_create_placeholder("AMOUNT", m)
             });
-            let mut keyword_amount_matched = false;
             text = KEYWORD_AMOUNT_RE
                 .replace_all(&text, |caps: &regex::Captures<'_>| {
-                    keyword_amount_matched = true;
                     format!(
                         "{}{}",
                         &caps["prefix"],
@@ -751,7 +746,7 @@ impl ReversiblePseudonymizer {
                     )
                 })
                 .into_owned();
-            if keyword_amount_matched {
+            if finance_keyword_context {
                 for _ in 0..4 {
                     let next = FINANCE_STANDALONE_NUM_RE
                         .replace_all(&text, |caps: &regex::Captures<'_>| {
@@ -790,8 +785,7 @@ impl ReversiblePseudonymizer {
         } else {
             PrivacySensitivityClassifier::filter_canonical_scopes(scopes.iter().cloned())
         };
-        if canonical.iter().any(|s| s == "finance") && stripped.bytes().any(|b| b.is_ascii_digit())
-        {
+        if has_finance_keyword_context(plaintext) && stripped.bytes().any(|b| b.is_ascii_digit()) {
             for _ in 0..4 {
                 let next = FINANCE_STANDALONE_NUM_RE
                     .replace_all(&stripped, |caps: &regex::Captures<'_>| {

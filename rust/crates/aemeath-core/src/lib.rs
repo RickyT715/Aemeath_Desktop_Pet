@@ -1542,6 +1542,23 @@ mod tests {
             );
         }
         assert!(scrubbed_secondary.contains("2026-12-06"));
+        // Round 9 P0-09: legacy v9 summary where USD 9500 was already removed still scrubs secondary 8200,
+        // and original "My pay is USD 9500 (previously 8200)" without bracket also scrubs both 9500 and 8200!
+        let scrubbed_v9_partial =
+            crate::text::scrub_search_summary_for_v10("[finance] My pay is (previously 8200)");
+        assert!(scrubbed_v9_partial.starts_with("[finance]"));
+        assert!(
+            !scrubbed_v9_partial.contains("8200"),
+            "{scrubbed_v9_partial}"
+        );
+        let scrubbed_usd_secondary =
+            crate::text::scrub_search_summary_for_v10("My pay is USD 9500 (previously 8200)");
+        for bad in ["9500", "8200"] {
+            assert!(
+                !scrubbed_usd_secondary.contains(bad),
+                "scrub_search_summary_for_v10 USD+secondary leaked '{bad}': {scrubbed_usd_secondary}"
+            );
+        }
         let truncated_v9_prefix = format!("[finance,{}", "z".repeat(251));
         assert_eq!(truncated_v9_prefix.len(), 260);
         let scrubbed_trunc = crate::text::scrub_search_summary_for_v10(&truncated_v9_prefix);

@@ -4387,4 +4387,147 @@ mod tests {
             "Same-ID resurrection MUST remain blocked by weak tombstone!"
         );
     }
+
+    #[test]
+    fn v811_r9_p0_01_p0_05_p0_06_p0_09_original_finance_context_summary_preservation_and_3way_union_parity(
+    ) {
+        // 1. P0-01: "My pay is USD 9500 (previously 8200)" evaluates finance-keyword context on ORIGINAL text
+        //    BEFORE AMOUNT_PREFIX_CODE_RE replaces USD 9500, masking BOTH 9500 and 8200 in pseudonymize & summary!
+        for input in [
+            "My pay is USD 9500 (previously 8200)",
+            "My budget is $9500 (previously 8200)",
+            "My pay ～ USD 9500 (previously 8200)",
+        ] {
+            let cls = PrivacySensitivityClassifier::classify(input, "fact");
+            assert_eq!(
+                cls.tier,
+                MemorySensitivityTier::L2SensitivePrivate,
+                "{input}"
+            );
+            let mut map = PseudonymMap::default();
+            let scrubbed = ReversiblePseudonymizer::pseudonymize(input, &mut map);
+            let summary = ReversiblePseudonymizer::build_safe_search_summary(input, &cls.scopes);
+            for bad in ["9500", "8200"] {
+                assert!(
+                    !scrubbed.contains(bad),
+                    "scrubbed leaked '{bad}': {scrubbed}"
+                );
+                assert!(!summary.contains(bad), "summary leaked '{bad}': {summary}");
+            }
+            assert_eq!(map.restore(&scrubbed), input);
+        }
+
+        // 2. P0-01 anti-over-redaction: "In 2026 USD 42000" keeps "2026" and "Room 500 £250" keeps "Room 500"
+        //    in BOTH pseudonymize AND build_safe_search_summary!
+        for (input, forbidden, kept) in [
+            ("In 2026 USD 42000", "42000", "2026"),
+            ("Room 500 £250", "250", "Room 500"),
+        ] {
+            let cls = PrivacySensitivityClassifier::classify(input, "fact");
+            let mut map = PseudonymMap::default();
+            let scrubbed = ReversiblePseudonymizer::pseudonymize(input, &mut map);
+            let summary = ReversiblePseudonymizer::build_safe_search_summary(input, &cls.scopes);
+            assert!(!scrubbed.contains(forbidden), "{scrubbed}");
+            assert!(
+                scrubbed.contains(kept),
+                "scrubbed lost '{kept}': {scrubbed}"
+            );
+            assert!(!summary.contains(forbidden), "{summary}");
+            assert!(summary.contains(kept), "summary lost '{kept}': {summary}");
+            assert_eq!(map.restore(&scrubbed), input);
+        }
+
+        // 3. P0-05 / P0-06 exact 3-way Health & Finance union parity
+        for health_input in [
+            "I had surgery",
+            "我有偏头痛病史",
+            "I have a medical condition",
+            "I suffer from chronic pain",
+            "I see a therapist for anxiety",
+            "我有心脏病和低血压",
+            "痛经很严重",
+        ] {
+            let cls = PrivacySensitivityClassifier::classify(health_input, "fact");
+            assert_eq!(
+                cls.tier,
+                MemorySensitivityTier::L2SensitivePrivate,
+                "Expected L2 for '{health_input}'"
+            );
+            assert!(
+                cls.scopes.iter().any(|s| s == "health"),
+                "Expected health scope for '{health_input}': {:?}",
+                cls.scopes
+            );
+        }
+
+        for fin_input in [
+            "预算至9500",
+            "预算到9500",
+            "预算大约是 9500",
+            "My pay ～ 9500",
+            "My pay：9500",
+            "My pay ≈ 9500",
+            "My pay approx. 9500",
+        ] {
+            let cls = PrivacySensitivityClassifier::classify(fin_input, "fact");
+            assert_eq!(
+                cls.tier,
+                MemorySensitivityTier::L2SensitivePrivate,
+                "Expected L2 for '{fin_input}'"
+            );
+            assert!(
+                cls.scopes.iter().any(|s| s == "finance"),
+                "Expected finance scope for '{fin_input}': {:?}",
+                cls.scopes
+            );
+            let mut map = PseudonymMap::default();
+            let scrubbed = ReversiblePseudonymizer::pseudonymize(fin_input, &mut map);
+            assert!(!scrubbed.contains("9500"), "Leaked 9500 in '{scrubbed}'");
+            assert_eq!(map.restore(&scrubbed), fin_input);
+        }
+
+        // Plain sync MUST exclude "预算至9500", "My pay ～ 9500", and "I had surgery"
+        let mgr_plain = make_manager();
+        let plain_dir = tempdir().unwrap();
+        for (id, text) in [
+            ("r9-budget-to", "预算至9500"),
+            ("r9-pay-tilde", "My pay ～ 9500"),
+            ("r9-surgery", "I had surgery"),
+        ] {
+            mgr_plain
+                .db()
+                .upsert_memory_item(&CanonicalMemoryItem {
+                    id: id.into(),
+                    category: "fact".into(),
+                    content: text.into(),
+                    sensitivity_tier: "L0".into(),
+                    scope_tags: r#"["general"]"#.into(),
+                    status: "active".into(),
+                    revision: 1,
+                    created_at_utc: "2026-06-01T00:00:00Z".into(),
+                    updated_at_utc: "2026-06-01T00:00:00Z".into(),
+                    valid_from_utc: "2026-06-01T00:00:00Z".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        CrossDeviceSyncService::new(mgr_plain)
+            .sync_now(plain_dir.path(), "dev-r9-plain", None)
+            .unwrap();
+        let raw =
+            std::fs::read_to_string(plain_dir.path().join("devices").join("dev-r9-plain.jsonl"))
+                .unwrap();
+        let env: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_str(env["payloadJson"].as_str().unwrap()).unwrap();
+        assert!(payload["memories"].as_array().unwrap().is_empty());
+
+        // EN_NAME_RE MUST NOT swallow newlines across lines
+        let mut name_map = PseudonymMap::default();
+        let name_scrubbed =
+            ReversiblePseudonymizer::pseudonymize("My name is Alice\nSmith", &mut name_map);
+        assert_eq!(name_scrubbed.lines().count(), 2);
+        assert!(name_scrubbed.ends_with("\nSmith"));
+        assert_eq!(name_map.restore(&name_scrubbed), "My name is Alice\nSmith");
+    }
 }
