@@ -4530,4 +4530,179 @@ mod tests {
         assert!(name_scrubbed.ends_with("\nSmith"));
         assert_eq!(name_map.restore(&name_scrubbed), "My name is Alice\nSmith");
     }
+
+    #[test]
+    fn v811_r10_p0_01_p0_05_p0_06_p0_09_raw_plaintext_phone_fullwidth_digits_4spaces_and_health_scope(
+    ) {
+        // 1. P0-01: 10-digit USD amount ("My pay is USD 1000000000 (previously 8200)") evaluates finance context
+        //    on RAW plaintext BEFORE INTL_PHONE_RE runs, masking BOTH 1000000000 AND 8200 in cloud egress & summary!
+        let ten_digit = "My pay is USD 1000000000 (previously 8200)";
+        let cls10 = PrivacySensitivityClassifier::classify(ten_digit, "fact");
+        assert_eq!(cls10.tier, MemorySensitivityTier::L2SensitivePrivate);
+        assert!(cls10.scopes.iter().any(|s| s == "finance"));
+        let mut map10 = PseudonymMap::default();
+        let scrubbed10 = ReversiblePseudonymizer::pseudonymize(ten_digit, &mut map10);
+        for bad in ["1000000000", "8200"] {
+            assert!(
+                !scrubbed10.contains(bad),
+                "scrubbed leaked '{bad}': {scrubbed10}"
+            );
+        }
+        assert_eq!(map10.restore(&scrubbed10), ten_digit);
+        let sum10 = ReversiblePseudonymizer::build_safe_search_summary(ten_digit, &cls10.scopes);
+        for bad in ["1000000000", "8200"] {
+            assert!(!sum10.contains(bad), "summary leaked '{bad}': {sum10}");
+        }
+
+        // Verify real Option B cloud prompt egress via ContextualIntegrityGate::prepare_memories_for_egress
+        let mgr_cloud = make_manager();
+        let saved10 = mgr_cloud
+            .add_or_evolve_memory(ten_digit, "fact", "semantic", "", None, "user", 0.9, 0.8)
+            .unwrap()
+            .expect("Expected saved L2 memory");
+        let block = ContextualIntegrityGate::format_for_destination(
+            &[saved10],
+            MemoryEgressDestination::CloudLlm,
+            Some(mgr_cloud.crypto()),
+            Some(&["finance".to_string()]),
+            false,
+            &[],
+        );
+        for bad in ["1000000000", "8200"] {
+            assert!(
+                !block.prompt_text.contains(bad),
+                "Cloud prompt leaked '{bad}': {}",
+                block.prompt_text
+            );
+        }
+
+        // 2. P0-01: Fullwidth digits ("My pay ～ ９５００ (previously ８２００)") are NEVER skipped by is_ascii_digit()!
+        let fw_text = "My pay ～ ９５００ (previously ８２００)";
+        let cls_fw = PrivacySensitivityClassifier::classify(fw_text, "fact");
+        assert_eq!(cls_fw.tier, MemorySensitivityTier::L2SensitivePrivate);
+        assert!(cls_fw.scopes.iter().any(|s| s == "finance"));
+        let mut map_fw = PseudonymMap::default();
+        let scrubbed_fw = ReversiblePseudonymizer::pseudonymize(fw_text, &mut map_fw);
+        for bad in ["９５００", "８２００"] {
+            assert!(
+                !scrubbed_fw.contains(bad),
+                "fw scrubbed leaked '{bad}': {scrubbed_fw}"
+            );
+        }
+        assert_eq!(map_fw.restore(&scrubbed_fw), fw_text);
+        let sum_fw = ReversiblePseudonymizer::build_safe_search_summary(fw_text, &cls_fw.scopes);
+        for bad in ["９５００", "８２００"] {
+            assert!(!sum_fw.contains(bad), "fw summary leaked '{bad}': {sum_fw}");
+        }
+
+        // 3. P0-05 / P0-06: 4+ spaces ("My pay    ～ 9500 (previously 8200)") normalized by O(N) horizontal collapse
+        //    classifies L2 + finance, masks both 9500 and 8200, and is blocked from plain sync!
+        let four_spaces = "My pay    ～ 9500 (previously 8200)";
+        let cls_sp = PrivacySensitivityClassifier::classify(four_spaces, "fact");
+        assert_eq!(cls_sp.tier, MemorySensitivityTier::L2SensitivePrivate);
+        assert!(cls_sp.scopes.iter().any(|s| s == "finance"));
+        let mut map_sp = PseudonymMap::default();
+        let scrubbed_sp = ReversiblePseudonymizer::pseudonymize(four_spaces, &mut map_sp);
+        for bad in ["9500", "8200"] {
+            assert!(
+                !scrubbed_sp.contains(bad),
+                "4-space scrubbed leaked '{bad}': {scrubbed_sp}"
+            );
+        }
+        assert_eq!(map_sp.restore(&scrubbed_sp), four_spaces);
+        let sum_sp =
+            ReversiblePseudonymizer::build_safe_search_summary(four_spaces, &cls_sp.scopes);
+        for bad in ["9500", "8200"] {
+            assert!(
+                !sum_sp.contains(bad),
+                "4-space summary leaked '{bad}': {sum_sp}"
+            );
+        }
+
+        // Standalone "健康" -> L0 + ["health"] scope (3-way parity with C# & Python)
+        let health_l0 = PrivacySensitivityClassifier::classify("健康", "fact");
+        assert_eq!(health_l0.tier, MemorySensitivityTier::L0General);
+        assert!(health_l0.scopes.iter().any(|s| s == "health"));
+
+        // Plain sync MUST exclude both 4-space and fullwidth-digit finance records
+        let mgr_plain = make_manager();
+        let plain_dir = tempdir().unwrap();
+        for (id, text) in [("r10-4sp", four_spaces), ("r10-fw", fw_text)] {
+            mgr_plain
+                .db()
+                .upsert_memory_item(&CanonicalMemoryItem {
+                    id: id.into(),
+                    category: "fact".into(),
+                    content: text.into(),
+                    sensitivity_tier: "L0".into(),
+                    scope_tags: r#"["general"]"#.into(),
+                    status: "active".into(),
+                    revision: 1,
+                    created_at_utc: "2026-06-01T00:00:00Z".into(),
+                    updated_at_utc: "2026-06-01T00:00:00Z".into(),
+                    valid_from_utc: "2026-06-01T00:00:00Z".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        CrossDeviceSyncService::new(mgr_plain)
+            .sync_now(plain_dir.path(), "dev-r10-plain", None)
+            .unwrap();
+        let raw =
+            std::fs::read_to_string(plain_dir.path().join("devices").join("dev-r10-plain.jsonl"))
+                .unwrap();
+        let env: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_str(env["payloadJson"].as_str().unwrap()).unwrap();
+        assert!(payload["memories"].as_array().unwrap().is_empty());
+
+        // 4. P0-09 sync defense-in-depth: incoming remote non-empty search_summary with finance scope scrubs 8200
+        let sync_dir = tempdir().unwrap();
+        let dev_dir = sync_dir.path().join("devices");
+        std::fs::create_dir_all(&dev_dir).unwrap();
+        let rx_mgr = make_manager();
+        let peer_payload = serde_json::json!({
+            "memories": [{
+                "id": "r10-remote-sum",
+                "category": "fact",
+                "memoryKey": "",
+                "content": "Quarterly accounting note",
+                "sensitivityTier": "L0",
+                "scopeTagsJson": "[\"finance\"]",
+                "searchSummary": "My pay is (previously 8200)",
+                "status": "active",
+                "revision": 1,
+                "createdAtUtc": "2026-06-01T00:00:00Z",
+                "updatedAtUtc": "2026-06-01T00:00:00Z",
+                "validFromUtc": "2026-06-01T00:00:00Z"
+            }],
+            "reminders": [],
+            "threads": [],
+            "messages": []
+        });
+        let env_sum = serde_json::json!({
+            "schemaVersion": 2,
+            "deviceId": "peer-r10-sum",
+            "deviceName": "PeerR10",
+            "exportedAtUtc": "2026-06-01T00:00:00Z",
+            "seq": 1,
+            "envelopeAadVersion": 1,
+            "encrypted": false,
+            "payloadJson": peer_payload.to_string()
+        });
+        std::fs::write(dev_dir.join("peer-r10-sum.jsonl"), format!("{env_sum}\n")).unwrap();
+        CrossDeviceSyncService::new(rx_mgr.clone())
+            .sync_now(sync_dir.path(), "dev-r10-rx", None)
+            .unwrap();
+        let got = rx_mgr
+            .db()
+            .get_memory_by_id("r10-remote-sum")
+            .unwrap()
+            .unwrap();
+        assert!(
+            !got.search_summary.contains("8200"),
+            "Remote search_summary leaked 8200: {}",
+            got.search_summary
+        );
+    }
 }

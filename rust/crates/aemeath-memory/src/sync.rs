@@ -1078,7 +1078,14 @@ impl CrossDeviceSyncService {
                 sensitivity_tier: effective_tier.code().to_string(),
                 scope_tags: serde_json::to_string(&scopes)?,
                 scene_key: m.scene_key,
-                search_summary: m.search_summary,
+                search_summary: if m.search_summary.trim().is_empty() {
+                    String::new()
+                } else {
+                    aemeath_core::scrub_search_summary_for_v10_with_scopes(
+                        &m.search_summary,
+                        &scopes,
+                    )
+                },
                 content_hash: computed_hash,
                 ttl_days: m.ttl_days,
                 stability_days: m.stability_days.max(1.0),

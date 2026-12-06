@@ -203,13 +203,15 @@ impl PrivacySensitivityClassifier {
 
     pub fn classify(text: &str, category: &str) -> ClassificationResult {
         let trimmed = text.trim();
-        let lower = trimmed.to_lowercase();
+        let normalized = aemeath_core::collapse_horizontal_whitespace(trimmed);
+        let lower = normalized.to_lowercase();
         let cat_lower = category.trim().to_lowercase();
 
         let scopes = Self::infer_scopes(&lower, &cat_lower);
         let scene_key = Self::infer_scene_key(&scopes, &cat_lower);
 
         if L3_SECRET_REGEX.is_match(trimmed)
+            || L3_SECRET_REGEX.is_match(&normalized)
             || Self::has_valid_l3_checksum_pii(trimmed)
             || cat_lower == "secret"
             || cat_lower == "vault"
@@ -222,7 +224,7 @@ impl PrivacySensitivityClassifier {
             };
         }
 
-        if L2_REGEX.is_match(trimmed)
+        if L2_REGEX.is_match(&normalized)
             || matches!(
                 cat_lower.as_str(),
                 "health" | "finance" | "private" | "identity" | "family"
@@ -237,7 +239,7 @@ impl PrivacySensitivityClassifier {
             };
         }
 
-        if L1_REGEX.is_match(trimmed)
+        if L1_REGEX.is_match(&normalized)
             || (cat_lower == "preference" && !Self::is_pure_work_tech(&lower))
         {
             return ClassificationResult {
@@ -311,7 +313,20 @@ impl PrivacySensitivityClassifier {
             || Self::contains_any(
                 lower_text,
                 &[
-                    "花生", "海鲜", "健康", "医疗", "药", "睡眠", "peanut", "health", "sleep",
+                    "花生",
+                    "海鲜",
+                    "青霉素",
+                    "健康",
+                    "医疗",
+                    "医嘱",
+                    "用药",
+                    "病",
+                    "药",
+                    "睡眠",
+                    "peanut",
+                    "penicillin",
+                    "health",
+                    "sleep",
                 ],
             )
             || cat_lower == "health"
@@ -627,13 +642,15 @@ static FINANCE_UNAMBIGUOUS_KEYWORD_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 fn has_finance_keyword_context(raw: &str) -> bool {
-    KEYWORD_AMOUNT_RE.is_match(raw) || FINANCE_UNAMBIGUOUS_KEYWORD_RE.is_match(raw)
+    let normalized = aemeath_core::collapse_horizontal_whitespace(raw);
+    KEYWORD_AMOUNT_RE.is_match(&normalized) || FINANCE_UNAMBIGUOUS_KEYWORD_RE.is_match(&normalized)
 }
 // Secondary standalone >=2-digit numeric amounts inside finance-keyword text
-// (e.g. "My pay is USD 9500 (previously 8200)") while preserving ISO dates (`2026-12-06`) and placeholders (`[AMOUNT_1]`).
+// (e.g. "My pay is USD 9500 (previously 8200)" / "My pay ～ ９５００ (previously ８２００)")
+// while preserving ISO dates (`2026-12-06`) and placeholders (`[AMOUNT_1]`).
 static FINANCE_STANDALONE_NUM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?P<pre>^|[^0-9A-Za-z\-/_])(?P<val>\d[\d,]*\d(?:\.\d+)?)(?P<post>$|[^0-9A-Za-z\-/_])",
+        r"(?P<pre>^|[^\dA-Za-z\-/_])(?P<val>\d[\d,，]*\d(?:[.．]\d+)?)(?P<post>$|[^\dA-Za-z\-/_])",
     )
     .unwrap()
 });
@@ -651,6 +668,9 @@ impl ReversiblePseudonymizer {
         if plaintext.trim().is_empty() {
             return String::new();
         }
+        // Evaluate finance-keyword context on RAW plaintext (horizontal-whitespace-normalized copy)
+        // BEFORE phone/currency rules can transform 10-digit amounts like "USD 1000000000" into "[CONTACT_1]"!
+        let finance_keyword_context = has_finance_keyword_context(plaintext);
         let mut text = plaintext.to_string();
 
         if text.contains('@') {
@@ -658,7 +678,7 @@ impl ReversiblePseudonymizer {
                 map.get_or_create_placeholder("CONTACT", m)
             });
         }
-        if text.bytes().any(|b| b.is_ascii_digit()) {
+        if text.chars().any(|c| c.is_numeric()) {
             text = replace_bounded(&CN_PHONE_RE, &text, |m| {
                 map.get_or_create_placeholder("CONTACT", m)
             });
@@ -702,11 +722,8 @@ impl ReversiblePseudonymizer {
                 .into_owned();
         }
 
-        // Evaluate finance-keyword context on the ORIGINAL text BEFORE AMOUNT_PREFIX_CODE_RE replaces
-        // "USD 9500", so "My pay is USD 9500 (previously 8200)" masks BOTH USD 9500 AND 8200 while
-        // non-keyword inputs like "In 2026 USD 42000" and "Room 500 £250" keep 2026 / Room 500!
-        if text.bytes().any(|b| b.is_ascii_digit()) {
-            let finance_keyword_context = has_finance_keyword_context(&text);
+        // Check `is_numeric()` (NOT ASCII-only `is_ascii_digit()`) so fullwidth digits (`０-９`) are never skipped!
+        if text.chars().any(|c| c.is_numeric()) {
             for _ in 0..4 {
                 let next = AMOUNT_PREFIX_CODE_RE
                     .replace_all(&text, |caps: &regex::Captures<'_>| {
@@ -785,7 +802,7 @@ impl ReversiblePseudonymizer {
         } else {
             PrivacySensitivityClassifier::filter_canonical_scopes(scopes.iter().cloned())
         };
-        if has_finance_keyword_context(plaintext) && stripped.bytes().any(|b| b.is_ascii_digit()) {
+        if has_finance_keyword_context(plaintext) && stripped.chars().any(|c| c.is_numeric()) {
             for _ in 0..4 {
                 let next = FINANCE_STANDALONE_NUM_RE
                     .replace_all(&stripped, |caps: &regex::Captures<'_>| {

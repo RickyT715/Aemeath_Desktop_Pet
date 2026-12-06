@@ -18,8 +18,9 @@ pub use paths::{
     resolve_sprites_directory, single_instance_mutex_name,
 };
 pub use text::{
-    extract_entities, filter_canonical_scope_tags_json, filter_canonical_scopes,
-    scrub_memory_audit_details, scrub_search_summary_for_v10, tokenize_bilingual,
+    collapse_horizontal_whitespace, extract_entities, filter_canonical_scope_tags_json,
+    filter_canonical_scopes, parse_canonical_scope_tags, scrub_memory_audit_details,
+    scrub_search_summary_for_v10, scrub_search_summary_for_v10_with_scopes, tokenize_bilingual,
     CANONICAL_SCOPE_TAGS,
 };
 pub use vault::{
@@ -1317,11 +1318,13 @@ mod tests {
                 );
 
                 INSERT INTO memory_items(id, category, content, revision, status, entities_json, sensitivity_tier, scope_tags, is_encrypted, search_summary, created_at_utc, updated_at_utc) VALUES
-                  ('legacy-free-scope', 'finance', '[Encrypted Private Memory]', 1, 'active', '["orchidmarker","35000","42000"]', 'L2', '["finance","orchidmarker"]', 1, '[finance,orchidmarker] Salary 35000 USD 42000', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z');
+                  ('legacy-free-scope', 'finance', '[Encrypted Private Memory]', 1, 'active', '["orchidmarker","35000","42000"]', 'L2', '["finance","orchidmarker"]', 1, '[finance,orchidmarker] Salary 35000 USD 42000', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z'),
+                  ('legacy-row-scope-only-finance', 'fact', '[Encrypted Private Memory]', 1, 'active', '["8200"]', 'L2', '["finance"]', 1, 'My pay is (previously 8200)', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z');
 
                 CREATE VIRTUAL TABLE memory_fts USING fts5(memory_id UNINDEXED, content_text);
                 INSERT INTO memory_fts(memory_id, content_text) VALUES
-                  ('legacy-free-scope', 'finance orchidmarker Salary 35000 USD 42000');
+                  ('legacy-free-scope', 'finance orchidmarker Salary 35000 USD 42000'),
+                  ('legacy-row-scope-only-finance', 'My pay is (previously 8200)');
 
                 CREATE TABLE audit_log (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1372,6 +1375,28 @@ mod tests {
             assert!(db.search_memory_fts(leaked, 10).unwrap().is_empty());
         }
         assert!(row.search_summary.starts_with("[finance]"));
+
+        // Round 10 P0-09: row-level scope_tags=["finance"] WITHOUT a "[finance]" bracket prefix in search_summary
+        // MUST STILL scrub secondary 8200 from search_summary, entities_json, and memory_fts!
+        let row_only = db
+            .get_memory_by_id("legacy-row-scope-only-finance")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row_only.scope_tags, r#"["finance"]"#);
+        assert!(
+            !row_only.search_summary.contains("8200"),
+            "Row-scoped finance summary leaked 8200: {}",
+            row_only.search_summary
+        );
+        assert!(
+            !row_only.entities_json.contains("8200"),
+            "Row-scoped finance entities leaked 8200: {}",
+            row_only.entities_json
+        );
+        assert!(
+            db.search_memory_fts("8200", 10).unwrap().is_empty(),
+            "Row-scoped finance FTS leaked 8200!"
+        );
 
         // 2. P1-02 / P0-03: touch_memory_reinforce updates metadata only on active rows, preserves L2 ciphertext,
         //    and NEVER resurrects superseded or forgotten rows!
@@ -1557,6 +1582,16 @@ mod tests {
             assert!(
                 !scrubbed_usd_secondary.contains(bad),
                 "scrub_search_summary_for_v10 USD+secondary leaked '{bad}': {scrubbed_usd_secondary}"
+            );
+        }
+        let scrubbed_fullwidth = crate::text::scrub_search_summary_for_v10_with_scopes(
+            "My pay ～ ９５００ (previously ８２００)",
+            &[],
+        );
+        for bad in ["９５００", "８２００"] {
+            assert!(
+                !scrubbed_fullwidth.contains(bad),
+                "scrub_search_summary_for_v10_with_scopes fullwidth leaked '{bad}': {scrubbed_fullwidth}"
             );
         }
         let truncated_v9_prefix = format!("[finance,{}", "z".repeat(251));

@@ -183,16 +183,37 @@ fn summary_finance_unambiguous_keyword_re() -> &'static Regex {
     })
 }
 
+/// O(N) non-regex horizontal whitespace normalizer (parity with C# & Python):
+/// replaces `\t` with `' '` and collapses runs of `' '` to a single `' '` per line,
+/// while preserving `\r` / `\n` line breaks untouched.
+pub fn collapse_horizontal_whitespace(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_space = false;
+    for ch in input.chars() {
+        if ch == ' ' || ch == '\t' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out
+}
+
 fn summary_has_finance_keyword_context(raw: &str) -> bool {
-    summary_keyword_amount_re().is_match(raw)
-        || summary_finance_unambiguous_keyword_re().is_match(raw)
+    let normalized = collapse_horizontal_whitespace(raw);
+    summary_keyword_amount_re().is_match(&normalized)
+        || summary_finance_unambiguous_keyword_re().is_match(&normalized)
 }
 
 fn summary_finance_standalone_num_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?P<pre>^|[^0-9A-Za-z\-/_])(?P<val>\d[\d,]*\d(?:\.\d+)?)(?P<post>$|[^0-9A-Za-z\-/_])",
+            r"(?P<pre>^|[^\dA-Za-z\-/_])(?P<val>\d[\d,，]*\d(?:[.．]\d+)?)(?P<post>$|[^\dA-Za-z\-/_])",
         )
         .unwrap()
     })
@@ -285,10 +306,15 @@ pub fn filter_canonical_scopes(raw: impl IntoIterator<Item = String>) -> Vec<Str
     out
 }
 
+/// Parses and filters a serialized JSON scope-tag array strictly through `CANONICAL_SCOPE_TAGS`.
+pub fn parse_canonical_scope_tags(scope_tags_json: &str) -> Vec<String> {
+    let parsed = serde_json::from_str::<Vec<String>>(scope_tags_json).unwrap_or_default();
+    filter_canonical_scopes(parsed)
+}
+
 /// Filters a serialized JSON scope-tag array strictly through `CANONICAL_SCOPE_TAGS`.
 pub fn filter_canonical_scope_tags_json(scope_tags_json: &str) -> String {
-    let parsed = serde_json::from_str::<Vec<String>>(scope_tags_json).unwrap_or_default();
-    let filtered = filter_canonical_scopes(parsed);
+    let filtered = parse_canonical_scope_tags(scope_tags_json);
     serde_json::to_string(&filtered).unwrap_or_else(|_| r#"["general"]"#.to_string())
 }
 
@@ -303,9 +329,17 @@ fn summary_multi_space_re() -> &'static Regex {
 }
 
 /// Re-scrubs legacy encrypted `memory_items.search_summary` during Schema v9 -> v10 migration
-/// so previously missed unit-less/range finance amounts, legacy free-text bracketed scope prefixes
-/// (e.g. `[finance,orchidmarker]`), and PII are stripped BEFORE recomputing `entities_json` and `memory_fts`.
+/// (without row-level scopes). Prefer `scrub_search_summary_for_v10_with_scopes` when row `scope_tags`
+/// are available so finance-scoped summaries without a `[finance]` bracket prefix also scrub secondary amounts.
 pub fn scrub_search_summary_for_v10(summary: &str) -> String {
+    scrub_search_summary_for_v10_with_scopes(summary, &[])
+}
+
+/// Re-scrubs legacy encrypted `memory_items.search_summary` during Schema v9 -> v10 migration
+/// (and encrypted sync imports) so previously missed unit-less/range/fullwidth/secondary finance amounts,
+/// legacy free-text bracketed scope prefixes (e.g. `[finance,orchidmarker]`), and PII are stripped
+/// BEFORE recomputing `entities_json` and `memory_fts`.
+pub fn scrub_search_summary_for_v10_with_scopes(summary: &str, row_scopes: &[String]) -> String {
     if summary.trim().is_empty() {
         return String::new();
     }
@@ -328,10 +362,18 @@ pub fn scrub_search_summary_for_v10(summary: &str) -> String {
         text = text[whole_end..].to_string();
     }
 
+    // Evaluate finance context on the raw post-prefix body BEFORE phone/currency rules run
+    // (so 10-digit amounts like "USD 1000000000" cannot mask out keyword context before secondary scrubbing).
+    let force_finance_context = summary_has_finance_keyword_context(&text)
+        || preserved_scopes.iter().any(|s| s == "finance")
+        || row_scopes
+            .iter()
+            .any(|s| s.trim().eq_ignore_ascii_case("finance"));
+
     if text.contains('@') {
         text = summary_email_re().replace_all(&text, " ").into_owned();
     }
-    if text.bytes().any(|b| b.is_ascii_digit()) {
+    if text.chars().any(|c| c.is_numeric()) {
         text = summary_cn_phone_re()
             .replace_all(&text, |caps: &regex::Captures<'_>| {
                 format!("{} {}", &caps["pre"], &caps["post"])
@@ -364,11 +406,8 @@ pub fn scrub_search_summary_for_v10(summary: &str) -> String {
             })
             .into_owned();
     }
-    // Evaluate finance-keyword context BEFORE currency-prefixed replacement so "My pay is USD 9500 (previously 8200)"
-    // scrubs BOTH USD 9500 AND 8200; also scrub standalone numbers when legacy bracketed scope contained "finance"
-    // (e.g. legacy v9 "[finance] My pay is (previously 8200)").
-    if text.bytes().any(|b| b.is_ascii_digit()) {
-        let has_finance_kw = summary_has_finance_keyword_context(&text);
+    // Check `is_numeric()` (NOT ASCII-only `is_ascii_digit()`) so fullwidth digits (`０-９`) are never skipped!
+    if text.chars().any(|c| c.is_numeric()) {
         for _ in 0..4 {
             let next = summary_amount_prefix_code_re()
                 .replace_all(&text, |caps: &regex::Captures<'_>| {
@@ -396,9 +435,7 @@ pub fn scrub_search_summary_for_v10(summary: &str) -> String {
                 format!(" {}", &caps["post"])
             })
             .into_owned();
-        if (has_finance_kw || preserved_scopes.iter().any(|s| s == "finance"))
-            && text.bytes().any(|b| b.is_ascii_digit())
-        {
+        if force_finance_context && text.chars().any(|c| c.is_numeric()) {
             for _ in 0..4 {
                 let next = summary_finance_standalone_num_re()
                     .replace_all(&text, |caps: &regex::Captures<'_>| {

@@ -724,9 +724,12 @@ impl AssistantDatabase {
                 let mut ins_fts =
                     tx.prepare("INSERT INTO memory_fts(memory_id, content_text) VALUES (?1, ?2)")?;
                 for (id, memory_key, category, raw_summary, status, tier, raw_scopes) in enc_rows {
-                    let scrubbed_summary = crate::text::scrub_search_summary_for_v10(&raw_summary);
-                    let canonical_scopes_json =
-                        crate::text::filter_canonical_scope_tags_json(&raw_scopes);
+                    let canonical_scopes = crate::text::parse_canonical_scope_tags(&raw_scopes);
+                    let canonical_scopes_json = serde_json::to_string(&canonical_scopes)?;
+                    let scrubbed_summary = crate::text::scrub_search_summary_for_v10_with_scopes(
+                        &raw_summary,
+                        &canonical_scopes,
+                    );
                     let entities = if scrubbed_summary.trim().is_empty() {
                         Vec::new()
                     } else {
