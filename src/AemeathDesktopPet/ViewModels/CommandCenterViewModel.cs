@@ -544,7 +544,8 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         AssistantHost host,
         Func<IChatService?>? getChatService = null,
         Func<BackendProcessManager?>? getBackend = null,
-        MemoryService? legacyChatMemory = null)
+        MemoryService? legacyChatMemory = null,
+        VoiceAssistantSessionService? voiceSessionOverride = null)
     {
         _host = host;
         _getChatService = getChatService ?? (() => null);
@@ -561,7 +562,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         _knowledge = _host.Knowledge;
         _connectors = _host.Connectors;
         _contextCapture = _host.ContextCapture;
-        _voiceSession = _host.VoiceSession;
+        _voiceSession = voiceSessionOverride ?? _host.VoiceSession;
         _sidecar = _host.Sidecar;
 
         _selectedProfileTag = _host.Config.Config.ExecutionProfile;
@@ -1090,7 +1091,8 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
                         assistantVm.Content += chunk;
                     });
                 },
-                threadId: activeThread.Id);
+                threadId: activeThread.Id,
+                forceIncognito: turnIsIncognito);
             sw.Stop();
 
             var providerLabel = ResolveProviderLabel(resp, effectiveChat);
@@ -1710,37 +1712,79 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
 
     // --- Real-Time Voice Commands ---
 
+    private ConversationThreadRecord? _voiceRecordingThread;
+    private bool _voiceRecordingWasIncognito;
+
     public async Task ToggleVoiceListeningAsync()
     {
-        if (_host.VoiceSession.State == VoiceSessionState.Listening)
+        if (_voiceSession.State == VoiceSessionState.Listening)
         {
-            // V8.1.1 P0-04 & B2: Capture activeThread AND incognito state BEFORE awaiting voice processing
-            // so switching threads mid-transcription can NEVER misroute incognito voice output into a normal thread!
-            if (_selectedThread == null)
-                StartNewConversation("General Assistant");
-            var activeThread = _selectedThread!;
-            var wasIncognito = activeThread.IsIncognito || _host.Coordinator.IsThreadIncognito(activeThread.Id);
-            var threadHistory = _host.Database.ListConversationMessages(activeThread.Id, limit: 20)
-                .Select(m => new ChatMessage(m.Role, !string.IsNullOrWhiteSpace(m.LlmSafeContent) ? m.LlmSafeContent : m.Content))
-                .ToList();
-            var result = await _host.VoiceSession.StopListeningAndProcessAsync(
-                _host.Sidecar.CreateLiveChatService(threadId: activeThread.Id) ?? _getChatService(),
-                threadHistory,
-                threadId: activeThread.Id);
-            ApplyVoiceResultToConversation(result, activeThread, wasIncognito);
+            // V8.1.1 P0-04 & B2: Use the thread and incognito flag captured at StartListening() time
+            // (fallback to current selection only if somehow uncaptured), and clear in finally so
+            // switching threads BEFORE Stop OR toggling incognito OFF during STT can NEVER misroute
+            // or downgrade incognito voice turns!
+            ConversationThreadRecord activeThread;
+            bool wasIncognito;
+            try
+            {
+                if (_voiceRecordingThread != null)
+                {
+                    activeThread = _voiceRecordingThread;
+                    wasIncognito = _voiceRecordingWasIncognito
+                        || activeThread.IsIncognito
+                        || _host.Coordinator.IsThreadIncognito(activeThread.Id);
+                }
+                else
+                {
+                    if (_selectedThread == null)
+                        StartNewConversation("General Assistant");
+                    activeThread = _selectedThread!;
+                    wasIncognito = activeThread.IsIncognito || _host.Coordinator.IsThreadIncognito(activeThread.Id);
+                }
+
+                var threadHistory = _host.Database.ListConversationMessages(activeThread.Id, limit: 20)
+                    .Select(m => new ChatMessage(m.Role, !string.IsNullOrWhiteSpace(m.LlmSafeContent) ? m.LlmSafeContent : m.Content))
+                    .ToList();
+                var result = await _voiceSession.StopListeningAndProcessAsync(
+                    _host.Sidecar.CreateLiveChatService(threadId: activeThread.Id) ?? _getChatService(),
+                    threadHistory,
+                    threadId: activeThread.Id,
+                    forceIncognito: wasIncognito);
+                ApplyVoiceResultToConversation(result, activeThread, wasIncognito);
+            }
+            finally
+            {
+                _voiceRecordingThread = null;
+                _voiceRecordingWasIncognito = false;
+            }
             return;
         }
 
-        if (_host.VoiceSession.StartListening())
+        if (_selectedThread == null)
+            StartNewConversation("General Assistant");
+        var capturedThread = _selectedThread!;
+        var capturedIncognito = capturedThread.IsIncognito || _host.Coordinator.IsThreadIncognito(capturedThread.Id);
+
+        if (_voiceSession.StartListening())
+        {
+            _voiceRecordingThread = capturedThread;
+            _voiceRecordingWasIncognito = capturedIncognito;
             StatusNotice = "Listening via microphone... Click 'Stop & Send' when finished.";
+        }
         else
-            StatusNotice = _host.VoiceSession.LastError;
+        {
+            _voiceRecordingThread = null;
+            _voiceRecordingWasIncognito = false;
+            StatusNotice = _voiceSession.LastError;
+        }
         RefreshAudit();
     }
 
     public void StopVoice()
     {
-        _host.VoiceSession.Interrupt();
+        _voiceRecordingThread = null;
+        _voiceRecordingWasIncognito = false;
+        _voiceSession.Interrupt();
         StatusNotice = "Voice interaction interrupted.";
         RefreshAudit();
     }

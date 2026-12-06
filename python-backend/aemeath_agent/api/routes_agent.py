@@ -5,7 +5,7 @@ import logging
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver
 from sse_starlette.sse import EventSourceResponse
@@ -140,10 +140,13 @@ def _resolve_request_flags(request: AgentRequest) -> tuple[bool, bool, str, bool
     ctx = request.context or {}
     is_incognito = bool(request.is_incognito or ctx.get("is_incognito", False))
     is_work_mode = bool(request.is_work_mode or ctx.get("is_work_mode", False))
-    destination = (
-        str(request.destination or ctx.get("destination") or "cloud_llm").strip().lower()
-        or "cloud_llm"
+    explicit_dest = (
+        request.destination
+        if "destination" in request.model_fields_set and (request.destination or "").strip()
+        else None
     )
+    raw_dest = explicit_dest or ctx.get("destination") or request.destination or "cloud_llm"
+    destination = str(raw_dest).strip().lower() or "cloud_llm"
     tainted = bool(request.tainted or ctx.get("tainted", False))
     return is_incognito, is_work_mode, destination, tainted
 
@@ -156,11 +159,11 @@ def _build_effective_thread_id(
     destination: str = "cloud_llm",
     provider: str | None = None,
 ) -> str:
-    """Partition LangGraph checkpoint keys by incognito, Work Mode, and trust boundary.
+    """Partition LangGraph checkpoint keys by incognito, Work Mode, and active provider.
 
-    Local-Ollama turns (`provider == "ollama"` and `destination == "local_ollama"`) use
-    an isolated `local_ollama::` namespace so switching Ollama -> Cloud never restores
-    unredacted local L2 history into a cloud model.
+    Any turn executed by the local Ollama provider (`active_provider == "ollama"`) ALWAYS
+    uses the isolated `local_ollama::` namespace regardless of request `destination`, so
+    switching Ollama -> Cloud never restores unredacted local history into a cloud model.
     """
     base = (thread_id or "default").strip() or "default"
     if is_incognito:
@@ -169,8 +172,7 @@ def _build_effective_thread_id(
     active_provider = (
         provider.strip().lower() if isinstance(provider, str) else get_agent_provider()
     )
-    norm_dest = (destination or "cloud_llm").strip().lower() or "cloud_llm"
-    is_local_ollama = active_provider == "ollama" and norm_dest == "local_ollama"
+    is_local_ollama = active_provider == "ollama"
 
     if is_work_mode:
         return f"work::local_ollama::{base}" if is_local_ollama else f"work::{base}"
@@ -254,6 +256,15 @@ async def stream_agent(request: AgentRequest) -> EventSourceResponse:
 
     Event types: token, tool_call, tool_result, done, error.
     """
+    is_incognito, is_work_mode, destination, tainted = _resolve_request_flags(request)
+    if _agent is not None and destination == "local_ollama" and get_agent_provider() != "ollama":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Refused: request requires local_ollama destination "
+                "but active Sidecar provider is not ollama."
+            ),
+        )
 
     async def event_generator():
         if _agent is None:
@@ -261,7 +272,6 @@ async def stream_agent(request: AgentRequest) -> EventSourceResponse:
             yield build_sse_payload("done")
             return
 
-        is_incognito, is_work_mode, destination, tainted = _resolve_request_flags(request)
         config = _build_config(
             request.thread_id,
             is_incognito=is_incognito,
@@ -278,22 +288,28 @@ async def stream_agent(request: AgentRequest) -> EventSourceResponse:
 
         active_agent: Any = None
         taint_db_path = _resolve_taint_db_path(_agent)
+        on_taint = (
+            None
+            if is_incognito
+            else (lambda _s: mark_thread_tainted(taint_db_path, effective_thread_id, strict=True))
+        )
         with scoped_request_context(
             thread_id=request.thread_id,
             is_incognito=is_incognito,
             is_work_mode=is_work_mode,
             destination=destination,
             tainted=tainted,
+            on_taint=on_taint,
         ):
-            if not is_incognito:
-                if tainted:
-                    mark_request_tainted("host_request")
-                    mark_thread_tainted(taint_db_path, effective_thread_id)
-                elif is_thread_tainted(taint_db_path, effective_thread_id):
-                    mark_request_tainted("checkpoint_history")
-            elif tainted:
-                mark_request_tainted("host_request")
             try:
+                if not is_incognito:
+                    if tainted:
+                        mark_request_tainted("host_request")
+                    elif is_thread_tainted(taint_db_path, effective_thread_id):
+                        mark_request_tainted("checkpoint_history")
+                elif tainted:
+                    mark_request_tainted("host_request")
+
                 active_agent = _select_agent_for_request(is_incognito=is_incognito)
                 async for mode, chunk in active_agent.astream(
                     input_messages,
@@ -344,6 +360,15 @@ async def invoke_agent(request: AgentRequest) -> AgentResponse:
         )
 
     is_incognito, is_work_mode, destination, tainted = _resolve_request_flags(request)
+    if destination == "local_ollama" and get_agent_provider() != "ollama":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Refused: request requires local_ollama destination "
+                "but active Sidecar provider is not ollama."
+            ),
+        )
+
     config = _build_config(
         request.thread_id,
         is_incognito=is_incognito,
@@ -358,22 +383,28 @@ async def invoke_agent(request: AgentRequest) -> AgentResponse:
 
     active_agent: Any = None
     taint_db_path = _resolve_taint_db_path(_agent)
+    on_taint = (
+        None
+        if is_incognito
+        else (lambda _s: mark_thread_tainted(taint_db_path, effective_thread_id, strict=True))
+    )
     with scoped_request_context(
         thread_id=request.thread_id,
         is_incognito=is_incognito,
         is_work_mode=is_work_mode,
         destination=destination,
         tainted=tainted,
+        on_taint=on_taint,
     ):
-        if not is_incognito:
-            if tainted:
-                mark_request_tainted("host_request")
-                mark_thread_tainted(taint_db_path, effective_thread_id)
-            elif is_thread_tainted(taint_db_path, effective_thread_id):
-                mark_request_tainted("checkpoint_history")
-        elif tainted:
-            mark_request_tainted("host_request")
         try:
+            if not is_incognito:
+                if tainted:
+                    mark_request_tainted("host_request")
+                elif is_thread_tainted(taint_db_path, effective_thread_id):
+                    mark_request_tainted("checkpoint_history")
+            elif tainted:
+                mark_request_tainted("host_request")
+
             active_agent = _select_agent_for_request(is_incognito=is_incognito)
             result = await active_agent.ainvoke(input_messages, config=config)
             messages = result.get("messages", [])

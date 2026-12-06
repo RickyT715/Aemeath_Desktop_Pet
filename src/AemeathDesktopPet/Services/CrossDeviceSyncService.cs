@@ -560,14 +560,16 @@ public sealed class CrossDeviceSyncService
             var localUtc = NormalizeUtc(local.UpdatedAtUtc);
             if (remoteUtc > localUtc || (remoteUtc == localUtc && remote.Revision > local.Revision))
             {
-                // V8.1.1 P1-04: Guarantee monotonic revision bump when overwriting an existing memory's
-                // content/summary/status so concurrent vector workers targeting the old revision abort cleanly!
+                // V8.1.1 P1-04: Guarantee monotonic revision on sync merge:
+                // semantic/privacy/status changes bump strictly above both revisions, and metadata-only
+                // newer updates NEVER decrease local.Revision!
                 var changed = !string.Equals(local.Content ?? "", preparedRemote.Content ?? "", StringComparison.Ordinal)
                               || !string.Equals(local.SearchSummary ?? "", preparedRemote.SearchSummary ?? "", StringComparison.Ordinal)
                               || !string.Equals(local.Status ?? "", preparedRemote.Status ?? "", StringComparison.OrdinalIgnoreCase)
                               || !string.Equals(local.SensitivityTier ?? "", preparedRemote.SensitivityTier ?? "", StringComparison.OrdinalIgnoreCase);
-                if (changed && preparedRemote.Revision <= local.Revision)
-                    preparedRemote.Revision = Math.Max(local.Revision, preparedRemote.Revision) + 1;
+                preparedRemote.Revision = changed
+                    ? Math.Max(local.Revision, preparedRemote.Revision) + 1
+                    : Math.Max(local.Revision, preparedRemote.Revision);
 
                 ops.Add((preparedRemote, IsForgetAction: false, PreventRelearn: remote.PreventRelearn));
                 localById[remote.Id] = preparedRemote;

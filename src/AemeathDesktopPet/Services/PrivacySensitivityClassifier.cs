@@ -18,36 +18,51 @@ public sealed record PrivacyClassificationResult(
 /// </summary>
 public static class PrivacySensitivityClassifier
 {
+    private static readonly TimeSpan RegexMatchTimeout = TimeSpan.FromMilliseconds(250);
+
     private static readonly Regex L3SecretRegex = new(
         @"(?i)(?:密码|口令|银行卡号|信用卡号|身份证号|护照号|社保号|助记词|私钥|秘钥|验证码|支付密码|pin\s*code|password|passcode|api[\s_-]?key|access[\s_-]?token|secret[\s_-]?key|credit[\s_-]?card|debit[\s_-]?card|ssn|social\s+security|passport\s*(?:no|number)|seed\s+phrase|private\s+key|sk-(?:ant-|proj-)?[a-zA-Z0-9_\-]{12,}|AIza[0-9A-Za-z\-_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|github_pat_[A-Za-z0-9_]{22,}|ghp_[A-Za-z0-9]{20,})",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
     private static readonly Regex CandidateCardNumberRegex = new(
         @"(?<!\d)\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4}(?!\d)",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
     private static readonly Regex CandidateCnIdRegex = new(
         @"(?<!\d)\d{17}[\dXx](?!\d)",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
     private static readonly int[] CnIdWeights = { 7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2 };
     private const string CnIdCheckChars = "10X98765432";
 
     private static readonly Regex L2HealthRegex = new(
         @"(?i)(?:过敏|哮喘|糖尿病|高血压|心脏病|胃病|抑郁|焦虑|失眠|体检|病例|诊断|住院|手术|吃药|服药|处方|抑郁症|双相|心理咨询|看医生|医院|诊所|怀孕|生理期|痛经|allergic|allergy|asthma|diabetes|hypertension|medication|prescription|diagnosis|surgery|hospital|therapy|therapist|anxiety|depression|insomnia|medical\s+condition|chronic\s+pain)",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
     private static readonly Regex L2FinanceRegex = new(
-        @"(?i)(?:工资|月薪|年薪|日薪|时薪|薪资|薪水|薪酬|收入|奖金|存款|积蓄|负债|欠款|房贷|车贷|信用卡账单|月预算|预算\s*(?:是|为|约|大约|大概|：|:|=)?\s*\d|资产|股票持仓|理财|报税|税前|税后|salary|income|wages?|compensation|bonus|net\s+worth|savings|debt|mortgage|loan|monthly\s+budget|budget\s*(?:is|of|around|about|at|:|=)?\s*\$?\d|(?:RMB|USD|CNY|¥|￥|\$)\s*\d[\d,]*|\d+(?:\.\d+)?\s*(?:万元|万块|千元|美元))",
-        RegexOptions.Compiled);
+        @"(?i)(?:工资|月薪|年薪|日薪|时薪|薪资|薪水|薪酬|收入|奖金|存款|积蓄|负债|欠款|房贷|车贷|信用卡账单|月预算|"
+        + @"预算(?:[ \t]{0,3}(?:大约是|大概是|约为|大约|大概|左右|是|为|约|有|达|：|:|=|≈|~|[-–—~～至到])){0,3}[ \t]{0,3}(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}\d|"
+        + @"资产|股票持仓|理财|报税|税前|税后|银行账户|"
+        + @"\b(?:salar(?:y|ies)|income|wages?|compensation|bonus(?:es)?|net[ \t]{1,3}worth|savings|debt|mortgage|loans?|monthly[ \t]{1,3}budget)\b|"
+        + @"\bbudgets?(?:[ \t]{0,3}(?:\b(?:is|are|was|were|of|around|about|approx|roughly|at|to)\b\.?|[:=≈~–—-])){0,3}[ \t]{0,3}(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}\d|"
+        + @"(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)[ \t]{0,3}\d(?:,?\d){0,15}|"
+        + @"(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?[ \t]{0,3}(?:万元|万块|千元|美元|欧元|英镑|日元|港币|人民币|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])))",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
     private static readonly Regex L2AddressContactRegex = new(
-        @"(?i)(?:家庭住址|住址|地址是|住在|现居|搬家到|小区|街道|门牌号|手机号|电话号码|联系电话|微信号|身份证|home\s+address|my\s+address|live\s+at\s+\d|live\s+in\s+[\w\s]+(?:street|ave|road|district)|phone\s+number|\b1[3-9]\d{9}\b|\b[\w.+-]+@[\w-]+\.[\w.-]+\b)",
-        RegexOptions.Compiled);
+        @"(?i)(?:家庭住址|住址|地址是|住在|现居|搬家到|小区|街道|门牌号|手机号|电话号码|联系电话|微信号|身份证|home\s+address|my\s+address|live\s+at\s+\d|live\s+in\s+[\w\s]{1,40}(?:street|ave|road|district)|phone\s+number|\b1[3-9]\d{9}\b|\b[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){0,5}\.[A-Za-z]{2,16}\b)",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
     private static readonly Regex L2RelationshipIdentityRegex = new(
         @"(?i)(?:我叫[\u4e00-\u9fffA-Za-z]{2,8}|我姓[\u4e00-\u9fff]|真名(?:叫|是)|本名(?:叫|是)|妻子|丈夫|老婆|老公|伴侣|女朋友|男朋友|前任|父亲|母亲|爸爸|妈妈|女儿|儿子|家人|离婚|吵架|分手|抑郁|难过|压力很大|my\s+(?:real\s+)?name\s+is|my\s+(?:wife|husband|partner|girlfriend|boyfriend|daughter|son|mom|dad|mother|father)|family\s+issue|breakup|divorce)",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
     private static readonly Regex L1PreferenceRegex = new(
         @"(?i)(?:喜欢|不喜欢|讨厌|偏好|习惯|爱吃|不吃|忌口|吃素|清淡|不辣|微辣|重辣|戒糖|无糖|少糖|咖啡|美式|拿铁|奶茶|茶|作息|早起|早睡|熬夜|夜猫子|运动|健身|跑步|游戏|动漫|电影|音乐|看书|猫咪|狗狗|宠物|旅行|旅游|\bprefer\b|\bpreference\b|\bfavorite\b|\bfavourite\b|\blove\s+(?:eating|drinking|playing|listening|watching)\b|\bhate\b|\bdislike\b|\bdon't\s+eat\b|\bvegetarian\b|\bvegan\b|\bspicy\b|\bcoffee\b|\btea\b|\bnight\s+owl\b|\bearly\s+bird\b|\bhobby\b|\bhobbies\b|\bmusic\b|\banime\b|\bgaming\b|\bworkout\b|\bsleep\s+around\b)",
@@ -258,6 +273,35 @@ public static class PrivacySensitivityClassifier
         "hobby", "location", "travel", "shopping", "fitness", "identity",
         "personal", "general"
     };
+
+    private static readonly HashSet<string> CanonicalCategoryAllowlist = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "fact", "preference", "episode", "profile", "constraint",
+        "goal", "skill", "event", "general"
+    };
+
+    /// <summary>
+    /// V8.1.1 Round 3: Restricts persisted proposal/memory category to the fixed canonical allowlist
+    /// so free-text categories from LLM extractors or Sidecar proposals can NEVER leak PII into
+    /// plaintext `pending_memory_proposals.category` or `memory_items.category` columns.
+    /// </summary>
+    public static string NormalizeCanonicalCategory(string? rawCategory)
+    {
+        var normalized = (rawCategory ?? "").Trim().ToLowerInvariant();
+        var mapped = normalized switch
+        {
+            "facts" => "fact",
+            "preferences" => "preference",
+            "episodes" => "episode",
+            "profiles" => "profile",
+            "constraints" => "constraint",
+            "goals" => "goal",
+            "skills" => "skill",
+            "events" => "event",
+            _ => normalized
+        };
+        return CanonicalCategoryAllowlist.Contains(mapped) ? mapped : "fact";
+    }
 
     /// <summary>
     /// V8.1.1 B6: Restricts scope tags to the canonical domain allowlist so free-text tags

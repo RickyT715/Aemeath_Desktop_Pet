@@ -76,7 +76,7 @@ public sealed class AntigravityChatService : IChatService, IDisposable
         _ownsHttp = httpHandler == null;
         _http = httpHandler != null
             ? new HttpClient(httpHandler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(30) }
-            : new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+            : new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }, disposeHandler: true) { Timeout = TimeSpan.FromSeconds(30) };
     }
 
     public bool IsCliAvailable => !string.IsNullOrWhiteSpace(ResolveCliExecutablePath());
@@ -1019,8 +1019,17 @@ public sealed class AntigravityChatService : IChatService, IDisposable
 
     private static string ScrubOutboundBlock(string block, ref int totalRedacted)
     {
+        if (string.IsNullOrEmpty(block))
+            return "";
+
+        // V8.1.1 B5: Run whole-block redaction FIRST so multi-line PEM private keys
+        // (including all interior Base64 lines) are stripped BEFORE line splitting!
+        var normalized = block.Replace("\r\n", "\n");
+        var (wholeRedacted, wholeCount) = ContextCaptureService.RedactSensitiveText(normalized);
+        totalRedacted += wholeCount;
+
         var kept = new List<string>();
-        foreach (var rawLine in block.Replace("\r\n", "\n").Split('\n'))
+        foreach (var rawLine in wholeRedacted.Split('\n'))
         {
             var line = rawLine.TrimEnd();
             if (string.IsNullOrWhiteSpace(line))

@@ -191,7 +191,7 @@ async def extract_memories(request: MemoryExtractRequest) -> MemoryExtractRespon
         ExtractedFact(
             fact=f.get("fact", ""),
             confidence=float(f.get("confidence", 0.5)),
-            category=f.get("category", "general"),
+            category=str(f.get("category") or "general"),
         )
         for f in parsed.get("facts", [])
         if f.get("fact")
@@ -204,6 +204,7 @@ async def extract_memories(request: MemoryExtractRequest) -> MemoryExtractRespon
         from aemeath_agent.agent.request_context import scoped_request_context
         from aemeath_agent.tools.save_memory import (
             _is_canonical_data_dir_configured,
+            _normalize_canonical_category,
             _resolve_assistant_db,
             _sync_to_canonical_db_detailed_async,
         )
@@ -219,7 +220,13 @@ async def extract_memories(request: MemoryExtractRequest) -> MemoryExtractRespon
                     f.fact, f.category, source="extract"
                 )
                 if res.allowed_for_plain_cache:
-                    filtered_facts.append(f)
+                    filtered_facts.append(
+                        ExtractedFact(
+                            fact=f.fact,
+                            confidence=f.confidence,
+                            category=_normalize_canonical_category(f.category),
+                        )
+                    )
             facts = filtered_facts
 
             filtered_prefs = []
@@ -734,28 +741,37 @@ async def forget_memories(request: MemoryForgetRequest) -> MemoryForgetResponse:
         from aemeath_agent.agent.memory_store import get_memory_store
 
         store = get_memory_store()
-        keys_to_delete: list[tuple[tuple[str, ...], str]] = []
+        load_err = getattr(store, "load_error", None)
+        if isinstance(load_err, str) and load_err.strip():
+            reload_fn = getattr(store, "reload", None)
+            if callable(reload_fn):
+                reload_fn()
+            load_err = getattr(store, "load_error", None)
+        if isinstance(load_err, str) and load_err.strip():
+            errors.append(f"memory_store: load_failed ({load_err.strip()})")
+        else:
+            keys_to_delete: list[tuple[tuple[str, ...], str]] = []
 
-        for namespace, items in store._data.items():
-            for key, item in items.items():
-                val = item.value or {}
-                content = str(val.get("content", ""))
-                val_mem_id = str(val.get("memory_id", ""))
-                val_hash = str(val.get("content_hash", "")).lower()
-                computed_hash = _compute_content_hash(content) if content else ""
+            for namespace, items in store._data.items():
+                for key, item in items.items():
+                    val = item.value or {}
+                    content = str(val.get("content", ""))
+                    val_mem_id = str(val.get("memory_id", ""))
+                    val_hash = str(val.get("content_hash", "")).lower()
+                    computed_hash = _compute_content_hash(content) if content else ""
 
-                matched = False
-                if target_id and (key == target_id or val_mem_id == target_id):
-                    matched = True
-                elif target_hash and (val_hash == target_hash or computed_hash == target_hash):
-                    matched = True
+                    matched = False
+                    if target_id and (key == target_id or val_mem_id == target_id):
+                        matched = True
+                    elif target_hash and (val_hash == target_hash or computed_hash == target_hash):
+                        matched = True
 
-                if matched:
-                    keys_to_delete.append((namespace, key))
+                    if matched:
+                        keys_to_delete.append((namespace, key))
 
-        for ns, k in keys_to_delete:
-            store.delete(ns, k)
-            deleted += 1
+            for ns, k in keys_to_delete:
+                store.delete(ns, k)
+                deleted += 1
     except Exception as exc:
         logger.exception("Failed to delete from persistent store")
         errors.append(f"memory_store: {type(exc).__name__}")

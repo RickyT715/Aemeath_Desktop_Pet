@@ -34,7 +34,7 @@ public class ProxyApiService : IChatService, IDisposable
         var baseUri = Uri.TryCreate(rawUrl, UriKind.Absolute, out var parsed)
             ? parsed
             : new Uri("http://localhost:42069");
-        _http = new HttpClient
+        _http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }, disposeHandler: true)
         {
             BaseAddress = baseUri,
             Timeout = TimeSpan.FromSeconds(30)

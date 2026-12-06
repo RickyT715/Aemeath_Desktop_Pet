@@ -214,7 +214,7 @@ public sealed class OpenAiToolCallingClient : IToolCallingModelClient, IDisposab
         _ownsHttp = httpHandler == null;
         _http = httpHandler != null
             ? new HttpClient(httpHandler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(60) }
-            : new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+            : new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }, disposeHandler: true) { Timeout = TimeSpan.FromSeconds(60) };
     }
 
     public async Task<AgentModelTurnResult> CompleteWithToolsAsync(

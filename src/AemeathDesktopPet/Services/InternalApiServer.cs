@@ -382,6 +382,33 @@ public class InternalApiServer : IDisposable
         }, JsonOpts);
     }
 
+    private const int MaxProposalBodyBytes = 64 * 1024;
+
+    private static async Task<(string? Body, bool TooLarge)> ReadBoundedBodyAsync(
+        HttpListenerRequest request,
+        int maxBytes)
+    {
+        if (request.ContentLength64 > maxBytes)
+            return (null, true);
+
+        using var ms = new MemoryStream();
+        var buffer = new byte[4096];
+        var totalRead = 0;
+        while (true)
+        {
+            var toRead = Math.Min(buffer.Length, (maxBytes + 1) - totalRead);
+            var read = await request.InputStream.ReadAsync(buffer.AsMemory(0, toRead)).ConfigureAwait(false);
+            if (read <= 0)
+                break;
+            totalRead += read;
+            if (totalRead > maxBytes)
+                return (null, true);
+            ms.Write(buffer, 0, read);
+        }
+
+        return (Encoding.UTF8.GetString(ms.ToArray()), false);
+    }
+
     /// <summary>
     /// V8.1.1 P0-05: Authenticated host endpoint for Sidecar L2 memory proposals.
     /// Fail-closed: requires host MemoryCryptoService so every queued L2 proposal is stored
@@ -397,8 +424,12 @@ public class InternalApiServer : IDisposable
             }, JsonOpts));
         }
 
-        using var reader = new StreamReader(request.InputStream, Encoding.UTF8);
-        var body = await reader.ReadToEndAsync().ConfigureAwait(false);
+        var (body, tooLarge) = await ReadBoundedBodyAsync(request, MaxProposalBodyBytes).ConfigureAwait(false);
+        if (tooLarge)
+        {
+            return (413, JsonSerializer.Serialize(new { error = "payload_too_large" }, JsonOpts));
+        }
+
         JsonDocument doc;
         try
         {
@@ -422,14 +453,11 @@ public class InternalApiServer : IDisposable
             var rawCat = doc.RootElement.TryGetProperty("category", out var catProp) && catProp.ValueKind == JsonValueKind.String
                 ? (catProp.GetString() ?? "fact").Trim().ToLowerInvariant()
                 : "fact";
-            var category = rawCat switch
-            {
-                "facts" => "fact",
-                "preferences" => "preference",
-                "episodes" => "episode",
-                "" => "fact",
-                _ => rawCat
-            };
+
+            // V8.1.1 Round 3: Normalize persisted category against strict canonical allowlist
+            // AFTER running sensitivity classification on rawCat so secret/health/finance hints still
+            // escalate sensitivity while free-text PII can NEVER be stored in `category`!
+            var category = PrivacySensitivityClassifier.NormalizeCanonicalCategory(rawCat);
 
             var rawTags = new List<string>();
             if (doc.RootElement.TryGetProperty("tags", out var tagsProp) && tagsProp.ValueKind == JsonValueKind.Array)
@@ -450,7 +478,7 @@ public class InternalApiServer : IDisposable
             var scopes = PrivacySensitivityClassifier.FilterCanonicalScopes(rawTags);
 
             // Re-classify on the authoritative host before queuing; L3 vault secrets are never queued
-            var cls = PrivacySensitivityClassifier.Classify(rawContent, category, explicitTier: null);
+            var cls = PrivacySensitivityClassifier.Classify(rawContent, rawCat, explicitTier: null);
             if (cls.Tier == Models.MemorySensitivityTier.L3_VaultSecret)
             {
                 return (200, JsonSerializer.Serialize(new

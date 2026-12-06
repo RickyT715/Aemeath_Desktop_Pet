@@ -46,7 +46,12 @@ def reset_tainted_threads_cache() -> None:
     _in_memory_tainted_threads.clear()
 
 
-def mark_thread_tainted(db_path: str | Path | None, thread_id: str) -> None:
+def mark_thread_tainted(
+    db_path: str | Path | None,
+    thread_id: str,
+    *,
+    strict: bool = False,
+) -> None:
     """Persist a tainted checkpoint thread_id in agent_state.db (with in-memory fallback)."""
     clean_tid = (thread_id or "").strip()
     if not clean_tid:
@@ -79,6 +84,8 @@ def mark_thread_tainted(db_path: str | Path | None, thread_id: str) -> None:
             "Failed to persist tainted thread state to %s; retaining in-memory fallback",
             norm_db,
         )
+        if strict:
+            raise
     finally:
         if conn is not None:
             conn.close()
@@ -127,9 +134,14 @@ def is_thread_tainted(db_path: str | Path | None, thread_id: str) -> bool:
             conn.close()
 
 
-async def amark_thread_tainted(db_path: str | Path | None, thread_id: str) -> None:
+async def amark_thread_tainted(
+    db_path: str | Path | None,
+    thread_id: str,
+    *,
+    strict: bool = False,
+) -> None:
     """Async wrapper around mark_thread_tainted."""
-    mark_thread_tainted(db_path, thread_id)
+    mark_thread_tainted(db_path, thread_id, strict=strict)
 
 
 async def ais_thread_tainted(db_path: str | Path | None, thread_id: str) -> bool:
@@ -156,7 +168,7 @@ async def create_checkpointer(db_path: str) -> AsyncSqliteSaver:
 
 
 async def close_checkpointer() -> None:
-    """Close the active checkpointer SQLite connection and clear in-memory taint fallback."""
+    """Close the active checkpointer SQLite connection without clearing in-memory taint fallback."""
     global _active_conn, _active_db_path
     try:
         if _active_conn is not None:
@@ -164,4 +176,3 @@ async def close_checkpointer() -> None:
     finally:
         _active_conn = None
         _active_db_path = None
-        _in_memory_tainted_threads.clear()

@@ -14,53 +14,89 @@ namespace AemeathDesktopPet.Services;
 /// </summary>
 public static class ReversiblePseudonymizer
 {
+    private static readonly TimeSpan RegexMatchTimeout = TimeSpan.FromMilliseconds(250);
+
     private static readonly Regex EmailRegex = new(
-        @"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9.-])",
-        RegexOptions.Compiled);
+        @"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,5}\.[A-Za-z]{2,16}(?![A-Za-z0-9.-])",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
     private static readonly Regex CnPhoneRegex = new(
         @"(?<!\d)1[3-9]\d{9}(?!\d)",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
     private static readonly Regex IntlPhoneRegex = new(
         @"(?<!\d)(?:\+\d{1,3}[-\s]?)?\(?\d{3}\)?[-\s]?\d{3,4}[-\s]?\d{4}(?!\d)",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
     // Chinese name introduced by explicit cue: 我叫林晓明 / 妻子叫王芳 / 朋友李华
     private static readonly Regex CnIntroducedNameRegex = new(
         @"(?<prefix>(?:我叫|真名叫|真名是|本名叫|本名是|名字叫|名字是|妻子叫|老婆叫|丈夫叫|老公叫|伴侣叫|朋友叫|医生叫|联系人(?:是|叫)?))(?<name>[\u4e00-\u9fff]{2,4})",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
     // English name introduced by explicit cue: My name is Alice Chen / Dr. John Smith
     private static readonly Regex EnIntroducedNameRegex = new(
-        @"(?<prefix>(?i:(?:my\s+(?:real\s+)?name\s+is|called|wife\s+is|husband\s+is|doctor\s+is|dr\.?))\s+)(?<name>[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)",
-        RegexOptions.Compiled);
+        @"(?<prefix>(?i:(?:my\s{1,3}(?:real\s{1,3})?name\s{1,3}is|called|wife\s{1,3}is|husband\s{1,3}is|doctor\s{1,3}is|dr\.?))\s{1,3})(?<name>[A-Z][a-z]{1,32}(?:\s[A-Z][a-z]{1,32})?)",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
     // Chinese district/street address: 朝阳区建国路88号 / 上海市浦东新区世纪大道100号 / 住在阳光花园3栋
     private static readonly Regex CnAddressRegex = new(
         @"(?:[\u4e00-\u9fff]{2,6}(?:省|市))?[\u4e00-\u9fff]{2,8}(?:区|县|镇|街道)[\u4e00-\u9fff0-9\-]{2,24}(?:路|街|道|巷|小区|花园|大厦|广场|苑|号|栋|单元|室)?|(?<=住在)[\u4e00-\u9fff0-9\-]{3,20}(?:小区|花园|路|街|号|栋|区|市)?",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
     // English street address: 123 Main Street / 450 Park Ave
     private static readonly Regex EnAddressRegex = new(
-        @"\b\d{1,5}\s+[A-Z][A-Za-z0-9.\s]{2,28}\b(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Way|Court|Ct)\.?\b",
-        RegexOptions.Compiled);
+        @"\b\d{1,5}\s{1,3}[A-Z][A-Za-z0-9.\s]{2,28}\b(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Way|Court|Ct)\.?\b",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
-    // Unit-less or shorthand monetary amounts (including ranges like "月薪 35000-45000", "salary 35000 to 45000")
+    private const string AmountCurrencyPrefixOpt = @"(?:(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|\$|¥|￥|€|£)[ \t]{0,3})?";
+    private const string AmountNumberCore = @"(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?";
+    private const string AmountUnitSuffixOpt = @"(?:[ \t]{0,2}(?:[kKmMwW](?![A-Za-z])|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|英镑|日元|港币|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])))?";
+
+    // Unit-less or shorthand monetary amounts (including ranges like "月薪 35000-45000", "salary 35000 to 45000",
+    // filler verbs like "salary was 35000", and legacy v9 range remnants like "月薪 到 45000" / "salary to 45000")
     // following all salary/income/budget/finance keywords classified as L2 by PrivacySensitivityClassifier.
     private static readonly Regex KeywordAmountRegex = new(
-        @"(?<prefix>(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|预算|奖金|存款|积蓄|房贷|车贷|负债|欠款|信用卡账单|资产|股票持仓|理财|报税|税前|税后|\bnet\s+worth\b|\bsalary\b|\bincome\b|\bbudget\b|\bwages?\b|\bpay\b|\bcompensation\b|\bbonus\b|\bsavings\b|\bmortgage\b|\bdebt\b|\bloans?\b)(?:\s*(?:是|为|约|大约|大概|大概是|约为|左右|：|:|=|≈|~|\b(?:is|of|around|about|at)\b)){0,3}\s*)(?<amount>(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kKmMwW]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|RMB|USD|CNY))?(?:\s*(?:[-~～–—至到]|\bto\b)\s*(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kKmMwW]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|RMB|USD|CNY))?)?)",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        @"(?<prefix>(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|预算|奖金|存款|积蓄|房贷|车贷|负债|欠款|信用卡账单|资产|股票持仓|理财|报税|税前|税后|银行账户|"
+        + @"\bnet[ \t]{1,3}worth\b|\bsalar(?:y|ies)\b|\bincome\b|\bbudgets?\b|\bwages?\b|\bpay\b|\bcompensation\b|\bbonus(?:es)?\b|\bsavings\b|\bmortgage\b|\bdebt\b|\bloans?\b)"
+        + @"(?:[ \t]{0,3}(?:大约是|大概是|约为|大约|大概|左右|是|为|约|有|达|：|:|=|≈|~|[-–—~～至到]|\b(?:is|are|was|were|of|around|about|approx|roughly|at|to)\b\.?)){0,4}[ \t]{0,3})"
+        + @"(?<amount>"
+        + AmountCurrencyPrefixOpt + AmountNumberCore + AmountUnitSuffixOpt
+        + @"(?:[ \t]{0,2}(?:[-~～–—至到]|\bto\b)[ \t]{0,2}"
+        + AmountCurrencyPrefixOpt + AmountNumberCore + AmountUnitSuffixOpt
+        + @")?)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase,
+        RegexMatchTimeout);
 
     // Monetary amounts (preserve prefix label like "月预算", replace exact number + currency)
     private static readonly Regex AmountRegex = new(
-        @"(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s*(?:万元|万块|千元|元|块钱|人民币|美元|RMB|USD|CNY))",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        @"(?:(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|\$|¥|￥|€|£)[ \t]{0,3}\d(?:,?\d){0,15}(?:\.\d{1,4})?"
+        + @"(?:[ \t]{0,2}(?:万元|万块|千元|块钱|万|千|元|块|[kKmMwW](?![A-Za-z])))?|"
+        + @"(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?[ \t]{0,3}(?:万元|万块|千元|元|块钱|人民币|美元|欧元|英镑|日元|港币|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])))",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase,
+        RegexMatchTimeout);
 
     // Specific hospital / bank / company proper nouns
     private static readonly Regex CnOrgRegex = new(
         @"[\u4e00-\u9fff]{2,10}(?:医院|诊所|银行|有限公司|股份有限公司|集团)",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
+
+    private static readonly Regex PlaceholderStripRegex = new(
+        @"\[(?:PERSON|ADDRESS|AMOUNT|CONTACT|ORG)_\d{1,6}\]",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
+
+    private static readonly Regex MultiSpaceCollapseRegex = new(
+        @"\s{2,}",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
     public static string Pseudonymize(string plaintext, PseudonymMap map)
     {
@@ -100,8 +136,8 @@ public static class ReversiblePseudonymizer
         var scrubbed = Pseudonymize(plaintext, tempMap);
 
         // Strip placeholder brackets so FTS/vector index keeps pure semantic terms without leaking identifiers
-        scrubbed = Regex.Replace(scrubbed, @"\[(?:PERSON|ADDRESS|AMOUNT|CONTACT|ORG)_\d+\]", " ", RegexOptions.Compiled);
-        scrubbed = Regex.Replace(scrubbed, @"\s{2,}", " ", RegexOptions.Compiled).Trim();
+        scrubbed = PlaceholderStripRegex.Replace(scrubbed, " ");
+        scrubbed = MultiSpaceCollapseRegex.Replace(scrubbed, " ").Trim();
 
         var scopePrefix = scopes.Count > 0 ? $"[{string.Join(",", scopes)}] " : "";
         var summary = $"{scopePrefix}{scrubbed}".Trim();

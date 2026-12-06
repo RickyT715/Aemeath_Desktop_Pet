@@ -32,7 +32,12 @@ internal class GptSovitsTtsProvider : ITtsProvider
     {
         _getConfig = getConfig;
         _ownsHttp = httpClient == null;
-        _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+        _http = httpClient ?? new HttpClient(
+            new HttpClientHandler { AllowAutoRedirect = false },
+            disposeHandler: true)
+        {
+            Timeout = TimeSpan.FromSeconds(60)
+        };
     }
 
     public async Task<byte[]?> SynthesizeAsync(string text, CancellationToken ct)

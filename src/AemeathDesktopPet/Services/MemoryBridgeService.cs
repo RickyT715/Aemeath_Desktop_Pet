@@ -82,7 +82,7 @@ public class MemoryBridgeService : IDisposable
     {
         var client = _httpHandler != null
             ? new HttpClient(_httpHandler, disposeHandler: false)
-            : new HttpClient();
+            : new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }, disposeHandler: true);
         client.Timeout = timeout;
         return client;
     }

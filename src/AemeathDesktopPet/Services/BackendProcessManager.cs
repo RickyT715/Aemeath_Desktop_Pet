@@ -323,6 +323,11 @@ public class BackendProcessManager : IDisposable
         if (!IsReady && !IsLive)
             return false;
 
+        // V8.1.1 NEW-1: Invalidate cached local-Ollama status BEFORE pushing /config/sync
+        // so concurrent turns fail closed as CloudLlm until /health confirms the rebuilt provider.
+        EffectiveProvider = "none";
+        EffectiveLlmBaseUrl = "";
+
         try
         {
             var payload = new

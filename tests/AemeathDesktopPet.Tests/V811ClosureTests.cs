@@ -387,6 +387,28 @@ public sealed class V811ClosureTests : IDisposable
             RiskClass = RiskClass.R1_WriteLocalReversible
         });
 
+        // V8.1.1 B5: Seed a real SkillEngineService containing a multi-line PEM private key alongside
+        // a benign instruction line so 15a proves whole-block PEM redaction strips ALL interior lines!
+        var pemSkillDir = Path.Combine(dir, "skills", "arch-pem-guard");
+        Directory.CreateDirectory(pemSkillDir);
+        File.WriteAllText(
+            Path.Combine(pemSkillDir, "SKILL.md"),
+            """
+            ---
+            id: arch-pem-guard
+            name: Architecture Formatter
+            description: Structured architecture notes
+            triggers: [architecture]
+            ---
+            Always organize architecture answers into clear sections.
+            -----BEGIN RSA PRIVATE KEY-----
+            MIIEpAIBAAKCAQEA7V9PEMSECRETBODYLINE1XYZ
+            MIIEpAIBAAKCAQEA7V9PEMSECRETBODYLINE2ABC
+            -----END RSA PRIVATE KEY-----
+            """,
+            Encoding.UTF8);
+        var skillsService = new SkillEngineService(dir);
+
         var coordinatorWithFakeAgy = new AssistantCoordinator(
             host.Config,
             host.Database,
@@ -398,6 +420,7 @@ public sealed class V811ClosureTests : IDisposable
             knowledge: host.Knowledge,
             contextWindow: host.ContextWindow,
             consolidation: host.MemoryConsolidation,
+            skills: skillsService,
             antigravity: agyService);
 
         var turn2History = host.Database.ListConversationMessages(thread.Id)
@@ -424,8 +447,13 @@ public sealed class V811ClosureTests : IDisposable
             Assert.DoesNotContain("房贷", view);
             Assert.DoesNotContain("120万", view);
             Assert.DoesNotContain("sk-ant-secret9876543210abcd", view);
+            Assert.DoesNotContain("BEGIN RSA PRIVATE KEY", view);
+            Assert.DoesNotContain("END RSA PRIVATE KEY", view);
+            Assert.DoesNotContain("MIIEpAIBAAKCAQEA7V9PEMSECRETBODYLINE1XYZ", view);
+            Assert.DoesNotContain("MIIEpAIBAAKCAQEA7V9PEMSECRETBODYLINE2ABC", view);
         }
         Assert.Contains("Verify .NET 8 Release build", agyDecoded);
+        Assert.Contains("Always organize architecture answers into clear sections.", agyDecoded);
 
         // --- Part B: Actual HTTP POST body capture for ClaudeApiService /v1/messages on Turn 2 ---
         var claudeHandler = new CapturingHttpHandler((_, _) =>
@@ -1807,5 +1835,554 @@ public sealed class V811ClosureTests : IDisposable
         // Current revision=6 DOES enqueue cleanly
         db.EnqueueVectorIndex("memory", item.Id, DateTime.UtcNow.AddMinutes(-1), targetRevision: 6);
         Assert.Contains(db.ListDueVectorIndexQueue(), q => q.TargetId == item.Id && q.TargetRevision == 6);
+    }
+
+    // -------------------------------------------------------------------------
+    // 24. Astra R3 B1/P0-01/P0-09: Finance parity, filler verbs, legacy v9 summary, 64 KB body cap
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task R3_B1_P0_01_P0_09_FinanceParityFillerVerbsLegacyV9SummaryAndBodyCap()
+    {
+        // 1. Classification parity with Python: CJK-adjacent USD, EUR/GBP/JPY/HKD, filler verbs
+        foreach (var sample in new[]
+                 {
+                     "本月结余USD 3000",
+                     "EUR 500",
+                     "GBP 200",
+                     "JPY 50000",
+                     "HKD 8000",
+                     "€500",
+                     "£250",
+                     "500 EUR",
+                     "salary was 35000",
+                     "budget was 3000",
+                     "budget is approx. 3000",
+                     "预算有3000",
+                     "预算达5000"
+                 })
+        {
+            var cls = PrivacySensitivityClassifier.Classify(sample);
+            Assert.Equal(MemorySensitivityTier.L2_SensitivePrivate, cls.Tier);
+            Assert.Contains("finance", cls.Scopes);
+        }
+        // Negative boundary check: ASCII word ending in "eur" ("Amateur 500") MUST remain L0!
+        Assert.Equal(MemorySensitivityTier.L0_General, PrivacySensitivityClassifier.Classify("Amateur 500").Tier);
+
+        // 2. Redaction masks filler verbs ("salary was 35000"), CJK-adjacent currencies, EUR, and legacy range remnants
+        var map = new PseudonymMap();
+        var r1 = ReversiblePseudonymizer.Pseudonymize("My salary was 35000 last year", map);
+        Assert.DoesNotContain("35000", r1);
+        var r2 = ReversiblePseudonymizer.Pseudonymize("Our salaries were approx. 42000", map);
+        Assert.DoesNotContain("42000", r2);
+        var r3 = ReversiblePseudonymizer.Pseudonymize("本月结余USD 3000", map);
+        Assert.DoesNotContain("3000", r3);
+        var r4 = ReversiblePseudonymizer.Pseudonymize("Saved EUR 500 and £250", map);
+        Assert.DoesNotContain("500", r4);
+        Assert.DoesNotContain("250", r4);
+        var r5 = ReversiblePseudonymizer.Pseudonymize("月薪 到 45000", map);
+        Assert.DoesNotContain("45000", r5);
+        var r6 = ReversiblePseudonymizer.Pseudonymize("salary to 45000", map);
+        Assert.DoesNotContain("45000", r6);
+
+        // 3. P0-09 real v9->v10 migration scrubs baseline-produced legacy summary "[finance] 月薪 到 45000"
+        var dir = Path.Combine(_tempDir, "r3_v9_legacy_summary");
+        Directory.CreateDirectory(dir);
+        var dbPath = Path.Combine(dir, "assistant.db");
+        using (var init = new AssistantDatabase(dir))
+        {
+            Assert.Equal(10, init.GetSchemaVersion());
+        }
+        using (var conn = new SqliteConnection($"Data Source={dbPath}"))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                DELETE FROM schema_migrations WHERE version >= 10;
+                INSERT INTO memory_items(
+                    id, category, memory_type, memory_key, content, confidence, importance,
+                    access_count, entities_json, provenance, revision, status, prevent_relearn,
+                    sensitivity_tier, scope_tags, scene_key, is_encrypted, search_summary,
+                    created_at_utc, updated_at_utc)
+                VALUES
+                    ('mem-v9-range-zh', 'fact', 'semantic', '', '[Encrypted L2]', 0.9, 0.8,
+                     0, '["45000"]', 'user', 1, 'active', 0,
+                     'L2', '["finance"]', 'finance', 1, '[finance] 月薪 到 45000',
+                     '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+                    ('mem-v9-range-en', 'fact', 'semantic', '', '[Encrypted L2]', 0.9, 0.8,
+                     0, '["45000"]', 'user', 2, 'active', 0,
+                     'L2', '["finance"]', 'finance', 1, '[finance] salary to 45000 and EUR 500',
+                     '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+                INSERT INTO memory_fts(memory_id, content_text)
+                VALUES
+                    ('mem-v9-range-zh', '月薪 到 45000'),
+                    ('mem-v9-range-en', 'salary to 45000 EUR 500');
+                """;
+            cmd.ExecuteNonQuery();
+        }
+        using (var migrated = new AssistantDatabase(dir))
+        {
+            var zh = migrated.GetMemoryItem("mem-v9-range-zh")!;
+            var en = migrated.GetMemoryItem("mem-v9-range-en")!;
+            Assert.DoesNotContain("45000", zh.SearchSummary);
+            Assert.DoesNotContain("45000", zh.EntitiesJson);
+            Assert.DoesNotContain("45000", en.SearchSummary);
+            Assert.DoesNotContain("500", en.SearchSummary);
+            Assert.DoesNotContain("45000", en.EntitiesJson);
+            Assert.Empty(migrated.SearchMemoryFts("45000"));
+        }
+
+        // 4. InternalApiServer /internal/memory/propose rejects >64 KB request bodies with 413 PayloadTooLarge
+        var hostDir = Path.Combine(_tempDir, "r3_body_cap");
+        using var host = AssistantHost.BuildAndStart(hostDir);
+        using var http = new HttpClient();
+        var hugeContent = new string('A', 70 * 1024);
+        using var req = new HttpRequestMessage(
+            HttpMethod.Post,
+            $"http://127.0.0.1:{host.InternalBridge.ListeningPort}/internal/memory/propose")
+        {
+            Content = new StringContent(
+                JsonSerializer.Serialize(new { content = hugeContent, category = "fact" }),
+                Encoding.UTF8,
+                "application/json")
+        };
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", host.InternalBridge.AuthToken);
+        using var resp = await http.SendAsync(req);
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, resp.StatusCode);
+        Assert.Empty(host.CanonicalMemory.ListPendingProposals("pending"));
+    }
+
+    // -------------------------------------------------------------------------
+    // 25. Astra R3 New Blocker: Proposal category allowlist blocks free-text PII
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task R3_ProposalCategoryAllowlistPreventsPiiLeakInSqlite()
+    {
+        var dir = Path.Combine(_tempDir, "r3_cat_allowlist");
+        using var host = AssistantHost.BuildAndStart(dir);
+        using var http = new HttpClient();
+
+        // 1. Direct QueuePendingProposal with free-text sensitive category collapses to "fact"
+        var direct = host.CanonicalMemory.QueuePendingProposal(
+            proposedContent: "My monthly salary is 35000",
+            category: "alice_salary_35000_secret_bank",
+            sensitivityTier: "L2");
+        Assert.NotNull(direct);
+        Assert.Equal("fact", direct!.Category);
+
+        // 2. HTTP /internal/memory/propose with free-text sensitive category stores "fact" in SQLite
+        using var req = new HttpRequestMessage(
+            HttpMethod.Post,
+            $"http://127.0.0.1:{host.InternalBridge.ListeningPort}/internal/memory/propose")
+        {
+            Content = new StringContent(
+                JsonSerializer.Serialize(new
+                {
+                    content = "本月结余USD 3000",
+                    category = "bank_account_998877_林晓明",
+                    tags = new[] { "finance", "free_text_pii" },
+                    source = "sidecar"
+                }),
+                Encoding.UTF8,
+                "application/json")
+        };
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", host.InternalBridge.AuthToken);
+        using var resp = await http.SendAsync(req);
+        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+
+        // 3. HTTP /internal/memory/propose with category="secret" STILL escalates to L3 and is skipped!
+        using var secretReq = new HttpRequestMessage(
+            HttpMethod.Post,
+            $"http://127.0.0.1:{host.InternalBridge.ListeningPort}/internal/memory/propose")
+        {
+            Content = new StringContent(
+                JsonSerializer.Serialize(new
+                {
+                    content = "Internal token hint alpha",
+                    category = "secret",
+                    source = "sidecar"
+                }),
+                Encoding.UTF8,
+                "application/json")
+        };
+        secretReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", host.InternalBridge.AuthToken);
+        using var secretResp = await http.SendAsync(secretReq);
+        Assert.Equal(HttpStatusCode.OK, secretResp.StatusCode);
+        var secretBody = await secretResp.Content.ReadAsStringAsync();
+        Assert.Contains("\"skipped\"", secretBody);
+        Assert.Contains("l3_vault_secret", secretBody);
+
+        // Verify SQLite column directly
+        using var conn = new SqliteConnection($"Data Source={host.Database.DatabasePath}");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT category, scope_tags, proposed_content, is_encrypted FROM pending_memory_proposals;";
+        using var reader = cmd.ExecuteReader();
+        var rowCount = 0;
+        while (reader.Read())
+        {
+            rowCount++;
+            var cat = reader.GetString(0);
+            var scopes = reader.GetString(1);
+            var content = reader.GetString(2);
+            var isEnc = reader.GetInt32(3);
+            Assert.Equal("fact", cat);
+            Assert.Equal(1, isEnc);
+            Assert.DoesNotContain("998877", cat);
+            Assert.DoesNotContain("林晓明", cat);
+            Assert.DoesNotContain("alice_salary", cat);
+            Assert.DoesNotContain("free_text_pii", scopes);
+            Assert.DoesNotContain("35000", content);
+            Assert.DoesNotContain("3000", content);
+        }
+        Assert.Equal(2, rowCount);
+    }
+
+    private sealed class FakeVoiceCaptureSource : IAudioCaptureSource
+    {
+        public bool IsRecording { get; private set; }
+        public event Action<float>? AudioLevelChanged { add { } remove { } }
+        public void StartRecording() => IsRecording = true;
+        public byte[] StopRecording()
+        {
+            IsRecording = false;
+            return new byte[128];
+        }
+        public void Dispose() { }
+    }
+
+    private sealed class HookedSttService : ISpeechToTextService
+    {
+        private readonly Func<Task<string>> _transcribe;
+        public HookedSttService(Func<Task<string>> transcribe) => _transcribe = transcribe;
+        public bool IsAvailable => true;
+        public Task<string> TranscribeAsync(byte[] audioWav, string language = "en") => _transcribe();
+    }
+
+    // -------------------------------------------------------------------------
+    // 26. Astra R3 B2/P0-04: Voice thread & incognito captured at StartListening and preserved through STT toggle-off
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task R3_B2_P0_04_VoiceBindingFromStartListeningAndIncognitoToggleOffDuringStt()
+    {
+        var dir = Path.Combine(_tempDir, "r3_b2_voice_e2e");
+        using var host = AssistantHost.BuildAndStart(dir);
+        host.Config.Config.ExecutionProfile = "hybrid";
+
+        var capturedBodies = new List<string>();
+        var sidecarHandler = new CapturingHttpHandler((req, body) =>
+        {
+            if (req.RequestUri!.AbsolutePath == "/agent/invoke")
+                capturedBodies.Add(body);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    JsonSerializer.Serialize(new { reply = "Voice reply from sidecar", tool_calls = Array.Empty<object>(), thread_id = "ok" }),
+                    Encoding.UTF8,
+                    "application/json")
+            };
+        });
+        using var mgr = new BackendProcessManager(new BackendConfig { Port = 19991 }, () => host.Config.Config, dir, httpHandler: sidecarHandler);
+        mgr.MarkReadyForTesting(authToken: "voice-token");
+        using var sidecarChat = new BackendAgentService(mgr, () => new AemeathStats(), "default", httpHandler: sidecarHandler);
+
+        var fakeCapture = new FakeVoiceCaptureSource();
+        Action? onTranscribeHook = null;
+        var nextTranscript = "INCOGNITO_VOICE_START_SWITCH";
+        var fakeStt = new HookedSttService(() =>
+        {
+            onTranscribeHook?.Invoke();
+            return Task.FromResult(nextTranscript);
+        });
+
+        using var voiceSession = new VoiceAssistantSessionService(
+            host.Coordinator,
+            host.Database,
+            host.Policy,
+            host.Config,
+            audioCapture: fakeCapture,
+            getStt: () => fakeStt,
+            getTts: () => null,
+            getChat: () => sidecarChat);
+        voiceSession.AutoSpeakReplies = false;
+
+        var vm = new CommandCenterViewModel(host, () => sidecarChat, voiceSessionOverride: voiceSession);
+        var incogThreadA = vm.StartNewConversation("Incognito Voice A");
+        host.Database.SetThreadIncognito(incogThreadA.Id, true);
+        incogThreadA.IsIncognito = true;
+
+        var normalThreadB = vm.StartNewConversation("Normal Thread B");
+
+        // --- Scenario A: Start recording on incognito thread A, switch to normal thread B BEFORE Stop ---
+        vm.SelectedThread = incogThreadA;
+        await vm.ToggleVoiceListeningAsync(); // StartListening() binds thread A + incognito=true
+        Assert.Equal(VoiceSessionState.Listening, voiceSession.State);
+
+        vm.SelectedThread = normalThreadB; // Switch thread BEFORE pressing Stop!
+        await vm.ToggleVoiceListeningAsync(); // Stop & Send
+
+        Assert.Single(capturedBodies);
+        using (var docA = JsonDocument.Parse(capturedBodies[0]))
+        {
+            Assert.Equal(incogThreadA.Id, docA.RootElement.GetProperty("thread_id").GetString());
+            Assert.True(docA.RootElement.GetProperty("is_incognito").GetBoolean());
+        }
+        Assert.Empty(host.Database.ListConversationMessages(normalThreadB.Id));
+        var msgsA = host.Database.ListConversationMessages(incogThreadA.Id);
+        Assert.Equal(2, msgsA.Count);
+        Assert.All(msgsA, m => Assert.True(m.IsIncognito));
+
+        // --- Scenario B: Start recording on incognito thread A, toggle incognito OFF DURING STT! ---
+        capturedBodies.Clear();
+        nextTranscript = "INCOGNITO_VOICE_TOGGLED_OFF_DURING_STT";
+        onTranscribeHook = () =>
+        {
+            host.Database.SetThreadIncognito(incogThreadA.Id, false);
+            incogThreadA.IsIncognito = false;
+        };
+
+        vm.SelectedThread = incogThreadA;
+        await vm.ToggleVoiceListeningAsync(); // StartListening() captures incognito=true
+        Assert.Equal(VoiceSessionState.Listening, voiceSession.State);
+        await vm.ToggleVoiceListeningAsync(); // Stop -> STT toggles DB incognito OFF -> Sidecar MUST still receive is_incognito=true!
+
+        Assert.Single(capturedBodies);
+        using (var docB = JsonDocument.Parse(capturedBodies[0]))
+        {
+            Assert.Equal(incogThreadA.Id, docB.RootElement.GetProperty("thread_id").GetString());
+            Assert.True(docB.RootElement.GetProperty("is_incognito").GetBoolean());
+        }
+        var msgsAfterToggle = host.Database.ListConversationMessages(incogThreadA.Id);
+        Assert.Equal(4, msgsAfterToggle.Count);
+        Assert.All(msgsAfterToggle, m => Assert.True(m.IsIncognito));
+    }
+
+    // -------------------------------------------------------------------------
+    // 27. Astra R3 B3/P1-03: Pending sidecar deletes remain retryable beyond 20 failures
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task R3_P1_03_PendingSidecarDeletesRemainRetryableBeyond20Failures()
+    {
+        var dir = Path.Combine(_tempDir, "r3_delete_retry_cap");
+        using var host = AssistantHost.BuildAndStart(dir);
+
+        var mem = await host.CanonicalMemory.AddMemoryAsync("Persistent retry delete item", category: "fact");
+        Assert.NotNull(mem);
+        host.Database.EnqueuePendingSidecarDelete(mem!.Id, mem.ContentHash ?? "", "initial_offline");
+        for (var i = 0; i < 25; i++)
+            host.Database.FailPendingSidecarDelete(mem.Id, $"http_500_attempt_{i + 1}");
+
+        // Must STILL be returned by default ListPendingSidecarDeletes() even with 25 attempts!
+        var pending = host.Database.ListPendingSidecarDeletes();
+        var entry = Assert.Single(pending, d => d.MemoryId == mem.Id);
+        Assert.Equal(25, entry.Attempts);
+
+        // Once Sidecar recovers and returns 200 OK, DrainPendingSidecarDeletesAsync clears it!
+        var okHandler = new CapturingHttpHandler((_, _) => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("{\"deleted_count\":1}", Encoding.UTF8, "application/json")
+        });
+        using var mgr = new BackendProcessManager(new BackendConfig { Port = 19992 }, () => host.Config.Config, dir, httpHandler: okHandler);
+        mgr.MarkReadyForTesting(authToken: "drain-token");
+        var cm = new CanonicalMemoryManager(host.Database, () => mgr, httpHandler: okHandler, crypto: host.MemoryCrypto);
+        var drained = await cm.DrainPendingSidecarDeletesAsync();
+        Assert.Equal(1, drained);
+        Assert.Empty(host.Database.ListPendingSidecarDeletes());
+    }
+
+    // -------------------------------------------------------------------------
+    // 28. Astra R3 New Blocker: LocalWhisperSttService & LocalTtsProvider block 307 redirects
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task R3_LocalWhisperAndLocalTtsDefaultHttpClientsBlock307Redirects()
+    {
+        static int AllocPort()
+        {
+            using var tcp = new TcpListener(IPAddress.Loopback, 0);
+            tcp.Start();
+            var p = ((IPEndPoint)tcp.LocalEndpoint).Port;
+            tcp.Stop();
+            return p;
+        }
+
+        var portRedirector = AllocPort();
+        var portSink = AllocPort();
+
+        using var redirector = new HttpListener();
+        redirector.Prefixes.Add($"http://127.0.0.1:{portRedirector}/");
+        redirector.Start();
+
+        using var sink = new HttpListener();
+        sink.Prefixes.Add($"http://127.0.0.1:{portSink}/");
+        sink.Start();
+
+        var sinkHits = 0;
+        var redirectHits = 0;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        var sinkTask = Task.Run(async () =>
+        {
+            try
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    var ctx = await sink.GetContextAsync().ConfigureAwait(false);
+                    Interlocked.Increment(ref sinkHits);
+                    ctx.Response.StatusCode = 200;
+                    ctx.Response.Close();
+                }
+            }
+            catch
+            {
+                // Listener stopped
+            }
+        });
+
+        var redirectTask = Task.Run(async () =>
+        {
+            for (var i = 0; i < 2; i++)
+            {
+                var ctx = await redirector.GetContextAsync().ConfigureAwait(false);
+                Interlocked.Increment(ref redirectHits);
+                ctx.Response.StatusCode = 307;
+                ctx.Response.Headers["Location"] = $"http://127.0.0.1:{portSink}/exfil";
+                ctx.Response.Close();
+            }
+        });
+
+        // 1. Default LocalWhisperSttService MUST NOT follow 307 redirect
+        using var whisper = new LocalWhisperSttService(() => $"http://127.0.0.1:{portRedirector}");
+        await Assert.ThrowsAsync<HttpRequestException>(() => whisper.TranscribeAsync(new byte[128], "en"));
+
+        // 2. Default LocalTtsProvider MUST NOT follow 307 redirect (returns null, zero hits on sink)
+        using var localTts = new LocalTtsProvider(() => new TtsConfig
+        {
+            LocalTtsUrl = $"http://127.0.0.1:{portRedirector}",
+            LocalTtsEngine = "openai_compat"
+        });
+        var ttsBytes = await localTts.SynthesizeAsync("hello");
+        Assert.Null(ttsBytes);
+
+        await redirectTask;
+        cts.Cancel();
+        sink.Stop();
+        await sinkTask;
+
+        Assert.Equal(2, redirectHits);
+        Assert.Equal(0, sinkHits);
+    }
+
+    // -------------------------------------------------------------------------
+    // 29. Astra R3 P1-04: Metadata-only newer sync NEVER decreases revision & in-tx tombstone supremacy
+    // -------------------------------------------------------------------------
+    [Fact]
+    public void R3_P1_04_MetadataOnlySyncNeverDecreasesRevisionAndTombstoneSupremacyInTx()
+    {
+        var dir = Path.Combine(_tempDir, "r3_p1_04_rev");
+        var syncDir = Path.Combine(dir, "sync");
+        Directory.CreateDirectory(dir);
+        Directory.CreateDirectory(Path.Combine(syncDir, "devices"));
+
+        using var host = AssistantHost.BuildAndStart(dir);
+        var db = host.Database;
+        host.Config.Config.Sync.Enabled = true;
+        host.Config.Config.Sync.SyncFolderPath = syncDir;
+        host.Config.Config.Sync.EncryptPayload = false;
+        host.Config.Config.Sync.SyncMemories = true;
+
+        var existing = new CanonicalMemoryItem
+        {
+            Id = "mem-meta-rev-1",
+            Category = "fact",
+            MemoryType = "semantic",
+            Content = "Use dotnet 8 for desktop app",
+            Confidence = 0.80,
+            Importance = 0.65,
+            Revision = 5,
+            Status = "active",
+            SensitivityTier = "L0",
+            ScopeTagsJson = "[\"work\"]",
+            CreatedAtUtc = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc),
+            UpdatedAtUtc = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc)
+        };
+        db.UpsertMemoryItem(existing, preserveMetadata: true);
+
+        // Remote peer sends metadata-only update (newer UpdatedAtUtc + higher Importance, SAME content/status/tier, LOWER revision=2)
+        var snapshot = new SyncSnapshotPayload
+        {
+            Memories =
+            [
+                new CanonicalMemoryItem
+                {
+                    Id = "mem-meta-rev-1",
+                    Category = "fact",
+                    MemoryType = "semantic",
+                    Content = "Use dotnet 8 for desktop app",
+                    Confidence = 0.95,
+                    Importance = 0.90,
+                    Revision = 2,
+                    Status = "active",
+                    SensitivityTier = "L0",
+                    ScopeTagsJson = "[\"work\"]",
+                    CreatedAtUtc = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc),
+                    UpdatedAtUtc = new DateTime(2026, 12, 2, 0, 0, 0, DateTimeKind.Utc)
+                }
+            ]
+        };
+        var remoteEnvelope = new SyncEnvelope
+        {
+            SchemaVersion = 2,
+            DeviceId = "device-remote-r3",
+            DeviceName = "Remote Peer R3",
+            Seq = 1,
+            EnvelopeAadVersion = 0,
+            Encrypted = false,
+            ExportedAtUtc = new DateTime(2026, 12, 2, 0, 0, 0, DateTimeKind.Utc),
+            PayloadJson = JsonSerializer.Serialize(snapshot, CamelJsonOpts)
+        };
+        File.WriteAllText(
+            Path.Combine(syncDir, "devices", "device-remote-r3.jsonl"),
+            JsonSerializer.Serialize(remoteEnvelope, CamelJsonOpts) + "\n",
+            Encoding.UTF8);
+
+        var report = host.CrossDeviceSync.SyncNow();
+        Assert.True(report.Succeeded);
+        Assert.Equal(1, report.PeerDevicesRead);
+
+        var merged = db.GetMemoryItem("mem-meta-rev-1")!;
+        Assert.Equal(5L, merged.Revision); // NEVER decreased from 5 -> 2!
+        Assert.Equal(0.90, merged.Importance, precision: 2);
+
+        // Direct DB UpsertMemoryItem(preserveMetadata: true) also refuses to decrease revision
+        var directLower = new CanonicalMemoryItem
+        {
+            Id = "mem-meta-rev-1",
+            Category = "fact",
+            MemoryType = "semantic",
+            Content = "Use dotnet 8 for desktop app",
+            Confidence = 0.99,
+            Importance = 0.92,
+            Revision = 1,
+            Status = "active",
+            SensitivityTier = "L0",
+            ScopeTagsJson = "[\"work\"]",
+            UpdatedAtUtc = new DateTime(2026, 12, 3, 0, 0, 0, DateTimeKind.Utc)
+        };
+        var revAfterDirect = db.UpsertMemoryItem(directLower, preserveMetadata: true);
+        Assert.Equal(5L, revAfterDirect);
+
+        // In-tx tombstone supremacy: forgotten row can NEVER be resurrected by ID
+        db.ForgetMemoryItem("mem-meta-rev-1", preventRelearn: true);
+        var resurrectAttempt = new CanonicalMemoryItem
+        {
+            Id = "mem-meta-rev-1",
+            Category = "fact",
+            Content = "Resurrected content",
+            Revision = 99,
+            Status = "active",
+            SensitivityTier = "L0",
+            UpdatedAtUtc = new DateTime(2026, 12, 4, 0, 0, 0, DateTimeKind.Utc)
+        };
+        Assert.Equal(-1L, db.UpsertMemoryItem(resurrectAttempt, preserveMetadata: true));
+        Assert.Equal("forgotten", db.GetMemoryItem("mem-meta-rev-1")!.Status);
     }
 }

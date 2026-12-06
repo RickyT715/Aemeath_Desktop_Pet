@@ -1193,15 +1193,16 @@ public sealed partial class CanonicalMemoryManager
             return null;
         }
 
-        // V8.1.1 B6: Restrict proposal scopes strictly to canonical domain allowlist so free-text
-        // tags can never leak PII into plaintext `scope_tags` or `search_summary`!
+        // V8.1.1 B6 & Round 3: Restrict proposal scopes AND category strictly to canonical allowlists
+        // so free-text tags/categories can never leak PII into plaintext `category`, `scope_tags`, or `search_summary`!
         var sanitizedScopes = PrivacySensitivityClassifier.FilterCanonicalScopes(scopes);
         var resolvedScopes = sanitizedScopes.Count > 0 ? sanitizedScopes : classification.Scopes;
+        var canonicalCategory = PrivacySensitivityClassifier.NormalizeCanonicalCategory(category);
         var resolvedKind = string.IsNullOrWhiteSpace(proposalKind) ? "sensitive_l2" : proposalKind.Trim();
         var proposal = new PendingMemoryProposal
         {
             ProposedContent = safeContent,
-            Category = category,
+            Category = canonicalCategory,
             MemoryType = string.IsNullOrWhiteSpace(memoryType) ? classification.SuggestedMemoryType : memoryType,
             MemoryKey = memoryKey,
             SensitivityTier = MemorySensitivityHelper.ToCode(classification.Tier),

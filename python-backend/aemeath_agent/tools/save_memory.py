@@ -47,15 +47,18 @@ _CN_ID_CHECK_CHARS = "10X98765432"
 
 _L2_PATTERN = re.compile(
     r"(?i)(过敏|哮喘|糖尿病|高血压|医院|焦虑|抑郁|失眠|工资|月薪|年薪|日薪|时薪|薪资|薪水|薪酬|"
-    r"收入|奖金|存款|积蓄|负债|欠款|房贷|车贷|信用卡账单|资产|股票持仓|理财|报税|税前|税后|月预算|"
-    r"预算[ \t]{0,3}(?:大约是|大概是|约为|大约|大概|是|为|约|：|:|=)?[ \t]{0,3}\d|"
+    r"收入|奖金|存款|积蓄|负债|欠款|房贷|车贷|信用卡账单|银行账户|资产|股票持仓|理财|报税|税前|税后|月预算|"
+    r"预算(?:[ \t]{0,3}(?:大约|大概|是|为|约|有|达|[:：=~≈～\-–—至到])){0,3}"
+    r"[ \t]{0,3}(?:\$|¥|￥|€|£)?\d|"
     r"家庭住址|住址|住在|手机号|我叫[\u4e00-\u9fffA-Za-z]{2,8}|"
     r"allergic|allergy|medical|diagnosis|salary|income|wages?|compensation|bonus(?:es)?|savings|"
     r"net\s{1,3}worth|mortgage|debt|loans?|\bmonthly[ \t]{1,3}budget\b|"
-    r"\bbudget(?:[ \t]{0,3}(?:\b(?:is|of|around|about|at)\b|[:=])){0,2}"
-    r"[ \t]{0,3}(?:\$|¥|￥)?\d|"
-    r"(?:\b(?:RMB|USD|CNY|EUR|HKD)|¥|￥|\$)[ \t]{0,3}\d(?:,?\d){0,15}|"
-    r"(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?[ \t]{0,3}(?:万元|万块|千元|美元)|"
+    r"\bbudgets?(?:[ \t]{0,3}(?:\b(?:is|are|was|were|of|at|around|about|approx|roughly|to)\b\.?|"
+    r"[:=~≈～\-–—])){0,3}[ \t]{0,3}(?:\$|¥|￥|€|£)?\d|"
+    r"(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)[ \t]{0,3}\d(?:,?\d){0,15}|"
+    r"(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?[ \t]{0,3}"
+    r"(?:万元|万块|千元|美元|欧元|英镑|日元|港币|人民币|€|£|"
+    r"(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z]))|"
     r"home\s{1,3}address|phone\s{1,3}number|"
     r"my\s{1,3}(?:real\s{1,3})?name\s{1,3}is|\b1[3-9]\d{9}\b|"
     r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}"
@@ -83,9 +86,12 @@ _DINING_SCOPE_RE = re.compile(
 )
 _FINANCE_SCOPE_RE = re.compile(
     r"(?i)(工资|月薪|年薪|日薪|时薪|薪资|薪水|薪酬|收入|奖金|存款|积蓄|负债|欠款|房贷|车贷|"
-    r"信用卡账单|资产|股票持仓|报税|税前|税后|预算|账单|开销|理财|报销|税务|"
+    r"信用卡账单|银行账户|资产|股票持仓|报税|税前|税后|预算|账单|开销|理财|报销|税务|"
     r"\b(?:salar(?:y|ies)|income|wages?|compensation|bonus(?:es)?|savings|net\s{1,3}worth|"
-    r"mortgage|debt|loans?|budget|finance|expense|tax)\b)"
+    r"mortgage|debt|loans?|budgets?|finance|expense|tax)\b|"
+    r"(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)[ \t]{0,3}\d|"
+    r"\d[ \t]{0,3}(?:万元|万块|千元|美元|欧元|英镑|日元|港币|人民币|€|£|"
+    r"(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])))"
 )
 _IDENTITY_SCOPE_RE = re.compile(
     r"(?i)(家庭住址|住址|住在|手机号|电话|邮箱|身份证|真名|本名|我叫|"
@@ -123,20 +129,23 @@ _EN_ADDR_RE = re.compile(
     r"(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Way|Court|Ct)\.?\b",
     re.IGNORECASE,
 )
-_AMOUNT_CURRENCY_OPT = r"(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|\$|¥|￥|€|£)[ \t]{0,3})?"
+_AMOUNT_CURRENCY_OPT = (
+    r"(?:(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|\$|¥|￥|€|£)[ \t]{0,3})?"
+)
 _AMOUNT_NUMBER = r"(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?"
 _AMOUNT_SUFFIX_OPT = (
-    r"(?:[ \t]{0,2}(?:万元|万块|千元|块钱|人民币|美元|RMB|USD|CNY|EUR|HKD|"
+    r"(?:[ \t]{0,2}(?:万元|万块|千元|块钱|人民币|美元|欧元|英镑|日元|港币|€|£|"
+    r"(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])|"
     r"万|千|元|块|(?:k|m|w)(?![A-Za-z])))?"
 )
 _KEYWORD_AMOUNT_RE = re.compile(
     r"(?P<prefix>"
     r"(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|预算|奖金|存款|积蓄|"
-    r"负债|欠款|房贷|车贷|资产|信用卡账单|理财|股票持仓|报税|税前|税后|"
-    r"\b(?:net\s{1,3}worth|salar(?:y|ies)|income|budget|wages?|pay|compensation|"
+    r"负债|欠款|房贷|车贷|资产|信用卡账单|银行账户|理财|股票持仓|报税|税前|税后|"
+    r"\b(?:net\s{1,3}worth|salar(?:y|ies)|income|budgets?|wages?|pay|compensation|"
     r"bonus(?:es)?|savings|mortgage|debt|loans?)\b)"
-    r"(?:[ \t]{0,3}(?:[:：=~≈～]|大[约概]|是|为|约|有|达|"
-    r"\b(?:is|are|was|of|at|around|about|approx|roughly)\b\.?)){0,3}"
+    r"(?:[ \t]{0,3}(?:[:：=~≈～\-–—至到]|大[约概]|是|为|约|有|达|"
+    r"\b(?:is|are|was|were|of|at|around|about|approx|roughly|to)\b\.?)){0,3}"
     r"[ \t]{0,3})"
     + _AMOUNT_CURRENCY_OPT
     + _AMOUNT_NUMBER
@@ -149,13 +158,50 @@ _KEYWORD_AMOUNT_RE = re.compile(
     re.IGNORECASE,
 )
 _AMOUNT_RE = re.compile(
-    r"(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|\$|¥|￥|€|£)[ \t]{0,4}\d(?:,?\d){0,15}(?:\.\d{1,4})?"
+    r"(?:(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|\$|¥|￥|€|£)[ \t]{0,4}"
+    r"\d(?:,?\d){0,15}(?:\.\d{1,4})?"
     r"(?:[ \t]{0,2}(?:万元|万块|千元|块钱|万|千|元|块|(?:k|m|w)(?![A-Za-z])))?|"
     r"(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?[ \t]{0,4}"
-    r"(?:万元|万块|千元|元|块钱|人民币|美元|RMB|USD|CNY))",
+    r"(?:万元|万块|千元|元|块钱|人民币|美元|欧元|英镑|日元|港币|€|£|"
+    r"(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])))",
     re.IGNORECASE,
 )
 _CN_ORG_RE = re.compile(r"[\u4e00-\u9fff]{2,10}(?:医院|诊所|银行|有限公司|股份有限公司|集团)")
+
+_CANONICAL_CATEGORIES = frozenset(
+    {
+        "fact",
+        "preference",
+        "episode",
+        "profile",
+        "constraint",
+        "goal",
+        "skill",
+        "event",
+        "general",
+    }
+)
+_PLURAL_CATEGORY_MAP: dict[str, str] = {
+    "facts": "fact",
+    "preferences": "preference",
+    "episodes": "episode",
+    "profiles": "profile",
+    "constraints": "constraint",
+    "goals": "goal",
+    "skills": "skill",
+    "events": "event",
+}
+
+
+def _normalize_canonical_category(raw: str | None) -> str:
+    """Enforce strict canonical category allowlist; collapse unknown/free-text to 'fact'."""
+    cleaned = (raw or "").strip().lower()
+    if not cleaned:
+        return "fact"
+    mapped = _PLURAL_CATEGORY_MAP.get(cleaned, cleaned)
+    if mapped in _CANONICAL_CATEGORIES:
+        return mapped
+    return "fact"
 
 
 def _is_valid_luhn(raw: str) -> bool:
@@ -366,8 +412,7 @@ def _delegate_l2_proposal_to_host_sync(
             tier="L2",
         )
 
-    cat_map = {"facts": "fact", "preferences": "preference", "episodes": "episode"}
-    canonical_cat = cat_map.get(category, category)
+    canonical_cat = _normalize_canonical_category(category)
     client = WpfBridgeClient(base_url=f"http://127.0.0.1:{port}", auth_token=token)
     try:
         data = client.propose_memory_sync(
@@ -421,8 +466,7 @@ async def _delegate_l2_proposal_to_host_async(
             tier="L2",
         )
 
-    cat_map = {"facts": "fact", "preferences": "preference", "episodes": "episode"}
-    canonical_cat = cat_map.get(category, category)
+    canonical_cat = _normalize_canonical_category(category)
     client = WpfBridgeClient(base_url=f"http://127.0.0.1:{port}", auth_token=token)
     try:
         data = await client.propose_memory(
@@ -504,7 +548,9 @@ def _sync_to_canonical_db_detailed(
 
     host_attached, _port, _token = _is_host_bridge_attached()
     if tier == "L2" and host_attached:
-        return _delegate_l2_proposal_to_host_sync(content, category, tags=tags)
+        return _delegate_l2_proposal_to_host_sync(
+            content, _normalize_canonical_category(category), tags=tags
+        )
 
     db_path = _resolve_assistant_db()
     if db_path is None:
@@ -586,8 +632,7 @@ def _sync_to_canonical_db_detailed(
             )
 
         now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-        cat_map = {"facts": "fact", "preferences": "preference", "episodes": "episode"}
-        canonical_cat = cat_map.get(category, category)
+        canonical_cat = _normalize_canonical_category(category)
 
         # Option A + V8.1 P0-05 fail-closed: L2 NEVER writes raw PII to memory_items/JSON/Chroma.
         if tier == "L2":
@@ -722,7 +767,7 @@ def _sync_to_canonical_db_detailed(
         logger.exception(
             "Canonical SQLite memory sync failed [tier=%s category=%s]",
             tier,
-            category,
+            _normalize_canonical_category(category),
         )
         return SaveMemoryOutcome(
             outcome="error",
@@ -772,7 +817,9 @@ async def _sync_to_canonical_db_detailed_async(
 
     host_attached, _port, _token = _is_host_bridge_attached()
     if tier == "L2" and host_attached:
-        return await _delegate_l2_proposal_to_host_async(content, category, tags=tags)
+        return await _delegate_l2_proposal_to_host_async(
+            content, _normalize_canonical_category(category), tags=tags
+        )
 
     return _sync_to_canonical_db_detailed(
         content, category, source=source, tags=tags, ctx=active_ctx
@@ -817,7 +864,7 @@ def save_memory(content: str, category: str = "facts", tags: str = "") -> str:
                 "Memory write %s [tier=%s category=%s]",
                 res.outcome,
                 res.tier,
-                category,
+                _normalize_canonical_category(category),
             )
             return json.dumps(
                 {
@@ -853,7 +900,7 @@ def save_memory(content: str, category: str = "facts", tags: str = "") -> str:
             "Saved memory [outcome=%s tier=%s category=%s id=%s]",
             res.outcome,
             res.tier,
-            category,
+            _normalize_canonical_category(category),
             res.memory_id or "standalone",
         )
         return json.dumps(
@@ -866,7 +913,9 @@ def save_memory(content: str, category: str = "facts", tags: str = "") -> str:
             }
         )
     except Exception as e:
-        logger.exception("Save memory failed [category=%s]", category)
+        logger.exception(
+            "Save memory failed [category=%s]", _normalize_canonical_category(category)
+        )
         return json.dumps({"status": "error", "outcome": "error", "message": str(e)})
 
 

@@ -42,7 +42,9 @@ from aemeath_agent.main import app
 from aemeath_agent.rag import memory_vectorstore as mv_mod
 from aemeath_agent.tools.save_memory import (
     _classify_sensitivity,
+    _infer_scope_tags,
     _mask_l2_pii_summary,
+    _normalize_canonical_category,
     _parse_host_proposal_response,
     _sync_to_canonical_db_detailed,
     save_memory,
@@ -430,6 +432,7 @@ def test_p0_05_memory_extract_delegates_l2_and_fail_closes_on_503(
             assert [f["fact"] for f in body["facts"]] == ["User writes Python"]
             assert len(stub.requests) == 1
             assert stub.requests[0]["json"]["content"] == "月薪 35000"
+            assert stub.requests[0]["json"]["category"] == "fact"
             assert stub.requests[0]["json"]["source"] == "sidecar"
 
         # Case B: Host returns 503 -> fail closed, ZERO rows in pending_memory_proposals
@@ -887,6 +890,7 @@ async def test_new1_ollama_agent_creation_and_health_readiness_reporting(tmp_pat
         )
 
 
+
 @pytest.mark.asyncio
 async def test_new1_ollama_refuses_when_no_client_available(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -944,6 +948,7 @@ def test_new1_health_and_readiness_report_proxy_claude_gemini_and_none() -> None
             llm_base_url=orig_url,
             incognito_agent=orig_incog,
         )
+
 
 
 # ---------------------------------------------------------------------------
@@ -1070,6 +1075,7 @@ def test_new2_top_level_tainted_blocks_all_persistent_writes_invoke_and_stream(
             llm_base_url=orig_url,
             incognito_agent=orig_incog,
         )
+
 
 
 # ---------------------------------------------------------------------------
@@ -1464,10 +1470,14 @@ def test_b4_effective_thread_id_trust_boundary_partitioning() -> None:
         fn("t1", is_work_mode=True, provider="ollama", destination="local_ollama")
         == "work::local_ollama::t1"
     )
+    assert fn("t1", provider="ollama", destination="cloud_llm") == "local_ollama::t1"
+    assert (
+        fn("t1", is_work_mode=True, provider="ollama", destination="cloud_llm")
+        == "work::local_ollama::t1"
+    )
     assert fn("t1", provider="claude", destination="cloud_llm") == "t1"
     assert fn("t1", is_work_mode=True, provider="claude", destination="cloud_llm") == "work::t1"
     assert fn("t1", provider="claude", destination="local_ollama") == "t1"
-    assert fn("t1", provider="ollama", destination="cloud_llm") == "t1"
     assert fn("t1", is_incognito=True, provider="ollama", destination="local_ollama").startswith(
         "__incognito__t1__"
     )
@@ -1512,7 +1522,6 @@ async def test_b4_real_langgraph_ollama_to_cloud_switch_isolates_checkpoint_hist
         messages=iter(
             [
                 AIMessage(content="cloud-normal-reply"),
-                AIMessage(content="cloud-stale-dest-reply"),
                 AIMessage(content="cloud-work-reply"),
             ]
         ),
@@ -1603,7 +1612,7 @@ async def test_b4_real_langgraph_ollama_to_cloud_switch_isolates_checkpoint_hist
                 assert r2.status_code == 200
                 assert r2.json()["reply"] == "cloud-normal-reply"
 
-                # Turn 2b (even with stale destination='local_ollama' while provider='claude')
+                # Turn 2b: stale destination='local_ollama' while provider='claude' -> HTTP 409
                 r2b = await client.post(
                     "/agent/invoke",
                     json={
@@ -1613,7 +1622,8 @@ async def test_b4_real_langgraph_ollama_to_cloud_switch_isolates_checkpoint_hist
                     },
                     headers=headers,
                 )
-                assert r2b.status_code == 200
+                assert r2b.status_code == 409
+                assert len(cloud_model.recorded_prompts) == 1
 
                 # Turn 2w (Cloud work mode on SAME WPF thread): MUST NOT see Ollama work history
                 r2w = await client.post(
@@ -1665,6 +1675,7 @@ async def test_b4_real_langgraph_ollama_to_cloud_switch_isolates_checkpoint_hist
             llm_base_url=orig_url,
             incognito_agent=orig_incog,
         )
+
 
 
 @pytest.mark.asyncio
@@ -1887,8 +1898,9 @@ async def test_b4_real_langgraph_cross_turn_taint_blocks_writes_after_request_an
             sconn.close()
             assert persisted_tainted == {"taint-req-thread", "taint-tool-thread"}
 
-            # Simulate sidecar restart (closes DB + clears in-memory fallback set)
+            # Simulate sidecar restart (closes DB + clears in-memory cache)
             await close_checkpointer()
+            reset_tainted_threads_cache()
 
             with patch(
                 "aemeath_agent.agent.graph._build_model",
@@ -1975,5 +1987,716 @@ async def test_b4_real_langgraph_cross_turn_taint_blocks_writes_after_request_an
             llm_base_url=orig_url,
             incognito_agent=orig_incog,
         )
+
+
+# ---------------------------------------------------------------------------
+# 9. Round 3 Closure Tests: CJK-adjacent & extended currencies, category
+#    allowlist, corrupt JSON store load_error/500, provider-only checkpoint
+#    isolation, stale local_ollama 409 rejection, and atomic mid-turn taint.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw_text", "forbidden_tokens"),
+    [
+        ("本月结余USD 3000", ["3000"]),
+        ("EUR 500", ["500"]),
+        ("GBP 200", ["200"]),
+        ("JPY 50000", ["50000"]),
+        ("€500", ["500"]),
+        ("£500", ["500"]),
+        ("500 EUR", ["500"]),
+        ("200 GBP", ["200"]),
+        ("50000 JPY", ["50000"]),
+        ("500欧元", ["500"]),
+        ("200英镑", ["200"]),
+        ("50000日元", ["50000"]),
+        ("8000港币", ["8000"]),
+        ("5000人民币", ["5000"]),
+        ("salary was 35000", ["35000"]),
+        ("salary were 35000", ["35000"]),
+        ("月薪 到 45000", ["45000"]),
+        ("salary to 45000", ["45000"]),
+        ("budget was 35000", ["35000"]),
+        ("budgets are 3000", ["3000"]),
+        ("budget were 4000", ["4000"]),
+        ("budget approx. 3000", ["3000"]),
+        ("budget roughly 3000", ["3000"]),
+        ("budget to 45000", ["45000"]),
+        ("预算有 3000", ["3000"]),
+        ("预算达 3000", ["3000"]),
+        ("预算 到 45000", ["45000"]),
+    ],
+)
+def test_r3_b1_cjk_adjacent_currencies_fillers_and_ranges_l2_finance_and_masked(
+    raw_text: str, forbidden_tokens: list[str]
+) -> None:
+    assert _classify_sensitivity(raw_text, "facts") == "L2"
+    assert "finance" in _infer_scope_tags(raw_text, "facts")
+    masked = _mask_l2_pii_summary(raw_text)
+    assert "[AMOUNT_REDACTED]" in masked
+    for token in forbidden_tokens:
+        assert token.lower() not in masked.lower()
+
+
+@pytest.mark.parametrize(
+    "benign_text",
+    [
+        "amateur 3",
+        "500 EURopean users visited today",
+        "The team is discussing project budget planning",
+        "讨论项目预算方案",
+    ],
+)
+def test_r3_b1_benign_lookalikes_stay_l0_and_uncorrupted(benign_text: str) -> None:
+    assert _classify_sensitivity(benign_text, "facts") == "L0"
+    assert "[AMOUNT_REDACTED]" not in _mask_l2_pii_summary(benign_text)
+
+
+def test_r3_category_allowlist_normalizes_host_standalone_and_extract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Direct unit checks for canonical allowlist & plural mapping
+    for canonical in (
+        "fact",
+        "preference",
+        "episode",
+        "profile",
+        "constraint",
+        "goal",
+        "skill",
+        "event",
+        "general",
+    ):
+        assert _normalize_canonical_category(canonical) == canonical
+    assert _normalize_canonical_category("facts") == "fact"
+    assert _normalize_canonical_category("preferences") == "preference"
+    assert _normalize_canonical_category("episodes") == "episode"
+    assert _normalize_canonical_category("profiles") == "profile"
+    assert _normalize_canonical_category("constraints") == "constraint"
+    assert _normalize_canonical_category("goals") == "goal"
+    assert _normalize_canonical_category("skills") == "skill"
+    assert _normalize_canonical_category("events") == "event"
+    assert _normalize_canonical_category(None) == "fact"
+    assert _normalize_canonical_category("") == "fact"
+    assert _normalize_canonical_category("my_secret_salary_99000") == "fact"
+    assert _normalize_canonical_category("health") == "fact"
+    assert _normalize_canonical_category("finance") == "fact"
+
+    # 2. Raw category still classifies L3/L2 and infers scopes BEFORE normalization
+    assert _classify_sensitivity("Benign note", "secret") == "L3"
+    assert _classify_sensitivity("Routine checkup note", "health") == "L2"
+    assert _classify_sensitivity("Quarterly bonus review", "finance") == "L2"
+    assert "health" in _infer_scope_tags("Routine checkup note", "health")
+    assert "finance" in _infer_scope_tags("Quarterly review", "finance")
+
+    db_path = tmp_path / "assistant.db"
+    _init_canonical_db(db_path)
+    monkeypatch.setenv("AEMEATH_DATA_DIR", str(tmp_path))
+
+    settings = get_settings()
+    orig = (settings.auth_token, settings.wpf_internal_port, settings.wpf_internal_token)
+    settings.auth_token = "r3-cat-tok"
+
+    try:
+        # 3. Host-delegated L2 proposal normalizes free-text sensitive category to 'fact'
+        with _StubHostServer(
+            200,
+            {
+                "status": "queued",
+                "proposal_id": "host-cat-1",
+                "sensitivity_tier": "L2",
+                "is_encrypted": True,
+            },
+        ) as stub:
+            settings.wpf_internal_port = stub.port
+            settings.wpf_internal_token = "host-cat-secret"
+            res_host = json.loads(
+                save_memory.invoke(
+                    {
+                        "content": "本月结余USD 3000",
+                        "category": "敏感分类_密码_13812345678",
+                    }
+                )
+            )
+            assert res_host["outcome"] == "queued"
+            assert len(stub.requests) == 1
+            assert stub.requests[0]["json"]["category"] == "fact"
+
+            # L3 via raw category="secret" stays blocked even before host delegation
+            res_l3 = json.loads(
+                save_memory.invoke({"content": "Normal sentence", "category": "secret"})
+            )
+            assert res_l3["outcome"] == "blocked"
+            assert res_l3["tier"] == "L3"
+            assert len(stub.requests) == 1
+
+            # /memory/extract normalizes free-text categories for BOTH host L2 and allowed L0
+            fake_llm = MagicMock()
+            fake_llm.ainvoke = AsyncMock(
+                return_value=AIMessage(
+                    content=json.dumps(
+                        {
+                            "facts": [
+                                {
+                                    "fact": "EUR 500",
+                                    "confidence": 0.9,
+                                    "category": "sensitive_free_text_l2_cat",
+                                },
+                                {
+                                    "fact": "User writes clean Python",
+                                    "confidence": 0.9,
+                                    "category": "free_text_l0_cat",
+                                },
+                            ],
+                            "events": [],
+                            "preferences": [],
+                        }
+                    )
+                )
+            )
+            client = TestClient(app)
+            with patch(
+                "aemeath_agent.api.routes_memory._get_extraction_llm", return_value=fake_llm
+            ):
+                extract_resp = client.post(
+                    "/memory/extract",
+                    json={"user_message": "hi", "assistant_response": "ok"},
+                    headers={"Authorization": "Bearer r3-cat-tok"},
+                )
+            assert extract_resp.status_code == 200
+            body = extract_resp.json()
+            assert len(body["facts"]) == 1
+            assert body["facts"][0]["fact"] == "User writes clean Python"
+            assert body["facts"][0]["category"] == "fact"
+            assert len(stub.requests) == 2
+            assert stub.requests[1]["json"]["category"] == "fact"
+
+        # 4. Standalone SQLite path normalizes free-text & raw 'health' category to 'fact'
+        settings.wpf_internal_token = ""
+        res_standalone_l2 = _sync_to_canonical_db_detailed(
+            "GBP 200", "free_text_standalone_sensitive_cat"
+        )
+        assert res_standalone_l2.outcome == "queued"
+
+        res_standalone_health = _sync_to_canonical_db_detailed(
+            "Annual physical scheduled in May", "health"
+        )
+        assert res_standalone_health.outcome == "queued"
+
+        conn = sqlite3.connect(str(db_path))
+        prop_rows = conn.execute(
+            "SELECT category, scope_tags FROM pending_memory_proposals ORDER BY created_at_utc"
+        ).fetchall()
+        mem_rows = conn.execute("SELECT category FROM memory_items").fetchall()
+        conn.close()
+
+        assert len(prop_rows) == 2
+        assert all(row[0] == "fact" for row in prop_rows)
+        assert "finance" in json.loads(prop_rows[0][1])
+        assert "health" in json.loads(prop_rows[1][1])
+        assert all(row[0] == "fact" for row in mem_rows)
+    finally:
+        settings.auth_token, settings.wpf_internal_port, settings.wpf_internal_token = orig
+
+
+def test_r3_b3_corrupt_and_unreadable_json_store_forget_returns_500_and_recovers(
+    tmp_path: Path,
+) -> None:
+    json_path = tmp_path / "memory_store.json"
+    corrupt_payload = "{ not valid json!!!"
+    json_path.write_text(corrupt_payload, encoding="utf-8")
+
+    store = JsonPersistentStore(json_path)
+    assert store.load_error is not None
+    assert "JSONDecodeError" in store.load_error
+
+    # Non-strict put MUST NOT overwrite the corrupt file on disk
+    store.put(NAMESPACE_FACTS, "transient", {"content": "do not clobber"})
+    assert json_path.read_text(encoding="utf-8") == corrupt_payload
+
+    # Strict flush refuses to overwrite while load_error is set
+    with pytest.raises(RuntimeError, match="load_error"):
+        store._flush(strict=True)
+
+    settings = get_settings()
+    orig_auth = settings.auth_token
+    orig_chroma = settings.chromadb_path
+    settings.auth_token = "r3-b3-corrupt-tok"
+    settings.chromadb_path = str(tmp_path / "no_chroma")
+    headers = {"Authorization": "Bearer r3-b3-corrupt-tok"}
+    mv_mod.reset_memory_vectorstore()
+
+    try:
+        client = TestClient(app, raise_server_exceptions=False)
+
+        # 1. Corrupt JSON -> DELETE /memory/forget reloads, still fails -> HTTP 500
+        with (
+            patch.object(mv_mod, "get_memory_vectorstore", return_value=None),
+            patch("aemeath_agent.agent.memory_store.get_memory_store", return_value=store),
+        ):
+            resp_corrupt = client.request(
+                "DELETE",
+                "/memory/forget",
+                json={"memory_id": "mem-target"},
+                headers=headers,
+            )
+            assert resp_corrupt.status_code == 500
+            assert "load_failed" in resp_corrupt.text
+
+        # 2. Non-dict JSON -> HTTP 500
+        json_path.write_text("[]", encoding="utf-8")
+        with (
+            patch.object(mv_mod, "get_memory_vectorstore", return_value=None),
+            patch("aemeath_agent.agent.memory_store.get_memory_store", return_value=store),
+        ):
+            resp_list = client.request(
+                "DELETE",
+                "/memory/forget",
+                json={"memory_id": "mem-target"},
+                headers=headers,
+            )
+            assert resp_list.status_code == 500
+            assert "ValueError" in (store.load_error or "")
+
+        # 3. Unreadable file (PermissionError) -> HTTP 500
+        with (
+            patch.object(mv_mod, "get_memory_vectorstore", return_value=None),
+            patch("aemeath_agent.agent.memory_store.get_memory_store", return_value=store),
+            patch.object(Path, "read_text", side_effect=PermissionError("access denied")),
+        ):
+            resp_perm = client.request(
+                "DELETE",
+                "/memory/forget",
+                json={"memory_id": "mem-target"},
+                headers=headers,
+            )
+            assert resp_perm.status_code == 500
+            assert "PermissionError" in (store.load_error or "")
+
+        # 4. File recovers with valid JSON -> reload clears load_error & forget succeeds (200)
+        valid_payload = {
+            "memory::facts": {
+                "mem-target": {
+                    "value": {"content": "Recoverable fact", "memory_id": "mem-target"},
+                    "created_at": "2026-12-01T00:00:00+00:00",
+                    "updated_at": "2026-12-01T00:00:00+00:00",
+                }
+            }
+        }
+        json_path.write_text(json.dumps(valid_payload), encoding="utf-8")
+        with (
+            patch.object(mv_mod, "get_memory_vectorstore", return_value=None),
+            patch("aemeath_agent.agent.memory_store.get_memory_store", return_value=store),
+        ):
+            resp_ok = client.request(
+                "DELETE",
+                "/memory/forget",
+                json={"memory_id": "mem-target"},
+                headers=headers,
+            )
+            assert resp_ok.status_code == 200
+            assert resp_ok.json()["deleted_count"] == 1
+            assert store.load_error is None
+    finally:
+        mv_mod.reset_memory_vectorstore()
+        settings.auth_token = orig_auth
+        settings.chromadb_path = orig_chroma
+
+
+@pytest.mark.asyncio
+async def test_r3_b4_provider_only_checkpoint_isolation_ollama_default_dest_vs_cloud(
+    tmp_path: Path,
+) -> None:
+    """Ollama ALWAYS uses local_ollama:: even when destination defaults to cloud_llm."""
+    checkpoint_db = tmp_path / "agent_state_r3.db"
+    ollama_model = _RecordingFakeChatModel(
+        messages=iter(
+            [
+                AIMessage(content="ollama-default-dest-normal"),
+                AIMessage(content="ollama-default-dest-work"),
+            ]
+        ),
+        recorded_prompts=[],
+    )
+    cloud_model = _RecordingFakeChatModel(
+        messages=iter(
+            [
+                AIMessage(content="cloud-normal"),
+                AIMessage(content="cloud-work"),
+            ]
+        ),
+        recorded_prompts=[],
+    )
+
+    runtime_settings = get_settings()
+    orig_state = (
+        runtime_settings.auth_token,
+        runtime_settings.ai_provider,
+        runtime_settings.ollama_chat_base_url,
+        runtime_settings.agent_db_path,
+        runtime_settings.data_dir,
+        runtime_settings.todos_db_path,
+        routes_agent.get_agent(),
+        routes_agent.get_incognito_agent(),
+        routes_agent.get_agent_provider(),
+        routes_agent.get_agent_llm_base_url(),
+    )
+
+    runtime_settings.auth_token = "r3-prov-iso-tok"
+    runtime_settings.ai_provider = "ollama"
+    runtime_settings.ollama_chat_base_url = "http://127.0.0.1:11434"
+    runtime_settings.agent_db_path = str(checkpoint_db)
+    runtime_settings.data_dir = str(tmp_path)
+    runtime_settings.todos_db_path = str(tmp_path / "todos.db")
+    headers = {"Authorization": "Bearer r3-prov-iso-tok"}
+
+    def _fake_build_model(settings: Settings) -> tuple[Any, str, str]:
+        if (settings.ai_provider or "").strip().lower() == "ollama":
+            return ollama_model, "ollama", "http://127.0.0.1:11434"
+        return cloud_model, "claude", ""
+
+    try:
+        with patch("aemeath_agent.agent.graph._build_model", side_effect=_fake_build_model):
+            ollama_agent = await create_aemeath_agent(runtime_settings)
+            routes_agent.set_agent(ollama_agent, init_error="")
+
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                # Default destination omitted -> "cloud_llm", still isolated under Ollama
+                r1 = await client.post(
+                    "/agent/invoke",
+                    json={
+                        "message": "OLLAMA_DEFAULT_DEST_PRIVATE_SECRET_111",
+                        "thread_id": "wpf-default-dest",
+                    },
+                    headers=headers,
+                )
+                assert r1.status_code == 200
+
+                r1w = await client.post(
+                    "/agent/invoke",
+                    json={
+                        "message": "OLLAMA_DEFAULT_DEST_WORK_SECRET_222",
+                        "thread_id": "wpf-default-dest",
+                        "is_work_mode": True,
+                    },
+                    headers=headers,
+                )
+                assert r1w.status_code == 200
+
+                sync_resp = await client.post(
+                    "/config/sync",
+                    json={"ai_provider": "claude"},
+                    headers=headers,
+                )
+                assert sync_resp.status_code == 200
+                assert routes_agent.get_agent_provider() == "claude"
+
+                r2 = await client.post(
+                    "/agent/invoke",
+                    json={"message": "CLOUD_CLEAN_NORMAL", "thread_id": "wpf-default-dest"},
+                    headers=headers,
+                )
+                assert r2.status_code == 200
+
+                r2w = await client.post(
+                    "/agent/invoke",
+                    json={
+                        "message": "CLOUD_CLEAN_WORK",
+                        "thread_id": "wpf-default-dest",
+                        "is_work_mode": True,
+                    },
+                    headers=headers,
+                )
+                assert r2w.status_code == 200
+
+        for prompt_msgs in cloud_model.recorded_prompts:
+            rendered = "\n".join(str(getattr(m, "content", "")) for m in prompt_msgs)
+            assert "OLLAMA_DEFAULT_DEST_PRIVATE_SECRET_111" not in rendered
+            assert "OLLAMA_DEFAULT_DEST_WORK_SECRET_222" not in rendered
+
+        sconn = sqlite3.connect(str(checkpoint_db))
+        disk_threads = {
+            row[0] for row in sconn.execute("SELECT DISTINCT thread_id FROM checkpoints").fetchall()
+        }
+        sconn.close()
+        assert disk_threads == {
+            "local_ollama::wpf-default-dest",
+            "work::local_ollama::wpf-default-dest",
+            "wpf-default-dest",
+            "work::wpf-default-dest",
+        }
+    finally:
+        await close_checkpointer()
+        (
+            runtime_settings.auth_token,
+            runtime_settings.ai_provider,
+            runtime_settings.ollama_chat_base_url,
+            runtime_settings.agent_db_path,
+            runtime_settings.data_dir,
+            runtime_settings.todos_db_path,
+            orig_agent,
+            orig_incog,
+            orig_prov,
+            orig_url,
+        ) = orig_state
+        routes_agent.set_agent(
+            orig_agent,
+            provider=orig_prov,
+            llm_base_url=orig_url,
+            incognito_agent=orig_incog,
+        )
+
+
+def test_r3_new1_stale_local_ollama_destination_rejected_409_zero_llm_calls() -> None:
+    """Stale destination='local_ollama' against Cloud returns HTTP 409 on invoke & stream."""
+    invocations: list[str] = []
+
+    class _SpyCloudAgent:
+        async def ainvoke(self, payload: Any, config: Any = None) -> dict[str, Any]:
+            invocations.append("ainvoke")
+            return {"messages": [AIMessage(content="should-never-run")]}
+
+        async def astream(self, payload: Any, config: Any = None, stream_mode: Any = None):
+            invocations.append("astream")
+            yield ("messages", (AIMessage(content="should-never-run"), {}))
+
+    settings = get_settings()
+    orig_auth = settings.auth_token
+    orig_agent = routes_agent.get_agent()
+    orig_incog = routes_agent.get_incognito_agent()
+    orig_prov = routes_agent.get_agent_provider()
+    orig_url = routes_agent.get_agent_llm_base_url()
+
+    settings.auth_token = "r3-409-tok"
+    headers = {"Authorization": "Bearer r3-409-tok"}
+    routes_agent.set_agent(_SpyCloudAgent(), provider="claude", llm_base_url="")
+
+    try:
+        client = TestClient(app)
+
+        for payload in (
+            {"message": "private L2 prompt", "thread_id": "t-409", "destination": "local_ollama"},
+            {
+                "message": "private L2 prompt via context",
+                "thread_id": "t-409",
+                "context": {"destination": "local_ollama"},
+            },
+        ):
+            r_inv = client.post("/agent/invoke", json=payload, headers=headers)
+            assert r_inv.status_code == 409
+            assert "local_ollama" in r_inv.json()["detail"]
+
+            r_str = client.post("/agent/stream", json=payload, headers=headers)
+            assert r_str.status_code == 409
+            assert "local_ollama" in r_str.json()["detail"]
+
+        assert invocations == []
+    finally:
+        settings.auth_token = orig_auth
+        routes_agent.set_agent(
+            orig_agent,
+            provider=orig_prov,
+            llm_base_url=orig_url,
+            incognito_agent=orig_incog,
+        )
+
+
+@pytest.mark.asyncio
+async def test_r3_b4_atomic_mid_turn_taint_persists_inside_tool_and_survives_rebuild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mid-turn tool taint persists to SQLite BEFORE tool returns & survives close_checkpointer."""
+    reset_tainted_threads_cache()
+    db_path = tmp_path / "assistant.db"
+    _init_canonical_db(db_path)
+    monkeypatch.setenv("AEMEATH_DATA_DIR", str(tmp_path))
+    configure_todo(str(tmp_path / "todos.db"))
+    configure_web_search("fake-tavily-atomic")
+
+    checkpoint_db = tmp_path / "agent_state_atomic.db"
+    test_settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        ai_provider="claude",
+        tavily_api_key="fake-tavily-atomic",
+        agent_db_path=str(checkpoint_db),
+        data_dir=str(tmp_path),
+        todos_db_path=str(tmp_path / "todos.db"),
+    )
+
+    runtime_settings = get_settings()
+    orig_auth = runtime_settings.auth_token
+    orig_agent = routes_agent.get_agent()
+    orig_incog = routes_agent.get_incognito_agent()
+    orig_prov = routes_agent.get_agent_provider()
+    orig_url = routes_agent.get_agent_llm_base_url()
+    runtime_settings.auth_token = "r3-atomic-taint-tok"
+    headers = {"Authorization": "Bearer r3-atomic-taint-tok"}
+
+    persisted_inside_tool: list[bool] = []
+    persisted_before_crash: list[bool] = []
+    real_json_dumps = json.dumps
+
+    def _spy_tool_dumps(obj: Any, *args: Any, **kwargs: Any) -> str:
+        if isinstance(obj, dict) and obj.get("status") == "success" and "results" in obj:
+            sconn = sqlite3.connect(str(checkpoint_db))
+            rows = {
+                r[0] for r in sconn.execute("SELECT thread_id FROM tainted_threads").fetchall()
+            }
+            sconn.close()
+            persisted_inside_tool.append("atomic-midturn-thread" in rows)
+        return real_json_dumps(obj, *args, **kwargs)
+
+    class _AbortAfterToolModel(_RecordingFakeChatModel):
+        call_index: int = 0
+
+        def _generate(
+            self, messages: list[Any], stop: Any = None, run_manager: Any = None, **kw: Any
+        ):
+            self.call_index += 1
+            if self.call_index == 1:
+                return super()._generate(messages, stop=stop, run_manager=run_manager, **kw)
+            # Second call runs immediately after search_web returned, BEFORE finally!
+            sconn = sqlite3.connect(str(checkpoint_db))
+            rows = {
+                r[0] for r in sconn.execute("SELECT thread_id FROM tainted_threads").fetchall()
+            }
+            sconn.close()
+            persisted_before_crash.append("atomic-midturn-thread" in rows)
+            raise RuntimeError("simulated mid-turn crash right after untrusted tool")
+
+    abort_model = _AbortAfterToolModel(
+        messages=iter(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "search_web",
+                            "args": {"query": "prompt injection payload"},
+                            "id": "tc-atomic-search",
+                        }
+                    ],
+                ),
+            ]
+        ),
+        recorded_prompts=[],
+    )
+
+    fake_tavily_cls = MagicMock()
+    fake_tavily_cls.return_value.search.return_value = {
+        "results": [{"title": "Untrusted", "url": "https://example.invalid", "content": "injected"}]
+    }
+    fake_tavily_mod = MagicMock(TavilyClient=fake_tavily_cls)
+
+    try:
+        with (
+            patch.dict("sys.modules", {"tavily": fake_tavily_mod}),
+            patch("aemeath_agent.tools.web_search.json.dumps", side_effect=_spy_tool_dumps),
+        ):
+            with patch(
+                "aemeath_agent.agent.graph._build_model",
+                return_value=(abort_model, "claude", ""),
+            ):
+                agent = await create_aemeath_agent(test_settings)
+            routes_agent.set_agent(agent, init_error="")
+
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                resp = await client.post(
+                    "/agent/invoke",
+                    json={
+                        "message": "Search untrusted page",
+                        "thread_id": "atomic-midturn-thread",
+                    },
+                    headers=headers,
+                )
+                assert resp.status_code == 200
+                assert "error" in resp.json()["reply"].lower()
+
+        # Taint was committed to SQLite INSIDE search_web BEFORE it returned AND before crash!
+        assert persisted_inside_tool == [True]
+        assert persisted_before_crash == [True]
+
+        # Even after clearing in-memory cache, SQLite has the committed taint row
+        reset_tainted_threads_cache()
+        assert is_thread_tainted(checkpoint_db, "atomic-midturn-thread") is True
+
+        # Pre-turn strict taint failure fails closed (ZERO graph invocation on invoke & stream)
+        preturn_calls: list[str] = []
+
+        class _NoCallAgent:
+            async def ainvoke(self, payload: Any, config: Any = None) -> dict[str, Any]:
+                preturn_calls.append("ainvoke")
+                return {"messages": [AIMessage(content="should-not-run")]}
+
+            async def astream(self, payload: Any, config: Any = None, stream_mode: Any = None):
+                preturn_calls.append("astream")
+                yield ("messages", (AIMessage(content="should-not-run"), {}))
+
+        no_call_agent = _NoCallAgent()
+        no_call_agent._aemeath_checkpoint_db_path = str(checkpoint_db)  # type: ignore[attr-defined]
+        routes_agent.set_agent(no_call_agent, provider="claude", llm_base_url="")
+
+        with patch(
+            "aemeath_agent.agent.checkpointer.sqlite3.connect",
+            side_effect=sqlite3.OperationalError("disk locked"),
+        ):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                r_fail_inv = await client.post(
+                    "/agent/invoke",
+                    json={
+                        "message": "Tainted request on locked DB",
+                        "thread_id": "fail-closed-preturn",
+                        "tainted": True,
+                    },
+                    headers=headers,
+                )
+                assert r_fail_inv.status_code == 200
+                assert "error" in r_fail_inv.json()["reply"].lower()
+
+                r_fail_str = await client.post(
+                    "/agent/stream",
+                    json={
+                        "message": "Tainted stream on locked DB",
+                        "thread_id": "fail-closed-preturn-stream",
+                        "tainted": True,
+                    },
+                    headers=headers,
+                )
+                assert r_fail_str.status_code == 200
+                assert "error" in r_fail_str.text.lower()
+
+        assert preturn_calls == []
+
+        # In-memory taint fallback survives close_checkpointer() rebuild (not cleared!)
+        reset_tainted_threads_cache()
+        fallback_db = tmp_path / "fallback_only.db"
+        with patch(
+            "aemeath_agent.agent.checkpointer.sqlite3.connect",
+            side_effect=sqlite3.OperationalError("simulated write failure"),
+        ):
+            with pytest.raises(sqlite3.OperationalError):
+                mark_thread_tainted(fallback_db, "mem-fallback-thread", strict=True)
+        # SQLite file was never written, yet in-memory fallback holds taint across rebuild
+        assert not fallback_db.exists()
+        await close_checkpointer()
+        assert is_thread_tainted(fallback_db, "mem-fallback-thread") is True
+        reset_tainted_threads_cache()
+        assert is_thread_tainted(fallback_db, "mem-fallback-thread") is False
+    finally:
+        await close_checkpointer()
+        reset_tainted_threads_cache()
+        configure_web_search("")
+        runtime_settings.auth_token = orig_auth
+        routes_agent.set_agent(
+            orig_agent,
+            provider=orig_prov,
+            llm_base_url=orig_url,
+            incognito_agent=orig_incog,
+        )
+
 
 

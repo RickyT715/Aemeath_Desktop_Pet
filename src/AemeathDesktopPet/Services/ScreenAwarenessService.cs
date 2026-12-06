@@ -50,7 +50,7 @@ public class ScreenAwarenessService : IScreenAwarenessService
         _getCatName = getCatName;
         _getPersona = getPersona;
         _environment = environment;
-        _http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        _http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }, disposeHandler: true) { Timeout = TimeSpan.FromSeconds(30) };
     }
 
     // Internal constructor for unit testing (injectable HttpClient)

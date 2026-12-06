@@ -368,6 +368,7 @@ public sealed partial class ContextCaptureService
 
         var output = text;
         output = ReplaceCounted(output, PemPrivateKeyRegex(), "[REDACTED_PRIVATE_KEY]");
+        output = ReplaceCounted(output, TruncatedPemPrivateKeyRegex(), "[REDACTED_PRIVATE_KEY]");
         output = ReplaceCounted(output, DbCredentialUrlRegex(), "$1://[REDACTED_CREDENTIALS]@");
         output = ReplaceCounted(output, SecretTokenRegex(), "[REDACTED_SECRET]");
         output = ReplaceCounted(output, JsonSecretAssignRegex(), "\"$1\": \"[REDACTED_SECRET]\"");
@@ -571,9 +572,16 @@ public sealed partial class ContextCaptureService
     }
 
     [GeneratedRegex(
-        @"-----BEGIN\s+(?:RSA\s+|EC\s+|DSA\s+|OPENSSH\s+|PGP\s+|ENCRYPTED\s+)?PRIVATE\s+KEY-----[\s\S]*?-----END\s+[A-Z ]*PRIVATE\s+KEY-----",
-        RegexOptions.Compiled)]
+        @"-----BEGIN\s+[A-Z0-9 ]{0,32}PRIVATE\s+KEY-----[\s\S]{0,32768}?-----END\s+[A-Z0-9 ]{0,32}PRIVATE\s+KEY-----",
+        RegexOptions.Compiled,
+        matchTimeoutMilliseconds: 250)]
     private static partial Regex PemPrivateKeyRegex();
+
+    [GeneratedRegex(
+        @"-----BEGIN\s+[A-Z0-9 ]{0,32}PRIVATE\s+KEY-----(?:\r?\n[A-Za-z0-9+/= \t]{1,128}){0,128}",
+        RegexOptions.Compiled,
+        matchTimeoutMilliseconds: 250)]
+    private static partial Regex TruncatedPemPrivateKeyRegex();
 
     [GeneratedRegex(
         @"\b(postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://[^:\s/@]+:[^@\s]+@",

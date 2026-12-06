@@ -1020,6 +1020,7 @@ public sealed class AssistantDatabase : IDisposable
         // (2) sync overwrites whose incoming revision <= existing revision bump revision monotonically!
         var hasPrev = false;
         long prevRevision = 0;
+        var prevStatus = "active";
         var semanticChanged = false;
         using (var prevCmd = conn.CreateCommand())
         {
@@ -1037,7 +1038,7 @@ public sealed class AssistantDatabase : IDisposable
                 var prevSummary = prevReader.IsDBNull(1) ? "" : prevReader.GetString(1);
                 var prevEnc = !prevReader.IsDBNull(2) && prevReader.GetInt32(2) == 1;
                 var prevTier = prevReader.IsDBNull(3) ? "L0" : prevReader.GetString(3);
-                var prevStatus = prevReader.IsDBNull(4) ? "active" : prevReader.GetString(4);
+                prevStatus = prevReader.IsDBNull(4) ? "active" : prevReader.GetString(4);
                 var prevHash = prevReader.IsDBNull(5) ? "" : prevReader.GetString(5);
                 prevRevision = prevReader.IsDBNull(6) ? 0 : prevReader.GetInt64(6);
 
@@ -1051,6 +1052,14 @@ public sealed class AssistantDatabase : IDisposable
                     semanticChanged = true;
                 }
             }
+        }
+
+        // V8.1.1 Round 3: In-tx tombstone supremacy — a forgotten row can NEVER be resurrected by ID
+        if (hasPrev
+            && string.Equals(prevStatus, "forgotten", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(item.Status, "forgotten", StringComparison.OrdinalIgnoreCase))
+        {
+            return -1;
         }
 
         var shouldDeleteVectors = invalidateVectors
@@ -1090,14 +1099,22 @@ public sealed class AssistantDatabase : IDisposable
         }
 
         // Compute monotonic revision unless preserving remote peer revision during sync import.
-        // V8.1.1 P1-04: If a sync update overwrites semantic/privacy/status fields with revision <= prevRevision,
-        // bump revision strictly above both so in-flight vector workers for the old content CANNOT commit!
+        // V8.1.1 P1-04: Never decrease revision on metadata-only newer sync updates, and bump
+        // strictly above prevRevision when overwriting semantic/privacy/status fields so in-flight
+        // vector workers targeting the old revision abort cleanly!
         long nextRev;
         if (preserveMetadata && item.Revision > 0)
         {
-            nextRev = hasPrev && semanticChanged && item.Revision <= prevRevision
-                ? Math.Max(prevRevision, item.Revision) + 1
-                : item.Revision;
+            if (hasPrev)
+            {
+                nextRev = semanticChanged
+                    ? (item.Revision <= prevRevision ? prevRevision + 1 : item.Revision)
+                    : Math.Max(prevRevision, item.Revision);
+            }
+            else
+            {
+                nextRev = item.Revision;
+            }
             item.Revision = nextRev;
         }
         else
@@ -5255,18 +5272,33 @@ public sealed class AssistantDatabase : IDisposable
         }
     }
 
-    public List<PendingSidecarDeleteRecord> ListPendingSidecarDeletes(int maxAttempts = 20, int limit = 50)
+    public List<PendingSidecarDeleteRecord> ListPendingSidecarDeletes(int maxAttempts = 0, int limit = 50)
     {
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            SELECT memory_id, content_hash, queued_at_utc, attempts, last_error
-            FROM pending_sidecar_deletes
-            WHERE attempts < @maxAtt
-            ORDER BY queued_at_utc ASC
-            LIMIT @lim;
-            """;
-        cmd.Parameters.AddWithValue("@maxAtt", Math.Max(1, maxAttempts));
+        // V8.1.1 P1-03: Never silently abandon failed Sidecar deletes after N attempts.
+        // When maxAttempts <= 0 (default), return all pending rows ordered by lowest attempts first
+        // so transient failures remain retryable indefinitely without starving fresh deletes.
+        if (maxAttempts > 0)
+        {
+            cmd.CommandText = """
+                SELECT memory_id, content_hash, queued_at_utc, attempts, last_error
+                FROM pending_sidecar_deletes
+                WHERE attempts < @maxAtt
+                ORDER BY attempts ASC, queued_at_utc ASC
+                LIMIT @lim;
+                """;
+            cmd.Parameters.AddWithValue("@maxAtt", maxAttempts);
+        }
+        else
+        {
+            cmd.CommandText = """
+                SELECT memory_id, content_hash, queued_at_utc, attempts, last_error
+                FROM pending_sidecar_deletes
+                ORDER BY attempts ASC, queued_at_utc ASC
+                LIMIT @lim;
+                """;
+        }
         cmd.Parameters.AddWithValue("@lim", Math.Clamp(limit, 1, 200));
         var list = new List<PendingSidecarDeleteRecord>();
         using var reader = cmd.ExecuteReader();

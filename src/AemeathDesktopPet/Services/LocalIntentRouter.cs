@@ -210,8 +210,9 @@ public sealed partial class AssistantCoordinator
         IChatService? chatService = null,
         IReadOnlyList<ChatMessage>? history = null,
         CancellationToken ct = default,
-        string? threadId = null)
-        => HandleUserInputStreamAsync(userInput, chatService, history, onToken: null, threadId: threadId, ct);
+        string? threadId = null,
+        bool? forceIncognito = null)
+        => HandleUserInputStreamAsync(userInput, chatService, history, onToken: null, threadId: threadId, ct: ct, forceIncognito: forceIncognito);
 
     public async Task<AssistantTurnResponse> HandleUserInputStreamAsync(
         string userInput,
@@ -219,7 +220,8 @@ public sealed partial class AssistantCoordinator
         IReadOnlyList<ChatMessage>? history = null,
         Action<string>? onToken = null,
         string? threadId = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool? forceIncognito = null)
     {
         var text = (userInput ?? "").Trim();
         if (string.IsNullOrEmpty(text))
@@ -277,7 +279,8 @@ public sealed partial class AssistantCoordinator
                 preferConversationService: true,
                 waitForCompletion: true,
                 pollTimeout: TimeSpan.FromSeconds(45),
-                ct: ct).ConfigureAwait(false);
+                ct: ct,
+                forceIncognito: forceIncognito).ConfigureAwait(false);
         }
 
         // 1. Loop 1 — Deterministic natural-language reminder creation
@@ -390,7 +393,7 @@ public sealed partial class AssistantCoordinator
         var rememberMatch = RememberRegex().Match(text);
         if (rememberMatch.Success)
         {
-            if (IsThreadIncognito(threadId))
+            if ((forceIncognito == true) || IsThreadIncognito(threadId))
             {
                 _db.AppendAudit("privacy", "incognito_remember_blocked", "blocked", $"thread={threadId ?? "ephemeral"}");
                 return new AssistantTurnResponse(
@@ -624,7 +627,8 @@ public sealed partial class AssistantCoordinator
                 ragHits: null,
                 screenshotBytes,
                 onToken,
-                ct).ConfigureAwait(false);
+                ct,
+                forceIncognito).ConfigureAwait(false);
 
             if (isLoopbackLocalLlm)
                 citations.Add(chatService is OllamaChatService ? "[Source: Local Ollama LLM]" : "[Source: Local Loopback LLM]");
@@ -654,7 +658,8 @@ public sealed partial class AssistantCoordinator
                     ragHits: kbHitsLocal.Count > 0 ? kbHitsLocal : null,
                     screenshotBytes: null,
                     onToken,
-                    ct).ConfigureAwait(false);
+                    ct,
+                    forceIncognito).ConfigureAwait(false);
                 var localCites = new List<string>
                 {
                     chatService is OllamaChatService ? "[Source: Local Ollama LLM]" : "[Source: Local Loopback LLM]"
@@ -721,7 +726,8 @@ public sealed partial class AssistantCoordinator
                 ragHits: kbHits.Count > 0 ? kbHits : null,
                 screenshotBytes: null,
                 onToken,
-                ct).ConfigureAwait(false);
+                ct,
+                forceIncognito).ConfigureAwait(false);
 
             if (kbHits.Count > 0)
             {
@@ -761,7 +767,8 @@ public sealed partial class AssistantCoordinator
         bool preferConversationService = true,
         bool waitForCompletion = true,
         TimeSpan? pollTimeout = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool? forceIncognito = null)
     {
         var text = (userMessage ?? "").Trim();
         if (string.IsNullOrEmpty(text))
@@ -845,7 +852,7 @@ public sealed partial class AssistantCoordinator
             {
                 var scrubbedTitle = ContextWindowManager.BuildSafeThreadTitle(
                     threadRec.Title,
-                    isIncognito: threadRec.IsIncognito,
+                    isIncognito: (forceIncognito == true) || threadRec.IsIncognito,
                     maxChars: 48,
                     fallback: "Context Handoff");
                 safeThreadTitle = $"Aemeath: {scrubbedTitle}";
@@ -894,7 +901,7 @@ public sealed partial class AssistantCoordinator
             _memory.RecordCitedUsage(citedIds);
 
         var turnUntrusted = attachments.Count > 0 || kbHits.Count > 0;
-        await TryExtractPreferencesAsync(text, restoredReply, turnUntrusted, threadId, ct).ConfigureAwait(false);
+        await TryExtractPreferencesAsync(text, restoredReply, turnUntrusted, threadId, ct, forceIncognito).ConfigureAwait(false);
 
         RecordLlmUsageBestEffort(modelProfile, stablePrefix, effectiveHistory, package.CombinedPrompt, restoredReply, (int)sw.ElapsedMilliseconds);
         return new AssistantTurnResponse(
@@ -976,11 +983,12 @@ public sealed partial class AssistantCoordinator
         string assistantReply,
         bool turnHadUntrustedData,
         string? threadId,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool? forceIncognito = null)
     {
         if (_preferenceExtractor == null)
             return;
-        var incognito = IsThreadIncognito(threadId);
+        var incognito = (forceIncognito == true) || IsThreadIncognito(threadId);
         if (incognito)
         {
             _db.AppendAudit("privacy", "incognito_extract_suppressed", "skipped", $"thread={threadId ?? "ephemeral"}");
@@ -1030,12 +1038,13 @@ public sealed partial class AssistantCoordinator
         IReadOnlyList<KnowledgeSearchHit>? ragHits,
         byte[]? screenshotBytes,
         Action<string>? onToken,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool? forceIncognito = null)
     {
         var modelProfile = ResolveActiveContextProfile(chatService);
         var destination = ResolveMemoryEgressDestination(chatService);
         var isWorkMode = IsWorkModeActive();
-        var isIncognito = IsThreadIncognito(threadId);
+        var isIncognito = (forceIncognito == true) || IsThreadIncognito(threadId);
         var sidecarDest = destination == MemoryEgressDestination.LocalOllama ? "local_ollama" : "cloud_llm";
         var effectiveSidecarThreadId = !string.IsNullOrWhiteSpace(threadId)
             ? threadId
@@ -1182,7 +1191,7 @@ public sealed partial class AssistantCoordinator
         if (citedIds.Count > 0)
             _memory.RecordCitedUsage(citedIds);
 
-        await TryExtractPreferencesAsync(userQuestion, finalReply, turnContainsUntrusted, threadId, ct).ConfigureAwait(false);
+        await TryExtractPreferencesAsync(userQuestion, finalReply, turnContainsUntrusted, threadId, ct, forceIncognito).ConfigureAwait(false);
         RecordLlmUsageBestEffort(modelProfile, stablePrefix, effectiveHistory, promptToSend, finalReply, (int)sw.ElapsedMilliseconds);
         return (finalReply, llmSafeReply, budget);
     }
