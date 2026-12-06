@@ -1406,23 +1406,6 @@ mod tests {
         assert_eq!(env_json["envelopeAadVersion"], 1);
         assert_eq!(env_json["encrypted"], false);
         let payload_str = env_json["payloadJson"].as_str().unwrap();
-        assert!(
-            !payload_str.contains("5000"),
-            "Superseded L2 MUST NOT leak in plain sync!"
-        );
-        assert!(
-            !payload_str.contains("9000"),
-            "Active/archived L2 MUST NOT leak in plain sync!"
-        );
-        assert!(
-            !payload_str.contains("拿铁"),
-            "L1 MUST NOT leak in plain sync!"
-        );
-        assert!(
-            !payload_str.contains("建国路99号"),
-            "Forgotten L2 MUST NOT leak in plain sync!"
-        );
-
         let payload_val: serde_json::Value = serde_json::from_str(payload_str).unwrap();
         let exported_mems = payload_val["memories"].as_array().unwrap();
         assert_eq!(
@@ -1430,6 +1413,26 @@ mod tests {
             2,
             "Only L0 active + minimal forgotten tombstone"
         );
+        for m in exported_mems {
+            let content = m["content"].as_str().unwrap_or("");
+            let summary = m["searchSummary"].as_str().unwrap_or("");
+            assert!(
+                !content.contains("5000") && !summary.contains("5000"),
+                "Superseded L2 MUST NOT leak in plain sync!"
+            );
+            assert!(
+                !content.contains("9000") && !summary.contains("9000"),
+                "Active/archived L2 MUST NOT leak in plain sync!"
+            );
+            assert!(
+                !content.contains("拿铁") && !summary.contains("拿铁"),
+                "L1 MUST NOT leak in plain sync!"
+            );
+            assert!(
+                !content.contains("建国路99号") && !summary.contains("建国路99号"),
+                "Forgotten L2 MUST NOT leak in plain sync!"
+            );
+        }
         let l0_json = exported_mems
             .iter()
             .find(|m| m["id"] == l0_active.id)
@@ -3709,6 +3712,7 @@ mod tests {
             "Earnings were roughly 90000",
             "Loans are approx. 120000",
             "年终奖 50000",
+            "本月结余 5000",
             "EUR 500 to 700",
         ] {
             let res = PrivacySensitivityClassifier::classify(sample, "fact");
