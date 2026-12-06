@@ -489,4 +489,81 @@ mod tests {
             "Personal L1 and mixed work+L2 must both be blocked in Work Mode"
         );
     }
+
+    #[tokio::test]
+    async fn v811_r4_http_stt_and_vision_enforce_local_only_403() {
+        let (_dir, state, _mcp) = build_test_stack();
+        {
+            let mut cfg = state.config.lock().unwrap();
+            cfg.execution_profile = aemeath_core::ExecutionProfile::LocalOnly;
+            cfg.stt.local_whisper_url = "http://192.168.1.50:8178".into();
+            cfg.ollama_base_url = "http://192.168.1.50:11434".into();
+        }
+
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let token = "test-secret-token-48hex";
+
+        // Cloud STT blocked under LocalOnly -> 403
+        let stt_cloud = client
+            .post(format!("http://{addr}/stt/transcribe"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "audio_base64": "UklGRg==",
+                "provider": "whisper",
+                "language": "zh"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stt_cloud.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Non-loopback LocalWhisper URL blocked -> 403
+        let stt_lan = client
+            .post(format!("http://{addr}/stt/transcribe"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "audio_base64": "UklGRg==",
+                "provider": "local_whisper",
+                "language": "zh"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stt_lan.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Non-loopback Ollama vision URL blocked -> 403
+        let vis_lan = client
+            .post(format!("http://{addr}/vision/analyze"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "image_base64": "iVBORw0KAAAA",
+                "prompt": "describe",
+                "provider": "ollama"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(vis_lan.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Cloud vision provider blocked under LocalOnly -> 403
+        let vis_cloud = client
+            .post(format!("http://{addr}/vision/analyze"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "image_base64": "iVBORw0KAAAA",
+                "prompt": "describe",
+                "provider": "gemini"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(vis_cloud.status(), reqwest::StatusCode::FORBIDDEN);
+    }
 }

@@ -2210,7 +2210,7 @@ impl AssistantDatabase {
             for item in memories_to_upsert {
                 let live: Option<LiveMemoryRow> = tx
                     .query_row(
-                        "SELECT status, prevent_relearn, revision, content, is_encrypted, content_hash, search_summary, updated_at_utc
+                        "SELECT status, prevent_relearn, revision, content, is_encrypted, content_hash, search_summary, updated_at_utc, sensitivity_tier
                          FROM memory_items WHERE id = ?1",
                         params![item.id],
                         |r| {
@@ -2223,6 +2223,7 @@ impl AssistantDatabase {
                                 content_hash: r.get(5)?,
                                 search_summary: r.get(6)?,
                                 updated_at_utc: r.get(7)?,
+                                sensitivity_tier: r.get(8)?,
                             })
                         },
                     )
@@ -2232,18 +2233,31 @@ impl AssistantDatabase {
                     item.status.eq_ignore_ascii_case("forgotten") || item.prevent_relearn;
                 if is_incoming_tombstone {
                     if let Some(live_row) = live {
+                        let effective_prevent = live_row.prevent_relearn || item.prevent_relearn;
                         if !live_row.status.eq_ignore_ascii_case("forgotten") {
-                            if forget_memory_item_in_tx(&tx, &item.id, item.prevent_relearn, &now)? {
+                            if forget_memory_item_in_tx(&tx, &item.id, effective_prevent, &now)? {
                                 had_forget = true;
                             }
-                        } else if item.prevent_relearn && !live_row.prevent_relearn {
+                            if effective_prevent && !item.content_hash.trim().is_empty() {
+                                tx.execute(
+                                    "UPDATE memory_items
+                                     SET content_hash = CASE WHEN content_hash = '' THEN ?2 ELSE content_hash END
+                                     WHERE id = ?1",
+                                    params![item.id, item.content_hash.trim()],
+                                )?;
+                            }
+                        } else if effective_prevent
+                            && (!live_row.prevent_relearn
+                                || (live_row.content_hash.trim().is_empty()
+                                    && !item.content_hash.trim().is_empty()))
+                        {
                             tx.execute(
                                 "UPDATE memory_items
                                  SET prevent_relearn = 1,
                                      content_hash = CASE WHEN content_hash = '' THEN ?2 ELSE content_hash END,
                                      updated_at_utc = ?3
                                  WHERE id = ?1",
-                                params![item.id, item.content_hash, now],
+                                params![item.id, item.content_hash.trim(), now],
                             )?;
                         }
                     } else {
@@ -2252,6 +2266,12 @@ impl AssistantDatabase {
                         tomb.revision = tomb.revision.max(1);
                         let _ = upsert_memory_item_in_tx(&tx, &tomb)?;
                     }
+                    continue;
+                }
+
+                // In-tx defense-in-depth: never accept L3 Vault secrets through sync.
+                let incoming_tier = MemorySensitivityTier::parse(&item.sensitivity_tier);
+                if incoming_tier == MemorySensitivityTier::L3VaultSecret {
                     continue;
                 }
 
@@ -2300,7 +2320,9 @@ impl AssistantDatabase {
                     ) {
                         continue;
                     }
+                    let live_tier = MemorySensitivityTier::parse(&live_row.sensitivity_tier);
                     let changed = !live_row.status.eq_ignore_ascii_case(&item.status)
+                        || live_tier != incoming_tier
                         || !live_row.content_hash.eq_ignore_ascii_case(&effective_hash)
                         || (!live_row.is_encrypted
                             && !item.is_encrypted
@@ -3103,6 +3125,7 @@ struct LiveMemoryRow {
     content_hash: String,
     search_summary: String,
     updated_at_utc: String,
+    sensitivity_tier: String,
 }
 
 fn parse_utc_in_tx(ts: &str) -> Option<DateTime<Utc>> {
@@ -3247,9 +3270,20 @@ fn forget_memory_item_in_tx(
     prevent_relearn: bool,
     now: &str,
 ) -> Result<bool> {
-    let existing: Option<(String, bool, String, String, String, String, String)> = tx
+    #[allow(clippy::type_complexity)]
+    let existing: Option<(
+        String,
+        bool,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        bool,
+    )> = tx
         .query_row(
-            "SELECT content, is_encrypted, content_hash, scene_key, memory_key, search_summary, sensitivity_tier
+            "SELECT content, is_encrypted, content_hash, scene_key, memory_key, search_summary, sensitivity_tier, status, prevent_relearn
              FROM memory_items WHERE id=?1",
             params![id],
             |r| {
@@ -3261,6 +3295,8 @@ fn forget_memory_item_in_tx(
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    r.get(7)?,
+                    r.get::<_, i32>(8)? != 0,
                 ))
             },
         )
@@ -3274,10 +3310,16 @@ fn forget_memory_item_in_tx(
         old_memory_key,
         old_search_summary,
         old_tier,
+        old_status,
+        old_prevent_relearn,
     )) = existing
     else {
         return Ok(false);
     };
+
+    // Monotonic tombstone strength: never downgrade a live `prevent_relearn = 1` tombstone
+    // back to `0` or clear its existing non-empty `content_hash`.
+    let effective_prevent_relearn = old_prevent_relearn || prevent_relearn;
 
     let delete_hash = if !old_hash.trim().is_empty() {
         old_hash.clone()
@@ -3287,11 +3329,26 @@ fn forget_memory_item_in_tx(
         String::new()
     };
 
-    let final_hash = if prevent_relearn {
+    let final_hash = if effective_prevent_relearn {
         delete_hash.clone()
     } else {
         String::new()
     };
+
+    if old_status.eq_ignore_ascii_case("forgotten") {
+        if effective_prevent_relearn && !old_prevent_relearn {
+            tx.execute(
+                "UPDATE memory_items
+                 SET prevent_relearn = 1,
+                     content_hash = CASE WHEN content_hash = '' THEN ?1 ELSE content_hash END,
+                     updated_at_utc = ?2
+                 WHERE id = ?3",
+                params![final_hash, now, id],
+            )?;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
 
     let mut affected_scenes: HashSet<String> = HashSet::new();
     if !old_scene_key.trim().is_empty() {
@@ -3328,7 +3385,7 @@ fn forget_memory_item_in_tx(
              updated_at_utc=?3,
              revision=revision+1
          WHERE id=?4",
-        params![i32::from(prevent_relearn), final_hash, now, id],
+        params![i32::from(effective_prevent_relearn), final_hash, now, id],
     )?;
 
     tx.execute(

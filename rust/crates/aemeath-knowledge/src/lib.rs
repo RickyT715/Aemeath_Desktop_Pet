@@ -564,4 +564,68 @@ mod tests {
         assert!(clamped.content.contains("rotate credentials quarterly"));
         assert!(!clamped.content.contains("MIDDLE_SECRET_LINE"));
     }
+
+    #[test]
+    fn v811_r4_new3_truncated_pem_with_encrypted_headers_and_blank_lines_redacted_in_index_and_expand(
+    ) {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(AssistantDatabase::open(dir.path()).unwrap());
+        let rag = LocalKnowledgeService::new(db, None, None);
+
+        // Truncated legacy encrypted PEM (NO END marker, includes Proc-Type/DEK-Info headers & blank line)
+        let doc = [
+            "# Truncated Key Runbook",
+            "Intro line before truncated key.",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "Proc-Type: 4,ENCRYPTED",
+            "DEK-Info: AES-128-CBC,11223344556677889900AABBCCDDEEFF",
+            "",
+            "MIIEpAIBAAKCAQEA_TRUNCATED_SECRET_LINE_ONE_1111",
+            "MIIEpAIBAAKCAQEA_TRUNCATED_SECRET_LINE_TWO_2222",
+            "",
+            "Post-block note: safe runbook instructions remain visible.",
+        ]
+        .join("\n");
+        std::fs::write(dir.path().join("truncated_key.md"), &doc).unwrap();
+
+        let rep = rag.index_folder(dir.path(), Some("TruncDocs")).unwrap();
+        assert_eq!(rep.files_indexed, 1);
+        assert!(rep.secrets_redacted >= 1);
+
+        let hits = rag.search_sync("Truncated Key Runbook", 5).unwrap();
+        assert!(!hits.is_empty());
+        for h in &hits {
+            assert!(
+                !h.content.contains("TRUNCATED_SECRET_LINE"),
+                "{}",
+                h.content
+            );
+            assert!(!h.content.contains("DEK-Info"), "{}", h.content);
+            assert!(!h.content.contains("Proc-Type"), "{}", h.content);
+        }
+        let doc_id = &hits[0].doc_id;
+
+        // Request ONLY interior lines 7..=8 of the truncated PEM body
+        let expanded_body = rag
+            .expand_chunk_context(doc_id, 7, 8, 0)
+            .unwrap()
+            .expect("Expected expanded truncated PEM lines");
+        assert_eq!(expanded_body.start_line, 7);
+        assert_eq!(expanded_body.end_line, 8);
+        assert!(
+            !expanded_body.content.contains("TRUNCATED_SECRET_LINE"),
+            "Truncated PEM body lines MUST be redacted in kb.expand_lines! Got: {}",
+            expanded_body.content
+        );
+        assert!(expanded_body.content.contains("[REDACTED_SECRET]"));
+
+        // Non-secret prose after the truncated PEM block remains intact at line 10
+        let expanded_tail = rag
+            .expand_chunk_context(doc_id, 10, 10, 0)
+            .unwrap()
+            .expect("Expected tail line");
+        assert!(expanded_tail
+            .content
+            .contains("safe runbook instructions remain visible"));
+    }
 }

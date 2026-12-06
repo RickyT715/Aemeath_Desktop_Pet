@@ -1,4 +1,5 @@
 use aemeath_core::{secret_keys, AppConfig, ExecutionProfile, SecretStore};
+use aemeath_memory::is_strict_loopback_http_url;
 use anyhow::{anyhow, bail, Result};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -16,6 +17,7 @@ impl VisionService {
     pub fn new(secrets: Arc<dyn SecretStore>) -> Self {
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(45))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_default();
         Self { secrets, http }
@@ -65,8 +67,16 @@ impl VisionService {
             .trim()
             .to_lowercase();
 
-        if config.execution_profile == ExecutionProfile::LocalOnly && provider != "ollama" {
-            bail!("Cloud vision provider '{provider}' blocked under LocalOnly profile");
+        if config.execution_profile == ExecutionProfile::LocalOnly {
+            if provider != "ollama" {
+                bail!("Cloud vision provider '{provider}' blocked under LocalOnly profile");
+            }
+            if !is_strict_loopback_http_url(&config.ollama_base_url) {
+                bail!(
+                    "LocalOnly vision requires a strict loopback Ollama URL (rejected '{}')",
+                    config.ollama_base_url
+                );
+            }
         }
 
         let mime = if image_base64.starts_with("iVBORw0K") {
@@ -95,8 +105,14 @@ impl VisionService {
     }
 
     async fn analyze_ollama(&self, config: &AppConfig, b64: &str, prompt: &str) -> Result<String> {
+        if !is_strict_loopback_http_url(&config.ollama_base_url) {
+            bail!(
+                "Ollama vision requires a strict loopback URL (rejected '{}')",
+                config.ollama_base_url
+            );
+        }
         let url = format!("{}/api/chat", config.ollama_base_url.trim_end_matches('/'));
-        let val: serde_json::Value = self
+        let resp = self
             .http
             .post(&url)
             .json(&json!({
@@ -105,10 +121,14 @@ impl VisionService {
                 "messages": [{"role": "user", "content": prompt, "images": [b64]}]
             }))
             .send()
-            .await?
-            .error_for_status()?
-            .json()
             .await?;
+        if resp.status().is_redirection() {
+            bail!(
+                "Blocked HTTP redirect ({}) from Ollama vision endpoint",
+                resp.status()
+            );
+        }
+        let val: serde_json::Value = resp.error_for_status()?.json().await?;
         Ok(val
             .pointer("/message/content")
             .and_then(|v| v.as_str())

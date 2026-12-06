@@ -1006,4 +1006,123 @@ mod tests {
             "Assistant reply from mid-turn toggled-off incognito turn MUST NEVER leak into E2EE sync!"
         );
     }
+
+    #[tokio::test]
+    async fn v811_r4_p0_08_voice_and_vision_enforce_local_only_loopback_and_block_307_redirects() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let vault: Arc<dyn aemeath_core::SecretStore> = Arc::new(InMemorySecretStore::new());
+        let voice = VoiceService::new(vault.clone());
+        let vision = VisionService::new(vault);
+
+        // Target sink server that MUST receive 0 requests on any 307 redirect!
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = target_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = target_listener.accept().await {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        // Loopback redirector returning 307 Temporary Redirect -> target_addr
+        let redir_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = redir_listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_addr}/exfil\r\nContent-Length: 0\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut cfg = AppConfig {
+            execution_profile: aemeath_core::ExecutionProfile::LocalOnly,
+            ..Default::default()
+        };
+
+        // 1. VoiceService blocks cloud STT/TTS providers under LocalOnly
+        for cloud_stt in ["whisper", "openai", "gemini"] {
+            let err = voice
+                .transcribe_stt(&cfg, b"RIFF0000".to_vec(), Some(cloud_stt), "zh")
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("LocalOnly"),
+                "Expected LocalOnly block for STT '{cloud_stt}', got: {err}"
+            );
+        }
+        cfg.tts.provider = "openaitts".into();
+        let tts_err = voice.synthesize_tts(&cfg, "hello").await.unwrap_err();
+        assert!(tts_err.to_string().contains("LocalOnly"));
+
+        // 2. VoiceService rejects non-loopback local_whisper / local_tts / gptsovits URLs
+        for bad_url in [
+            "http://192.168.1.50:8178",
+            "http://localhost.evil.com:8178",
+            "http://127.0.0.1.attacker.io:8178",
+        ] {
+            cfg.stt.local_whisper_url = bad_url.into();
+            let err = voice
+                .transcribe_stt(&cfg, b"RIFF0000".to_vec(), Some("local_whisper"), "zh")
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("strict loopback"), "{err}");
+
+            cfg.tts.provider = "local_tts".into();
+            cfg.tts.local_tts_url = bad_url.into();
+            let err = voice.synthesize_tts(&cfg, "hello").await.unwrap_err();
+            assert!(err.to_string().contains("strict loopback"), "{err}");
+        }
+
+        // 3. VoiceService refuses 307 redirects without contacting redirect target
+        cfg.stt.local_whisper_url = format!("http://{redir_addr}");
+        let err = voice
+            .transcribe_stt(&cfg, b"RIFF0000".to_vec(), Some("local_whisper"), "zh")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Blocked HTTP redirect"), "{err}");
+
+        cfg.tts.provider = "local_tts".into();
+        cfg.tts.local_tts_url = format!("http://{redir_addr}");
+        let err = voice.synthesize_tts(&cfg, "hello").await.unwrap_err();
+        assert!(err.to_string().contains("Blocked HTTP redirect"), "{err}");
+
+        // 4. VisionService blocks cloud providers, non-loopback Ollama URLs, and 307 redirects
+        for cloud_vis in ["gemini", "claude", "hybrid"] {
+            let err = vision
+                .analyze_image(&cfg, "iVBORw0KAAAA", "describe", Some(cloud_vis))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("LocalOnly"), "{err}");
+        }
+        cfg.ollama_base_url = "http://192.168.1.50:11434".into();
+        let err = vision
+            .analyze_image(&cfg, "iVBORw0KAAAA", "describe", Some("ollama"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("strict loopback"), "{err}");
+
+        cfg.ollama_base_url = format!("http://{redir_addr}");
+        let err = vision
+            .analyze_image(&cfg, "iVBORw0KAAAA", "describe", Some("ollama"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Blocked HTTP redirect"), "{err}");
+
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "Redirect target MUST receive 0 requests from VoiceService and VisionService!"
+        );
+    }
 }

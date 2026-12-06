@@ -588,12 +588,20 @@ async fn stt_transcribe(
         .await
     {
         Ok(r) => Ok(Json(serde_json::to_value(r).unwrap_or_default())),
-        Err(e) => Err((
-            StatusCode::BAD_GATEWAY,
-            Json(
-                json!({"text": "", "language": body.language, "confidence": 0.0, "error": e.to_string()}),
-            ),
-        )),
+        Err(e) => {
+            let msg = e.to_string();
+            let status = if is_local_only_policy_error(&msg) {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            Err((
+                status,
+                Json(
+                    json!({"text": "", "language": body.language, "confidence": 0.0, "error": msg}),
+                ),
+            ))
+        }
     }
 }
 
@@ -626,8 +634,24 @@ async fn vision_analyze(
         .await
     {
         Ok(analysis) => Ok(Json(json!({"status": "ok", "analysis": analysis}))),
-        Err(e) => Ok(Json(json!({"status": "error", "analysis": e.to_string()}))),
+        Err(e) => {
+            let msg = e.to_string();
+            if is_local_only_policy_error(&msg) {
+                Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"status": "blocked", "analysis": msg})),
+                ))
+            } else {
+                Ok(Json(json!({"status": "error", "analysis": msg})))
+            }
+        }
     }
+}
+
+fn is_local_only_policy_error(msg: &str) -> bool {
+    msg.contains("LocalOnly")
+        || msg.contains("strict loopback")
+        || msg.contains("Blocked HTTP redirect")
 }
 
 // =========================================================================

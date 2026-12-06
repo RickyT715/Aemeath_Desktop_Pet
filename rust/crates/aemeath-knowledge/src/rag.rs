@@ -28,7 +28,11 @@ const ALLOWED_EXTS: &[&str] = &[
 
 static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     vec![
+        // Complete PEM private key block (including legacy Proc-Type/DEK-Info headers and blank lines).
         Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----").unwrap(),
+        // NEW-3: Truncated PEM private key block missing an END marker (covers legacy encrypted PEM
+        // Proc-Type/DEK-Info headers, blank separator lines, and Base64/Base64url body lines to EOF or prose).
+        Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\r?\n[ \t]*[A-Za-z][A-Za-z0-9-]*:[ \t]*[^\r\n]+)*(?:\r?\n(?:[ \t]*\r?\n)*[ \t]*(?:[A-Za-z0-9+/=_-]{8,}|[A-Za-z0-9+/=_-]+={1,2})[ \t]*)*").unwrap(),
         Regex::new(r"\b(?:sk-ant-|sk-proj-|sk-)[A-Za-z0-9\-_]{16,}\b").unwrap(),
         Regex::new(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b").unwrap(),
         Regex::new(r"\bAIza[0-9A-Za-z\-_]{25,}\b").unwrap(),

@@ -3555,4 +3555,92 @@ mod tests {
         );
         assert!((updated.importance - 0.92).abs() < 1e-6);
     }
+
+    #[test]
+    fn v811_r4_finance_plural_salaries_postfixed_euro_pound_and_currency_ranges() {
+        for sample in [
+            "Our salaries were approx. 42000",
+            "500€",
+            "200£",
+            "Cost is 500 € to 700 €",
+            "EUR 500 to 700",
+            "500 EUR to 700",
+            "$500-700",
+            "¥3000～5000",
+        ] {
+            let res = PrivacySensitivityClassifier::classify(sample, "fact");
+            assert_eq!(
+                res.tier,
+                MemorySensitivityTier::L2SensitivePrivate,
+                "Expected L2SensitivePrivate for '{sample}', got {:?} ({})",
+                res.tier,
+                res.reason
+            );
+            assert!(
+                res.scopes.iter().any(|s| s == "finance"),
+                "Expected finance scope for '{sample}', got {:?}",
+                res.scopes
+            );
+        }
+
+        for (input, forbidden_list) in [
+            ("Our salaries were approx. 42000", vec!["42000"]),
+            ("EUR 500 to 700", vec!["500", "700"]),
+            ("500 EUR to 700", vec!["500", "700"]),
+            ("Paid 500€ and 200£", vec!["500", "200"]),
+            ("Range 500€ to 700€", vec!["500", "700"]),
+            (
+                "Budget $500-700 and ¥3000～5000",
+                vec!["500", "700", "3000", "5000"],
+            ),
+        ] {
+            let mut map = PseudonymMap::default();
+            let scrubbed = ReversiblePseudonymizer::pseudonymize(input, &mut map);
+            for forbidden in forbidden_list {
+                assert!(
+                    !scrubbed.contains(forbidden),
+                    "Scrubbed '{input}' still leaked '{forbidden}': {scrubbed}"
+                );
+            }
+            assert_eq!(
+                map.restore(&scrubbed),
+                input,
+                "Option B restore mismatch for '{input}' (scrubbed='{scrubbed}')"
+            );
+        }
+
+        // Plaintext sync MUST re-classify & exclude mis-labeled L0 rows with plural salaries or postfixed €£
+        let dir = tempdir().unwrap();
+        let mgr_src = make_manager();
+        let now = chrono::Utc::now().to_rfc3339();
+        for (id, txt) in [
+            ("mis-sal", "Our salaries were approx. 42000"),
+            ("mis-eur", "Invoice total 500€"),
+            ("mis-gbp", "Deposit 200£"),
+        ] {
+            mgr_src
+                .db()
+                .upsert_memory_item(&CanonicalMemoryItem {
+                    id: id.into(),
+                    category: "fact".into(),
+                    content: txt.into(),
+                    sensitivity_tier: "L0".into(),
+                    status: "active".into(),
+                    revision: 1,
+                    content_hash: aemeath_core::compute_normalized_content_hash(txt),
+                    created_at_utc: now.clone(),
+                    updated_at_utc: now.clone(),
+                    valid_from_utc: now.clone(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let rep = CrossDeviceSyncService::new(mgr_src)
+            .sync_now(dir.path(), "plain-src", None)
+            .unwrap();
+        assert_eq!(
+            rep.exported_memories, 0,
+            "Plain sync MUST re-classify & exclude plural salaries and postfixed €£ rows!"
+        );
+    }
 }

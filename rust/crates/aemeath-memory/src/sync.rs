@@ -889,6 +889,21 @@ impl CrossDeviceSyncService {
                             local_tombstone_hashes.insert(m.content_hash.to_lowercase());
                         }
                         report.imported_tombstones += 1;
+                    } else if m.prevent_relearn
+                        && (!local.prevent_relearn
+                            || (local.content_hash.trim().is_empty()
+                                && !m.content_hash.trim().is_empty()))
+                    {
+                        let mut upgrade = local.clone();
+                        upgrade.status = "forgotten".to_string();
+                        upgrade.prevent_relearn = true;
+                        if upgrade.content_hash.trim().is_empty() {
+                            upgrade.content_hash = m.content_hash.clone();
+                        }
+                        if !upgrade.content_hash.trim().is_empty() {
+                            local_tombstone_hashes.insert(upgrade.content_hash.to_lowercase());
+                        }
+                        memories_to_upsert.push(upgrade);
                     }
                 } else {
                     let created_ts = if !m.created_at_utc.trim().is_empty() {

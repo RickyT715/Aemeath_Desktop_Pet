@@ -1014,4 +1014,125 @@ mod tests {
             "Semantic sync change must purge older vector_index_queue rows in-tx!"
         );
     }
+
+    #[test]
+    fn v811_r4_sync_forget_ids_preserves_strong_tombstone_and_tier_change_bumps_revision() {
+        let db = AssistantDatabase::open_in_memory().unwrap();
+
+        // 1. Weak peer forget_ids (prevent_relearn=false) MUST NOT weaken a strong local tombstone
+        //    (prevent_relearn=true) or clear its content_hash!
+        let secret_phrase = "Confidential local forgotten secret";
+        let expected_hash = compute_normalized_content_hash(secret_phrase);
+        let item = CanonicalMemoryItem {
+            id: "tomb-strong-1".into(),
+            category: "work".into(),
+            content: secret_phrase.into(),
+            status: "active".into(),
+            revision: 1,
+            content_hash: expected_hash.clone(),
+            created_at_utc: "2026-06-01T00:00:00Z".into(),
+            updated_at_utc: "2026-06-01T00:00:00Z".into(),
+            valid_from_utc: "2026-06-01T00:00:00Z".into(),
+            ..Default::default()
+        };
+        db.upsert_memory_item(&item).unwrap();
+        assert!(db.forget_memory_item("tomb-strong-1", true).unwrap());
+
+        let before = db.get_memory_by_id("tomb-strong-1").unwrap().unwrap();
+        assert_eq!(before.status, "forgotten");
+        assert!(before.prevent_relearn);
+        assert_eq!(before.content_hash, expected_hash);
+
+        let _ = db
+            .apply_sync_import_atomic(
+                "peer-r4",
+                1,
+                false,
+                &[],
+                &[("tomb-strong-1".into(), false)],
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap();
+
+        let after = db.get_memory_by_id("tomb-strong-1").unwrap().unwrap();
+        assert_eq!(after.status, "forgotten");
+        assert!(
+            after.prevent_relearn,
+            "Weak peer forget_ids must NEVER downgrade local prevent_relearn=1 to 0!"
+        );
+        assert_eq!(
+            after.content_hash, expected_hash,
+            "Weak peer forget_ids must NEVER clear local tombstone content_hash!"
+        );
+
+        // 2. Sensitivity tier change alone MUST count as semantic change: bump revision & purge vectors/queue in-tx!
+        let tier_item = CanonicalMemoryItem {
+            id: "tier-bump-1".into(),
+            category: "work".into(),
+            content: "Project alpha milestone".into(),
+            sensitivity_tier: "L0".into(),
+            status: "active".into(),
+            revision: 3,
+            content_hash: compute_normalized_content_hash("Project alpha milestone"),
+            created_at_utc: "2026-06-01T00:00:00Z".into(),
+            updated_at_utc: "2026-06-01T00:00:00Z".into(),
+            valid_from_utc: "2026-06-01T00:00:00Z".into(),
+            ..Default::default()
+        };
+        db.upsert_memory_item(&tier_item).unwrap();
+        let vec_rec = MemoryVectorRecord {
+            memory_id: "tier-bump-1".into(),
+            model: "test-model".into(),
+            dimensions: 4,
+            vector_blob: vec![1, 2, 3, 4],
+            quantization: "sq8".into(),
+            scale: 1.0,
+        };
+        assert!(db
+            .upsert_memory_vector_if_revision_matches(&vec_rec, 3, true)
+            .unwrap());
+        db.enqueue_vector_index_with_revision("memory", "tier-bump-1", 3)
+            .unwrap();
+        assert_eq!(db.count_memory_vectors().unwrap(), 1);
+        assert_eq!(db.list_due_vector_index_jobs(10).unwrap().len(), 1);
+
+        let mut tier_remote = tier_item.clone();
+        tier_remote.sensitivity_tier = "L1".into();
+        tier_remote.revision = 3;
+        tier_remote.updated_at_utc = "2026-06-02T00:00:00Z".into();
+
+        let commit = db
+            .apply_sync_import_atomic("peer-r4", 2, false, &[tier_remote], &[], &[], &[], &[])
+            .unwrap();
+        assert_eq!(commit.applied_memories.len(), 1);
+        assert_eq!(commit.applied_memories[0].revision, 4);
+        let updated = db.get_memory_by_id("tier-bump-1").unwrap().unwrap();
+        assert_eq!(updated.sensitivity_tier, "L1");
+        assert_eq!(
+            updated.revision, 4,
+            "Changing sensitivity_tier via sync MUST bump revision to max(live,remote)+1!"
+        );
+        assert_eq!(
+            db.count_memory_vectors().unwrap(),
+            0,
+            "Tier change via sync MUST purge stale memory_vectors in-tx!"
+        );
+        assert!(
+            db.list_due_vector_index_jobs(10).unwrap().is_empty(),
+            "Tier change via sync MUST purge older vector_index_queue rows in-tx!"
+        );
+
+        // 3. v10 summary scrubber covers plural salaries, postfixed €£, and currency ranges
+        let scrubbed = scrub_search_summary_for_v10(
+            "[finance] Our salaries were approx. 42000; EUR 500 to 700; paid 500€ and 200£",
+        );
+        for leaked in ["42000", "500", "700", "200"] {
+            assert!(
+                !scrubbed.contains(leaked),
+                "v10 summary scrubber leaked '{leaked}': {scrubbed}"
+            );
+        }
+    }
 }

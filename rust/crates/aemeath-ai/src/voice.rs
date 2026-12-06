@@ -1,4 +1,5 @@
-use aemeath_core::{secret_keys, AppConfig, SecretStore};
+use aemeath_core::{secret_keys, AppConfig, ExecutionProfile, SecretStore};
+use aemeath_memory::is_strict_loopback_http_url;
 use anyhow::{anyhow, bail, Result};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -27,6 +28,7 @@ impl VoiceService {
     pub fn new(secrets: Arc<dyn SecretStore>) -> Self {
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_default();
         Self {
@@ -46,7 +48,13 @@ impl VoiceService {
         if trimmed.is_empty() {
             bail!("Cannot synthesize empty text");
         }
-        match config.tts.provider.to_lowercase().as_str() {
+        let provider = config.tts.provider.trim().to_lowercase();
+        if config.execution_profile == ExecutionProfile::LocalOnly
+            && !matches!(provider.as_str(), "gptsovits" | "local_tts")
+        {
+            bail!("Cloud TTS provider '{provider}' blocked under LocalOnly profile");
+        }
+        match provider.as_str() {
             "gptsovits" => self.tts_gptsovits(config, trimmed).await,
             "local_tts" => self.tts_local(config, trimmed).await,
             "openaitts" => self.tts_openai(trimmed).await,
@@ -86,6 +94,12 @@ impl VoiceService {
     }
 
     async fn tts_gptsovits(&self, config: &AppConfig, text: &str) -> Result<Vec<u8>> {
+        if !is_strict_loopback_http_url(&config.tts.gptsovits_url) {
+            bail!(
+                "GPT-SoVITS TTS requires a strict loopback URL (rejected '{}')",
+                config.tts.gptsovits_url
+            );
+        }
         let url = format!("{}/tts", config.tts.gptsovits_url.trim_end_matches('/'));
         let resp = self
             .http
@@ -100,12 +114,24 @@ impl VoiceService {
                 "speed_factor": config.tts.speech_rate
             }))
             .send()
-            .await?
-            .error_for_status()?;
+            .await?;
+        if resp.status().is_redirection() {
+            bail!(
+                "Blocked HTTP redirect ({}) from GPT-SoVITS TTS endpoint",
+                resp.status()
+            );
+        }
+        let resp = resp.error_for_status()?;
         Ok(resp.bytes().await?.to_vec())
     }
 
     async fn tts_local(&self, config: &AppConfig, text: &str) -> Result<Vec<u8>> {
+        if !is_strict_loopback_http_url(&config.tts.local_tts_url) {
+            bail!(
+                "Local TTS requires a strict loopback URL (rejected '{}')",
+                config.tts.local_tts_url
+            );
+        }
         let url = format!(
             "{}/v1/audio/speech",
             config.tts.local_tts_url.trim_end_matches('/')
@@ -120,8 +146,14 @@ impl VoiceService {
                 "response_format": "wav"
             }))
             .send()
-            .await?
-            .error_for_status()?;
+            .await?;
+        if resp.status().is_redirection() {
+            bail!(
+                "Blocked HTTP redirect ({}) from Local TTS endpoint",
+                resp.status()
+            );
+        }
+        let resp = resp.error_for_status()?;
         Ok(resp.bytes().await?.to_vec())
     }
 
@@ -185,8 +217,17 @@ impl VoiceService {
             .unwrap_or(&config.stt.provider)
             .trim()
             .to_lowercase();
+        if config.execution_profile == ExecutionProfile::LocalOnly && provider != "local_whisper" {
+            bail!("Cloud STT provider '{provider}' blocked under LocalOnly profile");
+        }
         match provider.as_str() {
             "local_whisper" => {
+                if !is_strict_loopback_http_url(&config.stt.local_whisper_url) {
+                    bail!(
+                        "LocalWhisper STT requires a strict loopback URL (rejected '{}')",
+                        config.stt.local_whisper_url
+                    );
+                }
                 let url = format!(
                     "{}/inference",
                     config.stt.local_whisper_url.trim_end_matches('/')
@@ -197,15 +238,14 @@ impl VoiceService {
                 let form = reqwest::multipart::Form::new()
                     .part("file", part)
                     .text("language", language.to_string());
-                let val: serde_json::Value = self
-                    .http
-                    .post(&url)
-                    .multipart(form)
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .json()
-                    .await?;
+                let resp = self.http.post(&url).multipart(form).send().await?;
+                if resp.status().is_redirection() {
+                    bail!(
+                        "Blocked HTTP redirect ({}) from LocalWhisper STT endpoint",
+                        resp.status()
+                    );
+                }
+                let val: serde_json::Value = resp.error_for_status()?.json().await?;
                 Ok(SttResult {
                     text: val
                         .get("text")
