@@ -88,7 +88,7 @@ static CARD_CANDIDATE_RE: LazyLock<Regex> =
 
 static L2_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:过敏|allergic|allergy|病史|住院|处方|服药|吃药|手术|诊断|血压|血糖|抑郁|焦虑症|医生|医院|诊所|月薪|年薪|月预算|每月预算|工资|收入|存款|负债|房贷|车贷|银行账户|salary|income|monthly\s+budget|net\s*worth|mortgage|debt|住址|家庭住址|住在|门牌号|小区|街道|address|live\s+at|手机号|电话号|微信号|我叫|真名叫|真名是|本名叫|妻子叫|老婆叫|丈夫叫|老公叫|父母|爸爸|妈妈|女儿|儿子|my\s+real\s+name\s+is|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b|\b1[3-9]\d{9}\b)",
+        r"(?i)(?:过敏|allergic|allergy|病史|住院|处方|服药|吃药|手术|诊断|血压|血糖|抑郁|焦虑症|医生|医院|诊所|月薪|年薪|日薪|时薪|月预算|每月预算|工资|薪资|薪水|薪酬|收入|奖金|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalary\b|\bincome\b|monthly\s+budget|\bnet\s*worth\b|\bmortgage\b|\bdebt\b|\bwages?\b|\bcompensation\b|\bbonus\b|\bloans?\b|住址|家庭住址|住在|门牌号|小区|街道|address|live\s+at|手机号|电话号|微信号|我叫|真名叫|真名是|本名叫|妻子叫|老婆叫|丈夫叫|老公叫|父母|爸爸|妈妈|女儿|儿子|my\s+real\s+name\s+is|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b|\b1[3-9]\d{9}\b)",
     )
     .unwrap()
 });
@@ -527,7 +527,7 @@ static AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static KEYWORD_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?P<prefix>(?i:(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|每月预算|预算|奖金|存款|负债|房贷|车贷|\bsalary\b|\bincome\b|\bbudget\b|\bwages?\b|\bpay\b|\bcompensation\b|\bbonus\b|\bsavings\b|\bmortgage\b|\bdebt\b))\s*(?:(?:是|为|约|大概|大约|左右|[:：=]|(?i:\b(?:is|of|around|about)\b))\s*){0,3})(?P<val>(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kKmMwW]|万元|万块|万|千元|千|元|块钱|块))?)",
+        r"(?P<prefix>(?i:(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|每月预算|预算|奖金|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|\bsalary\b|\bincome\b|\bbudget\b|\bwages?\b|\bpay\b|\bcompensation\b|\bbonus\b|\bsavings\b|\bmortgage\b|\bdebt\b|\bnet\s*worth\b|\bloans?\b))\s*(?:(?:是|为|约|大概|大约|左右|[:：=]|(?i:\b(?:is|of|around|about)\b))\s*){0,3})(?P<val>(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kKmMwW]\b|万元|万块|万|千元|千|元|块钱|块))?(?:\s*(?:[-~–—]|到|至|\bto\b)\s*(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kKmMwW]\b|万元|万块|万|千元|千|元|块钱|块))?)?)",
     )
     .unwrap()
 });
@@ -636,14 +636,15 @@ impl ReversiblePseudonymizer {
 }
 
 /// Derives a safe conversation thread title strictly from scrubbed text (P0-02 parity).
-/// Never exposes L3 secrets or raw PII/financial values in thread titles.
+/// Collapses any L2/L3 sensitive input to `"Private Conversation"` (matching C# `BuildSafeThreadTitle`)
+/// so non-PII health/medical/financial prompts never leak into thread titles.
 pub fn derive_safe_thread_title(raw_input: &str) -> String {
     let trimmed = raw_input.trim();
     if trimmed.is_empty() {
         return "Conversation".to_string();
     }
     let classified = PrivacySensitivityClassifier::classify(trimmed, "");
-    if classified.tier == MemorySensitivityTier::L3VaultSecret {
+    if classified.tier >= MemorySensitivityTier::L2SensitivePrivate {
         return "Private Conversation".to_string();
     }
     let mut map = PseudonymMap::default();

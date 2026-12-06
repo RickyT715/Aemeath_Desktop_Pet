@@ -2866,28 +2866,77 @@ mod tests {
     #[test]
     fn v811_p0_01_unitless_salary_budget_redaction_and_safe_thread_title() {
         let mut map = PseudonymMap::default();
-        let masked_zh =
-            ReversiblePseudonymizer::pseudonymize("我的月薪 35000，年薪：50万", &mut map);
-        assert!(!masked_zh.contains("35000"));
-        assert!(!masked_zh.contains("50万"));
+        let raw_zh = "我的月薪 35000-45000，年薪：50万，资产 120万，日薪 2000，奖金 50000";
+        let masked_zh = ReversiblePseudonymizer::pseudonymize(raw_zh, &mut map);
+        for leaked in ["35000", "45000", "50万", "120万", "2000", "50000"] {
+            assert!(
+                !masked_zh.contains(leaked),
+                "Expected '{leaked}' to be masked, got: {masked_zh}"
+            );
+        }
         assert!(masked_zh.contains("[AMOUNT_"));
-        assert_eq!(map.restore(&masked_zh), "我的月薪 35000，年薪：50万");
+        assert_eq!(map.restore(&masked_zh), raw_zh);
 
-        let mut map_en = PseudonymMap::default();
-        let masked_en = ReversiblePseudonymizer::pseudonymize(
-            "My salary is 120k and budget around 3000",
-            &mut map_en,
+        // Word-boundary check on [kKmMwW]\b: must NOT eat leading letter of "monthly"/"weekly"!
+        let mut map_wb = PseudonymMap::default();
+        let masked_wb = ReversiblePseudonymizer::pseudonymize(
+            "budget 3000 monthly and salary 5000 weekly",
+            &mut map_wb,
         );
-        assert!(!masked_en.contains("120k"));
-        assert!(!masked_en.contains("3000"));
-        assert!(masked_en.contains("[AMOUNT_"));
+        assert!(!masked_wb.contains("3000"));
+        assert!(!masked_wb.contains("5000"));
+        assert!(
+            masked_wb.contains(" monthly") && masked_wb.contains(" weekly"),
+            "Unit suffix must enforce word boundary, got: {masked_wb}"
+        );
+        assert_eq!(
+            map_wb.restore(&masked_wb),
+            "budget 3000 monthly and salary 5000 weekly"
+        );
 
-        let title = derive_safe_thread_title("我叫林晓明，月薪 35000，讨论下月预算");
-        assert!(!title.contains("林晓明"));
-        assert!(!title.contains("35000"));
+        // Ranges + net worth + loan + k suffix
+        let mut map_en = PseudonymMap::default();
+        let raw_en = "My salary is 120k-150k, budget around 3000, net worth 800000, loan 50000";
+        let masked_en = ReversiblePseudonymizer::pseudonymize(raw_en, &mut map_en);
+        for leaked in ["120k", "150k", "3000", "800000", "50000"] {
+            assert!(
+                !masked_en.contains(leaked),
+                "Expected '{leaked}' to be masked, got: {masked_en}"
+            );
+        }
+        assert_eq!(map_en.restore(&masked_en), raw_en);
+
+        // L2 classifier parity for extended finance keywords
+        for sample in [
+            "日薪 2000",
+            "奖金 50000",
+            "股票持仓 30万",
+            "My wages are 4000",
+            "loan 50000",
+        ] {
+            assert_eq!(
+                PrivacySensitivityClassifier::classify(sample, "").tier,
+                MemorySensitivityTier::L2SensitivePrivate,
+                "Expected L2 classification for '{sample}'"
+            );
+        }
+
+        // P0-02 derive_safe_thread_title: collapses ALL L2 (including non-PII health/medical) & L3!
+        assert_eq!(
+            derive_safe_thread_title("我叫林晓明，月薪 35000，讨论下月预算"),
+            "Private Conversation"
+        );
+        assert_eq!(
+            derive_safe_thread_title("我对花生严重过敏并有重度抑郁"),
+            "Private Conversation"
+        );
         assert_eq!(
             derive_safe_thread_title("my api key is sk-proj-supersecret1234567890"),
             "Private Conversation"
+        );
+        assert_eq!(
+            derive_safe_thread_title("Review Rust workspace build times"),
+            "Review Rust workspace build times"
         );
     }
 

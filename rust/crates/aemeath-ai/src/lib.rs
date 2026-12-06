@@ -887,20 +887,25 @@ mod tests {
             .get_thread("scrubbed-title-thread")
             .unwrap()
             .expect("Expected thread row");
-        assert!(
-            !thread.title.contains("林晓明"),
-            "Raw name leaked into title: {}",
-            thread.title
-        );
-        assert!(
-            !thread.title.contains("35000"),
-            "Unit-less salary leaked into title: {}",
-            thread.title
-        );
-        assert!(
-            !thread.title.contains("建国路"),
-            "Raw address leaked into title: {}",
-            thread.title
-        );
+        assert_eq!(thread.title, "Private Conversation");
+
+        // Non-PII L2 health/medical prompt also collapses to "Private Conversation"
+        let _ = agent
+            .invoke(
+                &AgentInvokeRequest {
+                    message: "记住 我对花生严重过敏并有重度抑郁".into(),
+                    thread_id: "scrubbed-health-thread".into(),
+                    context: serde_json::json!({}),
+                    screenshot: None,
+                },
+                &cfg,
+            )
+            .await
+            .unwrap();
+        let health_thread = db
+            .get_thread("scrubbed-health-thread")
+            .unwrap()
+            .expect("Expected health thread row");
+        assert_eq!(health_thread.title, "Private Conversation");
     }
 }
