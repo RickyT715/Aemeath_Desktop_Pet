@@ -312,6 +312,7 @@ async def stream_agent(request: AgentRequest) -> EventSourceResponse:
             else (lambda _s: mark_thread_tainted(taint_db_path, effective_thread_id, strict=True))
         )
         final_tainted = tainted
+        stream_failed = False
         with scoped_request_context(
             thread_id=request.thread_id,
             is_incognito=is_incognito,
@@ -360,12 +361,14 @@ async def stream_agent(request: AgentRequest) -> EventSourceResponse:
                                 )
             except Exception:
                 logger.exception("Agent stream error")
+                stream_failed = True
                 yield build_sse_payload("error", content="Internal agent error")
             finally:
-                final_tainted = get_request_context().tainted
+                ctx_tainted = get_request_context().tainted
+                final_tainted = stream_failed or ctx_tainted
                 if is_incognito and active_agent is not None:
                     await _clear_incognito_checkpoint(active_agent, effective_thread_id)
-                elif not is_incognito and final_tainted:
+                elif not is_incognito and ctx_tainted:
                     mark_thread_tainted(taint_db_path, effective_thread_id)
 
         yield build_sse_payload("done", data={"tainted": final_tainted})
@@ -468,12 +471,11 @@ async def invoke_agent(request: AgentRequest) -> AgentResponse:
             )
         except Exception:
             logger.exception("Agent invoke error")
-            final_tainted = get_request_context().tainted
             return AgentResponse(
                 reply="I ran into an error processing your request.",
                 tool_calls=[],
                 thread_id=request.thread_id,
-                tainted=final_tainted,
+                tainted=True,
             )
         finally:
             if is_incognito and active_agent is not None:

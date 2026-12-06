@@ -43,6 +43,62 @@ public static class PrivacySensitivityClassifier
         RegexOptions.Compiled,
         RegexMatchTimeout);
 
+    // Non-L2 health scope terms (matching Python save_memory._HEALTH_SCOPE_RE and Rust privacy.rs)
+    private static readonly Regex HealthScopeSupplementalRegex = new(
+        @"(?i)(?:医嘱|用药|医疗|健康|病|药|花生|青霉素|\bhealth\b|\bpeanut\b|\bpenicillin\b)",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
+
+    // Finance paragraph continuation cues for multi-line outbound skill scrubbing (P0-02)
+    private static readonly Regex FinanceContinuationCueRegex = new(
+        @"(?i)(?:工资|薪资|薪水|薪酬|月薪|年薪|日薪|时薪|收入|预算|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|房租|贷款|透支|余额|报销|学费|银行卡|信用卡|\b(?:salar(?:y|ies)|pay|incomes?|budgets?|bonus(?:es)?|wages?|earnings?|compensation|savings?|debts?|mortgages?|loans?|net[ \t]{1,3}worth)\b)",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
+
+    /// <summary>
+    /// O(N) non-regex horizontal whitespace normalizer: replaces tabs/NBSP/fullwidth spaces with ASCII space
+    /// and collapses consecutive horizontal spaces to a single space while strictly preserving newlines.
+    /// </summary>
+    public static string CollapseHorizontalWhitespace(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return "";
+
+        var sb = new System.Text.StringBuilder(text.Length);
+        var prevSpace = false;
+        foreach (var ch in text)
+        {
+            if (ch == '\r')
+                continue;
+            if (ch == '\n')
+            {
+                sb.Append('\n');
+                prevSpace = false;
+                continue;
+            }
+            if (ch == ' ' || ch == '\t' || ch == '\u00A0' || ch == '\u3000')
+            {
+                if (!prevSpace)
+                {
+                    sb.Append(' ');
+                    prevSpace = true;
+                }
+                continue;
+            }
+            sb.Append(ch);
+            prevSpace = false;
+        }
+        return sb.ToString();
+    }
+
+    internal static bool HasFinanceContinuationCue(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return false;
+        var norm = CollapseHorizontalWhitespace(text);
+        return L2FinanceRegex.IsMatch(norm) || FinanceContinuationCueRegex.IsMatch(norm);
+    }
+
     private static readonly Regex L2FinanceRegex = new(
         @"(?i)(?:工资|月薪|年薪|日薪|时薪|薪资|薪水|薪酬|收入|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|信用卡账单|月预算|"
         + @"预算(?:[ \t]{0,3}(?:大约是|大概是|约为|大约|大概|左右|是|为|约|有|达|到|至|[:：=~≈～\-–—])){0,3}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}\d|"
@@ -205,7 +261,7 @@ public static class PrivacySensitivityClassifier
         string? category = null,
         string? explicitTier = null)
     {
-        var text = (content ?? "").Trim();
+        var text = CollapseHorizontalWhitespace((content ?? "").Trim());
         var cat = (category ?? "").Trim().ToLowerInvariant();
         var scopes = InferScopes(text, cat);
 
@@ -324,6 +380,7 @@ public static class PrivacySensitivityClassifier
 
     public static List<string> InferScopes(string text, string? category = null)
     {
+        var normalized = CollapseHorizontalWhitespace(text ?? "");
         var scopes = new List<string>();
         void Add(string s)
         {
@@ -332,27 +389,27 @@ public static class PrivacySensitivityClassifier
         }
 
         var cat = (category ?? "").Trim().ToLowerInvariant();
-        if (WorkScopeRegex.IsMatch(text) || cat is "work" or "project")
+        if (WorkScopeRegex.IsMatch(normalized) || cat is "work" or "project")
             Add("work");
-        if (DiningScopeRegex.IsMatch(text) || cat is "dining" or "food")
+        if (DiningScopeRegex.IsMatch(normalized) || cat is "dining" or "food")
             Add("dining");
-        if (L2HealthRegex.IsMatch(text) || cat is "health" or "medical")
+        if (L2HealthRegex.IsMatch(normalized) || HealthScopeSupplementalRegex.IsMatch(normalized) || cat is "health" or "medical")
             Add("health");
-        if (L2FinanceRegex.IsMatch(text) || cat is "finance")
+        if (L2FinanceRegex.IsMatch(normalized) || cat is "finance")
             Add("finance");
-        if (L2RelationshipIdentityRegex.IsMatch(text) || cat is "relationship")
+        if (L2RelationshipIdentityRegex.IsMatch(normalized) || cat is "relationship")
             Add("relationship");
-        if (ScheduleScopeRegex.IsMatch(text) || cat is "schedule" or "routine" or "event")
+        if (ScheduleScopeRegex.IsMatch(normalized) || cat is "schedule" or "routine" or "event")
             Add("schedule");
-        if (HobbyScopeRegex.IsMatch(text) || cat is "hobby")
+        if (HobbyScopeRegex.IsMatch(normalized) || cat is "hobby")
             Add("hobby");
-        if (L2AddressContactRegex.IsMatch(text) || cat is "location")
+        if (L2AddressContactRegex.IsMatch(normalized) || cat is "location")
             Add("location");
-        if (TravelScopeRegex.IsMatch(text) || cat is "travel")
+        if (TravelScopeRegex.IsMatch(normalized) || cat is "travel")
             Add("travel");
-        if (ShoppingScopeRegex.IsMatch(text) || cat is "shopping")
+        if (ShoppingScopeRegex.IsMatch(normalized) || cat is "shopping")
             Add("shopping");
-        if (FitnessScopeRegex.IsMatch(text) || cat is "fitness")
+        if (FitnessScopeRegex.IsMatch(normalized) || cat is "fitness")
             Add("fitness");
 
         if (scopes.Count == 0)

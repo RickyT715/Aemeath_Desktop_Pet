@@ -112,6 +112,7 @@ def test_invoke_exception_returns_error():
         assert resp.status_code == 200
         data = resp.json()
         assert "error" in data["reply"].lower()
+        assert data["tainted"] is True
     finally:
         mod._agent = old
 

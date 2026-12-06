@@ -111,9 +111,19 @@ public static class ReversiblePseudonymizer
         RegexMatchTimeout);
 
     private static readonly Regex StandaloneFinanceAmountRegex = new(
-        @"(?<![A-Za-z0-9_.,/\-])\d(?:,?\d){1,15}(?:\.\d{1,4})?(?:[ \t]{0,2}(?:[kKmMwW](?![A-Za-z])|万|千))?(?![A-Za-z0-9_/\-])",
+        @"(?<![\dA-Za-z_.,/\-])\d(?:,?\d){1,15}(?:\.\d{1,4})?(?:[ \t]{0,2}(?:[kKmMwW](?![A-Za-z])|万|千))?(?![\dA-Za-z_/\-])",
         RegexOptions.Compiled,
         RegexMatchTimeout);
+
+    internal static bool HasFinanceContinuationAmount(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return false;
+        var norm = PrivacySensitivityClassifier.CollapseHorizontalWhitespace(text);
+        return StandaloneFinanceAmountRegex.IsMatch(norm)
+            || PrefixAmountRegex.IsMatch(norm)
+            || PostfixAmountRegex.IsMatch(norm);
+    }
 
     // Specific hospital / bank / company proper nouns
     private static readonly Regex CnOrgRegex = new(
@@ -136,6 +146,7 @@ public static class ReversiblePseudonymizer
         if (string.IsNullOrWhiteSpace(plaintext))
             return "";
 
+        var normalizedPlaintext = PrivacySensitivityClassifier.CollapseHorizontalWhitespace(plaintext);
         var text = plaintext;
 
         text = EmailRegex.Replace(text, m => map.GetOrCreatePlaceholder("CONTACT", m.Value));
@@ -160,7 +171,7 @@ public static class ReversiblePseudonymizer
             text = updated;
         }
         text = PostfixAmountRegex.Replace(text, m => map.GetOrCreatePlaceholder("AMOUNT", m.Value));
-        if (forceFinanceContext || FinanceKeywordContextRegex.IsMatch(plaintext))
+        if (forceFinanceContext || FinanceKeywordContextRegex.IsMatch(normalizedPlaintext))
         {
             text = StandaloneFinanceAmountRegex.Replace(text, m => map.GetOrCreatePlaceholder("AMOUNT", m.Value));
         }

@@ -249,8 +249,8 @@ _FINANCE_KEYWORD_CONTEXT_RE = re.compile(
     + r"\d)"
 )
 _STANDALONE_FINANCE_AMOUNT_RE = re.compile(
-    r"(?<![A-Za-z0-9_.,/\-])\d(?:,?\d){1,15}(?:\.\d{1,4})?"
-    r"(?:[ \t]{0,2}(?:[kKmMwW](?![A-Za-z])|万|千))?(?![A-Za-z0-9_/\-])"
+    r"(?<![\dA-Za-z_.,/\-])\d(?:,?\d){1,15}(?:\.\d{1,4})?"
+    r"(?:[ \t]{0,2}(?:[kKmMwW](?![A-Za-z])|万|千))?(?![\dA-Za-z_/\-])"
 )
 _CN_ORG_RE = re.compile(r"[\u4e00-\u9fff]{2,10}(?:医院|诊所|银行|有限公司|股份有限公司|集团)")
 
@@ -312,9 +312,32 @@ def _is_valid_cn_id(raw: str) -> bool:
     return s[17].upper() == _CN_ID_CHECK_CHARS[total % 11]
 
 
+def _collapse_horizontal_whitespace(text: str) -> str:
+    """O(N) non-regex horizontal whitespace normalizer preserving newlines."""
+    if not text:
+        return ""
+    out: list[str] = []
+    prev_space = False
+    for ch in text:
+        if ch == "\r":
+            continue
+        if ch == "\n":
+            out.append("\n")
+            prev_space = False
+            continue
+        if ch in (" ", "\t", "\u00a0", "\u3000"):
+            if not prev_space:
+                out.append(" ")
+                prev_space = True
+            continue
+        out.append(ch)
+        prev_space = False
+    return "".join(out)
+
+
 def _mask_l2_pii_summary(content: str) -> str:
     """Scrub direct L2 PII before queuing into pending_memory_proposals."""
-    text = (content or "").strip()
+    text = _collapse_horizontal_whitespace((content or "").strip())
     if not text:
         return "[L2 Redacted Pending Approval]"
 
@@ -355,7 +378,7 @@ def _compute_content_hash(content: str) -> str:
 
 
 def _classify_sensitivity(content: str, category: str) -> str:
-    text = (content or "").strip()
+    text = _collapse_horizontal_whitespace((content or "").strip())
     cat = (category or "").strip().lower()
     has_validated_l3_id = any(
         _is_valid_cn_id(m.group(0)) for m in _CANDIDATE_CN_ID_RE.finditer(text)
@@ -371,7 +394,7 @@ def _classify_sensitivity(content: str, category: str) -> str:
 
 def _infer_scope_tags(content: str, category: str = "") -> list[str]:
     """Infer contextual integrity scope tags aligned with C# PrivacySensitivityClassifier."""
-    text = (content or "").strip()
+    text = _collapse_horizontal_whitespace((content or "").strip())
     cat = (category or "").strip().lower()
     scopes: list[str] = []
 

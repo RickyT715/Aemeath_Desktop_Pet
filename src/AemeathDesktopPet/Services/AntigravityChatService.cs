@@ -1022,10 +1022,12 @@ public sealed class AntigravityChatService : IChatService, IDisposable
         if (string.IsNullOrEmpty(block))
             return "";
 
-        // V8.1.1 B5 & Round 9 P0-02:
+        // V8.1.1 B5 & Round 9/10 P0-02:
         // 1. Whole-block secret redaction FIRST (strips multi-line PEM private keys before line splitting).
-        // 2. Filter L2/L3 directly on `wholeRedacted` single lines AND adjacent 2-line windows
-        //    (eliminating parallel-array line-index drift permanently when names/keywords span lines!).
+        // 2. Filter L2/L3 directly on `wholeRedacted` single lines, space-joined/newline-joined 2-line
+        //    continuation windows (closing "My name is\nAlice Smith", "My name is Alice\nSmith",
+        //    "My address is:\n123 Main St"), AND multi-line finance paragraph continuations
+        //    (closing "My salary:\n42000\n(previously 8200)" while preserving benign lines!).
         // 3. Pseudonymize & scrub surviving lines.
         var normalized = block.Replace("\r\n", "\n");
         var (wholeRedacted, wholeCount) = ContextCaptureService.RedactSensitiveText(normalized);
@@ -1033,15 +1035,50 @@ public sealed class AntigravityChatService : IChatService, IDisposable
 
         var rawLines = wholeRedacted.Split('\n');
         var dropLine = new bool[rawLines.Length];
+        var activeFinanceParagraph = false;
+
         for (var i = 0; i < rawLines.Length; i++)
         {
             var cur = rawLines[i].TrimEnd();
             if (string.IsNullOrWhiteSpace(cur))
+            {
+                activeFinanceParagraph = false;
                 continue;
+            }
 
-            var curTier = PrivacySensitivityClassifier.Classify(cur, null, null).Tier;
+            var curClass = PrivacySensitivityClassifier.Classify(cur, null, null);
+            var curTier = curClass.Tier;
             if (curTier >= MemorySensitivityTier.L2_SensitivePrivate)
                 dropLine[i] = true;
+
+            if (activeFinanceParagraph)
+            {
+                if (dropLine[i])
+                {
+                    // Keep finance paragraph active if this dropped line is also finance/numeric
+                    if (!curClass.Scopes.Contains("finance", StringComparer.OrdinalIgnoreCase)
+                        && !PrivacySensitivityClassifier.HasFinanceContinuationCue(cur)
+                        && !ReversiblePseudonymizer.HasFinanceContinuationAmount(cur))
+                    {
+                        activeFinanceParagraph = false;
+                    }
+                }
+                else if (ReversiblePseudonymizer.HasFinanceContinuationAmount(cur))
+                {
+                    dropLine[i] = true;
+                }
+                else
+                {
+                    activeFinanceParagraph = false;
+                }
+            }
+
+            if (dropLine[i]
+                && (curClass.Scopes.Contains("finance", StringComparer.OrdinalIgnoreCase)
+                    || PrivacySensitivityClassifier.HasFinanceContinuationCue(cur)))
+            {
+                activeFinanceParagraph = true;
+            }
 
             if (i + 1 < rawLines.Length)
             {
@@ -1049,20 +1086,42 @@ public sealed class AntigravityChatService : IChatService, IDisposable
                 if (!string.IsNullOrWhiteSpace(next))
                 {
                     var nextTier = PrivacySensitivityClassifier.Classify(next, null, null).Tier;
-                    var pair = $"{cur}\n{next}";
-                    var pairTier = PrivacySensitivityClassifier.Classify(pair, null, null).Tier;
+                    var pairNewline = $"{cur}\n{next}";
+                    var pairSpace = $"{cur} {next.TrimStart()}";
+                    var pairNewlineClass = PrivacySensitivityClassifier.Classify(pairNewline, null, null);
+                    var pairSpaceClass = PrivacySensitivityClassifier.Classify(pairSpace, null, null);
+                    var pairTier = (MemorySensitivityTier)Math.Max((int)pairNewlineClass.Tier, (int)pairSpaceClass.Tier);
+
                     var crossLineL2 = curTier < MemorySensitivityTier.L2_SensitivePrivate
                         && nextTier < MemorySensitivityTier.L2_SensitivePrivate
                         && pairTier >= MemorySensitivityTier.L2_SensitivePrivate;
-                    var crossLineMasked = pairTier >= MemorySensitivityTier.L2_SensitivePrivate
+
+                    var curPseudo = ReversiblePseudonymizer.Pseudonymize(cur, new PseudonymMap());
+                    var nextPseudo = ReversiblePseudonymizer.Pseudonymize(next, new PseudonymMap());
+                    var crossLineMaskedNewline = (dropLine[i] || pairTier >= MemorySensitivityTier.L2_SensitivePrivate)
                         && !string.Equals(
-                            ReversiblePseudonymizer.Pseudonymize(pair, new PseudonymMap()),
-                            $"{ReversiblePseudonymizer.Pseudonymize(cur, new PseudonymMap())}\n{ReversiblePseudonymizer.Pseudonymize(next, new PseudonymMap())}",
+                            ReversiblePseudonymizer.Pseudonymize(pairNewline, new PseudonymMap()),
+                            $"{curPseudo}\n{nextPseudo}",
                             StringComparison.Ordinal);
-                    if (crossLineL2 || crossLineMasked)
+                    var crossLineMaskedSpace = (dropLine[i] || pairTier >= MemorySensitivityTier.L2_SensitivePrivate)
+                        && !string.Equals(
+                            ReversiblePseudonymizer.Pseudonymize(pairSpace, new PseudonymMap()),
+                            $"{curPseudo} {nextPseudo.TrimStart()}",
+                            StringComparison.Ordinal);
+                    var droppedCueWithDirectPiiNext = dropLine[i]
+                        && cur.TrimEnd().EndsWith(':')
+                        && !string.Equals(nextPseudo, next, StringComparison.Ordinal);
+
+                    if (crossLineL2 || crossLineMaskedNewline || crossLineMaskedSpace || droppedCueWithDirectPiiNext)
                     {
                         dropLine[i] = true;
                         dropLine[i + 1] = true;
+                        if (pairNewlineClass.Scopes.Contains("finance", StringComparer.OrdinalIgnoreCase)
+                            || pairSpaceClass.Scopes.Contains("finance", StringComparer.OrdinalIgnoreCase)
+                            || PrivacySensitivityClassifier.HasFinanceContinuationCue(cur))
+                        {
+                            activeFinanceParagraph = true;
+                        }
                     }
                 }
             }

@@ -4226,4 +4226,156 @@ public sealed class V811ClosureTests : IDisposable
         Assert.Equal("active", importedB!.Status);
         Assert.Equal("Legitimate beta content H2", importedB.Content);
     }
+
+    // -------------------------------------------------------------------------
+    // 44. Astra R10 P0-09/P0-02/P0-05/P0-06/P0-01: Unprefixed finance v10 & sync scopes, multi-line continuations, 4-space/fullwidth/10-digit finance & health scope parity
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task R10_P0_09_P0_02_P0_05_P0_06_P0_01_SyncRowScopesMultilineContinuationsFourSpacesFullwidthAndHealthScope()
+    {
+        // 1. P0-09: Independent v10 migration row with scope_tags=["finance"] and NO [finance] prefix in search_summary
+        var v9Dir = Path.Combine(_tempDir, "r10_v10_unprefixed_finance");
+        Directory.CreateDirectory(v9Dir);
+        string v9DbPath;
+        using (var initDb = new AssistantDatabase(v9Dir))
+        {
+            v9DbPath = initDb.DatabasePath;
+        }
+        using (var rawConn = new SqliteConnection($"Data Source={v9DbPath}"))
+        {
+            rawConn.Open();
+            using var cmd = rawConn.CreateCommand();
+            cmd.CommandText = """
+                DELETE FROM schema_migrations WHERE version >= 10;
+                INSERT INTO memory_items(
+                    id, category, memory_type, memory_key, content, confidence, importance,
+                    access_count, entities_json, provenance, revision, status, prevent_relearn,
+                    sensitivity_tier, scope_tags, scene_key, is_encrypted, search_summary,
+                    evidence_quote, content_hash, created_at_utc, updated_at_utc)
+                VALUES(
+                    'legacy-v9-unprefixed-fin', 'fact', 'semantic', 'finance.salary', '', 0.9, 0.8,
+                    0, '["8200"]', 'user', 1, 'active', 0,
+                    'L2', '["finance"]', 'finance', 1, 'My pay is (previously 8200)',
+                    '', 'hash-v9-unprefixed', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                INSERT INTO memory_fts(memory_id, content_text)
+                VALUES('legacy-v9-unprefixed-fin', 'fact ["finance"] My pay is (previously 8200)');
+                """;
+            cmd.ExecuteNonQuery();
+        }
+        using (var migratedDb = new AssistantDatabase(v9Dir))
+        {
+            var migRow = migratedDb.GetMemoryItem("legacy-v9-unprefixed-fin");
+            Assert.NotNull(migRow);
+            Assert.DoesNotContain("8200", migRow!.SearchSummary);
+            Assert.DoesNotContain("8200", migRow.EntitiesJson);
+            using var checkConn = new SqliteConnection($"Data Source={v9DbPath}");
+            checkConn.Open();
+            using var ftsCmd = checkConn.CreateCommand();
+            ftsCmd.CommandText = "SELECT content_text FROM memory_fts WHERE memory_id = 'legacy-v9-unprefixed-fin';";
+            Assert.DoesNotContain("8200", Convert.ToString(ftsCmd.ExecuteScalar()) ?? "");
+        }
+
+        // Also verify CrossDeviceSyncService passes canonicalScopes when rescrubbing already-encrypted remote rows!
+        var dir = Path.Combine(_tempDir, "r10_sync_encrypted_scopes");
+        using var host = AssistantHost.BuildAndStart(dir);
+        var syncDir = Path.Combine(_tempDir, "r10_sync_folder");
+        Directory.CreateDirectory(Path.Combine(syncDir, "devices"));
+        host.Config.Config.Sync.Enabled = true;
+        host.Config.Config.Sync.SyncFolderPath = syncDir;
+        host.Config.Config.Sync.EncryptPayload = true;
+        host.Config.Config.Sync.Passphrase = "r10-sync-pass-2026";
+
+        var encPeerEnv = CrossDeviceSyncService.WrapEnvelope(
+            deviceId: "peer-r10-enc",
+            deviceName: "PeerR10Enc",
+            payload: new SyncSnapshotPayload
+            {
+                Memories =
+                [
+                    new CanonicalMemoryItem
+                    {
+                        Id = "remote-enc-unprefixed-fin",
+                        Category = "fact",
+                        SensitivityTier = "L2",
+                        ScopeTagsJson = "[\"finance\"]",
+                        IsEncrypted = true,
+                        CiphertextBlob = new byte[] { 1, 2, 3, 4 },
+                        NonceB64 = "bm9uY2U=",
+                        TagB64 = "dGFn",
+                        SearchSummary = "My pay is (previously 8200)",
+                        Status = "active",
+                        Revision = 1,
+                        CreatedAtUtc = DateTime.UtcNow.AddMinutes(-1),
+                        UpdatedAtUtc = DateTime.UtcNow.AddMinutes(-1)
+                    }
+                ]
+            },
+            encrypt: true,
+            passphrase: "r10-sync-pass-2026",
+            seq: 1);
+        File.WriteAllText(
+            Path.Combine(syncDir, "devices", "peer-r10-enc.jsonl"),
+            JsonSerializer.Serialize(encPeerEnv, CamelJsonOpts) + "\n",
+            Encoding.UTF8);
+        Assert.True(host.CrossDeviceSync.SyncNow().Succeeded);
+        var syncedEnc = host.Database.GetMemoryItem("remote-enc-unprefixed-fin");
+        Assert.NotNull(syncedEnc);
+        Assert.DoesNotContain("8200", syncedEnc!.SearchSummary);
+        Assert.DoesNotContain("8200", syncedEnc.EntitiesJson);
+
+        // 2. P0-02: Multi-line introducer/name/address AND multi-line finance paragraph continuations in Antigravity skills
+        var pkg = AntigravityChatService.BuildContextPackage(
+            userMessage: "Review my build script",
+            activeSkillsBlock:
+                "My name is\nAlice Smith\n\n" +
+                "My name is Alice\nSmith\n\n" +
+                "My address is:\n123 Main St\n\n" +
+                "My salary:\n42000\n(previously 8200)\nNormal coding tip: use async/await.");
+        Assert.DoesNotContain("Alice", pkg.CombinedPrompt);
+        Assert.DoesNotContain("Smith", pkg.CombinedPrompt);
+        Assert.DoesNotContain("123 Main St", pkg.CombinedPrompt);
+        Assert.DoesNotContain("42000", pkg.CombinedPrompt);
+        Assert.DoesNotContain("8200", pkg.CombinedPrompt);
+        Assert.Contains("Normal coding tip: use async/await.", pkg.CombinedPrompt);
+
+        // 3. P0-05/P0-06/P0-01: 4+ spaces, 10-digit USD, fullwidth digits, and non-L2 health scope parity!
+        var fourSpacePay = PrivacySensitivityClassifier.Classify("My pay    ～ 9500 (previously 8200)");
+        Assert.Equal(MemorySensitivityTier.L2_SensitivePrivate, fourSpacePay.Tier);
+        Assert.Contains("finance", fourSpacePay.Scopes);
+        var fourSpaceScrubbed = ReversiblePseudonymizer.Pseudonymize("My pay    ～ 9500 (previously 8200)", new PseudonymMap());
+        Assert.DoesNotContain("9500", fourSpaceScrubbed);
+        Assert.DoesNotContain("8200", fourSpaceScrubbed);
+
+        var tenDigitPay = ReversiblePseudonymizer.Pseudonymize("My pay is USD 1000000000 (previously 8200)", new PseudonymMap());
+        Assert.DoesNotContain("1000000000", tenDigitPay);
+        Assert.DoesNotContain("8200", tenDigitPay);
+
+        var fullwidthPayClass = PrivacySensitivityClassifier.Classify("My pay ～ ９５００ (previously ８２００)");
+        Assert.Equal(MemorySensitivityTier.L2_SensitivePrivate, fullwidthPayClass.Tier);
+        Assert.Contains("finance", fullwidthPayClass.Scopes);
+        var fullwidthPayScrubbed = ReversiblePseudonymizer.Pseudonymize("My pay ～ ９５００ (previously ８２００)", new PseudonymMap());
+        Assert.DoesNotContain("９５００", fullwidthPayScrubbed);
+        Assert.DoesNotContain("８２００", fullwidthPayScrubbed);
+
+        // Plain sync MUST exclude 4-space pay!
+        var fourSpaceMem = await host.CanonicalMemory.AddMemoryAsync("My pay    ～ 9500 (previously 8200)", category: "fact");
+        Assert.NotNull(fourSpaceMem);
+        Assert.Equal("L2", fourSpaceMem!.SensitivityTier);
+        var plainDir = Path.Combine(_tempDir, "r10_plain_four_spaces");
+        Directory.CreateDirectory(plainDir);
+        host.Config.Config.Sync.SyncFolderPath = plainDir;
+        host.Config.Config.Sync.EncryptPayload = false;
+        Assert.True(host.CrossDeviceSync.SyncNow().Succeeded);
+        foreach (var f in Directory.GetFiles(Path.Combine(plainDir, "devices"), "*.jsonl"))
+        {
+            var raw = File.ReadAllText(f, Encoding.UTF8);
+            Assert.DoesNotContain("9500", raw);
+            Assert.DoesNotContain("8200", raw);
+        }
+
+        // Full health scope parity: standalone "健康" classifies L0 with ["health"] scope!
+        var healthL0 = PrivacySensitivityClassifier.Classify("健康");
+        Assert.Equal(MemorySensitivityTier.L0_General, healthL0.Tier);
+        Assert.Contains("health", healthL0.Scopes);
+    }
 }

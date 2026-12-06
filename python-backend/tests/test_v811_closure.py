@@ -3628,3 +3628,126 @@ def test_r9_health_finance_union_parity_and_degraded_agent_tainted(
             llm_base_url=orig_url,
             incognito_agent=orig_incog,
         )
+
+
+def test_r10_four_spaces_fullwidth_10digit_and_runtime_exception_tainted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 10 P0-01/P0-05/P0-06/NEW-2: 4+ spaces, fullwidth/10-digit, runtime error tainted."""
+    db_path = tmp_path / "assistant.db"
+    _init_canonical_db(db_path)
+    conn_init = sqlite3.connect(str(db_path))
+    conn_init.execute(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts "
+        "USING fts5(memory_id UNINDEXED, content_text)"
+    )
+    conn_init.commit()
+    conn_init.close()
+    monkeypatch.setenv("AEMEATH_DATA_DIR", str(tmp_path))
+
+    settings = get_settings()
+    orig_token = settings.wpf_internal_token
+    orig_auth = settings.auth_token
+    orig_agent = routes_agent.get_agent()
+    orig_incog = routes_agent.get_incognito_agent()
+    orig_prov = routes_agent.get_agent_provider()
+    orig_url = routes_agent.get_agent_llm_base_url()
+
+    settings.wpf_internal_token = ""  # standalone mode
+    settings.auth_token = "r10-exc-tok"
+    headers = {"Authorization": "Bearer r10-exc-tok"}
+
+    try:
+        # 1. 4+ ASCII spaces, 10-digit USD, and fullwidth digits all classify L2 + finance & scrub
+        cases = [
+            ("My pay    ～ 9500 (previously 8200)", ("9500", "8200")),
+            ("My pay is USD 1000000000 (previously 8200)", ("1000000000", "8200")),
+            ("My pay ～ ９５００ (previously ８２００)", ("９５００", "８２００")),
+        ]
+        for text, forbidden in cases:
+            assert _classify_sensitivity(text, "facts") == "L2", text
+            assert "finance" in _infer_scope_tags(text, "facts"), text
+            res = json.loads(save_memory.invoke({"content": text, "category": "facts"}))
+            assert res["status"] == "pending_confirmation", (text, res)
+            assert res["tier"] == "L2", (text, res)
+            for tok in forbidden:
+                assert tok not in json.dumps(res, ensure_ascii=False)
+
+        conn = sqlite3.connect(str(db_path))
+        prop_rows = conn.execute(
+            "SELECT proposed_content, sensitivity_tier FROM pending_memory_proposals"
+        ).fetchall()
+        mem_rows = conn.execute("SELECT id FROM memory_items").fetchall()
+        fts_rows = conn.execute("SELECT memory_id FROM memory_fts").fetchall()
+        conn.close()
+        assert len(prop_rows) == 3
+        assert len(mem_rows) == 0
+        assert len(fts_rows) == 0
+        for proposed_content, tier in prop_rows:
+            assert tier == "L2"
+            for tok in ("9500", "8200", "1000000000", "９５００", "８２００"):
+                assert tok not in proposed_content
+
+        # Standalone "健康" stays L0 with ["health"] scope (3-way parity)
+        assert _classify_sensitivity("健康", "facts") == "L0"
+        assert "health" in _infer_scope_tags("健康", "facts")
+
+        # 2. NEW-2: Initialized agent raising RuntimeError MUST return tainted=True on BOTH
+        #    /agent/invoke and /agent/stream (done event) even for a clean request!
+        class _ExplodingAgent:
+            async def ainvoke(self, payload: Any, config: Any = None) -> dict[str, Any]:
+                raise RuntimeError("boom on invoke")
+
+            async def astream(self, payload: Any, config: Any = None, stream_mode: Any = None):
+                raise RuntimeError("boom on stream")
+                yield ("messages", (AIMessage(content="unreachable"), {}))
+
+        routes_agent.set_agent(_ExplodingAgent(), provider="claude", llm_base_url="")
+        client = TestClient(app)
+
+        inv_resp = client.post(
+            "/agent/invoke",
+            json={
+                "message": "clean prompt",
+                "thread_id": "r10-exc-inv",
+                "destination": "cloud_llm",
+                "tainted": False,
+            },
+            headers=headers,
+        )
+        assert inv_resp.status_code == 200
+        inv_body = inv_resp.json()
+        assert "error" in inv_body["reply"].lower()
+        assert inv_body["tainted"] is True
+
+        str_resp = client.post(
+            "/agent/stream",
+            json={
+                "message": "clean prompt",
+                "thread_id": "r10-exc-str",
+                "destination": "cloud_llm",
+                "tainted": False,
+            },
+            headers=headers,
+        )
+        assert str_resp.status_code == 200
+        done_payloads = []
+        for line in str_resp.text.splitlines():
+            if line.startswith("data:"):
+                raw = line[len("data:") :].strip()
+                if not raw:
+                    continue
+                ev = json.loads(raw)
+                if ev.get("type") == "done":
+                    done_payloads.append(ev)
+        assert len(done_payloads) == 1
+        assert done_payloads[0]["data"]["tainted"] is True
+    finally:
+        settings.wpf_internal_token = orig_token
+        settings.auth_token = orig_auth
+        routes_agent.set_agent(
+            orig_agent,
+            provider=orig_prov,
+            llm_base_url=orig_url,
+            incognito_agent=orig_incog,
+        )

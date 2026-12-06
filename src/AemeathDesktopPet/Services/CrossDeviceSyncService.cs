@@ -632,7 +632,7 @@ public sealed class CrossDeviceSyncService
                 return encrypted;
             }
 
-            var cleanSummary = AssistantDatabase.RescrubLegacyEncryptedSummary(remote.SearchSummary ?? "");
+            var cleanSummary = AssistantDatabase.RescrubLegacyEncryptedSummary(remote.SearchSummary ?? "", canonicalScopes);
             remote.SearchSummary = cleanSummary;
             remote.EntitiesJson = string.IsNullOrWhiteSpace(cleanSummary)
                 ? "[]"
@@ -642,7 +642,7 @@ public sealed class CrossDeviceSyncService
 
         if (remote.IsEncrypted)
         {
-            var cleanSummary = AssistantDatabase.RescrubLegacyEncryptedSummary(remote.SearchSummary ?? "");
+            var cleanSummary = AssistantDatabase.RescrubLegacyEncryptedSummary(remote.SearchSummary ?? "", canonicalScopes);
             remote.SearchSummary = cleanSummary;
             remote.EntitiesJson = string.IsNullOrWhiteSpace(cleanSummary)
                 ? "[]"
