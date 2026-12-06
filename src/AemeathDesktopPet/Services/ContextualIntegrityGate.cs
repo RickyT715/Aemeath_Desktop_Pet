@@ -55,9 +55,10 @@ public static class ReversiblePseudonymizer
         RegexOptions.Compiled,
         RegexMatchTimeout);
 
-    private const string AmountCurrencyPrefixOpt = @"(?:(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|\$|¥|￥|€|£)[ \t]{0,3})?";
+    private const string AmountCurrencyPrefixOpt = @"(?:(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])|\$|¥|￥|€|£)[ \t]{0,3})?";
     private const string AmountNumberCore = @"(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?";
-    private const string AmountUnitSuffixOpt = @"(?:[ \t]{0,2}(?:[kKmMwW](?![A-Za-z])|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|英镑|日元|港币|\$|¥|￥|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])))?";
+    private const string AmountPostfixSymbolOrIso = @"(?:(?:\$|¥|￥|€|£|(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])))(?![ \t]{0,3}\d))";
+    private const string AmountUnitSuffixOpt = @"(?:[ \t]{0,2}(?:[kKmMwW](?![A-Za-z])|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|英镑|日元|港币|" + AmountPostfixSymbolOrIso + @"))?";
     private const string AmountRangeTailOpt =
         @"(?:[ \t]{0,2}(?:[-~～–—至到]|\bto\b)[ \t]{0,2}"
         + AmountCurrencyPrefixOpt + AmountNumberCore + AmountUnitSuffixOpt + @")?";
@@ -76,13 +77,24 @@ public static class ReversiblePseudonymizer
         RegexOptions.Compiled | RegexOptions.IgnoreCase,
         RegexMatchTimeout);
 
-    // Monetary amounts (preserve prefix label like "月预算", replace exact number + currency, including ranges like "EUR 500 to 700", "$500-700", "¥3000～5000")
-    private static readonly Regex AmountRegex = new(
-        @"(?:(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|\$|¥|￥|€|£)[ \t]{0,3}\d(?:,?\d){0,15}(?:\.\d{1,4})?"
+    // Pass 1: Currency-prefixed monetary amounts (and optional range tails), e.g. "USD 42000", "$42000", "EUR 500 to 700", "£250", "¥3000～5000".
+    // Splitting prefix-currency replacement strictly before postfix-currency prevents left-to-right token stealing on "In 2026 USD 42000" / "Room 500 £250".
+    private static readonly Regex PrefixAmountRegex = new(
+        @"(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])|\$|¥|￥|€|£)[ \t]{0,3}"
+        + AmountNumberCore
         + @"(?:[ \t]{0,2}(?:万元|万块|千元|块钱|万|千|元|块|[kKmMwW](?![A-Za-z])))?"
-        + AmountRangeTailOpt
-        + @"|(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?[ \t]{0,3}(?:万元|万块|千元|元|块钱|人民币|美元|欧元|英镑|日元|港币|\$|¥|￥|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z]))"
-        + AmountRangeTailOpt + @")",
+        + AmountRangeTailOpt,
+        RegexOptions.Compiled | RegexOptions.IgnoreCase,
+        RegexMatchTimeout);
+
+    // Pass 2: Currency-postfixed monetary amounts (and optional range tails), e.g. "500€ to 700€", "35000元 到 45000", "3000 USD".
+    // Negative lookahead (?![ \t]{0,3}\d) after ambiguous symbols/ISO codes provides defense-in-depth against stealing a following prefix currency.
+    private static readonly Regex PostfixAmountRegex = new(
+        AmountNumberCore
+        + @"[ \t]{0,3}(?:万元|万块|千元|元|块钱|人民币|美元|欧元|英镑|日元|港币|"
+        + AmountPostfixSymbolOrIso
+        + @")"
+        + AmountRangeTailOpt,
         RegexOptions.Compiled | RegexOptions.IgnoreCase,
         RegexMatchTimeout);
 
@@ -123,7 +135,8 @@ public static class ReversiblePseudonymizer
 
         text = KeywordAmountRegex.Replace(text, m =>
             m.Groups["prefix"].Value + map.GetOrCreatePlaceholder("AMOUNT", m.Groups["amount"].Value));
-        text = AmountRegex.Replace(text, m => map.GetOrCreatePlaceholder("AMOUNT", m.Value));
+        text = PrefixAmountRegex.Replace(text, m => map.GetOrCreatePlaceholder("AMOUNT", m.Value));
+        text = PostfixAmountRegex.Replace(text, m => map.GetOrCreatePlaceholder("AMOUNT", m.Value));
         text = CnOrgRegex.Replace(text, m => map.GetOrCreatePlaceholder("ORG", m.Value));
 
         return text;

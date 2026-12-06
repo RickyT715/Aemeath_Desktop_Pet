@@ -3189,6 +3189,11 @@ def test_r5_finance_approximately_bonuses_earnings_and_chinese_variants() -> Non
         ("结余左右 3000", ["3000"], ["结余"]),
         ("Our debts are approximately $12,000 to $15,000", ["12,000", "15,000"], ["debts"]),
         ("Our mortgages were nearly 350k", ["350k"], ["mortgages"]),
+        ("In 2026 USD 42000", ["42000"], ["2026"]),
+        ("In 2026 $42000", ["42000"], ["2026"]),
+        ("In 2026 EUR 500 to 700", ["500", "700"], ["2026"]),
+        ("Room 500 £250", ["250"], ["Room 500"]),
+        ("Salary 35000 USD 42000 EUR 500 £250", ["35000", "42000", "500", "250"], ["Salary"]),
     ]
     for raw_text, forbidden_tokens, preserved_tokens in l2_cases:
         assert _classify_sensitivity(raw_text, "facts") == "L2", raw_text

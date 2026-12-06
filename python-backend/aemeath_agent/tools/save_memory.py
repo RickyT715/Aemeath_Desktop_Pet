@@ -47,8 +47,11 @@ _CN_ID_CHECK_CHARS = "10X98765432"
 
 _ISO_CURRENCY_CODE = r"(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])"
 _PREFIX_CURRENCY = r"(?:" + _ISO_CURRENCY_CODE + r"|\$|¥|￥|€|£)"
+_POSTFIX_SYMBOL_OR_ISO = (
+    r"(?:(?:\$|¥|￥|€|£|" + _ISO_CURRENCY_CODE + r")(?![ \t]{0,3}\d))"
+)
 _POSTFIX_L2_CURRENCY = (
-    r"(?:万元|万块|千元|美元|欧元|英镑|日元|港币|人民币|\$|¥|￥|€|£|" + _ISO_CURRENCY_CODE + r")"
+    r"(?:万元|万块|千元|美元|欧元|英镑|日元|港币|人民币|" + _POSTFIX_SYMBOL_OR_ISO + r")"
 )
 _CN_FINANCE_KEYWORDS_STRICT = (
     r"月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|奖金|补贴|年终奖|分红|结余|"
@@ -66,8 +69,8 @@ _CN_FINANCE_FILLER = r"(?:大约是|大概是|约为|大约|大概|左右|是|�
 _AMOUNT_CURRENCY_OPT = r"(?:" + _PREFIX_CURRENCY + r"[ \t]{0,3})?"
 _AMOUNT_NUMBER = r"(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?"
 _AMOUNT_SUFFIX_OPT = (
-    r"(?:[ \t]{0,2}(?:万元|万块|千元|块钱|人民币|美元|欧元|英镑|日元|港币|\$|¥|￥|€|£|"
-    + _ISO_CURRENCY_CODE
+    r"(?:[ \t]{0,2}(?:万元|万块|千元|块钱|人民币|美元|欧元|英镑|日元|港币|"
+    + _POSTFIX_SYMBOL_OR_ISO
     + r"|万|千|元|块|(?:k|m|w)(?![A-Za-z])))?"
 )
 _AMOUNT_RANGE_TAIL_OPT = (
@@ -192,21 +195,21 @@ _KEYWORD_AMOUNT_RE = re.compile(
     + _AMOUNT_RANGE_TAIL_OPT,
     re.IGNORECASE,
 )
-_AMOUNT_RE = re.compile(
-    r"(?:"
-    + _PREFIX_CURRENCY
+_PREFIX_AMOUNT_RE = re.compile(
+    _PREFIX_CURRENCY
     + r"[ \t]{0,4}"
     + _AMOUNT_NUMBER
     + r"(?:[ \t]{0,2}(?:万元|万块|千元|块钱|万|千|元|块|(?:k|m|w)(?![A-Za-z])))?"
-    + _AMOUNT_RANGE_TAIL_OPT
-    + r"|"
-    + _AMOUNT_NUMBER
+    + _AMOUNT_RANGE_TAIL_OPT,
+    re.IGNORECASE,
+)
+_POSTFIX_AMOUNT_RE = re.compile(
+    _AMOUNT_NUMBER
     + r"[ \t]{0,4}"
-    r"(?:万元|万块|千元|元|块钱|人民币|美元|欧元|英镑|日元|港币|\$|¥|￥|€|£|"
-    + _ISO_CURRENCY_CODE
+    r"(?:万元|万块|千元|元|块钱|人民币|美元|欧元|英镑|日元|港币|"
+    + _POSTFIX_SYMBOL_OR_ISO
     + r")"
-    + _AMOUNT_RANGE_TAIL_OPT
-    + r")",
+    + _AMOUNT_RANGE_TAIL_OPT,
     re.IGNORECASE,
 )
 _CN_ORG_RE = re.compile(r"[\u4e00-\u9fff]{2,10}(?:医院|诊所|银行|有限公司|股份有限公司|集团)")
@@ -283,7 +286,8 @@ def _mask_l2_pii_summary(content: str) -> str:
     text = _CN_ADDR_RE.sub("[ADDRESS_REDACTED]", text)
     text = _EN_ADDR_RE.sub("[ADDRESS_REDACTED]", text)
     text = _KEYWORD_AMOUNT_RE.sub(r"\g<prefix>[AMOUNT_REDACTED]", text)
-    text = _AMOUNT_RE.sub("[AMOUNT_REDACTED]", text)
+    text = _PREFIX_AMOUNT_RE.sub("[AMOUNT_REDACTED]", text)
+    text = _POSTFIX_AMOUNT_RE.sub("[AMOUNT_REDACTED]", text)
     text = _CN_ORG_RE.sub("[ORG_REDACTED]", text)
     text = " ".join(text.split())
     return f"[L2 Redacted Pending Approval] {text}"[:260]

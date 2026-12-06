@@ -3278,6 +3278,34 @@ public sealed class V811ClosureTests : IDisposable
         }
         Assert.Equal(MemorySensitivityTier.L0_General, PrivacySensitivityClassifier.Classify("Please pay attention to the test output").Tier);
 
+        // 1b. Two-pass prefix-then-postfix currency redaction prevents adjacent-number token stealing
+        var usdYear = ReversiblePseudonymizer.Pseudonymize("In 2026 USD 42000", new PseudonymMap());
+        Assert.Contains("2026", usdYear);
+        Assert.DoesNotContain("42000", usdYear);
+
+        var dollarYear = ReversiblePseudonymizer.Pseudonymize("In 2026 $42000", new PseudonymMap());
+        Assert.Contains("2026", dollarYear);
+        Assert.DoesNotContain("42000", dollarYear);
+
+        var eurRangeYear = ReversiblePseudonymizer.Pseudonymize("In 2026 EUR 500 to 700", new PseudonymMap());
+        Assert.Contains("2026", eurRangeYear);
+        Assert.DoesNotContain("500", eurRangeYear);
+        Assert.DoesNotContain("700", eurRangeYear);
+
+        var roomGbp = ReversiblePseudonymizer.Pseudonymize("Room 500 £250", new PseudonymMap());
+        Assert.Contains("Room 500", roomGbp);
+        Assert.DoesNotContain("250", roomGbp);
+
+        var postfixRange = ReversiblePseudonymizer.Pseudonymize("500€ to 700€", new PseudonymMap());
+        Assert.DoesNotContain("500", postfixRange);
+        Assert.DoesNotContain("700", postfixRange);
+
+        var multiAdjacent = ReversiblePseudonymizer.Pseudonymize("Salary 35000 USD 42000 EUR 500 £250", new PseudonymMap());
+        Assert.DoesNotContain("35000", multiAdjacent);
+        Assert.DoesNotContain("42000", multiAdjacent);
+        Assert.DoesNotContain("500", multiAdjacent);
+        Assert.DoesNotContain("250", multiAdjacent);
+
         var dir = Path.Combine(_tempDir, "r5_p03_p12_p15");
         using var host = AssistantHost.BuildAndStart(dir);
 
