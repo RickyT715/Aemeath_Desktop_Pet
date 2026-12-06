@@ -472,7 +472,8 @@ impl CrossDeviceSyncService {
         std::fs::create_dir_all(&devices_dir)?;
 
         let mut report = SyncReport::default();
-        let active_pass = passphrase.map(str::trim).filter(|p| !p.is_empty());
+        // Preserve raw passphrase bytes (including leading/trailing whitespace) for PBKDF2 parity with C#
+        let active_pass = passphrase.filter(|p| !p.trim().is_empty());
         let encrypt_e2ee = active_pass.is_some();
         let destination = if encrypt_e2ee {
             MemoryEgressDestination::CrossDeviceSyncEncrypted
@@ -1007,6 +1008,24 @@ impl CrossDeviceSyncService {
                 created_at_utc.clone()
             };
 
+            // P1-04 revision bump: when sync overwrites an existing memory whose content/summary/status
+            // changed OR incoming revision <= local revision, strictly advance revision so in-flight
+            // vector workers holding the old revision can never write back stale vectors!
+            let incoming_rev = m.revision.max(1);
+            let effective_revision = if let Some(local) = existing_local {
+                let changed = local.status != m.status
+                    || local.content_hash != computed_hash
+                    || (!local.is_encrypted && local.content != m.content)
+                    || (!m.search_summary.is_empty() && local.search_summary != m.search_summary);
+                if changed || incoming_rev <= local.revision {
+                    local.revision.max(incoming_rev) + 1
+                } else {
+                    incoming_rev
+                }
+            } else {
+                incoming_rev
+            };
+
             let scopes = PrivacySensitivityClassifier::parse_scope_tags(&m.scope_tags_json);
             let entities = if effective_tier == MemorySensitivityTier::L2SensitivePrivate {
                 Vec::new()
@@ -1024,7 +1043,7 @@ impl CrossDeviceSyncService {
                 } else {
                     m.provenance
                 },
-                revision: m.revision.max(1),
+                revision: effective_revision,
                 status: m.status,
                 prevent_relearn: m.prevent_relearn,
                 expires_at_utc: normalize_opt_ts(m.expires_at_utc),

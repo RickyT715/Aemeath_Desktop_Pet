@@ -693,40 +693,65 @@ impl AssistantDatabase {
                 [],
             )?;
 
-            // (a) Recompute entities_json for every encrypted row strictly from search_summary
+            // (a) Re-scrub search_summary, recompute entities_json strictly from the scrubbed
+            // search_summary, and refresh memory_fts for every encrypted row!
             {
                 let mut enc_stmt = tx.prepare(
-                    "SELECT id, search_summary FROM memory_items WHERE is_encrypted != 0",
+                    "SELECT id, COALESCE(memory_key, ''), COALESCE(category, ''), COALESCE(search_summary, ''), COALESCE(status, ''), COALESCE(sensitivity_tier, 'L0')
+                     FROM memory_items
+                     WHERE is_encrypted != 0",
                 )?;
-                let enc_rows: Vec<(String, String)> = enc_stmt
-                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                    .filter_map(Result::ok)
-                    .collect();
+                let enc_rows = enc_stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                        ))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
                 drop(enc_stmt);
 
-                let mut upd_ent =
-                    tx.prepare("UPDATE memory_items SET entities_json = ?1 WHERE id = ?2")?;
-                for (id, summary) in enc_rows {
-                    let entities = if summary.trim().is_empty() {
+                let mut upd_ent = tx.prepare(
+                    "UPDATE memory_items SET search_summary = ?1, entities_json = ?2 WHERE id = ?3",
+                )?;
+                let mut del_fts = tx.prepare("DELETE FROM memory_fts WHERE memory_id = ?1")?;
+                let mut ins_fts =
+                    tx.prepare("INSERT INTO memory_fts(memory_id, content_text) VALUES (?1, ?2)")?;
+                for (id, memory_key, category, raw_summary, status, tier) in enc_rows {
+                    let scrubbed_summary = crate::text::scrub_search_summary_for_v10(&raw_summary);
+                    let entities = if scrubbed_summary.trim().is_empty() {
                         Vec::new()
                     } else {
-                        crate::text::extract_entities(&summary)
+                        crate::text::extract_entities(&scrubbed_summary)
                     };
-                    let json =
-                        serde_json::to_string(&entities).unwrap_or_else(|_| "[]".to_string());
-                    upd_ent.execute(params![json, id])?;
+                    let json = serde_json::to_string(&entities)?;
+                    upd_ent.execute(params![scrubbed_summary, json, id])?;
+                    del_fts.execute(params![id])?;
+                    if status == "active"
+                        && MemorySensitivityTier::parse(&tier)
+                            != MemorySensitivityTier::L3VaultSecret
+                    {
+                        let fts_source = format!("{memory_key} {category} {scrubbed_summary}");
+                        let expanded = expand_cjk_for_fts(&fts_source);
+                        if !expanded.trim().is_empty() {
+                            ins_fts.execute(params![id, expanded])?;
+                        }
+                    }
                 }
             }
 
             // (b) Scrub legacy plaintext audit_log.details for memory actions
             {
                 let mut audit_stmt = tx.prepare(
-                    "SELECT id, details FROM audit_log WHERE LOWER(category) LIKE 'memory%'",
+                    "SELECT id, COALESCE(details, '') FROM audit_log WHERE LOWER(category) LIKE 'memory%'",
                 )?;
-                let audit_rows: Vec<(i64, String)> = audit_stmt
+                let audit_rows = audit_stmt
                     .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
-                    .filter_map(Result::ok)
-                    .collect();
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
                 drop(audit_stmt);
 
                 let mut upd_audit =
@@ -739,18 +764,24 @@ impl AssistantDatabase {
                 }
             }
 
-            // Stamp or prune any legacy target_revision <= 0 memory queue jobs
+            // Stamp or prune any legacy target_revision <= 0 memory queue jobs (excluding inactive & L3!)
             tx.execute(
                 "DELETE FROM vector_index_queue
                  WHERE target_kind = 'memory'
                    AND target_revision <= 0
-                   AND target_id NOT IN (SELECT id FROM memory_items WHERE status = 'active')",
+                   AND target_id NOT IN (
+                       SELECT id FROM memory_items
+                       WHERE status = 'active' AND sensitivity_tier != 'L3'
+                   )",
                 [],
             )?;
             tx.execute(
                 "UPDATE vector_index_queue
                  SET target_revision = COALESCE(
-                     (SELECT MAX(revision, 1) FROM memory_items WHERE id = vector_index_queue.target_id AND status = 'active'),
+                     (SELECT MAX(revision, 1) FROM memory_items
+                      WHERE id = vector_index_queue.target_id
+                        AND status = 'active'
+                        AND sensitivity_tier != 'L3'),
                      1
                  )
                  WHERE target_kind = 'memory' AND target_revision <= 0",
@@ -1763,7 +1794,7 @@ impl AssistantDatabase {
         let id = uuid::Uuid::new_v4().to_string();
         self.with_write_conn(|guard| {
             let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let effective_revision = if target_kind == "memory" && target_revision <= 0 {
+            let effective_revision = if target_kind == "memory" {
                 let current_rev: Option<i32> = tx
                     .query_row(
                         "SELECT revision FROM memory_items WHERE id = ?1 AND status = 'active' AND sensitivity_tier != 'L3'",
@@ -1774,7 +1805,14 @@ impl AssistantDatabase {
                 let Some(rev) = current_rev else {
                     return Ok(());
                 };
-                rev.max(1)
+                if target_revision <= 0 {
+                    rev.max(1)
+                } else if rev == target_revision {
+                    target_revision
+                } else {
+                    // Explicit target_revision does not match current active revision -> skip stale enqueue
+                    return Ok(());
+                }
             } else {
                 target_revision
             };
@@ -2163,6 +2201,15 @@ impl AssistantDatabase {
             }
 
             for item in memories_to_upsert {
+                tx.execute(
+                    "DELETE FROM memory_vectors WHERE memory_id = ?1",
+                    params![item.id],
+                )?;
+                tx.execute(
+                    "DELETE FROM vector_index_queue
+                     WHERE target_kind = 'memory' AND target_id = ?1 AND target_revision < ?2",
+                    params![item.id, item.revision],
+                )?;
                 upsert_memory_item_in_tx(&tx, item)?;
             }
 

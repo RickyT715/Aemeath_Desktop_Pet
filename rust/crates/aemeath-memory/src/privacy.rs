@@ -88,7 +88,7 @@ static CARD_CANDIDATE_RE: LazyLock<Regex> =
 
 static L2_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:过敏|allergic|allergy|病史|住院|处方|服药|吃药|手术|诊断|血压|血糖|抑郁|焦虑症|医生|医院|诊所|月薪|年薪|日薪|时薪|月预算|每月预算|工资|薪资|薪水|薪酬|收入|奖金|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalary\b|\bincome\b|monthly\s+budget|\bnet\s*worth\b|\bmortgage\b|\bdebt\b|\bwages?\b|\bcompensation\b|\bbonus\b|\bloans?\b|住址|家庭住址|住在|门牌号|小区|街道|address|live\s+at|手机号|电话号|微信号|我叫|真名叫|真名是|本名叫|妻子叫|老婆叫|丈夫叫|老公叫|父母|爸爸|妈妈|女儿|儿子|my\s+real\s+name\s+is|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b|\b1[3-9]\d{9}\b)",
+        r"(?i)(?:过敏|allergic|allergy|病史|住院|处方|服药|吃药|手术|诊断|血压|血糖|抑郁|焦虑症|医生|医院|诊所|月薪|年薪|日薪|时薪|月预算|每月预算|预算\s*(?:是|为|约|大约|大概|：|:|=)?\s*\d|工资|薪资|薪水|薪酬|收入|奖金|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalary\b|\bincome\b|monthly\s+budget|\bbudget\s*(?:is|of|around|about|at|:|=)?\s*(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*)?\d|\bnet\s*worth\b|\bsavings\b|\bmortgage\b|\bdebt\b|\bwages?\b|\bcompensation\b|\bbonus\b|\bloans?\b|(?:RMB|USD|CNY|EUR|HKD|¥|￥|\$)\s*\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s*(?:万元|万块|千元|元|块钱|人民币|美元|RMB|USD|CNY)|住址|家庭住址|住在|门牌号|小区|街道|address|live\s+at|手机号|电话号|微信号|我叫|真名叫|真名是|本名叫|妻子叫|老婆叫|丈夫叫|老公叫|父母|爸爸|妈妈|女儿|儿子|my\s+real\s+name\s+is|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b|\b1[3-9]\d{9}\b)",
     )
     .unwrap()
 });
@@ -527,7 +527,7 @@ static AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static KEYWORD_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?P<prefix>(?i:(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|每月预算|预算|奖金|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|\bsalary\b|\bincome\b|\bbudget\b|\bwages?\b|\bpay\b|\bcompensation\b|\bbonus\b|\bsavings\b|\bmortgage\b|\bdebt\b|\bnet\s*worth\b|\bloans?\b))\s*(?:(?:是|为|约|大概|大约|左右|[:：=]|(?i:\b(?:is|of|around|about)\b))\s*){0,3})(?P<val>(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kKmMwW]\b|万元|万块|万|千元|千|元|块钱|块))?(?:\s*(?:[-~–—]|到|至|\bto\b)\s*(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kKmMwW]\b|万元|万块|万|千元|千|元|块钱|块))?)?)",
+        r"(?P<prefix>(?i:(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|每月预算|预算|奖金|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalary\b|\bincome\b|\bbudget\b|\bwages?\b|\bpay\b|\bcompensation\b|\bbonus\b|\bsavings\b|\bmortgage\b|\bdebt\b|\bnet\s*worth\b|\bloans?\b))\s*(?:(?:是|为|约|大概|大约|左右|[:：=]|(?i:\b(?:is|of|around|about)\b))\s*){0,3})(?P<val>(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kKmMwW]\b|万元|万块|万|千元|千|元|块钱|块))?(?:\s*(?:[-~–—]|到|至|\bto\b)\s*(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kKmMwW]\b|万元|万块|万|千元|千|元|块钱|块))?)?)",
     )
     .unwrap()
 });
@@ -596,10 +596,9 @@ impl ReversiblePseudonymizer {
                 .into_owned();
         }
 
+        // Run keyword-range amount redaction BEFORE currency/unit AMOUNT_RE so mixed ranges
+        // like "月薪 35000元 到 45000" mask BOTH ends cleanly without leaving an unmasked tail!
         if text.bytes().any(|b| b.is_ascii_digit()) {
-            text = replace_regex(&AMOUNT_RE, &text, |m| {
-                map.get_or_create_placeholder("AMOUNT", m)
-            });
             text = KEYWORD_AMOUNT_RE
                 .replace_all(&text, |caps: &regex::Captures<'_>| {
                     format!(
@@ -609,6 +608,9 @@ impl ReversiblePseudonymizer {
                     )
                 })
                 .into_owned();
+            text = replace_regex(&AMOUNT_RE, &text, |m| {
+                map.get_or_create_placeholder("AMOUNT", m)
+            });
         }
         text = replace_regex(&CN_ORG_RE, &text, |m| {
             map.get_or_create_placeholder("ORG", m)

@@ -14,7 +14,9 @@ pub use paths::{
     atomic_write_bytes, compute_normalized_content_hash, resolve_data_directory,
     resolve_sprites_directory, single_instance_mutex_name,
 };
-pub use text::{extract_entities, scrub_memory_audit_details, tokenize_bilingual};
+pub use text::{
+    extract_entities, scrub_memory_audit_details, scrub_search_summary_for_v10, tokenize_bilingual,
+};
 pub use vault::{
     secret_keys, DpapiSecretStore, InMemorySecretStore, SecretStore, VaultHealthStatus,
 };
@@ -402,11 +404,16 @@ mod tests {
         assert_eq!(db.list_pending_sidecar_deletes(10).unwrap().len(), 1);
         assert!(db.complete_pending_sidecar_delete("m-1").unwrap());
 
+        // P1-04 strict revision check: mismatched explicit target_revision=3 (row rev=1) is rejected;
+        // matching target_revision=1 enqueues cleanly!
         db.enqueue_vector_index_with_revision("memory", "v8-row", 3)
+            .unwrap();
+        assert!(db.list_due_vector_index_jobs(10).unwrap().is_empty());
+        db.enqueue_vector_index_with_revision("memory", "v8-row", 1)
             .unwrap();
         let jobs = db.list_due_vector_index_jobs(10).unwrap();
         assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].target_revision, 3);
+        assert_eq!(jobs[0].target_revision, 1);
 
         db.wal_checkpoint_truncate().unwrap();
     }
@@ -470,10 +477,15 @@ mod tests {
 
                 INSERT INTO memory_items(id, category, content, revision, status, entities_json, sensitivity_tier, is_encrypted, search_summary, created_at_utc, updated_at_utc)
                 VALUES
-                  ('enc-1', 'health', '[Encrypted Private Memory]', 2, 'active', '["林晓明","35000","建国路88号"]', 'L2', 1, '[health,finance] 月薪 过敏', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z'),
+                  ('enc-1', 'health', '[Encrypted Private Memory]', 2, 'active', '["林晓明","35000","45000","建国路88号"]', 'L2', 1, '[health,finance] 月薪 35000元 到 45000 过敏 13800138000 alice@example.com', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z'),
                   ('enc-empty', 'health', '[Encrypted Private Memory]', 1, 'active', '["leaked_secret_entity"]', 'L2', 1, '', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z'),
                   ('plain-1', 'work', 'Uses Rust workspace', 3, 'active', '["rust","workspace"]', 'L0', 0, '', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z'),
+                  ('l3-active', 'secret', '[Vault]', 2, 'active', '[]', 'L3', 1, '', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z'),
                   ('gone-1', 'work', '', 1, 'forgotten', '[]', 'L0', 0, '', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z');
+
+                CREATE VIRTUAL TABLE memory_fts USING fts5(memory_id UNINDEXED, content_text);
+                INSERT INTO memory_fts(memory_id, content_text) VALUES
+                  ('enc-1', 'health 月薪 35000 45000 13800138000 alice@example.com');
 
                 CREATE TABLE audit_log (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -528,6 +540,7 @@ mod tests {
                 );
                 INSERT INTO vector_index_queue VALUES
                   ('vq-1', 'memory', 'plain-1', 0, '2020-01-01T00:00:00Z', '2026-06-01T00:00:00Z', 0),
+                  ('vq-l3', 'memory', 'l3-active', 0, '2020-01-01T00:00:00Z', '2026-06-01T00:00:00Z', 0),
                   ('vq-2', 'memory', 'gone-1', 0, '2020-01-01T00:00:00Z', '2026-06-01T00:00:00Z', 0);
                 "#,
             )
@@ -537,12 +550,33 @@ mod tests {
         let db = AssistantDatabase::open(dir.path()).unwrap();
         assert_eq!(db.schema_version().unwrap(), 10);
 
-        // (a) Encrypted rows' entities_json recomputed strictly from search_summary
+        // (a) Encrypted rows' search_summary re-scrubbed, entities_json recomputed from scrubbed summary, and memory_fts refreshed!
         let enc1 = db.get_memory_by_id("enc-1").unwrap().unwrap();
+        for leaked in ["35000", "45000", "13800138000", "alice@example.com"] {
+            assert!(
+                !enc1.search_summary.contains(leaked),
+                "Legacy search_summary still contains '{leaked}': {}",
+                enc1.search_summary
+            );
+            assert!(
+                !enc1.entities_json.contains(leaked),
+                "Recomputed entities_json still contains '{leaked}': {}",
+                enc1.entities_json
+            );
+        }
         assert!(!enc1.entities_json.contains("林晓明"));
-        assert!(!enc1.entities_json.contains("35000"));
         assert!(!enc1.entities_json.contains("建国路"));
         assert!(enc1.entities_json.contains("health") || enc1.entities_json.contains("月薪"));
+        assert!(db.search_memory_fts("35000", 10).unwrap().is_empty());
+        assert!(db.search_memory_fts("45000", 10).unwrap().is_empty());
+        assert!(db.search_memory_fts("13800138000", 10).unwrap().is_empty());
+        assert!(
+            db.search_memory_fts("过敏", 10)
+                .unwrap()
+                .iter()
+                .any(|(id, _)| id == "enc-1"),
+            "Non-PII topic tokens must remain searchable in refreshed memory_fts"
+        );
         let enc_empty = db.get_memory_by_id("enc-empty").unwrap().unwrap();
         assert_eq!(enc_empty.entities_json, "[]");
         // Non-encrypted row untouched

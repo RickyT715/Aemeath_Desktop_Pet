@@ -265,6 +265,7 @@ mod tests {
             .unwrap();
 
         let db_check = state.db.clone();
+        let state_for_b3 = state.memory.clone();
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -360,6 +361,48 @@ mod tests {
             db_check.get_memory_by_id(&m2.id).unwrap().unwrap().status,
             "forgotten"
         );
+
+        // 6. B3 / P0-10: DB failure during forget MUST return HTTP 500 (NEVER 200 ok!)
+        let m3 = state_for_b3
+            .add_or_evolve_memory(
+                "Fault injection target memory",
+                "work",
+                "semantic",
+                "",
+                None,
+                "user",
+                0.9,
+                0.8,
+            )
+            .unwrap()
+            .unwrap();
+        db_check
+            .with_write_conn(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER fail_forget_update BEFORE UPDATE ON memory_items
+                     BEGIN SELECT RAISE(ABORT, 'simulated_forget_db_failure'); END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let fail_by_id = client
+            .delete(format!("http://{addr}/memory/forget"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({"memory_id": m3.id}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fail_by_id.status(), 500);
+
+        let fail_by_exact = client
+            .delete(format!("http://{addr}/memory/forget"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({"query": m3.content}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fail_by_exact.status(), 500);
     }
 
     #[tokio::test]

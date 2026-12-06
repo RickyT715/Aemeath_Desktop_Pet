@@ -2906,11 +2906,28 @@ mod tests {
         }
         assert_eq!(map_en.restore(&masked_en), raw_en);
 
-        // L2 classifier parity for extended finance keywords
+        // Mixed unit + unit-less range tail ("月薪 35000元 到 45000") + 银行账户 must mask BOTH values!
+        let mut map_mix = PseudonymMap::default();
+        let raw_mix = "月薪 35000元 到 45000，银行账户 6222021234";
+        let masked_mix = ReversiblePseudonymizer::pseudonymize(raw_mix, &mut map_mix);
+        for leaked in ["35000", "45000", "6222021234"] {
+            assert!(
+                !masked_mix.contains(leaked),
+                "Expected '{leaked}' to be masked, got: {masked_mix}"
+            );
+        }
+        assert_eq!(map_mix.restore(&masked_mix), raw_mix);
+
+        // L2 classifier parity for extended finance, budget, and currency keywords
         for sample in [
             "日薪 2000",
             "奖金 50000",
             "股票持仓 30万",
+            "预算 3000",
+            "monthly budget is 3000",
+            "budget is 3000",
+            "budget around $3000",
+            "spent $5000 on gear",
             "My wages are 4000",
             "loan 50000",
         ] {
@@ -2965,7 +2982,7 @@ mod tests {
             .unwrap();
         assert_eq!(rep_plain.rejected_invalid_envelopes, 0);
         assert_eq!(rep_plain.rejected_unencrypted_l2, 0);
-        assert_eq!(rep_plain.imported_memories, 2);
+        assert_eq!(rep_plain.imported_memories, 3);
         assert_eq!(rep_plain.imported_tombstones, 1);
         assert_eq!(rep_plain.imported_reminders, 1);
         assert_eq!(rep_plain.imported_threads, 0);
@@ -3013,6 +3030,18 @@ mod tests {
         );
         assert_eq!(sup.updated_at_utc, "2026-12-02T14:15:00Z");
 
+        let arch = mgr_plain
+            .db()
+            .get_memory_by_id("cs-mem-archived-1")
+            .unwrap()
+            .expect("Expected cs-mem-archived-1");
+        assert_eq!(arch.status, "archived");
+        assert_eq!(arch.content, "Archived CI pipeline note from V7 release");
+        assert_eq!(arch.sensitivity_tier, "L0");
+        assert_eq!(arch.created_at_utc, "2026-11-01T08:00:00Z");
+        assert_eq!(arch.valid_from_utc, "2026-11-01T08:00:00Z");
+        assert_eq!(arch.updated_at_utc, "2026-12-02T14:15:00Z");
+
         let tomb = mgr_plain
             .db()
             .get_memory_by_id("cs-mem-tombstone-1")
@@ -3050,7 +3079,7 @@ mod tests {
         assert_eq!(rep_e2ee.rejected_invalid_envelopes, 0);
         assert_eq!(rep_e2ee.rejected_unencrypted_envelopes, 0);
         assert_eq!(rep_e2ee.rejected_replayed_envelopes, 0);
-        assert_eq!(rep_e2ee.imported_memories, 2);
+        assert_eq!(rep_e2ee.imported_memories, 3);
         assert_eq!(rep_e2ee.imported_tombstones, 1);
         assert_eq!(rep_e2ee.imported_reminders, 1);
         assert_eq!(rep_e2ee.imported_threads, 1);
@@ -3071,6 +3100,16 @@ mod tests {
         assert_eq!(sup_e.superseded_by_id, "cs-mem-active-1");
         assert_eq!(sup_e.created_at_utc, "2026-11-01T08:00:00Z");
         assert_eq!(sup_e.valid_from_utc, "2026-11-01T08:00:00Z");
+
+        let arch_e = mgr_e2ee
+            .db()
+            .get_memory_by_id("cs-mem-archived-1")
+            .unwrap()
+            .expect("Expected cs-mem-archived-1 in E2EE fixture");
+        assert_eq!(arch_e.status, "archived");
+        assert_eq!(arch_e.content, "Archived CI pipeline note from V7 release");
+        assert_eq!(arch_e.created_at_utc, "2026-11-01T08:00:00Z");
+        assert_eq!(arch_e.valid_from_utc, "2026-11-01T08:00:00Z");
 
         // Threads + messages decoded cleanly, incognito thread + toggled-off incognito msg absent!
         assert!(mgr_e2ee
@@ -3142,11 +3181,24 @@ mod tests {
         let rep_p = CrossDeviceSyncService::new(mgr_p.clone())
             .sync_now(plain_dir.path(), "rust-self-plain", None)
             .unwrap();
-        assert_eq!(rep_p.imported_memories, 2);
+        assert_eq!(rep_p.imported_memories, 3);
         assert_eq!(rep_p.imported_tombstones, 1);
         assert_eq!(rep_p.imported_reminders, 1);
         assert_eq!(rep_p.imported_threads, 0);
         assert_eq!(rep_p.imported_messages, 0);
+        let arch_p = mgr_p
+            .db()
+            .get_memory_by_id("rust-mem-archived-1")
+            .unwrap()
+            .expect("Expected rust-mem-archived-1 in plain fixture");
+        assert_eq!(arch_p.status, "archived");
+        assert_eq!(
+            arch_p.content,
+            "Legacy milestone checklist archived after v7 release"
+        );
+        assert_eq!(arch_p.created_at_utc, "2026-10-01T08:00:00Z");
+        assert_eq!(arch_p.valid_from_utc, "2026-10-01T08:00:00Z");
+        assert_eq!(arch_p.updated_at_utc, "2026-11-15T12:00:00Z");
 
         let e2ee_dir = tempdir().unwrap();
         std::fs::create_dir_all(e2ee_dir.path().join("devices")).unwrap();
@@ -3162,7 +3214,7 @@ mod tests {
         let rep_e = CrossDeviceSyncService::new(mgr_e.clone())
             .sync_now(e2ee_dir.path(), "rust-self-e2ee", Some(PASS))
             .unwrap();
-        assert_eq!(rep_e.imported_memories, 2);
+        assert_eq!(rep_e.imported_memories, 3);
         assert_eq!(rep_e.imported_tombstones, 1);
         assert_eq!(rep_e.imported_reminders, 1);
         assert_eq!(rep_e.imported_threads, 1);
@@ -3176,6 +3228,15 @@ mod tests {
                 .superseded_by_id,
             "rust-mem-active-1"
         );
+        assert_eq!(
+            mgr_e
+                .db()
+                .get_memory_by_id("rust-mem-archived-1")
+                .unwrap()
+                .unwrap()
+                .status,
+            "archived"
+        );
         assert!(mgr_e
             .db()
             .get_thread("rust-thread-incog-1")
@@ -3184,5 +3245,183 @@ mod tests {
         let msgs = mgr_e.db().list_messages("rust-thread-1").unwrap();
         assert_eq!(msgs.len(), 2);
         assert!(msgs.iter().all(|m| m.id != "rust-msg-incog-toggled"));
+    }
+
+    #[test]
+    fn v811_p1_01_e2ee_passphrase_preserves_leading_trailing_whitespace() {
+        let dir = tempdir().unwrap();
+        let pass_with_spaces = "  spaced-pass-2026  ";
+        let mgr_a = make_manager();
+        mgr_a
+            .add_or_evolve_memory(
+                "Team runs spaced-passphrase PBKDF2 parity",
+                "work",
+                "semantic",
+                "",
+                None,
+                "user",
+                0.9,
+                0.8,
+            )
+            .unwrap();
+        CrossDeviceSyncService::new(mgr_a)
+            .sync_now(dir.path(), "dev-ws-a", Some(pass_with_spaces))
+            .unwrap();
+
+        let mgr_wrong = make_manager();
+        let rep_wrong = CrossDeviceSyncService::new(mgr_wrong)
+            .sync_now(dir.path(), "dev-ws-wrong", Some(pass_with_spaces.trim()))
+            .unwrap();
+        assert_eq!(rep_wrong.rejected_invalid_envelopes, 1);
+        assert_eq!(rep_wrong.imported_memories, 0);
+        let _ = std::fs::remove_file(dir.path().join("devices").join("dev-ws-wrong.jsonl"));
+
+        let mgr_ok = make_manager();
+        let rep_ok = CrossDeviceSyncService::new(mgr_ok)
+            .sync_now(dir.path(), "dev-ws-ok", Some(pass_with_spaces))
+            .unwrap();
+        assert_eq!(rep_ok.rejected_invalid_envelopes, 0);
+        assert_eq!(rep_ok.imported_memories, 1);
+    }
+
+    #[test]
+    fn v811_p1_04_sync_same_revision_update_bumps_revision_purges_vectors_and_guards_enqueue() {
+        let dir = tempdir().unwrap();
+        let devices = dir.path().join("devices");
+        std::fs::create_dir_all(&devices).unwrap();
+
+        let mgr = make_manager();
+        let db = mgr.db();
+        let local_item = CanonicalMemoryItem {
+            id: "sync-rev-race".into(),
+            category: "work".into(),
+            memory_key: "build.tool".into(),
+            content: "Original rev2 content".into(),
+            sensitivity_tier: "L0".into(),
+            scope_tags: r#"["work"]"#.into(),
+            status: "active".into(),
+            revision: 2,
+            content_hash: aemeath_core::compute_normalized_content_hash("Original rev2 content"),
+            created_at_utc: "2026-01-01T00:00:00Z".into(),
+            updated_at_utc: "2026-06-01T00:00:00Z".into(),
+            valid_from_utc: "2026-01-01T00:00:00Z".into(),
+            ..Default::default()
+        };
+        db.upsert_memory_item(&local_item).unwrap();
+        assert!(mgr.vectors().index_memory_sync(&local_item).unwrap());
+        assert_eq!(db.count_memory_vectors().unwrap(), 1);
+
+        let stale_vec = LocalSemanticHashEmbedder::embed(&local_item.content);
+        let (stale_blob, stale_scale) = VectorMathSq8::quantize_sq8(&stale_vec);
+        let stale_rec = aemeath_core::MemoryVectorRecord {
+            memory_id: local_item.id.clone(),
+            model: FALLBACK_MODEL_ID.to_string(),
+            dimensions: stale_vec.len() as i32,
+            vector_blob: stale_blob,
+            quantization: "sq8".to_string(),
+            scale: stale_scale,
+        };
+
+        let peer_payload = serde_json::json!({
+            "memories": [{
+                "id": "sync-rev-race",
+                "category": "work",
+                "memoryKey": "build.tool",
+                "content": "Updated rev2-from-peer content",
+                "sensitivityTier": "L0",
+                "scopeTagsJson": "[\"work\"]",
+                "status": "active",
+                "revision": 2,
+                "createdAtUtc": "2026-01-01T00:00:00Z",
+                "updatedAtUtc": "2026-06-02T00:00:00Z",
+                "validFromUtc": "2026-01-01T00:00:00Z"
+            }],
+            "reminders": [],
+            "threads": [],
+            "messages": []
+        });
+        let peer_env = serde_json::json!({
+            "schemaVersion": 2,
+            "deviceId": "peer-rev",
+            "deviceName": "PeerRev",
+            "exportedAtUtc": "2026-06-02T00:00:00Z",
+            "seq": 1,
+            "envelopeAadVersion": 1,
+            "encrypted": false,
+            "payloadJson": peer_payload.to_string()
+        });
+        std::fs::write(devices.join("peer-rev.jsonl"), format!("{peer_env}\n")).unwrap();
+
+        let rep = CrossDeviceSyncService::new(mgr.clone())
+            .sync_now(dir.path(), "local-rev", None)
+            .unwrap();
+        assert_eq!(rep.imported_memories, 1);
+
+        let updated = db.get_memory_by_id("sync-rev-race").unwrap().unwrap();
+        assert_eq!(updated.content, "Updated rev2-from-peer content");
+        assert_eq!(
+            updated.revision, 3,
+            "Sync content update with same revision MUST bump local revision to max(local,remote)+1!"
+        );
+
+        assert!(!db
+            .upsert_memory_vector_if_revision_matches(&stale_rec, 2, true)
+            .unwrap());
+        db.enqueue_vector_index_with_revision("memory", "sync-rev-race", 2)
+            .unwrap();
+        assert!(
+            db.list_due_vector_index_jobs(10).unwrap().is_empty(),
+            "Explicit stale target_revision=2 must NOT enqueue when current active revision is 3!"
+        );
+        db.enqueue_vector_index_with_revision("memory", "sync-rev-race", 3)
+            .unwrap();
+        let jobs = db.list_due_vector_index_jobs(10).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].target_revision, 3);
+
+        let arch_payload = serde_json::json!({
+            "memories": [{
+                "id": "sync-rev-race",
+                "category": "work",
+                "memoryKey": "build.tool",
+                "content": "Updated rev2-from-peer content",
+                "sensitivityTier": "L0",
+                "scopeTagsJson": "[\"work\"]",
+                "status": "archived",
+                "revision": 3,
+                "createdAtUtc": "2026-01-01T00:00:00Z",
+                "updatedAtUtc": "2026-06-03T00:00:00Z",
+                "validFromUtc": "2026-01-01T00:00:00Z"
+            }],
+            "reminders": [],
+            "threads": [],
+            "messages": []
+        });
+        let arch_env = serde_json::json!({
+            "schemaVersion": 2,
+            "deviceId": "peer-rev",
+            "deviceName": "PeerRev",
+            "exportedAtUtc": "2026-06-03T00:00:00Z",
+            "seq": 2,
+            "envelopeAadVersion": 1,
+            "encrypted": false,
+            "payloadJson": arch_payload.to_string()
+        });
+        std::fs::write(devices.join("peer-rev.jsonl"), format!("{arch_env}\n")).unwrap();
+        CrossDeviceSyncService::new(mgr.clone())
+            .sync_now(dir.path(), "local-rev", None)
+            .unwrap();
+        assert_eq!(
+            db.get_memory_by_id("sync-rev-race")
+                .unwrap()
+                .unwrap()
+                .status,
+            "archived"
+        );
+        assert_eq!(
+            db.count_memory_vectors().unwrap(),
+            0,
+            "Archiving a memory via sync MUST purge its memory_vectors in the sync transaction!"
+        );
     }
 }

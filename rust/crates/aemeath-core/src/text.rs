@@ -92,3 +92,172 @@ pub fn scrub_memory_audit_details(details: &str) -> String {
         parts.join(" ")
     }
 }
+
+fn summary_email_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b").unwrap())
+}
+
+fn summary_cn_phone_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?P<pre>^|\D)(?P<val>1[3-9]\d{9})(?P<post>$|\D)").unwrap())
+}
+
+fn summary_intl_phone_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?P<pre>^|\D)(?P<val>(?:\+\d{1,3}[-\s]?)?\(?\d{3}\)?[-\s]?\d{3,4}[-\s]?\d{4})(?P<post>$|\D)",
+        )
+        .unwrap()
+    })
+}
+
+fn summary_cn_name_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?P<prefix>(?:我叫|真名叫|真名是|本名叫|本名是|名字叫|名字是|妻子叫|老婆叫|丈夫叫|老公叫|伴侣叫|朋友叫|医生叫|联系人(?:是|叫)?))(?P<name>[\u{4e00}-\u{9fff}]{2,4})",
+        )
+        .unwrap()
+    })
+}
+
+fn summary_en_name_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?P<prefix>(?i:(?:my\s+(?:real\s+)?name\s+is|called|wife\s+is|husband\s+is|doctor\s+is|dr\.?))\s+)(?P<name>[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)",
+        )
+        .unwrap()
+    })
+}
+
+fn summary_cn_addr_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?:[\u{4e00}-\u{9fff}]{2,6}(?:省|市))?[\u{4e00}-\u{9fff}]{2,8}(?:区|县|镇|街道)[\u{4e00}-\u{9fff}0-9\-]{2,24}(?:路|街|道|巷|小区|花园|大厦|广场|苑|号|栋|单元|室)?",
+        )
+        .unwrap()
+    })
+}
+
+fn summary_cn_live_at_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?P<prefix>住在)(?P<addr>[\u{4e00}-\u{9fff}0-9\-]{3,20}(?:小区|花园|路|街|号|栋|区|市)?)",
+        )
+        .unwrap()
+    })
+}
+
+fn summary_en_addr_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"\b\d{1,5}\s+[A-Z][A-Za-z0-9.\s]{2,28}\b(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Way|Court|Ct)\.?\b",
+        )
+        .unwrap()
+    })
+}
+
+fn summary_keyword_amount_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?P<prefix>(?i:(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|每月预算|预算|奖金|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalary\b|\bincome\b|\bbudget\b|\bwages?\b|\bpay\b|\bcompensation\b|\bbonus\b|\bsavings\b|\bmortgage\b|\bdebt\b|\bnet\s*worth\b|\bloans?\b))\s*(?:(?:是|为|约|大概|大约|左右|[:：=]|(?i:\b(?:is|of|around|about)\b))\s*){0,3})(?P<val>(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kKmMwW]\b|万元|万块|万|千元|千|元|块钱|块))?(?:\s*(?:[-~–—]|到|至|\bto\b)\s*(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kKmMwW]\b|万元|万块|万|千元|千|元|块钱|块))?)?)",
+        )
+        .unwrap()
+    })
+}
+
+fn summary_amount_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s*(?:万元|万块|千元|元|块钱|人民币|美元|RMB|USD|CNY))",
+        )
+        .unwrap()
+    })
+}
+
+fn summary_cn_org_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"[\u{4e00}-\u{9fff}]{2,10}(?:医院|诊所|银行|有限公司|股份有限公司|集团)")
+            .unwrap()
+    })
+}
+
+fn summary_placeholder_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\[(?:PERSON|ADDRESS|AMOUNT|CONTACT|ORG)_\d+\]").unwrap())
+}
+
+fn summary_multi_space_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\s{2,}").unwrap())
+}
+
+/// Re-scrubs legacy encrypted `memory_items.search_summary` during Schema v9 -> v10 migration
+/// so previously missed unit-less/range finance amounts and PII are stripped BEFORE recomputing
+/// `entities_json` and `memory_fts`.
+pub fn scrub_search_summary_for_v10(summary: &str) -> String {
+    if summary.trim().is_empty() {
+        return String::new();
+    }
+    let mut text = summary.to_string();
+    if text.contains('@') {
+        text = summary_email_re().replace_all(&text, " ").into_owned();
+    }
+    if text.bytes().any(|b| b.is_ascii_digit()) {
+        text = summary_cn_phone_re()
+            .replace_all(&text, |caps: &regex::Captures<'_>| {
+                format!("{} {}", &caps["pre"], &caps["post"])
+            })
+            .into_owned();
+        text = summary_intl_phone_re()
+            .replace_all(&text, |caps: &regex::Captures<'_>| {
+                format!("{} {}", &caps["pre"], &caps["post"])
+            })
+            .into_owned();
+    }
+    text = summary_cn_name_re()
+        .replace_all(&text, |caps: &regex::Captures<'_>| {
+            format!("{} ", &caps["prefix"])
+        })
+        .into_owned();
+    if text.is_ascii() || text.bytes().any(|b| b.is_ascii_alphabetic()) {
+        text = summary_en_name_re()
+            .replace_all(&text, |caps: &regex::Captures<'_>| {
+                format!("{} ", &caps["prefix"])
+            })
+            .into_owned();
+        text = summary_en_addr_re().replace_all(&text, " ").into_owned();
+    }
+    text = summary_cn_addr_re().replace_all(&text, " ").into_owned();
+    if text.contains("住在") {
+        text = summary_cn_live_at_re()
+            .replace_all(&text, |caps: &regex::Captures<'_>| {
+                format!("{} ", &caps["prefix"])
+            })
+            .into_owned();
+    }
+    // Run keyword-range amount redaction BEFORE currency/unit amount redaction!
+    if text.bytes().any(|b| b.is_ascii_digit()) {
+        text = summary_keyword_amount_re()
+            .replace_all(&text, |caps: &regex::Captures<'_>| {
+                format!("{} ", &caps["prefix"])
+            })
+            .into_owned();
+        text = summary_amount_re().replace_all(&text, " ").into_owned();
+    }
+    text = summary_cn_org_re().replace_all(&text, " ").into_owned();
+    text = summary_placeholder_re()
+        .replace_all(&text, " ")
+        .into_owned();
+    let collapsed = summary_multi_space_re().replace_all(&text, " ");
+    collapsed.trim().chars().take(260).collect()
+}

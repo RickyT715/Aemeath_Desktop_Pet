@@ -376,7 +376,13 @@ async fn memory_forget(
     if !explicit_ids.is_empty() {
         let mut deleted = 0usize;
         for id in &explicit_ids {
-            if st.db.forget_memory_item(id, true).unwrap_or(false) {
+            let erased = st.db.forget_memory_item(id, true).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"status": "error", "error": e.to_string()})),
+                )
+            })?;
+            if erased {
                 deleted += 1;
             }
         }
@@ -414,7 +420,13 @@ async fn memory_forget(
         }))),
         aemeath_memory::ForgetTargetResolution::ExactMatch(item) => {
             let id = item.id;
-            let deleted = usize::from(st.db.forget_memory_item(&id, true).unwrap_or(false));
+            let erased = st.db.forget_memory_item(&id, true).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"status": "error", "error": e.to_string()})),
+                )
+            })?;
+            let deleted = usize::from(erased);
             Ok(Json(json!({
                 "status": "forgotten",
                 "deleted_count": deleted,
