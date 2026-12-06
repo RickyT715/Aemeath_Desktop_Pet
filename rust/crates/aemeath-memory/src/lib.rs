@@ -4847,6 +4847,10 @@ mod tests {
         // 1. P0-01: fullwidth comma/decimal & single-digit decimals completely scrubbed across all entrypoints
         for (input, forbidden) in [
             ("My pay is (previously ８．５)", vec!["８．５", "８", "５"]),
+            ("My pay is (previously 8k)", vec!["8k", "8"]),
+            ("My pay is (previously 8200k)", vec!["8200k", "8200"]),
+            ("My pay is (previously 8万)", vec!["8万", "8"]),
+            ("My pay\r9500 (previously 8200)", vec!["9500", "8200"]),
             (
                 "USD ９，５００．５",
                 vec!["９，５００．５", "５００．５", "９", "５"],
@@ -4861,6 +4865,10 @@ mod tests {
             let scrubbed = ReversiblePseudonymizer::pseudonymize(input, &mut map);
             let summary =
                 ReversiblePseudonymizer::build_safe_search_summary(input, &["finance".to_string()]);
+            let v10_out = aemeath_core::scrub_search_summary_for_v10_with_scopes(
+                input,
+                &["finance".to_string()],
+            );
             for bad in &forbidden {
                 assert!(
                     !scrubbed.contains(bad),
@@ -4869,6 +4877,10 @@ mod tests {
                 assert!(
                     !summary.contains(bad),
                     "summary leaked '{bad}' for '{input}': {summary}"
+                );
+                assert!(
+                    !v10_out.contains(bad),
+                    "v10 scrub leaked '{bad}' for '{input}': {v10_out}"
                 );
             }
             assert_eq!(
@@ -4911,6 +4923,7 @@ mod tests {
             ("r11-plain-name", "My name    is    Alice Chen", "fact"),
             ("r11-plain-medical", "OK", "medical"),
             ("r11-plain-cr", "My\rpay ～ 9500 (previously 8200)", "fact"),
+            ("r11-plain-cr-sep", "My pay\r9500 (previously 8200)", "fact"),
             ("r11-plain-fw-usd", "USD ９，５００．５", "fact"),
         ] {
             mgr_plain
@@ -4956,12 +4969,23 @@ mod tests {
         assert_eq!(health_cls.tier, MemorySensitivityTier::L0General);
         assert_eq!(health_cls.scopes, vec!["health".to_string()]);
 
-        let cr_pay = "My\rpay ～ 9500 (previously 8200)";
-        let cr_cls = PrivacySensitivityClassifier::classify(cr_pay, "fact");
-        assert_eq!(cr_cls.tier, MemorySensitivityTier::L2SensitivePrivate);
-        assert!(cr_cls.scopes.iter().any(|s| s == "finance"));
-        let mut cr_map = PseudonymMap::default();
-        let cr_scrub = ReversiblePseudonymizer::pseudonymize(cr_pay, &mut cr_map);
-        assert!(!cr_scrub.contains("9500") && !cr_scrub.contains("8200"));
+        for cr_pay in [
+            "My\rpay ～ 9500 (previously 8200)",
+            "My pay\r9500 (previously 8200)",
+        ] {
+            let cr_cls = PrivacySensitivityClassifier::classify(cr_pay, "fact");
+            assert_eq!(
+                cr_cls.tier,
+                MemorySensitivityTier::L2SensitivePrivate,
+                "{cr_pay}"
+            );
+            assert!(cr_cls.scopes.iter().any(|s| s == "finance"), "{cr_pay}");
+            let mut cr_map = PseudonymMap::default();
+            let cr_scrub = ReversiblePseudonymizer::pseudonymize(cr_pay, &mut cr_map);
+            assert!(
+                !cr_scrub.contains("9500") && !cr_scrub.contains("8200"),
+                "{cr_scrub}"
+            );
+        }
     }
 }

@@ -167,7 +167,7 @@ fn summary_keyword_amount_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?P<prefix>(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|每月预算|预算|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalar(?:y|ies)\b|\bbonus(?:es)?\b|\bincomes?\b|\bbudgets?\b|\bwages?\b|\bearnings?\b|\bpay\b|\bcompensation\b|\bsavings?\b|\bmortgages?\b|\bdebts?\b|\bnet\s*worth\b|\bloans?\b)[ \t]*(?:(?:大约是|大概是|约为|大约|大概|左右|是|为|有|达|约|到|至|[:：=~≈～\-–—]|\b(?:is|are|was|were|of|around|about|approx|approximately|roughly|nearly|at|to)\b\.?)[ \t]*){0,4}(?:\r?\n[ \t]*)?)(?P<val>(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|\$|¥|￥|€|£)[ \t]*\d[\d,，]*(?:[.．]\d+)?(?:[ \t]*(?:[kmw]\b|万|千))?|\d[\d,，]*(?:[.．]\d+)?(?:[ \t]*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?)(?:[ \t]*(?:[-~～–—]|到|至|\bto\b)[ \t]*(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|\$|¥|￥|€|£)[ \t]*\d[\d,，]*(?:[.．]\d+)?(?:[ \t]*(?:[kmw]\b|万|千))?|\d[\d,，]*(?:[.．]\d+)?(?:[ \t]*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?))?)",
+            r"(?i)(?P<prefix>(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|每月预算|预算|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalar(?:y|ies)\b|\bbonus(?:es)?\b|\bincomes?\b|\bbudgets?\b|\bwages?\b|\bearnings?\b|\bpay\b|\bcompensation\b|\bsavings?\b|\bmortgages?\b|\bdebts?\b|\bnet\s*worth\b|\bloans?\b)[ \t]*(?:(?:大约是|大概是|约为|大约|大概|左右|是|为|有|达|约|到|至|[:：=~≈～\-–—]|\b(?:is|are|was|were|of|around|about|approx|approximately|roughly|nearly|at|to)\b\.?)[ \t]*){0,4}(?:(?:\r?\n|\r)[ \t]*)?)(?P<val>(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|\$|¥|￥|€|£)[ \t]*\d[\d,，]*(?:[.．]\d+)?(?:[ \t]*(?:[kmw]\b|万|千))?|\d[\d,，]*(?:[.．]\d+)?(?:[ \t]*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?)(?:[ \t]*(?:[-~～–—]|到|至|\bto\b)[ \t]*(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|\$|¥|￥|€|£)[ \t]*\d[\d,，]*(?:[.．]\d+)?(?:[ \t]*(?:[kmw]\b|万|千))?|\d[\d,，]*(?:[.．]\d+)?(?:[ \t]*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?))?)",
         )
         .unwrap()
     })
@@ -213,7 +213,7 @@ fn summary_finance_standalone_num_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?P<pre>^|[^\dA-Za-z\-/_])(?P<val>(?:\d[\d,，]*\d(?:[.．]\d+)?|\d[.．]\d+))(?P<post>$|[^\dA-Za-z\-/_])",
+            r"(?i)(?P<pre>^|[^\dA-Za-z.,，．\-/_])(?P<val>(?:(?:\d[\d,，]*\d(?:[.．]\d+)?|\d[.．]\d+)(?:[ \t]{0,2}(?:[kmw]\b|万|千))?|\d[ \t]{0,2}(?:[kmw]\b|万|千)))(?P<post>$|[^\dA-Za-z\-/_])",
         )
         .unwrap()
     })
@@ -320,7 +320,7 @@ pub fn filter_canonical_scope_tags_json(scope_tags_json: &str) -> String {
 
 fn summary_leading_scope_prefix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\s*\[([^\]\r\n]+)(?:\]|\r?\n|$)\s*").unwrap())
+    RE.get_or_init(|| Regex::new(r"^\s*\[([^\]\r\n]+)(?:\]|\r?\n|\r|$)\s*").unwrap())
 }
 
 fn summary_multi_space_re() -> &'static Regex {
