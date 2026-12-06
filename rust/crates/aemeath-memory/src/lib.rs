@@ -4988,4 +4988,244 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn v811_r12_p0_01_p0_05_p0_06_p0_09_unified_finance_classify_plain_sync_and_e2ee_scope_upgrade()
+    {
+        // 1. P0-01 / P0-05 / P0-06: Parenthetical/secondary finance amounts (fullwidth decimal, shorthand units,
+        //    and non-filler numeric phrasing) ALL classify as (L2SensitivePrivate, ["finance"]), mask cleanly,
+        //    and are excluded from real Rust plain sync export!
+        let l2_finance_cases = [
+            (
+                "r12-fw-dec",
+                "My pay is (previously ８．５)",
+                vec!["８．５", "８", "５"],
+            ),
+            ("r12-8k", "My pay is (previously 8k)", vec!["8k", "8"]),
+            (
+                "r12-8200k",
+                "My pay is (previously 8200k)",
+                vec!["8200k", "8200"],
+            ),
+            ("r12-8wan", "My pay is (previously 8万)", vec!["8万", "8"]),
+            (
+                "r12-from-2000",
+                "My salary is from 2000 to 3000",
+                vec!["2000", "3000"],
+            ),
+            ("r12-by-2000", "My salary rose by 2000", vec!["2000"]),
+        ];
+        for (_, text, forbidden) in &l2_finance_cases {
+            let cls = PrivacySensitivityClassifier::classify(text, "fact");
+            assert_eq!(
+                cls.tier,
+                MemorySensitivityTier::L2SensitivePrivate,
+                "Expected L2 for '{text}'"
+            );
+            assert_eq!(
+                cls.scopes,
+                vec!["finance".to_string()],
+                "Expected [\"finance\"] scope for '{text}'"
+            );
+            let mut map = PseudonymMap::default();
+            let scrubbed = ReversiblePseudonymizer::pseudonymize(text, &mut map);
+            let summary = ReversiblePseudonymizer::build_safe_search_summary(text, &cls.scopes);
+            for bad in forbidden {
+                assert!(
+                    !scrubbed.contains(bad),
+                    "scrubbed leaked '{bad}' for '{text}': {scrubbed}"
+                );
+                assert!(
+                    !summary.contains(bad),
+                    "summary leaked '{bad}' for '{text}': {summary}"
+                );
+            }
+            assert_eq!(
+                map.restore(&scrubbed),
+                aemeath_core::collapse_horizontal_whitespace(text)
+            );
+        }
+
+        // Plain sync MUST exclude all parenthetical/secondary finance records even if stored as legacy L0/general
+        let mgr_plain = make_manager();
+        let plain_dir = tempdir().unwrap();
+        for (id, text, _) in &l2_finance_cases {
+            mgr_plain
+                .db()
+                .upsert_memory_item(&CanonicalMemoryItem {
+                    id: (*id).into(),
+                    category: "fact".into(),
+                    content: (*text).into(),
+                    sensitivity_tier: "L0".into(),
+                    scope_tags: r#"["general"]"#.into(),
+                    status: "active".into(),
+                    revision: 1,
+                    created_at_utc: "2026-06-01T00:00:00Z".into(),
+                    updated_at_utc: "2026-06-01T00:00:00Z".into(),
+                    valid_from_utc: "2026-06-01T00:00:00Z".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        CrossDeviceSyncService::new(mgr_plain)
+            .sync_now(plain_dir.path(), "dev-r12-plain", None)
+            .unwrap();
+        let raw =
+            std::fs::read_to_string(plain_dir.path().join("devices").join("dev-r12-plain.jsonl"))
+                .unwrap();
+        let env: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_str(env["payloadJson"].as_str().unwrap()).unwrap();
+        assert!(
+            payload["memories"].as_array().unwrap().is_empty(),
+            "Plain sync MUST exclude parenthetical/shorthand finance amounts: {payload}"
+        );
+
+        // 2. Non-amount pay statements MUST remain L0 + ["general"] and preserve non-finance year/room context!
+        for safe_text in ["My pay is fair", "My pay is discussed in 2026"] {
+            let cls = PrivacySensitivityClassifier::classify(safe_text, "fact");
+            assert_eq!(
+                cls.tier,
+                MemorySensitivityTier::L0General,
+                "Expected L0 for '{safe_text}'"
+            );
+            assert_eq!(
+                cls.scopes,
+                vec!["general".to_string()],
+                "Expected [\"general\"] for '{safe_text}'"
+            );
+        }
+        let mut yr_map = PseudonymMap::default();
+        let yr_scrub =
+            ReversiblePseudonymizer::pseudonymize("My pay is discussed in 2026", &mut yr_map);
+        assert_eq!(yr_scrub, "My pay is discussed in 2026");
+        assert!(ReversiblePseudonymizer::build_safe_search_summary(
+            "My pay is discussed in 2026",
+            &["general".to_string()]
+        )
+        .contains("2026"));
+        assert!(aemeath_core::scrub_search_summary_for_v10_with_scopes(
+            "In 2026 USD 42000",
+            &["finance".to_string()]
+        )
+        .contains("2026"));
+        assert!(aemeath_core::scrub_search_summary_for_v10_with_scopes(
+            "Room 500 £250",
+            &["finance".to_string()]
+        )
+        .contains("Room 500"));
+
+        // 3. P0-09: real E2EE AES-GCM sync import of legacy L2 rows with scopeTagsJson=["general"]
+        //    and finance content/summary ("My pay is USD 1000000000 (previously 8200)") MUST upgrade
+        //    persisted scope_tags to ["finance"] with zero 1000000000/8200 in summary, entities, or FTS!
+        {
+            use aes_gcm::aead::{AeadInPlace, KeyInit};
+            use aes_gcm::{Aes256Gcm, Nonce};
+            use base64::engine::general_purpose::STANDARD as B64;
+            use base64::Engine;
+            use hmac::Hmac;
+            use pbkdf2::pbkdf2;
+            use sha2::Sha256;
+
+            let sync_dir = tempdir().unwrap();
+            let dev_dir = sync_dir.path().join("devices");
+            std::fs::create_dir_all(&dev_dir).unwrap();
+            let rx_mgr = make_manager();
+            let pass = "r12-e2ee-scope-upgrade-pass";
+            let salt = [0x55u8; 16];
+            let nonce = [0x66u8; 12];
+            let mut key = [0u8; 32];
+            let _ = pbkdf2::<Hmac<Sha256>>(pass.as_bytes(), &salt, 100_000, &mut key);
+            let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+
+            let e2ee_payload = serde_json::json!({
+                "memories": [
+                    {
+                        "id": "r12-e2ee-general-plaintext",
+                        "category": "fact",
+                        "memoryKey": "",
+                        "content": "My pay is USD 1000000000 (previously 8200)",
+                        "sensitivityTier": "L2",
+                        "scopeTagsJson": "[\"general\"]",
+                        "searchSummary": "",
+                        "status": "active",
+                        "revision": 1,
+                        "createdAtUtc": "2026-06-01T00:00:00Z",
+                        "updatedAtUtc": "2026-06-01T00:00:00Z",
+                        "validFromUtc": "2026-06-01T00:00:00Z"
+                    },
+                    {
+                        "id": "r12-e2ee-general-summary-only",
+                        "category": "fact",
+                        "memoryKey": "",
+                        "content": "[Encrypted Private Memory]",
+                        "sensitivityTier": "L2",
+                        "scopeTagsJson": "[\"general\"]",
+                        "searchSummary": "My pay is USD 1000000000 (previously 8200)",
+                        "status": "active",
+                        "revision": 1,
+                        "createdAtUtc": "2026-06-01T00:00:00Z",
+                        "updatedAtUtc": "2026-06-01T00:00:00Z",
+                        "validFromUtc": "2026-06-01T00:00:00Z"
+                    }
+                ],
+                "reminders": [],
+                "threads": [],
+                "messages": []
+            });
+            let mut buf = serde_json::to_vec(&e2ee_payload).unwrap();
+            let aad = build_envelope_aad("peer-r12-e2ee", 2, 1, true);
+            let tag = cipher
+                .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut buf)
+                .unwrap();
+            let env_e2ee = serde_json::json!({
+                "schemaVersion": 2,
+                "deviceId": "peer-r12-e2ee",
+                "deviceName": "PeerR12",
+                "exportedAtUtc": "2026-06-01T00:00:00Z",
+                "seq": 1,
+                "envelopeAadVersion": 1,
+                "encrypted": true,
+                "payloadJson": "",
+                "saltBase64": B64.encode(salt),
+                "nonceBase64": B64.encode(nonce),
+                "ciphertextBase64": B64.encode(&buf),
+                "tagBase64": B64.encode(tag)
+            });
+            std::fs::write(dev_dir.join("peer-r12-e2ee.jsonl"), format!("{env_e2ee}\n")).unwrap();
+            let rep = CrossDeviceSyncService::new(rx_mgr.clone())
+                .sync_now(sync_dir.path(), "dev-r12-rx", Some(pass))
+                .unwrap();
+            assert_eq!(rep.imported_memories, 2);
+
+            for id in [
+                "r12-e2ee-general-plaintext",
+                "r12-e2ee-general-summary-only",
+            ] {
+                let got = rx_mgr.db().get_memory_by_id(id).unwrap().unwrap();
+                assert!(got.is_encrypted);
+                assert_eq!(got.sensitivity_tier, "L2");
+                assert_eq!(
+                    got.scope_tags, r#"["finance"]"#,
+                    "{id} MUST upgrade legacy general scope_tags to [\"finance\"]!"
+                );
+                for bad in ["1000000000", "8200"] {
+                    assert!(
+                        !got.search_summary.contains(bad),
+                        "{id} search_summary leaked '{bad}': {}",
+                        got.search_summary
+                    );
+                    assert!(
+                        !got.entities_json.contains(bad),
+                        "{id} entities_json leaked '{bad}': {}",
+                        got.entities_json
+                    );
+                    assert!(
+                        rx_mgr.db().search_memory_fts(bad, 10).unwrap().is_empty(),
+                        "{id} FTS leaked '{bad}'!"
+                    );
+                }
+            }
+        }
+    }
 }

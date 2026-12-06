@@ -335,7 +335,7 @@ mod tests {
                 .map_err(Into::into)
             })
             .unwrap();
-        assert!(new_hash.starts_with("v4.3-trunc-pem:"));
+        assert!(new_hash.starts_with("v4.4-trunc-pem:"));
 
         // Newly `.aemeathignore`-excluded doc is immediately blocked in expand_chunk_context AND purged on re-scan!
         let extra_hits = rag.search_sync("UniquePurgeMarker7744", 5).unwrap();
@@ -734,7 +734,7 @@ mod tests {
     #[test]
     fn v811_r6_new3_truncated_pem_short_unpadded_line_immediately_after_blank_separator_lf_and_crlf(
     ) {
-        for (label, sep) in [("lf", "\n"), ("crlf", "\r\n")] {
+        for (label, sep) in [("lf", "\n"), ("crlf", "\r\n"), ("cr", "\r")] {
             let dir = tempdir().unwrap();
             let db = Arc::new(AssistantDatabase::open(dir.path()).unwrap());
             let rag = LocalKnowledgeService::new(db.clone(), None, None);
@@ -789,11 +789,11 @@ mod tests {
                 "{label}"
             );
 
-            // Round 7 NEW-3: simulate an existing v4.2-trunc-pem index containing leaked `aB3x`
-            // and prove bumped INDEXER_VERSION (`v4.3-trunc-pem`) re-indexes the unchanged file!
+            // Round 12 NEW-3: simulate an existing v4.3-trunc-pem index containing leaked body lines
+            // and prove bumped INDEXER_VERSION (`v4.4-trunc-pem`) re-indexes the unchanged file!
             db.with_write_conn(|c| {
                     c.execute(
-                        "UPDATE knowledge_documents SET content_hash = 'v4.2-trunc-pem:stalehash' WHERE id = ?1",
+                        "UPDATE knowledge_documents SET content_hash = 'v4.3-trunc-pem:stalehash' WHERE id = ?1",
                         [doc_id.as_str()],
                     )?;
                     c.execute(
@@ -806,7 +806,7 @@ mod tests {
             let reindex_rep = rag.index_folder(dir.path(), Some("ShortFirst")).unwrap();
             assert_eq!(
                 reindex_rep.files_indexed, 1,
-                "{label}: v4.2-trunc-pem doc MUST be re-indexed under v4.3-trunc-pem!"
+                "{label}: v4.3-trunc-pem doc MUST be re-indexed under v4.4-trunc-pem!"
             );
             let hits_after = rag.search_sync("Short Tail First Line Key", 5).unwrap();
             assert!(!hits_after.is_empty(), "{label}");
@@ -819,6 +819,40 @@ mod tests {
                 );
             }
         }
+
+        // Round 12 NEW-3: bare lone-CR truncated PEM (`-----BEGIN PRIVATE KEY-----\rMIIE...\r`)
+        let dir_cr = tempdir().unwrap();
+        let db_cr = Arc::new(AssistantDatabase::open(dir_cr.path()).unwrap());
+        let rag_cr = LocalKnowledgeService::new(db_cr, None, None);
+        let bare_cr_doc = "# Bare CR PEM Key\r-----BEGIN PRIVATE KEY-----\rMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\r";
+        std::fs::write(dir_cr.path().join("bare_cr.md"), bare_cr_doc).unwrap();
+        let rep_cr = rag_cr.index_folder(dir_cr.path(), Some("BareCr")).unwrap();
+        assert_eq!(rep_cr.files_indexed, 1);
+        assert!(rep_cr.secrets_redacted >= 1);
+        let cr_hits = rag_cr.search_sync("Bare CR PEM Key", 5).unwrap();
+        assert!(!cr_hits.is_empty());
+        for h in &cr_hits {
+            assert!(
+                !h.content
+                    .contains("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7"),
+                "Lone-CR truncated PEM body leaked in chunks: {}",
+                h.content
+            );
+        }
+        let cr_expanded = rag_cr
+            .expand_chunk_context(&cr_hits[0].doc_id, 2, 3, 0)
+            .unwrap()
+            .expect("Expected lines 2..=3 of lone-CR doc");
+        assert_eq!(cr_expanded.start_line, 2);
+        assert_eq!(cr_expanded.end_line, 3);
+        assert!(
+            !cr_expanded
+                .content
+                .contains("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7"),
+            "Lone-CR truncated PEM body leaked in expand_chunk_context: {}",
+            cr_expanded.content
+        );
+        assert!(cr_expanded.content.contains("[REDACTED_SECRET]"));
     }
 
     #[test]

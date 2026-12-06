@@ -233,6 +233,7 @@ impl PrivacySensitivityClassifier {
         }
 
         if L2_REGEX.is_match(&normalized)
+            || has_unified_finance_l2(&normalized)
             || matches!(
                 cat_lower.as_str(),
                 "health" | "medical" | "finance" | "private" | "identity" | "family"
@@ -389,11 +390,9 @@ impl PrivacySensitivityClassifier {
                 "debt",
                 "debts",
             ],
-        ) || AMOUNT_PREFIX_CODE_RE.is_match(lower_text)
-            || AMOUNT_PREFIX_SYMBOL_RE.is_match(lower_text)
-            || AMOUNT_POSTFIX_UNIT_RE.is_match(lower_text)
-            || AMOUNT_SUFFIX_CODE_RE.is_match(lower_text)
+        ) || has_currency_amount(lower_text)
             || KEYWORD_AMOUNT_RE.is_match(lower_text)
+            || has_unified_finance_l2(lower_text)
             || cat_lower == "finance"
         {
             push_unique("finance");
@@ -657,15 +656,54 @@ fn has_finance_keyword_context(raw: &str) -> bool {
     let normalized = aemeath_core::collapse_horizontal_whitespace(raw);
     KEYWORD_AMOUNT_RE.is_match(&normalized) || FINANCE_UNAMBIGUOUS_KEYWORD_RE.is_match(&normalized)
 }
-// Secondary standalone >=2-digit or single-digit-decimal numeric amounts inside finance-keyword text
-// (e.g. "My pay is USD 9500 (previously 8200)", "My pay is (previously ８．５)")
-// while preserving ISO dates (`2026-12-06`) and placeholders (`[AMOUNT_1]`).
+// Secondary standalone >=2-digit, single-digit-decimal, or shorthand-unit numeric amounts inside
+// finance-keyword text (e.g. "My pay is USD 9500 (previously 8200)", "My pay is (previously ８．５)",
+// "My pay is (previously 8k)", "My pay is (previously 8万)") while preserving ISO dates (`2026-12-06`)
+// and placeholders (`[AMOUNT_1]`).
 static FINANCE_STANDALONE_NUM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)(?P<pre>^|[^\dA-Za-z.,，．\-/_])(?P<val>(?:(?:\d[\d,，]*\d(?:[.．]\d+)?|\d[.．]\d+)(?:[ \t]{0,2}(?:[kmw]\b|万|千))?|\d[ \t]{0,2}(?:[kmw]\b|万|千)))(?P<post>$|[^\dA-Za-z\-/_])",
     )
     .unwrap()
 });
+fn has_currency_amount(norm: &str) -> bool {
+    AMOUNT_PREFIX_CODE_RE.is_match(norm)
+        || AMOUNT_PREFIX_SYMBOL_RE.is_match(norm)
+        || AMOUNT_POSTFIX_UNIT_RE.is_match(norm)
+        || AMOUNT_SUFFIX_CODE_RE.is_match(norm)
+}
+fn has_standalone_finance_amount(norm: &str) -> bool {
+    FINANCE_STANDALONE_NUM_RE.captures_iter(norm).any(|caps| {
+        let Some(m) = caps.name("val") else {
+            return false;
+        };
+        !aemeath_core::is_non_finance_context_number(norm, m.start(), m.as_str())
+    })
+}
+static PARAGRAPH_BREAK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:\r\n|\n|\r)[ \t]*(?:\r\n|\n|\r)+").unwrap());
+
+/// Unified finance L2 classification, scope inference, and masking predicate (P0-01/P0-05/P0-06):
+/// evaluated per paragraph (never crossing blank-line paragraph boundaries like `"My pay:\n\n9500"`).
+/// Whenever a paragraph has finance keyword context AND either a currency amount or non-year/non-room
+/// standalone finance amount, classify as L2 + `"finance"` (keeping "My pay is fair" & "My pay is discussed in 2026" L0).
+fn has_unified_finance_l2(norm: &str) -> bool {
+    PARAGRAPH_BREAK_RE.split(norm).any(|para| {
+        has_finance_keyword_context(para)
+            && (has_currency_amount(para) || has_standalone_finance_amount(para))
+    })
+}
+
+fn split_paragraphs_with_delims(text: &str) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    let mut last = 0usize;
+    for m in PARAGRAPH_BREAK_RE.find_iter(text) {
+        out.push((&text[last..m.start()], m.as_str()));
+        last = m.end();
+    }
+    out.push((&text[last..], ""));
+    out
+}
 static CN_ORG_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[\u{4e00}-\u{9fff}]{2,10}(?:医院|诊所|银行|有限公司|股份有限公司|集团)").unwrap()
 });
@@ -684,7 +722,11 @@ impl ReversiblePseudonymizer {
         // so "My pay\u{3000}～ 9500", "USD    42000", and "My name    is    Alice Chen" mask identically
         // across Rust, C#, and Python; evaluate finance context BEFORE phone/currency rules run!
         let mut text = aemeath_core::collapse_horizontal_whitespace(plaintext);
-        let finance_keyword_context = has_finance_keyword_context(&text);
+        let para_finance_context: Vec<bool> = PARAGRAPH_BREAK_RE
+            .split(&text)
+            .map(has_finance_keyword_context)
+            .collect();
+        let any_finance_context = para_finance_context.iter().any(|&v| v);
 
         if text.contains('@') {
             text = replace_regex(&EMAIL_RE, &text, |m| {
@@ -776,23 +818,46 @@ impl ReversiblePseudonymizer {
                     )
                 })
                 .into_owned();
-            if finance_keyword_context {
-                for _ in 0..4 {
-                    let next = FINANCE_STANDALONE_NUM_RE
-                        .replace_all(&text, |caps: &regex::Captures<'_>| {
-                            format!(
-                                "{}{}{}",
-                                &caps["pre"],
-                                map.get_or_create_placeholder("AMOUNT", &caps["val"]),
-                                &caps["post"]
-                            )
-                        })
-                        .into_owned();
-                    if next == text {
-                        break;
+            if any_finance_context {
+                let mut rebuilt = String::with_capacity(text.len());
+                for (idx, (para, delim)) in
+                    split_paragraphs_with_delims(&text).into_iter().enumerate()
+                {
+                    if para_finance_context.get(idx).copied().unwrap_or(false) {
+                        let mut p = para.to_string();
+                        for _ in 0..4 {
+                            let snapshot = p.clone();
+                            let next = FINANCE_STANDALONE_NUM_RE
+                                .replace_all(&snapshot, |caps: &regex::Captures<'_>| {
+                                    let val_m = caps.name("val").unwrap();
+                                    if aemeath_core::is_non_finance_context_number(
+                                        &snapshot,
+                                        val_m.start(),
+                                        val_m.as_str(),
+                                    ) {
+                                        caps.get(0).unwrap().as_str().to_string()
+                                    } else {
+                                        format!(
+                                            "{}{}{}",
+                                            &caps["pre"],
+                                            map.get_or_create_placeholder("AMOUNT", val_m.as_str()),
+                                            &caps["post"]
+                                        )
+                                    }
+                                })
+                                .into_owned();
+                            if next == p {
+                                break;
+                            }
+                            p = next;
+                        }
+                        rebuilt.push_str(&p);
+                    } else {
+                        rebuilt.push_str(para);
                     }
-                    text = next;
+                    rebuilt.push_str(delim);
                 }
+                text = rebuilt;
             }
         }
         text = replace_regex(&CN_ORG_RE, &text, |m| {
@@ -815,18 +880,46 @@ impl ReversiblePseudonymizer {
         } else {
             PrivacySensitivityClassifier::filter_canonical_scopes(scopes.iter().cloned())
         };
-        if has_finance_keyword_context(plaintext) && stripped.chars().any(|c| c.is_numeric()) {
-            for _ in 0..4 {
-                let next = FINANCE_STANDALONE_NUM_RE
-                    .replace_all(&stripped, |caps: &regex::Captures<'_>| {
-                        format!("{} {}", &caps["pre"], &caps["post"])
-                    })
-                    .into_owned();
-                if next == stripped {
-                    break;
+        let para_finance_context: Vec<bool> = PARAGRAPH_BREAK_RE
+            .split(&aemeath_core::collapse_horizontal_whitespace(plaintext))
+            .map(has_finance_keyword_context)
+            .collect();
+        if para_finance_context.iter().any(|&v| v) && stripped.chars().any(|c| c.is_numeric()) {
+            let mut rebuilt = String::with_capacity(stripped.len());
+            for (idx, (para, delim)) in split_paragraphs_with_delims(&stripped)
+                .into_iter()
+                .enumerate()
+            {
+                if para_finance_context.get(idx).copied().unwrap_or(false) {
+                    let mut p = para.to_string();
+                    for _ in 0..4 {
+                        let snapshot = p.clone();
+                        let next = FINANCE_STANDALONE_NUM_RE
+                            .replace_all(&snapshot, |caps: &regex::Captures<'_>| {
+                                let val_m = caps.name("val").unwrap();
+                                if aemeath_core::is_non_finance_context_number(
+                                    &snapshot,
+                                    val_m.start(),
+                                    val_m.as_str(),
+                                ) {
+                                    caps.get(0).unwrap().as_str().to_string()
+                                } else {
+                                    format!("{} {}", &caps["pre"], &caps["post"])
+                                }
+                            })
+                            .into_owned();
+                        if next == p {
+                            break;
+                        }
+                        p = next;
+                    }
+                    rebuilt.push_str(&p);
+                } else {
+                    rebuilt.push_str(para);
                 }
-                stripped = next;
+                rebuilt.push_str(delim);
             }
+            stripped = rebuilt;
         }
         let collapsed = MULTI_SPACE_RE.replace_all(&stripped, " ");
         let trimmed = collapsed.trim();

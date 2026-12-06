@@ -19,7 +19,7 @@ use walkdir::WalkDir;
 const MAX_TEXT_FILE_BYTES: u64 = 1_048_576;
 const CHUNK_LINES: usize = 24;
 const CHUNK_OVERLAP: usize = 4;
-const INDEXER_VERSION: &str = "v4.3-trunc-pem";
+const INDEXER_VERSION: &str = "v4.4-trunc-pem";
 
 const ALLOWED_EXTS: &[&str] = &[
     "md", "txt", "rs", "cs", "py", "json", "yaml", "yml", "xml", "csv", "log", "toml", "ini",
@@ -47,7 +47,10 @@ static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 /// Replaces every line inside a multi-line secret with `[REDACTED_SECRET]` so line counts stay
 /// exact AND requesting middle lines of a PEM block can never leak raw bytes or empty lines.
 pub fn redact_secrets(text: &str) -> (String, i32) {
-    let mut out = text.to_string();
+    // NEW-3: Normalize CRLF and lone CR ('\r') to LF ('\n') BEFORE PEM redaction and line splitting
+    // so lone-CR truncated PEM blocks (`-----BEGIN PRIVATE KEY-----\rMIIE...\r`) redact cleanly
+    // with exact 1-for-1 line counts across LF, CRLF, and lone CR!
+    let mut out = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut count = 0i32;
     for re in SECRET_PATTERNS.iter() {
         let matches = re.find_iter(&out).count() as i32;
@@ -397,8 +400,9 @@ impl LocalKnowledgeService {
         // P0-09 Fix: Redact document text BEFORE computing Markdown `# / ## / ###` breadcrumbs
         // so secrets inside headings NEVER enter section_breadcrumb, FTS5, vectors, or citations!
         let (redacted_full, total_redacted) = redact_secrets(raw_text);
+        let normalized_raw = raw_text.replace("\r\n", "\n").replace('\r', "\n");
         let lines: Vec<&str> = redacted_full.lines().collect();
-        let raw_lines: Vec<&str> = raw_text.lines().collect();
+        let raw_lines: Vec<&str> = normalized_raw.lines().collect();
         let line_count = lines.len() as i32;
         let doc_id = uuid::Uuid::new_v4().to_string();
         let line_breadcrumbs = if is_markdown {
@@ -829,7 +833,9 @@ fn load_aemeathignore(root: &Path) -> Vec<String> {
     let Ok(raw) = std::fs::read_to_string(ignore_path) else {
         return Vec::new();
     };
-    raw.lines()
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    normalized
+        .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(|l| l.replace('\\', "/"))

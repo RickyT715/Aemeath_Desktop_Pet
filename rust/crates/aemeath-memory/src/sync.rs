@@ -1044,7 +1044,14 @@ impl CrossDeviceSyncService {
             // the `BEGIN IMMEDIATE` transaction (never regressing revision or resurrecting tombstones).
             let incoming_rev = m.revision.max(1);
 
-            let scopes = PrivacySensitivityClassifier::parse_scope_tags(&m.scope_tags_json);
+            let mut scopes = PrivacySensitivityClassifier::parse_scope_tags(&m.scope_tags_json);
+            if effective_tier == MemorySensitivityTier::L2SensitivePrivate {
+                scopes = aemeath_core::merge_canonical_scopes(&scopes, &classified.scopes);
+                if aemeath_core::summary_infers_finance_scope(&m.search_summary) {
+                    scopes =
+                        aemeath_core::merge_canonical_scopes(&scopes, &["finance".to_string()]);
+                }
+            }
             let entities = if effective_tier == MemorySensitivityTier::L2SensitivePrivate {
                 Vec::new()
             } else {

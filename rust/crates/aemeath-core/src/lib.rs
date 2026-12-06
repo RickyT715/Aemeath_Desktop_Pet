@@ -19,8 +19,9 @@ pub use paths::{
 };
 pub use text::{
     collapse_horizontal_whitespace, extract_entities, filter_canonical_scope_tags_json,
-    filter_canonical_scopes, parse_canonical_scope_tags, scrub_memory_audit_details,
-    scrub_search_summary_for_v10, scrub_search_summary_for_v10_with_scopes, tokenize_bilingual,
+    filter_canonical_scopes, is_non_finance_context_number, merge_canonical_scopes,
+    parse_canonical_scope_tags, scrub_memory_audit_details, scrub_search_summary_for_v10,
+    scrub_search_summary_for_v10_with_scopes, summary_infers_finance_scope, tokenize_bilingual,
     CANONICAL_SCOPE_TAGS,
 };
 pub use vault::{
@@ -1320,13 +1321,15 @@ mod tests {
                 INSERT INTO memory_items(id, category, content, revision, status, entities_json, sensitivity_tier, scope_tags, is_encrypted, search_summary, created_at_utc, updated_at_utc) VALUES
                   ('legacy-free-scope', 'finance', '[Encrypted Private Memory]', 1, 'active', '["orchidmarker","35000","42000"]', 'L2', '["finance","orchidmarker"]', 1, '[finance,orchidmarker] Salary 35000 USD 42000', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z'),
                   ('legacy-row-scope-only-finance', 'fact', '[Encrypted Private Memory]', 1, 'active', '["8200"]', 'L2', '["finance"]', 1, 'My pay is (previously 8200)', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z'),
-                  ('legacy-fullwidth-decimal', 'fact', '[Encrypted Private Memory]', 1, 'active', '["８．５"]', 'L2', '["finance"]', 1, 'My pay is (previously ８．５)', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z');
+                  ('legacy-fullwidth-decimal', 'fact', '[Encrypted Private Memory]', 1, 'active', '["８．５"]', 'L2', '["finance"]', 1, 'My pay is (previously ８．５)', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z'),
+                  ('legacy-general-ten-digit-pay', 'fact', '[Encrypted Private Memory]', 1, 'active', '["1000000000","8200"]', 'L2', '["general"]', 1, 'My pay is USD 1000000000 (previously 8200)', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z');
 
                 CREATE VIRTUAL TABLE memory_fts USING fts5(memory_id UNINDEXED, content_text);
                 INSERT INTO memory_fts(memory_id, content_text) VALUES
                   ('legacy-free-scope', 'finance orchidmarker Salary 35000 USD 42000'),
                   ('legacy-row-scope-only-finance', 'My pay is (previously 8200)'),
-                  ('legacy-fullwidth-decimal', 'My pay is (previously ８．５)');
+                  ('legacy-fullwidth-decimal', 'My pay is (previously ８．５)'),
+                  ('legacy-general-ten-digit-pay', 'My pay is USD 1000000000 (previously 8200)');
 
                 CREATE TABLE audit_log (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1418,6 +1421,34 @@ mod tests {
             );
         }
         assert!(db.search_memory_fts("８．５", 10).unwrap().is_empty());
+
+        // Round 12 P0-09: legacy encrypted row with scope_tags=["general"] and finance summary
+        // ("My pay is USD 1000000000 (previously 8200)") MUST upgrade scope_tags -> ["finance"]
+        // and scrub BOTH 1000000000 and 8200 from search_summary, entities_json, and memory_fts!
+        let gen_pay = db
+            .get_memory_by_id("legacy-general-ten-digit-pay")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            gen_pay.scope_tags, r#"["finance"]"#,
+            "v10 migration MUST upgrade legacy general finance row scope_tags to [\"finance\"]!"
+        );
+        for bad in ["1000000000", "8200"] {
+            assert!(
+                !gen_pay.search_summary.contains(bad),
+                "Legacy general finance summary leaked '{bad}': {}",
+                gen_pay.search_summary
+            );
+            assert!(
+                !gen_pay.entities_json.contains(bad),
+                "Legacy general finance entities leaked '{bad}': {}",
+                gen_pay.entities_json
+            );
+            assert!(
+                db.search_memory_fts(bad, 10).unwrap().is_empty(),
+                "Legacy general finance FTS leaked '{bad}'!"
+            );
+        }
 
         // 2. P1-02 / P0-03: touch_memory_reinforce updates metadata only on active rows, preserves L2 ciphertext,
         //    and NEVER resurrects superseded or forgotten rows!

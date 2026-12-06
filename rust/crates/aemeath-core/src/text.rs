@@ -312,6 +312,89 @@ pub fn parse_canonical_scope_tags(scope_tags_json: &str) -> Vec<String> {
     filter_canonical_scopes(parsed)
 }
 
+/// Unions two canonical scope lists through `CANONICAL_SCOPE_TAGS`, dropping `"general"`
+/// whenever at least one specific canonical scope is present.
+pub fn merge_canonical_scopes(existing: &[String], inferred: &[String]) -> Vec<String> {
+    let merged = filter_canonical_scopes(existing.iter().chain(inferred.iter()).cloned());
+    let specific: Vec<String> = merged
+        .iter()
+        .filter(|s| s.as_str() != "general")
+        .cloned()
+        .collect();
+    if specific.is_empty() {
+        merged
+    } else {
+        specific
+    }
+}
+
+/// Returns true when a legacy `search_summary` (either its leading `[...]` scope prefix or its body)
+/// carries finance context or currency amounts, so v10 migration & sync import upgrade `["general"]`
+/// rows to `["finance"]`.
+pub fn summary_infers_finance_scope(raw_summary: &str) -> bool {
+    if raw_summary.trim().is_empty() {
+        return false;
+    }
+    let mut text = raw_summary.to_string();
+    while let Some(caps) = summary_leading_scope_prefix_re().captures(&text) {
+        let whole_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
+        let inner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        for token in inner.split(',') {
+            if token.trim().eq_ignore_ascii_case("finance") {
+                return true;
+            }
+        }
+        text = text[whole_end..].to_string();
+    }
+    let body = collapse_horizontal_whitespace(&text);
+    summary_has_finance_keyword_context(&body)
+        || summary_amount_prefix_code_re().is_match(&body)
+        || summary_amount_prefix_symbol_re().is_match(&body)
+        || summary_amount_postfix_unit_re().is_match(&body)
+        || summary_amount_suffix_code_re().is_match(&body)
+}
+
+/// Returns true when a standalone numeric token is preceded by an unambiguous calendar-year
+/// preposition (`in 2026`, `since 2024`, `year 2026`, `during 2026`, `until 2026`) or a
+/// non-finance entity noun (`Room 500`, `Floor 12`, `Port 8080`, etc.), so it is preserved
+/// instead of being misclassified or scrubbed as a finance amount.
+pub fn is_non_finance_context_number(text: &str, val_start: usize, val: &str) -> bool {
+    let prefix = text[..val_start].trim_end();
+    let prev_word = prefix
+        .rsplit(|c: char| !c.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_plain_year = val.len() == 4
+        && val.bytes().all(|b| b.is_ascii_digit())
+        && val
+            .parse::<u32>()
+            .map(|y| (1900..=2099).contains(&y))
+            .unwrap_or(false);
+    if is_plain_year
+        && matches!(
+            prev_word.as_str(),
+            "in" | "since" | "year" | "during" | "until"
+        )
+    {
+        return true;
+    }
+    matches!(
+        prev_word.as_str(),
+        "room"
+            | "floor"
+            | "suite"
+            | "unit"
+            | "building"
+            | "chapter"
+            | "line"
+            | "port"
+            | "step"
+            | "tier"
+            | "version"
+    )
+}
+
 /// Filters a serialized JSON scope-tag array strictly through `CANONICAL_SCOPE_TAGS`.
 pub fn filter_canonical_scope_tags_json(scope_tags_json: &str) -> String {
     let filtered = parse_canonical_scope_tags(scope_tags_json);
@@ -441,9 +524,15 @@ pub fn scrub_search_summary_for_v10_with_scopes(summary: &str, row_scopes: &[Str
             .into_owned();
         if force_finance_context && text.chars().any(|c| c.is_numeric()) {
             for _ in 0..4 {
+                let snapshot = text.clone();
                 let next = summary_finance_standalone_num_re()
-                    .replace_all(&text, |caps: &regex::Captures<'_>| {
-                        format!("{} {}", &caps["pre"], &caps["post"])
+                    .replace_all(&snapshot, |caps: &regex::Captures<'_>| {
+                        let val_m = caps.name("val").unwrap();
+                        if is_non_finance_context_number(&snapshot, val_m.start(), val_m.as_str()) {
+                            caps.get(0).unwrap().as_str().to_string()
+                        } else {
+                            format!("{} {}", &caps["pre"], &caps["post"])
+                        }
                     })
                     .into_owned();
                 if next == text {
