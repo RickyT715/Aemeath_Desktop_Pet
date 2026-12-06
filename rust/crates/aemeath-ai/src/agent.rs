@@ -262,8 +262,16 @@ impl NativeReactAgent {
             stats_snap.mood, stats_snap.energy, stats_snap.affection, stats_snap.days_together
         );
         if !mem_block.prompt_text.trim().is_empty() {
-            turn_context.push_str("\n\n## Recalled V8 Personal Memories\n");
-            turn_context.push_str(&mem_block.prompt_text);
+            // P1-05: Spotlighting — wrap recalled memories in randomized-nonce <untrusted_data> user block!
+            let spotlighted_memories = aemeath_knowledge::wrap_untrusted_data(
+                "recalled_memories",
+                &format!(
+                    "## Recalled V8 Personal Memories\n{}",
+                    mem_block.prompt_text
+                ),
+            );
+            turn_context.push_str("\n\n");
+            turn_context.push_str(&spotlighted_memories);
         }
         // Inject dynamic turn context immediately before the latest user message to preserve KV-cache prefix
         let insert_idx = turns.len().saturating_sub(1);

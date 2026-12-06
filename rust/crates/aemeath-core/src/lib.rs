@@ -1319,12 +1319,14 @@ mod tests {
 
                 INSERT INTO memory_items(id, category, content, revision, status, entities_json, sensitivity_tier, scope_tags, is_encrypted, search_summary, created_at_utc, updated_at_utc) VALUES
                   ('legacy-free-scope', 'finance', '[Encrypted Private Memory]', 1, 'active', '["orchidmarker","35000","42000"]', 'L2', '["finance","orchidmarker"]', 1, '[finance,orchidmarker] Salary 35000 USD 42000', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z'),
-                  ('legacy-row-scope-only-finance', 'fact', '[Encrypted Private Memory]', 1, 'active', '["8200"]', 'L2', '["finance"]', 1, 'My pay is (previously 8200)', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z');
+                  ('legacy-row-scope-only-finance', 'fact', '[Encrypted Private Memory]', 1, 'active', '["8200"]', 'L2', '["finance"]', 1, 'My pay is (previously 8200)', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z'),
+                  ('legacy-fullwidth-decimal', 'fact', '[Encrypted Private Memory]', 1, 'active', '["８．５"]', 'L2', '["finance"]', 1, 'My pay is (previously ８．５)', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z');
 
                 CREATE VIRTUAL TABLE memory_fts USING fts5(memory_id UNINDEXED, content_text);
                 INSERT INTO memory_fts(memory_id, content_text) VALUES
                   ('legacy-free-scope', 'finance orchidmarker Salary 35000 USD 42000'),
-                  ('legacy-row-scope-only-finance', 'My pay is (previously 8200)');
+                  ('legacy-row-scope-only-finance', 'My pay is (previously 8200)'),
+                  ('legacy-fullwidth-decimal', 'My pay is (previously ８．５)');
 
                 CREATE TABLE audit_log (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1397,6 +1399,25 @@ mod tests {
             db.search_memory_fts("8200", 10).unwrap().is_empty(),
             "Row-scoped finance FTS leaked 8200!"
         );
+
+        // Round 11 P0-09: fullwidth single-digit decimal ("My pay is (previously ８．５)") scrubbed in v10 migration!
+        let fw_dec = db
+            .get_memory_by_id("legacy-fullwidth-decimal")
+            .unwrap()
+            .unwrap();
+        for bad in ["８．５", "８", "５"] {
+            assert!(
+                !fw_dec.search_summary.contains(bad),
+                "Fullwidth decimal summary leaked '{bad}': {}",
+                fw_dec.search_summary
+            );
+            assert!(
+                !fw_dec.entities_json.contains(bad),
+                "Fullwidth decimal entities leaked '{bad}': {}",
+                fw_dec.entities_json
+            );
+        }
+        assert!(db.search_memory_fts("８．５", 10).unwrap().is_empty());
 
         // 2. P1-02 / P0-03: touch_memory_reinforce updates metadata only on active rows, preserves L2 ciphertext,
         //    and NEVER resurrects superseded or forgotten rows!
@@ -1593,6 +1614,22 @@ mod tests {
                 !scrubbed_fullwidth.contains(bad),
                 "scrub_search_summary_for_v10_with_scopes fullwidth leaked '{bad}': {scrubbed_fullwidth}"
             );
+        }
+        for (fw_case, bads) in [
+            ("USD ９，５００．５", vec!["９", "５００", "５"]),
+            ("９，５００．５ 元", vec!["９", "５００", "５"]),
+            ("My pay is (previously ８．５)", vec!["８．５", "８", "５"]),
+        ] {
+            let out = crate::text::scrub_search_summary_for_v10_with_scopes(
+                fw_case,
+                &["finance".to_string()],
+            );
+            for bad in bads {
+                assert!(
+                    !out.contains(bad),
+                    "scrub_search_summary_for_v10_with_scopes leaked '{bad}' for '{fw_case}': {out}"
+                );
+            }
         }
         let truncated_v9_prefix = format!("[finance,{}", "z".repeat(251));
         assert_eq!(truncated_v9_prefix.len(), 260);

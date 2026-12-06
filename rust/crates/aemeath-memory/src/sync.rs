@@ -1104,8 +1104,13 @@ impl CrossDeviceSyncService {
 
             // Re-encrypt L2 with THIS target device's local DPAPI-protected DEK (with V8 AAD + safe entities)!
             if effective_tier == MemorySensitivityTier::L2SensitivePrivate {
-                let summary =
-                    ReversiblePseudonymizer::build_safe_search_summary(&m.content, &scopes);
+                let summary = if m.content.trim().is_empty()
+                    || m.content.trim() == "[Encrypted Private Memory]"
+                {
+                    item.search_summary.clone()
+                } else {
+                    ReversiblePseudonymizer::build_safe_search_summary(&m.content, &scopes)
+                };
                 item = self
                     .memory
                     .crypto()

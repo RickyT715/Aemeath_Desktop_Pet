@@ -4732,53 +4732,236 @@ mod tests {
             serde_json::from_str(env["payloadJson"].as_str().unwrap()).unwrap();
         assert!(payload["memories"].as_array().unwrap().is_empty());
 
-        // 4. P0-09 sync defense-in-depth: incoming remote non-empty search_summary with finance scope scrubs 8200
-        let sync_dir = tempdir().unwrap();
-        let dev_dir = sync_dir.path().join("devices");
-        std::fs::create_dir_all(&dev_dir).unwrap();
-        let rx_mgr = make_manager();
-        let peer_payload = serde_json::json!({
-            "memories": [{
-                "id": "r10-remote-sum",
-                "category": "fact",
-                "memoryKey": "",
-                "content": "Quarterly accounting note",
-                "sensitivityTier": "L0",
-                "scopeTagsJson": "[\"finance\"]",
-                "searchSummary": "My pay is (previously 8200)",
-                "status": "active",
-                "revision": 1,
-                "createdAtUtc": "2026-06-01T00:00:00Z",
-                "updatedAtUtc": "2026-06-01T00:00:00Z",
-                "validFromUtc": "2026-06-01T00:00:00Z"
-            }],
-            "reminders": [],
-            "threads": [],
-            "messages": []
-        });
-        let env_sum = serde_json::json!({
-            "schemaVersion": 2,
-            "deviceId": "peer-r10-sum",
-            "deviceName": "PeerR10",
-            "exportedAtUtc": "2026-06-01T00:00:00Z",
-            "seq": 1,
-            "envelopeAadVersion": 1,
-            "encrypted": false,
-            "payloadJson": peer_payload.to_string()
-        });
-        std::fs::write(dev_dir.join("peer-r10-sum.jsonl"), format!("{env_sum}\n")).unwrap();
-        CrossDeviceSyncService::new(rx_mgr.clone())
-            .sync_now(sync_dir.path(), "dev-r10-rx", None)
-            .unwrap();
-        let got = rx_mgr
-            .db()
-            .get_memory_by_id("r10-remote-sum")
-            .unwrap()
-            .unwrap();
-        assert!(
-            !got.search_summary.contains("8200"),
-            "Remote search_summary leaked 8200: {}",
-            got.search_summary
+        // 4. Round 11 P0-09: real E2EE envelope importing L2 encrypted rows (both plaintext-carried E2EE
+        //    and summary-only encrypted L2) MUST scrub fullwidth decimals ("８．５", "USD ９，５００．５")
+        //    from stored search_summary, entities_json, and memory_fts!
+        {
+            use aes_gcm::aead::{AeadInPlace, KeyInit};
+            use aes_gcm::{Aes256Gcm, Nonce};
+            use base64::engine::general_purpose::STANDARD as B64;
+            use base64::Engine;
+            use hmac::Hmac;
+            use pbkdf2::pbkdf2;
+            use sha2::Sha256;
+
+            let sync_dir = tempdir().unwrap();
+            let dev_dir = sync_dir.path().join("devices");
+            std::fs::create_dir_all(&dev_dir).unwrap();
+            let rx_mgr = make_manager();
+            let pass = "r11-e2ee-test-pass";
+            let salt = [0x33u8; 16];
+            let nonce = [0x44u8; 12];
+            let mut key = [0u8; 32];
+            let _ = pbkdf2::<Hmac<Sha256>>(pass.as_bytes(), &salt, 100_000, &mut key);
+            let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+
+            let e2ee_payload = serde_json::json!({
+                "memories": [
+                    {
+                        "id": "r11-e2ee-l2-summary-only",
+                        "category": "fact",
+                        "memoryKey": "",
+                        "content": "[Encrypted Private Memory]",
+                        "sensitivityTier": "L2",
+                        "scopeTagsJson": "[\"finance\"]",
+                        "searchSummary": "My pay is (previously ８．５)",
+                        "status": "active",
+                        "revision": 1,
+                        "createdAtUtc": "2026-06-01T00:00:00Z",
+                        "updatedAtUtc": "2026-06-01T00:00:00Z",
+                        "validFromUtc": "2026-06-01T00:00:00Z"
+                    },
+                    {
+                        "id": "r11-e2ee-l2-fullwidth",
+                        "category": "fact",
+                        "memoryKey": "",
+                        "content": "My pay is USD ９，５００．５ (previously ８．５)",
+                        "sensitivityTier": "L2",
+                        "scopeTagsJson": "[\"finance\"]",
+                        "searchSummary": "",
+                        "status": "active",
+                        "revision": 1,
+                        "createdAtUtc": "2026-06-01T00:00:00Z",
+                        "updatedAtUtc": "2026-06-01T00:00:00Z",
+                        "validFromUtc": "2026-06-01T00:00:00Z"
+                    }
+                ],
+                "reminders": [],
+                "threads": [],
+                "messages": []
+            });
+            let mut buf = serde_json::to_vec(&e2ee_payload).unwrap();
+            let aad = build_envelope_aad("peer-r11-e2ee", 2, 1, true);
+            let tag = cipher
+                .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut buf)
+                .unwrap();
+            let env_e2ee = serde_json::json!({
+                "schemaVersion": 2,
+                "deviceId": "peer-r11-e2ee",
+                "deviceName": "PeerR11",
+                "exportedAtUtc": "2026-06-01T00:00:00Z",
+                "seq": 1,
+                "envelopeAadVersion": 1,
+                "encrypted": true,
+                "payloadJson": "",
+                "saltBase64": B64.encode(salt),
+                "nonceBase64": B64.encode(nonce),
+                "ciphertextBase64": B64.encode(&buf),
+                "tagBase64": B64.encode(tag)
+            });
+            std::fs::write(dev_dir.join("peer-r11-e2ee.jsonl"), format!("{env_e2ee}\n")).unwrap();
+            let rep = CrossDeviceSyncService::new(rx_mgr.clone())
+                .sync_now(sync_dir.path(), "dev-r11-rx", Some(pass))
+                .unwrap();
+            assert_eq!(rep.imported_memories, 2);
+
+            for id in ["r11-e2ee-l2-summary-only", "r11-e2ee-l2-fullwidth"] {
+                let got = rx_mgr.db().get_memory_by_id(id).unwrap().unwrap();
+                assert!(got.is_encrypted, "{id} MUST be stored encrypted at rest");
+                assert_eq!(got.sensitivity_tier, "L2");
+                for bad in ["８．５", "５００．５", "９，５００", "８", "５"] {
+                    assert!(
+                        !got.search_summary.contains(bad),
+                        "{id} search_summary leaked '{bad}': {}",
+                        got.search_summary
+                    );
+                    assert!(
+                        !got.entities_json.contains(bad),
+                        "{id} entities_json leaked '{bad}': {}",
+                        got.entities_json
+                    );
+                }
+            }
+            for q in ["８．５", "５００", "９"] {
+                assert!(
+                    rx_mgr.db().search_memory_fts(q, 10).unwrap().is_empty(),
+                    "E2EE L2 FTS leaked '{q}'"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v811_r11_p0_01_p0_05_p0_06_fullwidth_decimals_name_plain_sync_medical_category_and_cr_parity(
+    ) {
+        // 1. P0-01: fullwidth comma/decimal & single-digit decimals completely scrubbed across all entrypoints
+        for (input, forbidden) in [
+            ("My pay is (previously ８．５)", vec!["８．５", "８", "５"]),
+            (
+                "USD ９，５００．５",
+                vec!["９，５００．５", "５００．５", "９", "５"],
+            ),
+            (
+                "９，５００．５ 元",
+                vec!["９，５００．５", "５００．５", "９", "５"],
+            ),
+            ("My pay is USD 9500 (previously 8.5)", vec!["9500", "8.5"]),
+        ] {
+            let mut map = PseudonymMap::default();
+            let scrubbed = ReversiblePseudonymizer::pseudonymize(input, &mut map);
+            let summary =
+                ReversiblePseudonymizer::build_safe_search_summary(input, &["finance".to_string()]);
+            for bad in &forbidden {
+                assert!(
+                    !scrubbed.contains(bad),
+                    "scrubbed leaked '{bad}' for '{input}': {scrubbed}"
+                );
+                assert!(
+                    !summary.contains(bad),
+                    "summary leaked '{bad}' for '{input}': {summary}"
+                );
+            }
+            assert_eq!(
+                map.restore(&scrubbed),
+                aemeath_core::collapse_horizontal_whitespace(input)
+            );
+        }
+        // Verify non-keyword cases still preserve "2026" and "Room 500"
+        let mut map_yr = PseudonymMap::default();
+        let sc_yr = ReversiblePseudonymizer::pseudonymize("In 2026 USD 42000", &mut map_yr);
+        assert!(sc_yr.contains("2026") && !sc_yr.contains("42000"));
+        assert!(ReversiblePseudonymizer::build_safe_search_summary(
+            "In 2026 USD 42000",
+            &["finance".to_string()]
+        )
+        .contains("2026"));
+        let mut map_rm = PseudonymMap::default();
+        let sc_rm = ReversiblePseudonymizer::pseudonymize("Room 500 £250", &mut map_rm);
+        assert!(sc_rm.contains("Room 500") && !sc_rm.contains("250"));
+        assert!(ReversiblePseudonymizer::build_safe_search_summary(
+            "Room 500 £250",
+            &["finance".to_string()]
+        )
+        .contains("Room 500"));
+
+        // 2. P0-05 / P0-06: "My name    is    Alice Chen" -> L2 and EXCLUDED from real Rust plain sync export!
+        let name_cls =
+            PrivacySensitivityClassifier::classify("My name    is    Alice Chen", "fact");
+        assert_eq!(name_cls.tier, MemorySensitivityTier::L2SensitivePrivate);
+        let name_colon_cls =
+            PrivacySensitivityClassifier::classify("My name is: Alice Smith", "fact");
+        assert_eq!(
+            name_colon_cls.tier,
+            MemorySensitivityTier::L2SensitivePrivate
         );
+
+        let mgr_plain = make_manager();
+        let plain_dir = tempdir().unwrap();
+        for (id, text, cat) in [
+            ("r11-plain-name", "My name    is    Alice Chen", "fact"),
+            ("r11-plain-medical", "OK", "medical"),
+            ("r11-plain-cr", "My\rpay ～ 9500 (previously 8200)", "fact"),
+            ("r11-plain-fw-usd", "USD ９，５００．５", "fact"),
+        ] {
+            mgr_plain
+                .db()
+                .upsert_memory_item(&CanonicalMemoryItem {
+                    id: id.into(),
+                    category: cat.into(),
+                    content: text.into(),
+                    sensitivity_tier: "L0".into(),
+                    scope_tags: r#"["general"]"#.into(),
+                    status: "active".into(),
+                    revision: 1,
+                    created_at_utc: "2026-06-01T00:00:00Z".into(),
+                    updated_at_utc: "2026-06-01T00:00:00Z".into(),
+                    valid_from_utc: "2026-06-01T00:00:00Z".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        CrossDeviceSyncService::new(mgr_plain)
+            .sync_now(plain_dir.path(), "dev-r11-plain", None)
+            .unwrap();
+        let raw =
+            std::fs::read_to_string(plain_dir.path().join("devices").join("dev-r11-plain.jsonl"))
+                .unwrap();
+        let env: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_str(env["payloadJson"].as_str().unwrap()).unwrap();
+        assert!(
+            payload["memories"].as_array().unwrap().is_empty(),
+            "Plain sync MUST exclude name, medical category, standalone-CR pay, and fullwidth USD: {payload}"
+        );
+
+        // 3. P0-05 / P0-06 exact 3-way parity checks
+        let med_cls = PrivacySensitivityClassifier::classify("OK", "medical");
+        assert_eq!(med_cls.tier, MemorySensitivityTier::L2SensitivePrivate);
+        assert_eq!(med_cls.scopes, vec!["health".to_string()]);
+
+        let dining_cls = PrivacySensitivityClassifier::classify("我喜欢吃海鲜", "fact");
+        assert_eq!(dining_cls.scopes, vec!["dining".to_string()]);
+
+        let health_cls = PrivacySensitivityClassifier::classify("健康", "fact");
+        assert_eq!(health_cls.tier, MemorySensitivityTier::L0General);
+        assert_eq!(health_cls.scopes, vec!["health".to_string()]);
+
+        let cr_pay = "My\rpay ～ 9500 (previously 8200)";
+        let cr_cls = PrivacySensitivityClassifier::classify(cr_pay, "fact");
+        assert_eq!(cr_cls.tier, MemorySensitivityTier::L2SensitivePrivate);
+        assert!(cr_cls.scopes.iter().any(|s| s == "finance"));
+        let mut cr_map = PseudonymMap::default();
+        let cr_scrub = ReversiblePseudonymizer::pseudonymize(cr_pay, &mut cr_map);
+        assert!(!cr_scrub.contains("9500") && !cr_scrub.contains("8200"));
     }
 }
