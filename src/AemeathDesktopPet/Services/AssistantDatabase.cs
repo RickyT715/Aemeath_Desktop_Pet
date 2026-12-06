@@ -1037,13 +1037,15 @@ public sealed class AssistantDatabase : IDisposable
         long prevRevision = 0;
         var prevStatus = "active";
         var prevTier = "L0";
+        var prevHash = "";
+        var prevPreventRelearn = false;
         var prevUpdatedUtc = DateTime.MinValue;
         var semanticChanged = false;
         using (var prevCmd = conn.CreateCommand())
         {
             prevCmd.Transaction = tx;
             prevCmd.CommandText = """
-                SELECT content, search_summary, is_encrypted, sensitivity_tier, status, content_hash, revision, updated_at_utc
+                SELECT content, search_summary, is_encrypted, sensitivity_tier, status, content_hash, revision, updated_at_utc, prevent_relearn
                 FROM memory_items WHERE id = @id LIMIT 1;
                 """;
             prevCmd.Parameters.AddWithValue("@id", item.Id);
@@ -1056,9 +1058,10 @@ public sealed class AssistantDatabase : IDisposable
                 var prevEnc = !prevReader.IsDBNull(2) && prevReader.GetInt32(2) == 1;
                 prevTier = prevReader.IsDBNull(3) ? "L0" : prevReader.GetString(3);
                 prevStatus = prevReader.IsDBNull(4) ? "active" : prevReader.GetString(4);
-                var prevHash = prevReader.IsDBNull(5) ? "" : prevReader.GetString(5);
+                prevHash = prevReader.IsDBNull(5) ? "" : prevReader.GetString(5);
                 prevRevision = prevReader.IsDBNull(6) ? 0 : prevReader.GetInt64(6);
                 prevUpdatedUtc = prevReader.IsDBNull(7) ? DateTime.MinValue : ParseIso(prevReader.GetString(7));
+                prevPreventRelearn = !prevReader.IsDBNull(8) && prevReader.GetInt32(8) == 1;
 
                 if (!string.Equals(prevContent, item.Content ?? "", StringComparison.Ordinal)
                     || !string.Equals(prevSummary, item.SearchSummary ?? "", StringComparison.Ordinal)
@@ -1072,12 +1075,24 @@ public sealed class AssistantDatabase : IDisposable
             }
         }
 
-        // V8.1.1 Round 3 & 4: In-tx tombstone supremacy — a forgotten row can NEVER be resurrected by ID
-        if (hasPrev
-            && string.Equals(prevStatus, "forgotten", StringComparison.OrdinalIgnoreCase)
-            && !string.Equals(item.Status, "forgotten", StringComparison.OrdinalIgnoreCase))
+        // V8.1.1 Round 3 & 4: In-tx tombstone supremacy — a forgotten / prevent_relearn row can NEVER be
+        // resurrected by ID, and a forgotten incoming row can NEVER downgrade prevent_relearn (1->0) or wipe prevHash!
+        var prevIsTombstone = hasPrev
+            && (string.Equals(prevStatus, "forgotten", StringComparison.OrdinalIgnoreCase) || prevPreventRelearn);
+        if (prevIsTombstone)
         {
-            return -1;
+            if (!string.Equals(item.Status, "forgotten", StringComparison.OrdinalIgnoreCase))
+                return -1;
+
+            var mergedPreventRelearn = item.PreventRelearn || prevPreventRelearn;
+            var mergedHash = !string.IsNullOrWhiteSpace(prevHash) ? prevHash : (item.ContentHash ?? "");
+            var upgraded = (mergedPreventRelearn && !prevPreventRelearn)
+                           || (string.IsNullOrWhiteSpace(prevHash) && !string.IsNullOrWhiteSpace(mergedHash));
+            if (!upgraded)
+                return -1;
+
+            item.PreventRelearn = mergedPreventRelearn;
+            item.ContentHash = mergedHash;
         }
 
         // V8.1.1 Round 4 P1-04: In-tx LWW timestamp/revision freshness check for sync imports
@@ -1114,7 +1129,7 @@ public sealed class AssistantDatabase : IDisposable
                 checkCmd.CommandText = """
                     SELECT COUNT(1) FROM memory_items
                     WHERE status = 'forgotten' AND prevent_relearn = 1
-                      AND @hash != '' AND content_hash = @hash;
+                      AND @hash != '' AND LOWER(content_hash) = LOWER(@hash);
                     """;
                 checkCmd.Parameters.AddWithValue("@hash", item.ContentHash ?? "");
             }
@@ -1124,7 +1139,7 @@ public sealed class AssistantDatabase : IDisposable
                     SELECT COUNT(1) FROM memory_items
                     WHERE status = 'forgotten' AND prevent_relearn = 1
                       AND ((content != '' AND LOWER(TRIM(content)) = LOWER(TRIM(@content)))
-                           OR (@hash != '' AND content_hash = @hash));
+                           OR (@hash != '' AND LOWER(content_hash) = LOWER(@hash)));
                     """;
                 checkCmd.Parameters.AddWithValue("@content", item.Content);
                 checkCmd.Parameters.AddWithValue("@hash", item.ContentHash ?? "");
@@ -1145,7 +1160,7 @@ public sealed class AssistantDatabase : IDisposable
             if (hasPrev)
             {
                 nextRev = semanticChanged
-                    ? (item.Revision <= prevRevision ? prevRevision + 1 : item.Revision)
+                    ? Math.Max(prevRevision, item.Revision) + 1
                     : Math.Max(prevRevision, item.Revision);
             }
             else

@@ -514,9 +514,9 @@ public sealed class CrossDeviceSyncService
                 continue;
             }
 
-            // Ensure effective classified tier is propagated before local encrypted storage
-            if (!remoteTombstone && tier == MemorySensitivityTier.L2_SensitivePrivate)
-                remote.SensitivityTier = "L2";
+            // Ensure effective classified tier is propagated before local encrypted storage (both L1 and L2)
+            if (!remoteTombstone && tier >= MemorySensitivityTier.L1_PersonalPreference)
+                remote.SensitivityTier = MemorySensitivityHelper.ToCode(tier);
 
             // Normalize all deserialized timestamps to UTC so Rust RFC3339 `+00:00` (parsed as Local by STJ)
             // compares identically against SQLite UTC ticks on every timezone!
@@ -545,31 +545,34 @@ public sealed class CrossDeviceSyncService
             // Security invariant: PreventRelearn / forgotten tombstones ALWAYS win across devices!
             var localTombstone = local.PreventRelearn || string.Equals(local.Status, "forgotten", StringComparison.OrdinalIgnoreCase);
 
-            if (localTombstone && !remoteTombstone)
-                continue;
-
-            if (remoteTombstone && !localTombstone)
+            if (remoteTombstone)
             {
-                ops.Add((preparedRemote, IsForgetAction: true, PreventRelearn: remote.PreventRelearn));
+                // V8.1.1 Round 4: Handle remote tombstones unconditionally so a newer weak remote
+                // tombstone NEVER falls through to LWW upsert and downgrades a strong local tombstone,
+                // while a strong remote tombstone (even older) upgrades a weak local tombstone.
+                var upgradesLocalTombstone = remote.PreventRelearn
+                    && (!local.PreventRelearn
+                        || (string.IsNullOrWhiteSpace(local.ContentHash) && !string.IsNullOrWhiteSpace(remote.ContentHash)));
+                if (!localTombstone || upgradesLocalTombstone)
+                {
+                    ops.Add((preparedRemote, IsForgetAction: true, PreventRelearn: remote.PreventRelearn || local.PreventRelearn));
+                    localById[remote.Id] = preparedRemote;
+                }
                 if (!string.IsNullOrWhiteSpace(remote.ContentHash))
                     localTombstoneHashes.Add(remote.ContentHash);
                 continue;
             }
 
+            if (localTombstone)
+                continue;
+
             var remoteUtc = NormalizeUtc(remote.UpdatedAtUtc);
             var localUtc = NormalizeUtc(local.UpdatedAtUtc);
             if (remoteUtc > localUtc || (remoteUtc == localUtc && remote.Revision > local.Revision))
             {
-                // V8.1.1 P1-04: Guarantee monotonic revision on sync merge:
-                // semantic/privacy/status changes bump strictly above both revisions, and metadata-only
-                // newer updates NEVER decrease local.Revision!
-                var changed = !string.Equals(local.Content ?? "", preparedRemote.Content ?? "", StringComparison.Ordinal)
-                              || !string.Equals(local.SearchSummary ?? "", preparedRemote.SearchSummary ?? "", StringComparison.Ordinal)
-                              || !string.Equals(local.Status ?? "", preparedRemote.Status ?? "", StringComparison.OrdinalIgnoreCase)
-                              || !string.Equals(local.SensitivityTier ?? "", preparedRemote.SensitivityTier ?? "", StringComparison.OrdinalIgnoreCase);
-                preparedRemote.Revision = changed
-                    ? Math.Max(local.Revision, preparedRemote.Revision) + 1
-                    : Math.Max(local.Revision, preparedRemote.Revision);
+                // V8.1.1 Round 4 P1-04: Pass raw remote.Revision into the atomic tx so UpsertMemoryItemInTx
+                // evaluates BOTH the in-tx LWW tie-break AND the monotonic revision bump against LIVE state!
+                preparedRemote.Revision = Math.Max(1, remote.Revision);
 
                 ops.Add((preparedRemote, IsForgetAction: false, PreventRelearn: remote.PreventRelearn));
                 localById[remote.Id] = preparedRemote;

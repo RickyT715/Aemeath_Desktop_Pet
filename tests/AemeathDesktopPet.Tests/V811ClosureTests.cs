@@ -2620,6 +2620,97 @@ public sealed class V811ClosureTests : IDisposable
         Assert.Equal(-1L, db.UpsertMemoryItem(downgradeAttempt, enforceMonotonicTier: true));
         Assert.Equal("L2", db.GetMemoryItem("mem-l2-stale-summary")!.SensitivityTier);
         Assert.True(db.GetMemoryItem("mem-l2-stale-summary")!.IsEncrypted);
+
+        // 5. Verifier R4 #1 & #3:
+        //    (a) Newer weak remote tombstone (prevent_relearn=0, empty hash) CANNOT weaken local strong tombstone!
+        //    (b) Older strong remote tombstone (prevent_relearn=1, hash) UPGRADES local weak tombstone!
+        //    (c) Uppercase hex SHA-256 content_hash is blocked case-insensitively in-tx!
+        var weakLocalTomb = new CanonicalMemoryItem
+        {
+            Id = "mem-weak-local-tomb",
+            Category = "fact",
+            Content = "",
+            ContentHash = "",
+            Status = "forgotten",
+            PreventRelearn = false,
+            SensitivityTier = "L0",
+            Revision = 4,
+            UpdatedAtUtc = new DateTime(2026, 12, 6, 10, 0, 0, DateTimeKind.Utc)
+        };
+        db.UpsertMemoryItem(weakLocalTomb, preserveMetadata: true);
+        var upgradedHash = MemoryCryptoService.ComputeNormalizedContentHash("Upgraded forgotten fact");
+
+        var tombPeerPayload = new SyncSnapshotPayload
+        {
+            Memories =
+            [
+                // Newer weak remote tombstone targeting local strong tombstone mem-to-forget-r4
+                new CanonicalMemoryItem
+                {
+                    Id = "mem-to-forget-r4",
+                    Category = "fact",
+                    Content = "",
+                    ContentHash = "",
+                    Status = "forgotten",
+                    PreventRelearn = false,
+                    SensitivityTier = "L0",
+                    Revision = 99,
+                    UpdatedAtUtc = DateTime.UtcNow.AddHours(2)
+                },
+                // Older strong remote tombstone upgrading local weak tombstone mem-weak-local-tomb
+                new CanonicalMemoryItem
+                {
+                    Id = "mem-weak-local-tomb",
+                    Category = "fact",
+                    Content = "",
+                    ContentHash = upgradedHash,
+                    Status = "forgotten",
+                    PreventRelearn = true,
+                    SensitivityTier = "L0",
+                    Revision = 1,
+                    UpdatedAtUtc = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc)
+                }
+            ]
+        };
+        var tombPeerEnv = CrossDeviceSyncService.WrapEnvelope(
+            deviceId: "peer-tomb-merge-r4",
+            deviceName: "Peer Tomb Merge",
+            payload: tombPeerPayload,
+            encrypt: true,
+            passphrase: "r4-sync-passphrase-2026",
+            seq: 1);
+        File.WriteAllText(
+            Path.Combine(syncDir, "devices", "peer-tomb-merge-r4.jsonl"),
+            JsonSerializer.Serialize(tombPeerEnv, CamelJsonOpts) + "\n",
+            Encoding.UTF8);
+
+        var tombSyncRep = host.CrossDeviceSync.SyncNow();
+        Assert.True(tombSyncRep.Succeeded);
+
+        // Strong local tombstone stayed strong with its original hash intact
+        var strongAfter = db.GetMemoryItem("mem-to-forget-r4")!;
+        Assert.Equal("forgotten", strongAfter.Status);
+        Assert.True(strongAfter.PreventRelearn);
+        Assert.Equal(targetHash, strongAfter.ContentHash);
+
+        // Weak local tombstone was upgraded by older strong remote tombstone
+        var upgradedAfter = db.GetMemoryItem("mem-weak-local-tomb")!;
+        Assert.Equal("forgotten", upgradedAfter.Status);
+        Assert.True(upgradedAfter.PreventRelearn);
+        Assert.Equal(upgradedHash, upgradedAfter.ContentHash);
+
+        // Uppercase hex SHA-256 content_hash is blocked case-insensitively inside UpsertMemoryItemInTx
+        var upperHashAttempt = new CanonicalMemoryItem
+        {
+            Id = "mem-upper-hash-bypass",
+            Category = "fact",
+            Content = "Different surface text",
+            ContentHash = targetHash.ToUpperInvariant(),
+            Status = "active",
+            SensitivityTier = "L0"
+        };
+        Assert.Equal(-1L, db.UpsertMemoryItem(upperHashAttempt, preserveMetadata: true));
+        Assert.Null(db.GetMemoryItem("mem-upper-hash-bypass"));
     }
 
     // -------------------------------------------------------------------------
