@@ -44,8 +44,8 @@ pub fn resolve_sprites_directory() -> Option<PathBuf> {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("Resources").join("Sprites"));
             candidates.push(dir.join("Sprites"));
-            // Walk up to find repo root when running from `rust/target/...`
-            for ancestor in dir.ancestors().take(6) {
+            // Walk up to find repo root when running from `rust/target/...` (including Cargo build-dir layouts)
+            for ancestor in dir.ancestors().take(12) {
                 candidates.push(
                     ancestor
                         .join("src")
@@ -57,15 +57,9 @@ pub fn resolve_sprites_directory() -> Option<PathBuf> {
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(
-            cwd.join("src")
-                .join("AemeathDesktopPet")
-                .join("Resources")
-                .join("Sprites"),
-        );
-        if let Some(parent) = cwd.parent() {
+        for ancestor in cwd.ancestors().take(6) {
             candidates.push(
-                parent
+                ancestor
                     .join("src")
                     .join("AemeathDesktopPet")
                     .join("Resources")
