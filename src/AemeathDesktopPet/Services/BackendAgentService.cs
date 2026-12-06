@@ -123,7 +123,11 @@ public class BackendAgentService : IChatService, IDisposable
 
             var json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.TryGetProperty("tainted", out var tProp) && tProp.ValueKind == JsonValueKind.True)
+            // V8.1.1 Round 7 NEW-2: Fail-closed unless /agent/invoke returns an EXPLICIT boolean `tainted == false`;
+            // missing/non-boolean `tainted` (or `tainted == true`) defaults tainted=true!
+            var hasExplicitCleanTaint = doc.RootElement.TryGetProperty("tainted", out var tProp)
+                && tProp.ValueKind == JsonValueKind.False;
+            if (!hasExplicitCleanTaint)
                 onTaintedObserved?.Invoke(true);
             if (doc.RootElement.TryGetProperty("reply", out var replyProp))
                 return replyProp.GetString() ?? "";
@@ -216,7 +220,7 @@ public class BackendAgentService : IChatService, IDisposable
 
                 using var stream = await httpResponse.Content.ReadAsStreamAsync();
                 using var reader = new StreamReader(stream);
-                var sawDoneEvent = false;
+                var confirmedCleanDone = false;
 
                 while (!reader.EndOfStream)
                 {
@@ -271,13 +275,15 @@ public class BackendAgentService : IChatService, IDisposable
                                 await channel.Writer.WriteAsync($"[Sidecar Error] {errText}");
                                 break;
                             case "done":
-                                sawDoneEvent = true;
+                                // V8.1.1 Round 7 NEW-2: Treat the stream turn as clean ONLY when `done`
+                                // carries an EXPLICIT boolean `data.tainted == false`; bare `done`, missing
+                                // `tainted`, non-boolean `tainted`, or `data.tainted == true` fails closed!
                                 if (root.TryGetProperty("data", out var doneData)
                                     && doneData.ValueKind == JsonValueKind.Object
                                     && doneData.TryGetProperty("tainted", out var doneTainted)
-                                    && doneTainted.ValueKind == JsonValueKind.True)
+                                    && doneTainted.ValueKind == JsonValueKind.False)
                                 {
-                                    onTaintedObserved?.Invoke(true);
+                                    confirmedCleanDone = true;
                                 }
                                 goto done;
                         }
@@ -288,9 +294,9 @@ public class BackendAgentService : IChatService, IDisposable
                     }
                 }
             done:
-                // V8.1.1 Round 6 NEW-2: Fail-closed whenever the SSE stream ends (premature EOF, [DONE],
-                // or error) without an explicit application-level `done` event confirming taint=false!
-                if (!sawDoneEvent)
+                // V8.1.1 Round 6/7 NEW-2: Fail-closed whenever the SSE stream ends (premature EOF, [DONE],
+                // error, or `done` without explicit `data.tainted == false`)!
+                if (!confirmedCleanDone)
                     onTaintedObserved?.Invoke(true);
             }
             catch

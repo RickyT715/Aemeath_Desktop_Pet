@@ -48,7 +48,7 @@ public static class PrivacySensitivityClassifier
         + @"预算(?:[ \t]{0,3}(?:大约是|大概是|约为|大约|大概|左右|是|为|约|有|达|：|:|=|≈|~|[-–—~～至到])){0,3}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}\d|"
         + @"资产|股票持仓|理财|报税|税前|税后|银行账户|"
         + @"\b(?:salar(?:y|ies)|incomes?|wages?|earnings?|compensation|bonus(?:es)?|net[ \t]{1,3}worth|savings?|debts?|mortgages?|loans?|monthly[ \t]{1,3}budgets?)\b|"
-        + @"\bbudgets?(?:[ \t]{0,3}(?:\b(?:is|are|was|were|of|around|about|approx|approximately|roughly|nearly|at|to)\b\.?|[:=≈~–—-])){0,3}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}\d|"
+        + @"\b(?:budgets?|pay)\b(?:[ \t]{0,3}(?:\b(?:is|are|was|were|of|around|about|approx|approximately|roughly|nearly|at|to)\b\.?|[:=≈~–—-])){0,3}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}\d|"
         + @"(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)[ \t]{0,3}\d(?:,?\d){0,15}|"
         + @"(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?[ \t]{0,3}(?:万元|万块|千元|元|块钱|美元|欧元|英镑|日元|港币|人民币|\$|¥|￥|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])))",
         RegexOptions.Compiled,

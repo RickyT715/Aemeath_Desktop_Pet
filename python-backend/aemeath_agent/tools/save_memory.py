@@ -92,7 +92,7 @@ _L2_PATTERN = re.compile(
     r"家庭住址|住址|住在|手机号|我叫[\u4e00-\u9fffA-Za-z]{2,8}|"
     r"allergic|allergy|medical|diagnosis|"
     + _EN_FINANCE_KEYWORDS_STRICT
-    + r"|(?<![A-Za-z])budgets?(?![A-Za-z])(?:[ \t]{0,3}(?:"
+    + r"|(?<![A-Za-z])(?:budgets?|pay)(?![A-Za-z])(?:[ \t]{0,3}(?:"
     + _EN_FINANCE_FILLER
     + r"|[:：=~≈～\-–—])){0,3}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?"
     + _AMOUNT_CURRENCY_OPT
@@ -133,6 +133,11 @@ _FINANCE_SCOPE_RE = re.compile(
     + r"|预算|账单|开销|报销|税务|"
     + _EN_FINANCE_KEYWORDS_STRICT
     + r"|(?<![A-Za-z])(?:budgets?|finance|expenses?|tax(?:es)?)(?![A-Za-z])|"
+    r"(?<![A-Za-z])pay(?![A-Za-z])(?:[ \t]{0,3}(?:"
+    + _EN_FINANCE_FILLER
+    + r"|[:：=~≈～\-–—])){0,3}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?"
+    + _AMOUNT_CURRENCY_OPT
+    + r"\d|"
     + _PREFIX_CURRENCY
     + r"[ \t]{0,3}\d|"
     r"\d[ \t]{0,3}"

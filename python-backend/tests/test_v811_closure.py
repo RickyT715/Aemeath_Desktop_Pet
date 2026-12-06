@@ -3200,6 +3200,9 @@ def test_r5_finance_approximately_bonuses_earnings_and_chinese_variants() -> Non
         ("My salary:\r\n  42000", ["42000"], ["salary"]),
         ("My budget:\n5000", ["5000"], ["budget"]),
         ("月薪：\n35000", ["35000"], ["月薪"]),
+        ("pay is 9500", ["9500"], ["pay"]),
+        ("My pay:\n9500", ["9500"], ["pay"]),
+        ("EUR 500 to 700 USD 42000", ["500", "700", "42000"], []),
     ]
     for raw_text, forbidden_tokens, preserved_tokens in l2_cases:
         assert _classify_sensitivity(raw_text, "facts") == "L2", raw_text
@@ -3213,6 +3216,7 @@ def test_r5_finance_approximately_bonuses_earnings_and_chinese_variants() -> Non
 
     benign_l0_cases = [
         "pay attention",
+        "repay 500",
         "Amateur 500",
         "learning 100 new words",
         "The team is discussing project budget planning",
@@ -3407,9 +3411,16 @@ async def test_r5_versioned_checkpointer_db_isolates_legacy_literal_cloud_prefix
 def test_r6_standalone_l2_multiline_salary_and_bare_yuan_never_leak_plaintext_proposal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Round 6 P0-05/P0-01: Standalone L2 proposals mask multiline salary and bare 元 amounts."""
+    """Round 6/7 P0-05/P0-01: Standalone L2 proposals mask multiline salary, bare 元, and pay."""
     db_path = tmp_path / "assistant.db"
     _init_canonical_db(db_path)
+    conn_init = sqlite3.connect(str(db_path))
+    conn_init.execute(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts "
+        "USING fts5(memory_id UNINDEXED, content_text)"
+    )
+    conn_init.commit()
+    conn_init.close()
     monkeypatch.setenv("AEMEATH_DATA_DIR", str(tmp_path))
 
     settings = get_settings()
@@ -3419,6 +3430,7 @@ def test_r6_standalone_l2_multiline_salary_and_bare_yuan_never_leak_plaintext_pr
         for raw_content, leaked_token in [
             ("My salary:\n42000", "42000"),
             ("本次到账12500元", "12500"),
+            ("pay is 9500", "9500"),
         ]:
             res = json.loads(save_memory.invoke({"content": raw_content, "category": "fact"}))
             assert res["status"] == "pending_confirmation", (raw_content, res)
@@ -3429,13 +3441,18 @@ def test_r6_standalone_l2_multiline_salary_and_bare_yuan_never_leak_plaintext_pr
         rows = conn.execute(
             "SELECT proposed_content, sensitivity_tier, status FROM pending_memory_proposals"
         ).fetchall()
+        mem_rows = conn.execute("SELECT id FROM memory_items").fetchall()
+        fts_rows = conn.execute("SELECT memory_id FROM memory_fts").fetchall()
         conn.close()
-        assert len(rows) == 2
+        assert len(rows) == 3
+        assert len(mem_rows) == 0
+        assert len(fts_rows) == 0
         for proposed_content, tier, status in rows:
             assert tier == "L2"
             assert status == "pending"
             assert "42000" not in proposed_content
             assert "12500" not in proposed_content
+            assert "9500" not in proposed_content
             assert "[AMOUNT_REDACTED]" in proposed_content
     finally:
         settings.wpf_internal_token = orig_token

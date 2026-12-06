@@ -490,10 +490,12 @@ public sealed class CrossDeviceSyncService
 
         var allLocal = _db.ListMemoryItems(statusFilter: null);
         var localById = allLocal.ToDictionary(m => m.Id, StringComparer.Ordinal);
+        // V8.1.1 Round 7 P1-04: Hash-based relearn blocklist applies ONLY to strong tombstones
+        // (m.PreventRelearn == true). Weak tombstones (status='forgotten', prevent_relearn=0) block
+        // SAME-ID resurrection via localById without blocking legitimate DIFFERENT-ID re-learning.
         var localTombstoneHashes = new HashSet<string>(
             allLocal
-                .Where(m => (m.PreventRelearn || string.Equals(m.Status, "forgotten", StringComparison.OrdinalIgnoreCase))
-                            && !string.IsNullOrWhiteSpace(m.ContentHash))
+                .Where(m => m.PreventRelearn && !string.IsNullOrWhiteSpace(m.ContentHash))
                 .Select(m => m.ContentHash),
             StringComparer.OrdinalIgnoreCase);
 

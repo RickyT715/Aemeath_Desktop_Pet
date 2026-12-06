@@ -762,7 +762,7 @@ public sealed class AssistantDatabase : IDisposable
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     private static readonly Regex V10LeadingScopeBracketRegex = new(
-        @"^(?:\s*\[(?<tags>[^\]\r\n]{1,200})\]){1,8}",
+        @"^(?:\s*\[(?<tags>[^\]\r\n]{1,1024})\]){1,8}",
         RegexOptions.Compiled | RegexOptions.CultureInvariant,
         TimeSpan.FromMilliseconds(250));
 
@@ -1750,8 +1750,12 @@ public sealed class AssistantDatabase : IDisposable
                         '', @hash, @now, @now);
                     """;
             }
+            // V8.1.1 Round 7 P1-04: Clear content_hash on weak forget (prevent_relearn=0) in memory_items
+            // so different-ID re-learning is permitted while same-ID resurrection remains blocked; keep
+            // existingHash for pending_sidecar_deletes below so Sidecar cleanup still has the exact hash!
+            var persistedRowHash = effectivePreventRelearn ? existingHash : "";
             cmd.Parameters.AddWithValue("@prevent", effectivePreventRelearn ? 1 : 0);
-            cmd.Parameters.AddWithValue("@hash", existingHash);
+            cmd.Parameters.AddWithValue("@hash", persistedRowHash);
             cmd.Parameters.AddWithValue("@rev", nextRev);
             cmd.Parameters.AddWithValue("@now", nowIso);
             cmd.Parameters.AddWithValue("@id", id);

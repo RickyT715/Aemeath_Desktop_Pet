@@ -3714,4 +3714,217 @@ public sealed class V811ClosureTests : IDisposable
         Assert.Equal("", cancelledTurn.Transcript);
         Assert.Equal("", voice.LastTranscript);
     }
+
+    // -------------------------------------------------------------------------
+    // 41. Astra R7 P0-01/P0-02/P0-09/P1-04/NEW-2: `pay is 9500` L2, multi-line Antigravity skill, >200-char v10 scope, weak tombstone different-ID relearn & missing-taint fail-closed
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task R7_P0_01_P0_02_P0_09_P1_04_NEW_2_PayL2AntigravityMultilineLongScopeWeakRelearnAndMissingTaint()
+    {
+        // 1. P0-01/P0-05/P0-06: `pay is 9500` & `My pay:\n9500` classify L2 (finance), mask 9500, and stay out of plain sync;
+        //    `pay attention` / `repay 500` remain L0; `EUR 500 to 700 USD 42000` masks all 3 amounts!
+        Assert.Equal(MemorySensitivityTier.L2_SensitivePrivate, PrivacySensitivityClassifier.Classify("pay is 9500").Tier);
+        Assert.Contains("finance", PrivacySensitivityClassifier.Classify("pay is 9500").Scopes);
+        Assert.DoesNotContain("9500", ReversiblePseudonymizer.Pseudonymize("pay is 9500", new PseudonymMap()));
+        Assert.Equal(MemorySensitivityTier.L2_SensitivePrivate, PrivacySensitivityClassifier.Classify("My pay:\n9500").Tier);
+        Assert.DoesNotContain("9500", ReversiblePseudonymizer.Pseudonymize("My pay:\n9500", new PseudonymMap()));
+        Assert.Equal(MemorySensitivityTier.L0_General, PrivacySensitivityClassifier.Classify("pay attention").Tier);
+        Assert.Equal(MemorySensitivityTier.L0_General, PrivacySensitivityClassifier.Classify("repay 500").Tier);
+
+        var rangePlusUsd = ReversiblePseudonymizer.Pseudonymize("EUR 500 to 700 USD 42000", new PseudonymMap());
+        Assert.DoesNotContain("500", rangePlusUsd);
+        Assert.DoesNotContain("700", rangePlusUsd);
+        Assert.DoesNotContain("42000", rangePlusUsd);
+
+        var dir = Path.Combine(_tempDir, "r7_micro_fixes");
+        using var host = AssistantHost.BuildAndStart(dir);
+
+        var payMem = await host.CanonicalMemory.AddMemoryAsync("pay is 9500", category: "fact");
+        Assert.NotNull(payMem);
+        Assert.Equal("L2", payMem!.SensitivityTier);
+        var plainPayDir = Path.Combine(_tempDir, "r7_plain_pay_sync");
+        Directory.CreateDirectory(plainPayDir);
+        host.Config.Config.Sync.Enabled = true;
+        host.Config.Config.Sync.SyncFolderPath = plainPayDir;
+        host.Config.Config.Sync.EncryptPayload = false;
+        Assert.True(host.CrossDeviceSync.SyncNow().Succeeded);
+        foreach (var f in Directory.GetFiles(Path.Combine(plainPayDir, "devices"), "*.jsonl"))
+        {
+            Assert.DoesNotContain("9500", File.ReadAllText(f, Encoding.UTF8));
+        }
+
+        // 2. P0-02: AntigravityChatService whole-block pseudonymization masks multi-line "My salary:\n42000" in skill body
+        var pkg = AntigravityChatService.BuildContextPackage(
+            userMessage: "Review my build script",
+            activeSkillsBlock: "Skill header\nMy salary:\n42000\nSafe skill line");
+        Assert.DoesNotContain("42000", pkg.CombinedPrompt);
+        Assert.Contains("Safe skill line", pkg.CombinedPrompt);
+
+        // 3. P0-09: v10 legacy encrypted summary strips >200-char bracketed free-text scope prefix (e.g. 210 chars inside [...])
+        var longJunkTag = new string('z', 201);
+        var scrubbedLong = AssistantDatabase.RescrubLegacyEncryptedSummary($"[finance,{longJunkTag}] 月薪 35000");
+        Assert.DoesNotContain(longJunkTag, scrubbedLong);
+        Assert.DoesNotContain("35000", scrubbedLong);
+        Assert.Contains("[finance]", scrubbedLong);
+
+        // 4. P1-04: Weak tombstone clears memory_items.content_hash, blocks SAME-ID resurrection, and ALLOWS DIFFERENT-ID re-learning!
+        var weakSyncDir = Path.Combine(_tempDir, "r7_weak_relearn_sync");
+        Directory.CreateDirectory(Path.Combine(weakSyncDir, "devices"));
+        host.Config.Config.Sync.SyncFolderPath = weakSyncDir;
+        host.Config.Config.Sync.EncryptPayload = false;
+
+        var weakTarget = await host.CanonicalMemory.AddMemoryAsync("Checklist beta reusable", category: "fact", sensitivityTier: "L0");
+        Assert.NotNull(weakTarget);
+        var weakTombEnv = CrossDeviceSyncService.WrapEnvelope(
+            deviceId: "peer-weak-r7",
+            deviceName: "PeerWeak",
+            payload: new SyncSnapshotPayload
+            {
+                Memories =
+                [
+                    new CanonicalMemoryItem
+                    {
+                        Id = weakTarget!.Id,
+                        Category = "fact",
+                        Status = "forgotten",
+                        PreventRelearn = false,
+                        Revision = weakTarget.Revision + 1,
+                        ContentHash = weakTarget.ContentHash,
+                        CreatedAtUtc = weakTarget.CreatedAtUtc,
+                        UpdatedAtUtc = DateTime.UtcNow.AddMinutes(2)
+                    }
+                ]
+            },
+            encrypt: false,
+            passphrase: "",
+            seq: 1);
+        File.WriteAllText(
+            Path.Combine(weakSyncDir, "devices", "peer-weak-r7.jsonl"),
+            JsonSerializer.Serialize(weakTombEnv, CamelJsonOpts) + "\n",
+            Encoding.UTF8);
+        Assert.True(host.CrossDeviceSync.SyncNow().Succeeded);
+
+        var weakRow = host.Database.GetMemoryItem(weakTarget.Id);
+        Assert.NotNull(weakRow);
+        Assert.Equal("forgotten", weakRow!.Status);
+        Assert.False(weakRow.PreventRelearn);
+        Assert.Equal("", weakRow.ContentHash);
+
+        // Peer sends BOTH stale same-ID (must stay forgotten!) AND new different-ID with same content (must succeed!)
+        var relearnEnv = CrossDeviceSyncService.WrapEnvelope(
+            deviceId: "peer-relearn-r7",
+            deviceName: "PeerRelearn",
+            payload: new SyncSnapshotPayload
+            {
+                Memories =
+                [
+                    new CanonicalMemoryItem
+                    {
+                        Id = weakTarget.Id,
+                        Category = "fact",
+                        Content = "Checklist beta reusable",
+                        SensitivityTier = "L0",
+                        Status = "active",
+                        Revision = weakTarget.Revision + 10,
+                        CreatedAtUtc = weakTarget.CreatedAtUtc,
+                        UpdatedAtUtc = DateTime.UtcNow.AddMinutes(5)
+                    },
+                    new CanonicalMemoryItem
+                    {
+                        Id = "mem-relearn-new-id-r7",
+                        Category = "fact",
+                        Content = "Checklist beta reusable",
+                        SensitivityTier = "L0",
+                        Status = "active",
+                        Revision = 1,
+                        CreatedAtUtc = DateTime.UtcNow.AddMinutes(5),
+                        UpdatedAtUtc = DateTime.UtcNow.AddMinutes(5)
+                    }
+                ]
+            },
+            encrypt: false,
+            passphrase: "",
+            seq: 1);
+        File.WriteAllText(
+            Path.Combine(weakSyncDir, "devices", "peer-relearn-r7.jsonl"),
+            JsonSerializer.Serialize(relearnEnv, CamelJsonOpts) + "\n",
+            Encoding.UTF8);
+        Assert.True(host.CrossDeviceSync.SyncNow().Succeeded);
+
+        Assert.Equal("forgotten", host.Database.GetMemoryItem(weakTarget.Id)!.Status);
+        var relearned = host.Database.GetMemoryItem("mem-relearn-new-id-r7");
+        Assert.NotNull(relearned);
+        Assert.Equal("active", relearned!.Status);
+        Assert.Equal("Checklist beta reusable", relearned.Content);
+
+        // 5. NEW-2: Missing/non-boolean `tainted` on /agent/invoke and bare `done` on /agent/stream fail closed;
+        //    explicit boolean `tainted: false` stays clean!
+        var mode = "invoke_missing";
+        var taintHandler = new CapturingHttpHandler((req, _) =>
+        {
+            if (req.RequestUri!.AbsolutePath == "/agent/invoke")
+            {
+                var body = mode switch
+                {
+                    "invoke_missing" => "{\"reply\":\"legacy ok\"}",
+                    "invoke_nonbool" => "{\"reply\":\"bad type\",\"tainted\":\"false\"}",
+                    _ => "{\"reply\":\"explicit clean\",\"tainted\":false}"
+                };
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(body, Encoding.UTF8, "application/json")
+                };
+            }
+
+            var sse = mode switch
+            {
+                "stream_bare_done" => "data: {\"type\":\"token\",\"content\":\"hi\"}\n\ndata: {\"type\":\"done\"}\n\n",
+                "stream_missing_tainted" => "data: {\"type\":\"token\",\"content\":\"hi\"}\n\ndata: {\"type\":\"done\",\"data\":{}}\n\n",
+                _ => "data: {\"type\":\"token\",\"content\":\"hi\"}\n\ndata: {\"type\":\"done\",\"data\":{\"tainted\":false}}\n\n"
+            };
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(sse, Encoding.UTF8, "text/event-stream")
+            };
+        });
+        using var mgr = new BackendProcessManager(new BackendConfig { Port = 19997 }, () => host.Config.Config, dir, httpHandler: taintHandler);
+        mgr.MarkReadyForTesting(authToken: "r7-tok");
+        using var sidecar = new BackendAgentService(mgr, () => new AemeathStats(), "default", httpHandler: taintHandler);
+
+        var tMissing = false;
+        mode = "invoke_missing";
+        _ = await sidecar.SendMessageWithOptionsAsync("hi", Array.Empty<ChatMessage>(), onTaintedObserved: t => tMissing |= t);
+        Assert.True(tMissing, "Legacy /agent/invoke omitting `tainted` MUST fail-closed");
+
+        var tNonBool = false;
+        mode = "invoke_nonbool";
+        _ = await sidecar.SendMessageWithOptionsAsync("hi", Array.Empty<ChatMessage>(), onTaintedObserved: t => tNonBool |= t);
+        Assert.True(tNonBool, "/agent/invoke with non-boolean `tainted` MUST fail-closed");
+
+        var tInvokeClean = false;
+        mode = "invoke_clean";
+        _ = await sidecar.SendMessageWithOptionsAsync("hi", Array.Empty<ChatMessage>(), onTaintedObserved: t => tInvokeClean |= t);
+        Assert.False(tInvokeClean, "/agent/invoke with explicit `tainted: false` must stay clean");
+
+        var tBareDone = false;
+        mode = "stream_bare_done";
+        await foreach (var _ in sidecar.StreamMessageWithOptionsAsync("hi", Array.Empty<ChatMessage>(), onTaintedObserved: t => tBareDone |= t))
+        {
+        }
+        Assert.True(tBareDone, "SSE bare `done` without `data.tainted` MUST fail-closed");
+
+        var tMissingDone = false;
+        mode = "stream_missing_tainted";
+        await foreach (var _ in sidecar.StreamMessageWithOptionsAsync("hi", Array.Empty<ChatMessage>(), onTaintedObserved: t => tMissingDone |= t))
+        {
+        }
+        Assert.True(tMissingDone, "SSE `done` with empty `data:{}` MUST fail-closed");
+
+        var tStreamClean = false;
+        mode = "stream_clean";
+        await foreach (var _ in sidecar.StreamMessageWithOptionsAsync("hi", Array.Empty<ChatMessage>(), onTaintedObserved: t => tStreamClean |= t))
+        {
+        }
+        Assert.False(tStreamClean, "SSE `done` with explicit `data.tainted: false` must stay clean");
+    }
 }

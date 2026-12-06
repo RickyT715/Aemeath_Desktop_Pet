@@ -1022,14 +1022,18 @@ public sealed class AntigravityChatService : IChatService, IDisposable
         if (string.IsNullOrEmpty(block))
             return "";
 
-        // V8.1.1 B5: Run whole-block redaction FIRST so multi-line PEM private keys
-        // (including all interior Base64 lines) are stripped BEFORE line splitting!
+        // V8.1.1 B5 & Round 7 P0-02: Run whole-block redaction AND pseudonymization FIRST so
+        // multi-line PEM private keys AND multi-line keyword+amount pairs (e.g. "My salary:\n42000")
+        // are stripped/masked BEFORE line splitting!
         var normalized = block.Replace("\r\n", "\n");
         var (wholeRedacted, wholeCount) = ContextCaptureService.RedactSensitiveText(normalized);
         totalRedacted += wholeCount;
+        var wholePseudonymized = ReversiblePseudonymizer.Pseudonymize(wholeRedacted, new PseudonymMap());
+        if (!string.Equals(wholePseudonymized, wholeRedacted, StringComparison.Ordinal))
+            totalRedacted++;
 
         var kept = new List<string>();
-        foreach (var rawLine in wholeRedacted.Split('\n'))
+        foreach (var rawLine in wholePseudonymized.Split('\n'))
         {
             var line = rawLine.TrimEnd();
             if (string.IsNullOrWhiteSpace(line))
