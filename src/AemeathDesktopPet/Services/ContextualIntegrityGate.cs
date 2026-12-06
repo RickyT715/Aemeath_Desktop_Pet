@@ -27,7 +27,7 @@ public static class ReversiblePseudonymizer
         RegexMatchTimeout);
 
     private static readonly Regex IntlPhoneRegex = new(
-        @"(?<!\d)(?:\+\d{1,3}[-\s]?)?\(?\d{3}\)?[-\s]?\d{3,4}[-\s]?\d{4}(?!\d)",
+        @"(?<!\d)(?:\+\d{1,3}[- \t]?)?\(?\d{3}\)?[- \t]?\d{3,4}[- \t]?\d{4}(?!\d)",
         RegexOptions.Compiled,
         RegexMatchTimeout);
 
@@ -38,8 +38,9 @@ public static class ReversiblePseudonymizer
         RegexMatchTimeout);
 
     // English name introduced by explicit cue: My name is Alice Chen / Dr. John Smith
+    // Uses horizontal whitespace [ \t] so multi-line blocks never collapse lines across \n.
     private static readonly Regex EnIntroducedNameRegex = new(
-        @"(?<prefix>(?i:(?:my\s{1,3}(?:real\s{1,3})?name\s{1,3}is|called|wife\s{1,3}is|husband\s{1,3}is|doctor\s{1,3}is|dr\.?))\s{1,3})(?<name>[A-Z][a-z]{1,32}(?:\s[A-Z][a-z]{1,32})?)",
+        @"(?<prefix>(?i:(?:my[ \t]{1,3}(?:real[ \t]{1,3})?name[ \t]{1,3}is|called|wife[ \t]{1,3}is|husband[ \t]{1,3}is|doctor[ \t]{1,3}is|dr\.?))[ \t]{1,3})(?<name>[A-Z][a-z]{1,32}(?:[ \t][A-Z][a-z]{1,32})?)",
         RegexOptions.Compiled,
         RegexMatchTimeout);
 
@@ -51,7 +52,7 @@ public static class ReversiblePseudonymizer
 
     // English street address: 123 Main Street / 450 Park Ave
     private static readonly Regex EnAddressRegex = new(
-        @"\b\d{1,5}\s{1,3}[A-Z][A-Za-z0-9.\s]{2,28}\b(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Way|Court|Ct)\.?\b",
+        @"\b\d{1,5}[ \t]{1,3}[A-Z][A-Za-z0-9. \t]{2,28}\b(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Way|Court|Ct)\.?\b",
         RegexOptions.Compiled,
         RegexMatchTimeout);
 
@@ -103,9 +104,9 @@ public static class ReversiblePseudonymizer
     // are also masked without clobbering calendar years or room numbers in non-keyword sentences.
     private static readonly Regex FinanceKeywordContextRegex = new(
         @"(?i)(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|奖金|补贴|年终奖|分红|结余|存款|积蓄|房贷|车贷|负债|欠款|信用卡账单|资产|股票持仓|理财|报税|税前|税后|银行账户|"
-        + @"预算(?:[ \t]{0,3}(?:大约是|大概是|约为|大约|大概|左右|是|为|约|有|达|：|:|=|≈|~|[-–—~～至到])){0,3}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}\d|"
+        + @"预算(?:[ \t]{0,3}(?:大约是|大概是|约为|大约|大概|左右|是|为|约|有|达|到|至|[:：=~≈～\-–—])){0,3}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}\d|"
         + @"\b(?:net[ \t]{1,3}worth|monthly[ \t]{1,3}budgets?|salar(?:y|ies)|incomes?|wages?|earnings?|compensation|bonus(?:es)?|savings?|mortgages?|debts?|loans?)\b|"
-        + @"\b(?:budgets?|pay)\b(?:[ \t]{0,3}(?:\b(?:is|are|was|were|of|around|about|approx|approximately|roughly|nearly|at|to)\b\.?|[:=≈~–—-])){0,3}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}\d)",
+        + @"\b(?:budgets?|pay)\b(?:[ \t]{0,3}(?:\b(?:is|are|was|were|of|around|about|approx|approximately|roughly|nearly|at|to)\b\.?|[:：=~≈～\-–—])){0,3}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}\d)",
         RegexOptions.Compiled,
         RegexMatchTimeout);
 
@@ -130,7 +131,7 @@ public static class ReversiblePseudonymizer
         RegexOptions.Compiled,
         RegexMatchTimeout);
 
-    public static string Pseudonymize(string plaintext, PseudonymMap map)
+    public static string Pseudonymize(string plaintext, PseudonymMap map, bool forceFinanceContext = false)
     {
         if (string.IsNullOrWhiteSpace(plaintext))
             return "";
@@ -159,7 +160,7 @@ public static class ReversiblePseudonymizer
             text = updated;
         }
         text = PostfixAmountRegex.Replace(text, m => map.GetOrCreatePlaceholder("AMOUNT", m.Value));
-        if (FinanceKeywordContextRegex.IsMatch(plaintext))
+        if (forceFinanceContext || FinanceKeywordContextRegex.IsMatch(plaintext))
         {
             text = StandaloneFinanceAmountRegex.Replace(text, m => map.GetOrCreatePlaceholder("AMOUNT", m.Value));
         }

@@ -39,16 +39,16 @@ public static class PrivacySensitivityClassifier
     private const string CnIdCheckChars = "10X98765432";
 
     private static readonly Regex L2HealthRegex = new(
-        @"(?i)(?:过敏|哮喘|糖尿病|高血压|心脏病|胃病|抑郁|焦虑|失眠|体检|病例|诊断|住院|手术|吃药|服药|处方|抑郁症|双相|心理咨询|看医生|医院|诊所|怀孕|生理期|痛经|allergic|allergy|asthma|diabetes|hypertension|medication|prescription|diagnosis|surgery|hospital|therapy|therapist|anxiety|depression|insomnia|medical\s+condition|chronic\s+pain)",
+        @"(?i)(?:过敏|哮喘|糖尿病|高血压|低血压|高血糖|血压|血糖|心脏病|胃病|偏头痛|病史|病例|体检|诊断|住院|手术|吃药|服药|处方|抑郁症|抑郁|焦虑症|焦虑|双相|失眠|心理咨询|看医生|医生|医院|诊所|怀孕|生理期|痛经|\b(?:allergic|allergy|asthma|diabetes|hypertension|medication|prescription|diagnosis|surgery|hospital|clinic|doctor|therapy|therapist|anxiety|depression|insomnia|migraine|medical(?:[ \t]{1,3}condition)?|chronic[ \t]{1,3}pain)\b)",
         RegexOptions.Compiled,
         RegexMatchTimeout);
 
     private static readonly Regex L2FinanceRegex = new(
         @"(?i)(?:工资|月薪|年薪|日薪|时薪|薪资|薪水|薪酬|收入|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|信用卡账单|月预算|"
-        + @"预算(?:[ \t]{0,3}(?:大约是|大概是|约为|大约|大概|左右|是|为|约|有|达|：|:|=|≈|~|[-–—~～至到])){0,3}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}\d|"
+        + @"预算(?:[ \t]{0,3}(?:大约是|大概是|约为|大约|大概|左右|是|为|约|有|达|到|至|[:：=~≈～\-–—])){0,3}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}\d|"
         + @"资产|股票持仓|理财|报税|税前|税后|银行账户|"
         + @"\b(?:salar(?:y|ies)|incomes?|wages?|earnings?|compensation|bonus(?:es)?|net[ \t]{1,3}worth|savings?|debts?|mortgages?|loans?|monthly[ \t]{1,3}budgets?)\b|"
-        + @"\b(?:budgets?|pay)\b(?:[ \t]{0,3}(?:\b(?:is|are|was|were|of|around|about|approx|approximately|roughly|nearly|at|to)\b\.?|[:=≈~–—-])){0,3}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}\d|"
+        + @"\b(?:budgets?|pay)\b(?:[ \t]{0,3}(?:\b(?:is|are|was|were|of|around|about|approx|approximately|roughly|nearly|at|to)\b\.?|[:：=~≈～\-–—])){0,3}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}\d|"
         + @"(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)[ \t]{0,3}\d(?:,?\d){0,15}|"
         + @"(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?[ \t]{0,3}(?:万元|万块|千元|元|块钱|美元|欧元|英镑|日元|港币|人民币|\$|¥|￥|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])))",
         RegexOptions.Compiled,

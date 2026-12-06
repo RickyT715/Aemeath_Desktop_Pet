@@ -3519,3 +3519,112 @@ def test_r8_english_health_l2_secondary_finance_amount_and_tight_adjacent_curren
         assert "8200" not in pay_props[0]
     finally:
         settings.wpf_internal_token = orig_token
+
+
+def test_r9_health_finance_union_parity_and_degraded_agent_tainted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 9 P0-05/P0-06/NEW-2: CN/EN health & finance union parity + degraded agent tainted."""
+    db_path = tmp_path / "assistant.db"
+    _init_canonical_db(db_path)
+    conn_init = sqlite3.connect(str(db_path))
+    conn_init.execute(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts "
+        "USING fts5(memory_id UNINDEXED, content_text)"
+    )
+    conn_init.commit()
+    conn_init.close()
+    monkeypatch.setenv("AEMEATH_DATA_DIR", str(tmp_path))
+
+    settings = get_settings()
+    orig_token = settings.wpf_internal_token
+    orig_auth = settings.auth_token
+    orig_agent = routes_agent.get_agent()
+    orig_incog = routes_agent.get_incognito_agent()
+    orig_prov = routes_agent.get_agent_provider()
+    orig_url = routes_agent.get_agent_llm_base_url()
+
+    settings.wpf_internal_token = ""  # standalone mode
+    settings.auth_token = "r9-degraded-tok"
+    headers = {"Authorization": "Bearer r9-degraded-tok"}
+
+    try:
+        # 1. Exact 3-way health & finance union parity
+        #    (偏头痛病史, surgery, My pay ～ 9500, 预算至9500)
+        for text, expected_scope in [
+            ("我有偏头痛病史", "health"),
+            ("I had surgery", "health"),
+            ("My pay ～ 9500", "finance"),
+            ("预算至9500", "finance"),
+        ]:
+            assert _classify_sensitivity(text, "facts") == "L2", text
+            assert expected_scope in _infer_scope_tags(text, "facts"), (text, expected_scope)
+            res = json.loads(save_memory.invoke({"content": text, "category": "facts"}))
+            assert res["status"] == "pending_confirmation", (text, res)
+            assert res["tier"] == "L2", (text, res)
+
+        conn = sqlite3.connect(str(db_path))
+        prop_rows = conn.execute(
+            "SELECT proposed_content, sensitivity_tier FROM pending_memory_proposals"
+        ).fetchall()
+        mem_rows = conn.execute("SELECT id FROM memory_items").fetchall()
+        fts_rows = conn.execute("SELECT memory_id FROM memory_fts").fetchall()
+        conn.close()
+        assert len(prop_rows) == 4
+        assert len(mem_rows) == 0
+        assert len(fts_rows) == 0
+        for proposed_content, tier in prop_rows:
+            assert tier == "L2"
+            assert "9500" not in proposed_content
+
+        # 2. NEW-2: Degraded Sidecar (agent=None) MUST fail-closed with tainted=True on BOTH
+        #    /agent/invoke and /agent/stream!
+        routes_agent.set_agent(None, init_error="config rebuild failed")
+        client = TestClient(app)
+
+        inv_resp = client.post(
+            "/agent/invoke",
+            json={
+                "message": "hello",
+                "thread_id": "r9-degraded-inv",
+                "destination": "cloud_llm",
+                "tainted": False,
+            },
+            headers=headers,
+        )
+        assert inv_resp.status_code == 200
+        inv_body = inv_resp.json()
+        assert inv_body["reply"] == "Agent not initialized"
+        assert inv_body["tainted"] is True
+
+        str_resp = client.post(
+            "/agent/stream",
+            json={
+                "message": "hello",
+                "thread_id": "r9-degraded-str",
+                "destination": "cloud_llm",
+                "tainted": False,
+            },
+            headers=headers,
+        )
+        assert str_resp.status_code == 200
+        done_payloads = []
+        for line in str_resp.text.splitlines():
+            if line.startswith("data:"):
+                raw = line[len("data:") :].strip()
+                if not raw:
+                    continue
+                ev = json.loads(raw)
+                if ev.get("type") == "done":
+                    done_payloads.append(ev)
+        assert len(done_payloads) == 1
+        assert done_payloads[0]["data"]["tainted"] is True
+    finally:
+        settings.wpf_internal_token = orig_token
+        settings.auth_token = orig_auth
+        routes_agent.set_agent(
+            orig_agent,
+            provider=orig_prov,
+            llm_base_url=orig_url,
+            incognito_agent=orig_incog,
+        )

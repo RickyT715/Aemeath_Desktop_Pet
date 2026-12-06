@@ -293,7 +293,7 @@ async def stream_agent(request: AgentRequest) -> EventSourceResponse:
     async def event_generator():
         if agent_snap is None:
             yield build_sse_payload("error", content="Agent not initialized")
-            yield build_sse_payload("done", data={"tainted": tainted})
+            yield build_sse_payload("done", data={"tainted": True})
             return
 
         effective_thread_id = config["configurable"]["thread_id"]
@@ -394,7 +394,7 @@ async def invoke_agent(request: AgentRequest) -> AgentResponse:
             reply="Agent not initialized",
             tool_calls=[],
             thread_id=request.thread_id,
-            tainted=tainted,
+            tainted=True,
         )
 
     config = _build_config(

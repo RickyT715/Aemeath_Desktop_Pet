@@ -573,7 +573,10 @@ public sealed class CrossDeviceSyncService
                     ops.Add((preparedRemote, IsForgetAction: true, PreventRelearn: remote.PreventRelearn || local.PreventRelearn));
                     localById[remote.Id] = preparedRemote;
                 }
-                if ((remote.PreventRelearn || local.PreventRelearn) && !string.IsNullOrWhiteSpace(remote.ContentHash))
+                // V8.1.1 Round 9 P1-04: Only add remote.ContentHash to localTombstoneHashes when the REMOTE
+                // tombstone itself is strong (remote.PreventRelearn). Local strong tombstones already seeded
+                // local.ContentHash above; never let a weak remote tombstone poison the strong blocklist with H2!
+                if (remote.PreventRelearn && !string.IsNullOrWhiteSpace(remote.ContentHash))
                     localTombstoneHashes.Add(remote.ContentHash);
                 continue;
             }

@@ -4069,4 +4069,161 @@ public sealed class V811ClosureTests : IDisposable
         }
         Assert.True(offlineStreamTaint, "Offline !IsAvailable /agent/stream fallback MUST fail-closed as tainted");
     }
+
+    // -------------------------------------------------------------------------
+    // 43. Astra R9 P0-02/P0-05/P0-06/P0-09/P1-04: Zero skill line-shift, health/finance union parity, v10 finance secondary scrub & H1/H2 weak remote hash
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task R9_P0_02_P0_05_P0_06_P0_09_P1_04_NameMultilineSkillShiftHealthUnionFullwidthTildeV10FinanceAndStrongWeakHash()
+    {
+        // 1. P0-02: EnIntroducedNameRegex never eats \n; "My name is Alice\nSmith" before budget line causes ZERO index drift!
+        var nameMulti = ReversiblePseudonymizer.Pseudonymize("My name is Alice\nSmith", new PseudonymMap());
+        Assert.Equal(2, nameMulti.Split('\n').Length);
+        Assert.DoesNotContain("Alice", nameMulti);
+
+        var pkg = AntigravityChatService.BuildContextPackage(
+            userMessage: "Review my build script",
+            activeSkillsBlock: "My name is Alice\nSmith\nMy budget is 9500 (previously 8200)\nMy salary:\n42000\nSafe skill line");
+        Assert.DoesNotContain("Alice", pkg.CombinedPrompt);
+        Assert.DoesNotContain("budget", pkg.CombinedPrompt, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("9500", pkg.CombinedPrompt);
+        Assert.DoesNotContain("8200", pkg.CombinedPrompt);
+        Assert.DoesNotContain("42000", pkg.CombinedPrompt);
+        Assert.Contains("Safe skill line", pkg.CombinedPrompt);
+
+        // 2. P0-05 / P0-06: Exact 3-way health & finance union parity (fullwidth ～, 偏头痛病史, surgery, 预算至9500)
+        var migraine = PrivacySensitivityClassifier.Classify("我有偏头痛病史");
+        Assert.Equal(MemorySensitivityTier.L2_SensitivePrivate, migraine.Tier);
+        Assert.Contains("health", migraine.Scopes);
+
+        var surgery = PrivacySensitivityClassifier.Classify("I had surgery");
+        Assert.Equal(MemorySensitivityTier.L2_SensitivePrivate, surgery.Tier);
+        Assert.Contains("health", surgery.Scopes);
+
+        var fullwidthTildePay = PrivacySensitivityClassifier.Classify("My pay ～ 9500");
+        Assert.Equal(MemorySensitivityTier.L2_SensitivePrivate, fullwidthTildePay.Tier);
+        Assert.Contains("finance", fullwidthTildePay.Scopes);
+        Assert.DoesNotContain("9500", ReversiblePseudonymizer.Pseudonymize("My pay ～ 9500", new PseudonymMap()));
+
+        var cnBudgetTo = PrivacySensitivityClassifier.Classify("预算至9500");
+        Assert.Equal(MemorySensitivityTier.L2_SensitivePrivate, cnBudgetTo.Tier);
+        Assert.Contains("finance", cnBudgetTo.Scopes);
+        Assert.DoesNotContain("9500", ReversiblePseudonymizer.Pseudonymize("预算至9500", new PseudonymMap()));
+
+        // 3. P0-09: Legacy v9 "[finance] My pay is (previously 8200)" strips 8200 in RescrubLegacyEncryptedSummary AND v9->v10 SQLite FTS migration
+        var rescrubbed = AssistantDatabase.RescrubLegacyEncryptedSummary("[finance] My pay is (previously 8200)");
+        Assert.Contains("[finance]", rescrubbed);
+        Assert.DoesNotContain("8200", rescrubbed);
+
+        var v9Dir = Path.Combine(_tempDir, "r9_v10_finance_secondary");
+        Directory.CreateDirectory(v9Dir);
+        string v9DbPath;
+        using (var initDb = new AssistantDatabase(v9Dir))
+        {
+            v9DbPath = initDb.DatabasePath;
+        }
+        using (var rawConn = new SqliteConnection($"Data Source={v9DbPath}"))
+        {
+            rawConn.Open();
+            using var cmd = rawConn.CreateCommand();
+            cmd.CommandText = """
+                DELETE FROM schema_migrations WHERE version >= 10;
+                INSERT INTO memory_items(
+                    id, category, memory_type, memory_key, content, confidence, importance,
+                    access_count, entities_json, provenance, revision, status, prevent_relearn,
+                    sensitivity_tier, scope_tags, scene_key, is_encrypted, search_summary,
+                    evidence_quote, content_hash, created_at_utc, updated_at_utc)
+                VALUES(
+                    'legacy-v9-pay-prev', 'fact', 'semantic', 'finance.salary', '', 0.9, 0.8,
+                    0, '["8200"]', 'user', 1, 'active', 0,
+                    'L2', '["finance"]', 'finance', 1, '[finance] My pay is (previously 8200)',
+                    '', 'hash-v9-pay-prev', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                INSERT INTO memory_fts(memory_id, content_text)
+                VALUES('legacy-v9-pay-prev', 'fact ["finance"] [finance] My pay is (previously 8200)');
+                """;
+            cmd.ExecuteNonQuery();
+        }
+        using (var migratedDb = new AssistantDatabase(v9Dir))
+        {
+            var migRow = migratedDb.GetMemoryItem("legacy-v9-pay-prev");
+            Assert.NotNull(migRow);
+            Assert.DoesNotContain("8200", migRow!.SearchSummary);
+            Assert.DoesNotContain("8200", migRow.EntitiesJson);
+            using var checkConn = new SqliteConnection($"Data Source={v9DbPath}");
+            checkConn.Open();
+            using var ftsCmd = checkConn.CreateCommand();
+            ftsCmd.CommandText = "SELECT content_text FROM memory_fts WHERE memory_id = 'legacy-v9-pay-prev';";
+            var ftsText = Convert.ToString(ftsCmd.ExecuteScalar()) ?? "";
+            Assert.DoesNotContain("8200", ftsText);
+        }
+
+        // 4. P1-04: Local strong tombstone A/H1 + remote weak tombstone A/H2 MUST NOT block legitimate new item B/H2 in the same snapshot!
+        var dir = Path.Combine(_tempDir, "r9_strong_weak_h1_h2");
+        using var host = AssistantHost.BuildAndStart(dir);
+        var syncDir = Path.Combine(_tempDir, "r9_sync_h1_h2");
+        Directory.CreateDirectory(Path.Combine(syncDir, "devices"));
+        host.Config.Config.Sync.Enabled = true;
+        host.Config.Config.Sync.SyncFolderPath = syncDir;
+        host.Config.Config.Sync.EncryptPayload = false;
+
+        var memA = await host.CanonicalMemory.AddMemoryAsync("Secret alpha content H1", category: "fact", sensitivityTier: "L0");
+        Assert.NotNull(memA);
+        Assert.True(await host.CanonicalMemory.ForgetMemoryAsync(memA!.Id, preventRelearn: true));
+        var h1 = host.Database.GetMemoryItem(memA.Id)!.ContentHash;
+        var h2 = MemoryCryptoService.ComputeNormalizedContentHash("Legitimate beta content H2");
+        Assert.NotEqual(h1, h2);
+
+        var env = CrossDeviceSyncService.WrapEnvelope(
+            deviceId: "peer-r9-h1h2",
+            deviceName: "PeerR9",
+            payload: new SyncSnapshotPayload
+            {
+                Memories =
+                [
+                    // Remote weak tombstone for A carrying unrelated hash H2
+                    new CanonicalMemoryItem
+                    {
+                        Id = memA.Id,
+                        Category = "fact",
+                        Status = "forgotten",
+                        PreventRelearn = false,
+                        Revision = memA.Revision + 2,
+                        ContentHash = h2,
+                        CreatedAtUtc = memA.CreatedAtUtc,
+                        UpdatedAtUtc = DateTime.UtcNow.AddMinutes(1)
+                    },
+                    // Legitimate new item B carrying hash H2 in the SAME snapshot -> MUST be accepted!
+                    new CanonicalMemoryItem
+                    {
+                        Id = "mem-r9-b-h2",
+                        Category = "fact",
+                        Content = "Legitimate beta content H2",
+                        SensitivityTier = "L0",
+                        Status = "active",
+                        Revision = 1,
+                        ContentHash = h2,
+                        CreatedAtUtc = DateTime.UtcNow.AddMinutes(2),
+                        UpdatedAtUtc = DateTime.UtcNow.AddMinutes(2)
+                    }
+                ]
+            },
+            encrypt: false,
+            passphrase: "",
+            seq: 1);
+        File.WriteAllText(
+            Path.Combine(syncDir, "devices", "peer-r9-h1h2.jsonl"),
+            JsonSerializer.Serialize(env, CamelJsonOpts) + "\n",
+            Encoding.UTF8);
+        Assert.True(host.CrossDeviceSync.SyncNow().Succeeded);
+
+        var localA = host.Database.GetMemoryItem(memA.Id)!;
+        Assert.Equal("forgotten", localA.Status);
+        Assert.True(localA.PreventRelearn);
+        Assert.Equal(h1, localA.ContentHash);
+
+        var importedB = host.Database.GetMemoryItem("mem-r9-b-h2");
+        Assert.NotNull(importedB);
+        Assert.Equal("active", importedB!.Status);
+        Assert.Equal("Legitimate beta content H2", importedB.Content);
+    }
 }

@@ -650,7 +650,8 @@ public sealed class AssistantDatabase : IDisposable
             while (reader.Read())
             {
                 var rawSummary = reader.GetString(1);
-                var cleanSummary = RescrubLegacyEncryptedSummary(rawSummary);
+                var parsedRowScopes = PrivacySensitivityClassifier.ParseScopeTags(reader.GetString(3));
+                var cleanSummary = RescrubLegacyEncryptedSummary(rawSummary, parsedRowScopes);
                 var entitiesJson = string.IsNullOrWhiteSpace(cleanSummary)
                     ? "[]"
                     : JsonSerializer.Serialize(CanonicalMemoryManager.ExtractEntities(cleanSummary));
@@ -766,13 +767,13 @@ public sealed class AssistantDatabase : IDisposable
         RegexOptions.Compiled | RegexOptions.CultureInvariant,
         TimeSpan.FromMilliseconds(250));
 
-    internal static string RescrubLegacyEncryptedSummary(string rawSummary)
+    internal static string RescrubLegacyEncryptedSummary(string rawSummary, IReadOnlyList<string>? knownScopes = null)
     {
         if (string.IsNullOrWhiteSpace(rawSummary))
             return "";
         var text = rawSummary.Trim();
 
-        // V8.1.1 Round 6 P0-09: Strip and re-filter any leading bracketed scope-tag prefixes
+        // V8.1.1 Round 6/9 P0-09: Strip and re-filter any leading bracketed scope-tag prefixes
         // (e.g. "[finance,orchidmarker] ...") through the canonical domain scope allowlist so
         // legacy free-text tags can never survive Schema v10 migration into search_summary or memory_fts.
         var preservedScopes = new List<string>();
@@ -791,8 +792,14 @@ public sealed class AssistantDatabase : IDisposable
             text = text[leadingMatch.Length..].TrimStart();
         }
 
+        // V8.1.1 Round 9 P0-09: When the legacy row is finance-scoped (either via the stripped
+        // "[finance]" prefix or its sanitized `scope_tags`), force secondary standalone finance
+        // amount scrubbing so v9 remnants like "[finance] My pay is (previously 8200)" strip 8200!
+        var isFinanceRow = preservedScopes.Contains("finance", StringComparer.OrdinalIgnoreCase)
+            || (knownScopes?.Contains("finance", StringComparer.OrdinalIgnoreCase) == true);
+
         var (redacted, _) = ContextCaptureService.RedactSensitiveText(text);
-        var scrubbed = ReversiblePseudonymizer.Pseudonymize(redacted, new PseudonymMap());
+        var scrubbed = ReversiblePseudonymizer.Pseudonymize(redacted, new PseudonymMap(), forceFinanceContext: isFinanceRow);
         scrubbed = V10PlaceholderStripRegex.Replace(scrubbed, " ");
         scrubbed = V10MultiSpaceRegex.Replace(scrubbed, " ").Trim();
         var scopePrefix = preservedScopes.Count > 0 ? $"[{string.Join(",", preservedScopes)}] " : "";

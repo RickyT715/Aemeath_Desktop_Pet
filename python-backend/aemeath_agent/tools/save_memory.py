@@ -81,9 +81,21 @@ _AMOUNT_RANGE_TAIL_OPT = (
     + r")?"
 )
 
+_CN_HEALTH_L2 = (
+    r"过敏|哮喘|糖尿病|高血压|低血压|高血糖|血压|血糖|心脏病|胃病|偏头痛|病史|病例|体检|诊断|"
+    r"住院|手术|吃药|服药|处方|抑郁症|抑郁|焦虑症|焦虑|双相|失眠|心理咨询|看医生|医生|医院|诊所|"
+    r"怀孕|生理期|痛经"
+)
+_EN_HEALTH_L2 = (
+    r"\b(?:allergic|allergy|asthma|diabetes|hypertension|medication|prescription|diagnosis|"
+    r"surgery|hospital|clinic|doctor|therapy|therapist|anxiety|depression|insomnia|"
+    r"migraine|medical(?:[ \t]{1,3}condition)?|chronic[ \t]{1,3}pain)\b"
+)
+
 _L2_PATTERN = re.compile(
-    r"(?i)(过敏|哮喘|糖尿病|高血压|心脏病|胃病|抑郁|焦虑|失眠|体检|病例|诊断|住院|手术|吃药|服药|处方|"
-    r"抑郁症|双相|心理咨询|看医生|医院|诊所|怀孕|生理期|痛经|"
+    r"(?i)("
+    + _CN_HEALTH_L2
+    + r"|"
     + _CN_FINANCE_KEYWORDS_STRICT
     + r"|预算(?:[ \t]{0,3}"
     + _CN_FINANCE_FILLER
@@ -91,9 +103,8 @@ _L2_PATTERN = re.compile(
     + _AMOUNT_CURRENCY_OPT
     + r"\d|"
     r"家庭住址|住址|住在|手机号|我叫[\u4e00-\u9fffA-Za-z]{2,8}|"
-    r"allergic|allergy|asthma|diabetes|hypertension|medication|prescription|diagnosis|"
-    r"surgery|hospital|clinic|doctor|therapy|therapist|anxiety|depression|insomnia|"
-    r"medical\s{1,3}condition|chronic\s{1,3}pain|medical|"
+    + _EN_HEALTH_L2
+    + r"|"
     + _EN_FINANCE_KEYWORDS_STRICT
     + r"|(?<![A-Za-z])(?:budgets?|pay)(?![A-Za-z])(?:[ \t]{0,3}(?:"
     + _EN_FINANCE_FILLER
@@ -121,9 +132,11 @@ _WORK_SCOPE_RE = re.compile(
     r"\bcommit\b|\bdeploy\b|\brelease\b|\bapi\b|\bwpf\b|\bpython\b|\brust\b)"
 )
 _HEALTH_SCOPE_RE = re.compile(
-    r"(?i)(过敏|哮喘|糖尿病|高血压|医院|医嘱|体检|用药|焦虑|抑郁|失眠|医疗|健康|病|药|"
-    r"花生|青霉素|\ballergic\b|\ballergy\b|\bmedical\b|\bhealth\b|\bdoctor\b|\bdiagnosis\b|"
-    r"\bhospital\b|\bmedication\b|\basthma\b|\bdiabetes\b|\bpeanut\b|\bpenicillin\b)"
+    r"(?i)("
+    + _CN_HEALTH_L2
+    + r"|医嘱|用药|医疗|健康|病|药|花生|青霉素|"
+    + _EN_HEALTH_L2
+    + r"|\bhealth\b|\bpeanut\b|\bpenicillin\b)"
 )
 _DINING_SCOPE_RE = re.compile(
     r"(?i)(花生|坚果|海鲜|牛奶|鸡蛋|忌口|过敏|素食|辣|咖啡|奶茶|吃|喝|餐饮|饮食|餐厅|食物|"

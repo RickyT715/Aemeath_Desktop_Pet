@@ -1022,46 +1022,77 @@ public sealed class AntigravityChatService : IChatService, IDisposable
         if (string.IsNullOrEmpty(block))
             return "";
 
-        // V8.1.1 B5 & Round 7 P0-02: Run whole-block redaction AND pseudonymization FIRST so
-        // multi-line PEM private keys AND multi-line keyword+amount pairs (e.g. "My salary:\n42000")
-        // are stripped/masked BEFORE line splitting!
+        // V8.1.1 B5 & Round 9 P0-02:
+        // 1. Whole-block secret redaction FIRST (strips multi-line PEM private keys before line splitting).
+        // 2. Filter L2/L3 directly on `wholeRedacted` single lines AND adjacent 2-line windows
+        //    (eliminating parallel-array line-index drift permanently when names/keywords span lines!).
+        // 3. Pseudonymize & scrub surviving lines.
         var normalized = block.Replace("\r\n", "\n");
         var (wholeRedacted, wholeCount) = ContextCaptureService.RedactSensitiveText(normalized);
         totalRedacted += wholeCount;
-        var wholePseudonymized = ReversiblePseudonymizer.Pseudonymize(wholeRedacted, new PseudonymMap());
-        if (!string.Equals(wholePseudonymized, wholeRedacted, StringComparison.Ordinal))
-            totalRedacted++;
 
         var rawLines = wholeRedacted.Split('\n');
-        var pseudoLines = wholePseudonymized.Split('\n');
-        var kept = new List<string>();
-        for (var i = 0; i < pseudoLines.Length; i++)
+        var dropLine = new bool[rawLines.Length];
+        for (var i = 0; i < rawLines.Length; i++)
         {
-            var origLine = i < rawLines.Length ? rawLines[i].TrimEnd() : "";
-            var line = pseudoLines[i].TrimEnd();
+            var cur = rawLines[i].TrimEnd();
+            if (string.IsNullOrWhiteSpace(cur))
+                continue;
+
+            var curTier = PrivacySensitivityClassifier.Classify(cur, null, null).Tier;
+            if (curTier >= MemorySensitivityTier.L2_SensitivePrivate)
+                dropLine[i] = true;
+
+            if (i + 1 < rawLines.Length)
+            {
+                var next = rawLines[i + 1].TrimEnd();
+                if (!string.IsNullOrWhiteSpace(next))
+                {
+                    var nextTier = PrivacySensitivityClassifier.Classify(next, null, null).Tier;
+                    var pair = $"{cur}\n{next}";
+                    var pairTier = PrivacySensitivityClassifier.Classify(pair, null, null).Tier;
+                    var crossLineL2 = curTier < MemorySensitivityTier.L2_SensitivePrivate
+                        && nextTier < MemorySensitivityTier.L2_SensitivePrivate
+                        && pairTier >= MemorySensitivityTier.L2_SensitivePrivate;
+                    var crossLineMasked = pairTier >= MemorySensitivityTier.L2_SensitivePrivate
+                        && !string.Equals(
+                            ReversiblePseudonymizer.Pseudonymize(pair, new PseudonymMap()),
+                            $"{ReversiblePseudonymizer.Pseudonymize(cur, new PseudonymMap())}\n{ReversiblePseudonymizer.Pseudonymize(next, new PseudonymMap())}",
+                            StringComparison.Ordinal);
+                    if (crossLineL2 || crossLineMasked)
+                    {
+                        dropLine[i] = true;
+                        dropLine[i + 1] = true;
+                    }
+                }
+            }
+        }
+
+        var kept = new List<string>();
+        var blockMap = new PseudonymMap();
+        for (var i = 0; i < rawLines.Length; i++)
+        {
+            if (dropLine[i])
+            {
+                totalRedacted++;
+                continue;
+            }
+
+            var line = rawLines[i].TrimEnd();
             if (string.IsNullOrWhiteSpace(line))
             {
                 kept.Add("");
                 continue;
             }
 
-            // V8.1.1 Round 8 P0-02: Classify BOTH the pre-pseudonymized raw line AND the pseudonymized
-            // line so "My budget is 9500 (previously 8200)" still classifies L2 and is dropped completely,
-            // while multi-line "My salary:\n42000" already has "42000" masked on line 2!
-            var origTier = PrivacySensitivityClassifier.Classify(origLine, null, null).Tier;
-            var pseudoTier = PrivacySensitivityClassifier.Classify(line, null, null).Tier;
-            var rawTier = (MemorySensitivityTier)Math.Max((int)origTier, (int)pseudoTier);
-            if (rawTier == MemorySensitivityTier.L3_VaultSecret)
-            {
-                totalRedacted++;
-                continue;
-            }
-
             var (redacted, count) = ContextCaptureService.RedactSensitiveText(line);
             totalRedacted += count;
-            var scrubbed = ContextWindowManager.ScrubTextForCloudHistory(redacted, isWorkMode: false);
+            var pseudo = ReversiblePseudonymizer.Pseudonymize(redacted, blockMap);
+            if (!string.Equals(pseudo, redacted, StringComparison.Ordinal))
+                totalRedacted++;
+            var scrubbed = ContextWindowManager.ScrubTextForCloudHistory(pseudo, isWorkMode: false, blockMap);
             var scrubbedTier = PrivacySensitivityClassifier.Classify(scrubbed, null, null).Tier;
-            if (rawTier >= MemorySensitivityTier.L2_SensitivePrivate || scrubbedTier >= MemorySensitivityTier.L2_SensitivePrivate)
+            if (scrubbedTier >= MemorySensitivityTier.L2_SensitivePrivate)
             {
                 totalRedacted++;
                 continue;
