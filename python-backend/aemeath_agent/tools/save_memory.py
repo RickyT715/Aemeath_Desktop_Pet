@@ -257,6 +257,15 @@ _STANDALONE_FINANCE_AMOUNT_RE = re.compile(
     r"|\d[ \t]{0,2}(?:[kKmMwW](?![A-Za-z])|万|千))"
     r"(?![\dA-Za-z_/\-])"
 )
+_STANDALONE_YEAR_PREFIX_RE = re.compile(
+    r"(?i)(?:\b(?:in|year|since|until|during|circa)\b[ \t]{1,3})$"
+)
+_STANDALONE_LABEL_PREFIX_RE = re.compile(
+    r"(?i)(?:\b(?:room|rm\.?|floor|suite|apt\.?|unit|building|bldg\.?|"
+    r"port|line|step|chapter|section|version|ver\.?|issue|pr)\b[ \t]{1,3})$"
+)
+_FOUR_DIGIT_YEAR_RE = re.compile(r"^(?:19|20)\d{2}$")
+_FINANCE_SHORTHAND_UNIT_TAIL_RE = re.compile(r"(?:[kKmMwW]|万|千)$")
 _CN_ORG_RE = re.compile(r"[\u4e00-\u9fff]{2,10}(?:医院|诊所|银行|有限公司|股份有限公司|集团)")
 
 _CANONICAL_CATEGORIES = frozenset(
@@ -338,6 +347,71 @@ def _collapse_horizontal_whitespace(text: str) -> str:
     return "".join(out)
 
 
+def _is_non_finance_standalone_match(norm: str, match: re.Match[str]) -> bool:
+    """Return True when a standalone numeric token is a calendar year or room/label."""
+    prefix = norm[max(0, match.start() - 24) : match.start()]
+    suffix = norm[match.end() : match.end() + 4]
+    val = match.group(0)
+    if _FOUR_DIGIT_YEAR_RE.match(val) and (
+        _STANDALONE_YEAR_PREFIX_RE.search(prefix) or suffix.startswith("年")
+    ):
+        return True
+    if not _FINANCE_SHORTHAND_UNIT_TAIL_RE.search(val) and _STANDALONE_LABEL_PREFIX_RE.search(
+        prefix
+    ):
+        return True
+    return False
+
+
+def _has_standalone_finance_amount(norm: str) -> bool:
+    for m in _STANDALONE_FINANCE_AMOUNT_RE.finditer(norm):
+        if not _is_non_finance_standalone_match(norm, m):
+            return True
+    return False
+
+
+def _has_unified_finance_signal(norm: str) -> bool:
+    """Unified per-paragraph finance predicate shared by classify, scope inference, and masking."""
+    if not norm:
+        return False
+    lines = norm.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    buf: list[str] = []
+    for line in lines:
+        if not line.strip():
+            if buf:
+                para = "\n".join(buf)
+                if _FINANCE_KEYWORD_CONTEXT_RE.search(para) and (
+                    _PREFIX_AMOUNT_RE.search(para)
+                    or _POSTFIX_AMOUNT_RE.search(para)
+                    or _has_standalone_finance_amount(para)
+                ):
+                    return True
+                buf.clear()
+            continue
+        buf.append(line)
+    if buf:
+        para = "\n".join(buf)
+        if _FINANCE_KEYWORD_CONTEXT_RE.search(para) and (
+            _PREFIX_AMOUNT_RE.search(para)
+            or _POSTFIX_AMOUNT_RE.search(para)
+            or _has_standalone_finance_amount(para)
+        ):
+            return True
+    return False
+
+
+def _merge_canonical_tags(caller_tags: list[str] | None, inferred_scopes: list[str]) -> list[str]:
+    """Union caller tags with inferred canonical scopes, dropping 'general' if specific exist."""
+    merged: list[str] = []
+    for raw in list(caller_tags or []) + list(inferred_scopes):
+        cleaned = (raw or "").strip().lower()
+        if cleaned and cleaned not in merged:
+            merged.append(cleaned)
+    if len(merged) > 1:
+        merged = [t for t in merged if t != "general"]
+    return merged or ["general"]
+
+
 def _mask_l2_pii_summary(content: str) -> str:
     """Scrub direct L2 PII before queuing into pending_memory_proposals."""
     text = _collapse_horizontal_whitespace((content or "").strip())
@@ -360,7 +434,13 @@ def _mask_l2_pii_summary(content: str) -> str:
         text = updated
     text = _POSTFIX_AMOUNT_RE.sub("[AMOUNT_REDACTED]", text)
     if _FINANCE_KEYWORD_CONTEXT_RE.search(raw_content):
-        text = _STANDALONE_FINANCE_AMOUNT_RE.sub("[AMOUNT_REDACTED]", text)
+        current_text = text
+        text = _STANDALONE_FINANCE_AMOUNT_RE.sub(
+            lambda m: m.group(0)
+            if _is_non_finance_standalone_match(current_text, m)
+            else "[AMOUNT_REDACTED]",
+            current_text,
+        )
     text = _CN_ORG_RE.sub("[ORG_REDACTED]", text)
     text = " ".join(text.split())
     return f"[L2 Redacted Pending Approval] {text}"[:260]
@@ -388,7 +468,11 @@ def _classify_sensitivity(content: str, category: str) -> str:
     ) or any(_is_valid_luhn(m.group(0)) for m in _CANDIDATE_CARD_RE.finditer(text))
     if _L3_PATTERN.search(text) or has_validated_l3_id or cat in ("secret", "credential", "vault"):
         return "L3"
-    if _L2_PATTERN.search(text) or cat in ("health", "finance", "private", "medical"):
+    if (
+        _L2_PATTERN.search(text)
+        or _has_unified_finance_signal(text)
+        or cat in ("health", "finance", "private", "medical")
+    ):
         return "L2"
     if _L1_PATTERN.search(text) or cat in ("preference", "preferences", "hobby", "lifestyle"):
         return "L1"
@@ -411,7 +495,7 @@ def _infer_scope_tags(content: str, category: str = "") -> list[str]:
         _add("health")
     if cat in ("dining", "diet", "food") or _DINING_SCOPE_RE.search(text):
         _add("dining")
-    if cat == "finance" or _FINANCE_SCOPE_RE.search(text):
+    if cat == "finance" or _FINANCE_SCOPE_RE.search(text) or _has_unified_finance_signal(text):
         _add("finance")
     if cat in ("identity", "name") or _IDENTITY_SCOPE_RE.search(text):
         _add("identity")
@@ -669,8 +753,9 @@ def _sync_to_canonical_db_detailed(
 
     host_attached, _port, _token = _is_host_bridge_attached()
     if tier == "L2" and host_attached:
+        merged_tags = _merge_canonical_tags(tags, _infer_scope_tags(content, category))
         return _delegate_l2_proposal_to_host_sync(
-            content, _normalize_canonical_category(category), tags=tags
+            content, _normalize_canonical_category(category), tags=merged_tags
         )
 
     db_path = _resolve_assistant_db()
@@ -938,8 +1023,9 @@ async def _sync_to_canonical_db_detailed_async(
 
     host_attached, _port, _token = _is_host_bridge_attached()
     if tier == "L2" and host_attached:
+        merged_tags = _merge_canonical_tags(tags, _infer_scope_tags(content, category))
         return await _delegate_l2_proposal_to_host_async(
-            content, _normalize_canonical_category(category), tags=tags
+            content, _normalize_canonical_category(category), tags=merged_tags
         )
 
     return _sync_to_canonical_db_detailed(

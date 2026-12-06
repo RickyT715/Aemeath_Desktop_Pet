@@ -3873,3 +3873,94 @@ def test_r11_cr_preservation_fullwidth_decimal_comma_and_exact_scope_parity(
     finally:
         settings.wpf_internal_token = orig_token
         settings.wpf_internal_port = orig_port
+
+
+def test_r12_unified_finance_classification_host_scope_delegation_and_non_year_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Astra R12 P0-01/P0-05/P0-06: unified finance classify+scope+mask across parenthesized
+    amounts (８．５, 8k, 8200k, 8万), attached-host delegation preserves inferred scopes
+    (e.g. ('OK', 'medical') -> tags=['health']), and non-amount / year-only phrases stay L0."""
+    import httpx
+
+    db_path = tmp_path / "assistant.db"
+    _init_canonical_db(db_path)
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts "
+        "USING fts5(memory_id UNINDEXED, content_text)"
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setenv("AEMEATH_DATA_DIR", str(tmp_path))
+
+    settings = get_settings()
+    orig_token = settings.wpf_internal_token
+    orig_port = settings.wpf_internal_port
+    host_posts: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "status": "queued",
+                "proposal_id": f"prop-r12-{len(host_posts)}",
+                "sensitivity_tier": "L2",
+                "is_encrypted": True,
+            }
+
+    def _fake_post(self: Any, url: str, **kwargs: Any) -> _FakeResp:
+        host_posts.append({"url": url, "json": kwargs.get("json")})
+        return _FakeResp()
+
+    try:
+        settings.wpf_internal_token = "r12-host-tok"
+        settings.wpf_internal_port = 18998
+        monkeypatch.setattr(httpx.Client, "post", _fake_post)
+
+        # 1. Parenthesized amounts classify L2/finance, delegate to host with finance tag
+        unified_inputs = (
+            "My pay is (previously ８．５)",
+            "My pay is (previously 8k)",
+            "My pay is (previously 8200k)",
+            "My pay is (previously 8万)",
+        )
+        for text in unified_inputs:
+            assert _classify_sensitivity(text, "facts") == "L2", text
+            assert _infer_scope_tags(text, "facts") == ["finance"], text
+            res = json.loads(save_memory.invoke({"content": text, "category": "facts"}))
+            assert res["status"] == "pending_confirmation", (text, res)
+            assert res["tier"] == "L2", (text, res)
+
+        assert len(host_posts) == 4
+        for post in host_posts:
+            assert "finance" in post["json"]["tags"]
+            assert "general" not in post["json"]["tags"]
+
+        # 2. ('OK', 'medical') delegates canonical category='fact' AND preserves tags=['health']!
+        med_res = json.loads(save_memory.invoke({"content": "OK", "category": "medical"}))
+        assert med_res["status"] == "pending_confirmation"
+        assert med_res["tier"] == "L2"
+        assert len(host_posts) == 5
+        med_payload = host_posts[-1]["json"]
+        assert med_payload["category"] == "fact"
+        assert med_payload["tags"] == ["health"]
+
+        conn = sqlite3.connect(str(db_path))
+        assert conn.execute("SELECT COUNT(*) FROM memory_items").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM memory_fts").fetchone()[0] == 0
+        conn.close()
+
+        # 3. Non-regression: non-amount & year-only phrases stay L0; preserve year with amount
+        assert _classify_sensitivity("My pay is fair", "facts") == "L0"
+        assert _classify_sensitivity("My pay is discussed in 2026", "facts") == "L0"
+        mixed = _mask_l2_pii_summary("My pay is discussed in 2026 (previously 8200)")
+        assert "2026" in mixed and "8200" not in mixed
+    finally:
+        settings.wpf_internal_token = orig_token
+        settings.wpf_internal_port = orig_port

@@ -602,7 +602,7 @@ public sealed partial class ContextCaptureService
     private static partial Regex PemPrivateKeyRegex();
 
     [GeneratedRegex(
-        @"-----BEGIN\s+[A-Z0-9 ]{0,32}PRIVATE\s+KEY-----(?:\r?\n(?:[ \t]{0,8}(?:Proc-Type|DEK-Info|Version|Comment)\s*:[^\r\n]{0,128}|[ \t]{0,8}[A-Za-z0-9+/=]{4,128}[ \t]{0,8}|[ \t]{0,16})(?=\r?\n|$)){0,256}",
+        @"-----BEGIN\s+[A-Z0-9 ]{0,32}PRIVATE\s+KEY-----(?:(?:\r?\n|\r)(?:[ \t]{0,8}(?:Proc-Type|DEK-Info|Version|Comment)\s*:[^\r\n]{0,128}|[ \t]{0,8}[A-Za-z0-9+/=]{4,128}[ \t]{0,8}|[ \t]{0,16})(?=\r?\n|\r|$)){0,256}",
         RegexOptions.Compiled | RegexOptions.IgnoreCase,
         matchTimeoutMilliseconds: 250)]
     private static partial Regex TruncatedPemPrivateKeyRegex();

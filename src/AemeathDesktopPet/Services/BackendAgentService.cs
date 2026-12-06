@@ -345,6 +345,16 @@ public class BackendAgentService : IChatService, IDisposable
         bool tainted = false)
     {
         var effectiveThreadId = !string.IsNullOrWhiteSpace(threadIdOverride) ? threadIdOverride.Trim() : _threadId;
+        var effectiveTainted = tainted
+            || screenshot is { Length: > 0 }
+            || ContextWindowManager.ContainsUntrustedProvenanceTag(message)
+            || (memoryContext != null && (
+                memoryContext.UserFacts.Any(ContextWindowManager.ContainsUntrustedProvenanceTag)
+                || memoryContext.Preferences.Any(ContextWindowManager.ContainsUntrustedProvenanceTag)
+                || memoryContext.UpcomingEvents.Any(ContextWindowManager.ContainsUntrustedProvenanceTag)
+                || memoryContext.RecentTopics.Any(ContextWindowManager.ContainsUntrustedProvenanceTag)
+                || memoryContext.Observations.Any(ContextWindowManager.ContainsUntrustedProvenanceTag)
+                || ContextWindowManager.ContainsUntrustedProvenanceTag(memoryContext.SessionSummary)));
         var stats = _getStats();
         var context = new Dictionary<string, object?>
         {
@@ -355,7 +365,7 @@ public class BackendAgentService : IChatService, IDisposable
             ["is_incognito"] = isIncognito,
             ["is_work_mode"] = isWorkMode,
             ["destination"] = destination,
-            ["tainted"] = tainted
+            ["tainted"] = effectiveTainted
         };
 
         if (memoryContext != null && !isWorkMode)
@@ -383,7 +393,7 @@ public class BackendAgentService : IChatService, IDisposable
                 is_incognito = isIncognito,
                 is_work_mode = isWorkMode,
                 destination,
-                tainted,
+                tainted = effectiveTainted,
                 context,
                 screenshot = Convert.ToBase64String(screenshot)
             };
@@ -396,7 +406,7 @@ public class BackendAgentService : IChatService, IDisposable
             is_incognito = isIncognito,
             is_work_mode = isWorkMode,
             destination,
-            tainted,
+            tainted = effectiveTainted,
             context
         };
     }

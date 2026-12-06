@@ -254,6 +254,43 @@ public static class PrivacySensitivityClassifier
         return false;
     }
 
+    internal static bool HasUnifiedFinanceSignal(string normalized)
+    {
+        if (string.IsNullOrEmpty(normalized))
+            return false;
+        if (L2FinanceRegex.IsMatch(normalized))
+            return true;
+
+        var unifiedLines = normalized.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').Split('\n');
+        var paragraph = new System.Text.StringBuilder();
+        foreach (var line in unifiedLines)
+        {
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                if (paragraph.Length > 0)
+                {
+                    var p = paragraph.ToString();
+                    if (ReversiblePseudonymizer.HasFinanceKeywordContext(p)
+                        && ReversiblePseudonymizer.HasFinanceAmount(p))
+                        return true;
+                    paragraph.Clear();
+                }
+                continue;
+            }
+            if (paragraph.Length > 0)
+                paragraph.Append('\n');
+            paragraph.Append(line);
+        }
+        if (paragraph.Length > 0)
+        {
+            var p = paragraph.ToString();
+            if (ReversiblePseudonymizer.HasFinanceKeywordContext(p)
+                && ReversiblePseudonymizer.HasFinanceAmount(p))
+                return true;
+        }
+        return false;
+    }
+
     public static PrivacyClassificationResult Classify(
         string content,
         string? category = null,
@@ -271,7 +308,7 @@ public static class PrivacySensitivityClassifier
             autoTier = MemorySensitivityTier.L3_VaultSecret;
         }
         else if (L2HealthRegex.IsMatch(text)
-                 || L2FinanceRegex.IsMatch(text)
+                 || HasUnifiedFinanceSignal(text)
                  || L2AddressContactRegex.IsMatch(text)
                  || L2RelationshipIdentityRegex.IsMatch(text)
                  || cat is "health" or "finance" or "private" or "medical")
@@ -337,21 +374,7 @@ public static class PrivacySensitivityClassifier
         var safeCls = Classify(redactedContent, category, explicitTier);
         var mergedTier = (MemorySensitivityTier)Math.Max((int)rawCls.Tier, (int)safeCls.Tier);
 
-        var mergedScopes = new List<string>();
-        foreach (var s in rawCls.Scopes)
-        {
-            if (!mergedScopes.Contains(s, StringComparer.OrdinalIgnoreCase))
-                mergedScopes.Add(s);
-        }
-        foreach (var s in safeCls.Scopes)
-        {
-            if (!mergedScopes.Contains(s, StringComparer.OrdinalIgnoreCase))
-                mergedScopes.Add(s);
-        }
-        if (mergedScopes.Count > 1)
-            mergedScopes.RemoveAll(s => string.Equals(s, "general", StringComparison.OrdinalIgnoreCase));
-        if (mergedScopes.Count == 0)
-            mergedScopes.Add("general");
+        var mergedScopes = UnionCanonicalScopes(rawCls.Scopes, safeCls.Scopes);
 
         var cat = (category ?? "").Trim().ToLowerInvariant();
         var sceneKey = DetermineSceneKey(mergedTier, mergedScopes, cat);
@@ -417,6 +440,32 @@ public static class PrivacySensitivityClassifier
         return result;
     }
 
+    /// <summary>
+    /// V8.1.1 Round 12: Unions two canonical scope lists, dropping "general" whenever any specific
+    /// canonical scope is present (so caller ["general"] can never erase inferred ["finance"]/["health"]).
+    /// </summary>
+    public static List<string> UnionCanonicalScopes(
+        IEnumerable<string>? first,
+        IEnumerable<string>? second)
+    {
+        var merged = new List<string>();
+        foreach (var s in FilterCanonicalScopes(first))
+        {
+            if (!merged.Contains(s, StringComparer.OrdinalIgnoreCase))
+                merged.Add(s);
+        }
+        foreach (var s in FilterCanonicalScopes(second))
+        {
+            if (!merged.Contains(s, StringComparer.OrdinalIgnoreCase))
+                merged.Add(s);
+        }
+        if (merged.Count > 1)
+            merged.RemoveAll(s => string.Equals(s, "general", StringComparison.OrdinalIgnoreCase));
+        if (merged.Count == 0)
+            merged.Add("general");
+        return merged;
+    }
+
     public static List<string> InferScopes(string text, string? category = null)
     {
         var normalized = CollapseHorizontalWhitespace(text ?? "");
@@ -434,7 +483,7 @@ public static class PrivacySensitivityClassifier
             Add("dining");
         if (L2HealthRegex.IsMatch(normalized) || HealthScopeSupplementalRegex.IsMatch(normalized) || cat is "health" or "medical")
             Add("health");
-        if (L2FinanceRegex.IsMatch(normalized) || cat is "finance")
+        if (HasUnifiedFinanceSignal(normalized) || cat is "finance")
             Add("finance");
         if (L2RelationshipIdentityRegex.IsMatch(normalized) || cat is "relationship")
             Add("relationship");

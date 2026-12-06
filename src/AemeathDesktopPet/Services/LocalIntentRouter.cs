@@ -1066,9 +1066,8 @@ public sealed partial class AssistantCoordinator
         var turnContainsUntrusted = (attachments is { Count: > 0 })
             || (ragHits is { Count: > 0 })
             || (screenshotBytes is { Length: > 0 })
-            || userQuestion.Contains("<untrusted_data", StringComparison.OrdinalIgnoreCase)
-            || userQuestion.Contains("[Source: MCP", StringComparison.OrdinalIgnoreCase)
-            || userQuestion.Contains("[Source: Web", StringComparison.OrdinalIgnoreCase);
+            || ContextWindowManager.ContainsUntrustedSourceMarker(userQuestion)
+            || ContextWindowManager.ContainsUntrustedSourceMarker(memBlock.PromptMarkdown);
 
         if (_contextWindow != null)
         {
@@ -1086,7 +1085,9 @@ public sealed partial class AssistantCoordinator
             promptToSend = prepared.CurrentTurnPrompt;
             stablePrefix = prepared.StableSystemPrefix;
             budget = prepared.Budget;
-            turnContainsUntrusted = turnContainsUntrusted || prepared.TurnContainsUntrustedData;
+            turnContainsUntrusted = turnContainsUntrusted
+                || prepared.TurnContainsUntrustedData
+                || ContextWindowManager.ContainsUntrustedProvenanceTag(prepared.CurrentTurnPrompt);
         }
         else
         {
@@ -1111,6 +1112,9 @@ public sealed partial class AssistantCoordinator
                 promptToSend = $"{memBlock.PromptMarkdown}\n\n{promptToSend}";
             else
                 promptToSend = AppendCanonicalMemoryPrompt(promptToSend, isWorkMode);
+
+            if (!turnContainsUntrusted && ContextWindowManager.ContainsUntrustedProvenanceTag(promptToSend))
+                turnContainsUntrusted = true;
         }
 
         var sw = System.Diagnostics.Stopwatch.StartNew();

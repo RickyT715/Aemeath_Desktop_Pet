@@ -650,8 +650,10 @@ public sealed class AssistantDatabase : IDisposable
             while (reader.Read())
             {
                 var rawSummary = reader.GetString(1);
+                var rowCategory = reader.GetString(2);
                 var parsedRowScopes = PrivacySensitivityClassifier.ParseScopeTags(reader.GetString(3));
-                var cleanSummary = RescrubLegacyEncryptedSummary(rawSummary, parsedRowScopes);
+                var mergedRowScopes = MergeLegacyEncryptedScopes(rawSummary, rowCategory, parsedRowScopes);
+                var cleanSummary = RescrubLegacyEncryptedSummary(rawSummary, mergedRowScopes);
                 var entitiesJson = string.IsNullOrWhiteSpace(cleanSummary)
                     ? "[]"
                     : JsonSerializer.Serialize(CanonicalMemoryManager.ExtractEntities(cleanSummary));
@@ -659,8 +661,8 @@ public sealed class AssistantDatabase : IDisposable
                     reader.GetString(0),
                     cleanSummary,
                     entitiesJson,
-                    reader.GetString(2),
-                    reader.GetString(3),
+                    rowCategory,
+                    PrivacySensitivityClassifier.SerializeScopeTags(mergedRowScopes),
                     reader.GetString(4),
                     reader.GetString(5),
                     reader.GetString(6)));
@@ -766,6 +768,33 @@ public sealed class AssistantDatabase : IDisposable
         @"^(?:\s*\[(?<tags>[^\]\r\n]{1,1024})(?:\]|$)){1,8}",
         RegexOptions.Compiled | RegexOptions.CultureInvariant,
         TimeSpan.FromMilliseconds(250));
+
+    internal static List<string> MergeLegacyEncryptedScopes(
+        string rawSummary,
+        string? category,
+        IEnumerable<string>? existingScopes)
+    {
+        var bracketScopes = new List<string>();
+        var text = (rawSummary ?? "").Trim();
+        var leadingMatch = V10LeadingScopeBracketRegex.Match(text);
+        if (leadingMatch.Success)
+        {
+            foreach (Capture cap in leadingMatch.Groups["tags"].Captures)
+            {
+                var rawTags = cap.Value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                foreach (var valid in PrivacySensitivityClassifier.FilterCanonicalScopes(rawTags))
+                {
+                    if (!bracketScopes.Contains(valid, StringComparer.OrdinalIgnoreCase))
+                        bracketScopes.Add(valid);
+                }
+            }
+            text = text[leadingMatch.Length..].TrimStart();
+        }
+
+        var inferred = PrivacySensitivityClassifier.InferScopes(text, category);
+        var merged = PrivacySensitivityClassifier.UnionCanonicalScopes(existingScopes, bracketScopes);
+        return PrivacySensitivityClassifier.UnionCanonicalScopes(merged, inferred);
+    }
 
     internal static string RescrubLegacyEncryptedSummary(string rawSummary, IReadOnlyList<string>? knownScopes = null)
     {

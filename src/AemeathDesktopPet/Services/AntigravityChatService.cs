@@ -4,6 +4,7 @@ using System.Net.Http;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading.Channels;
 using AemeathDesktopPet.Models;
 
@@ -125,9 +126,10 @@ public sealed class AntigravityChatService : IChatService, IDisposable
         string? threadTitle = null,
         string? preparedCurrentTurnPrompt = null)
     {
-        var (safeUserMessageRaw, userRedacted) = ContextCaptureService.RedactSensitiveText((userMessage ?? "").Trim());
-        var safeUserMessage = ContextWindowManager.SanitizeUntrustedDelimiters(safeUserMessageRaw);
-        var totalRedacted = userRedacted;
+        var rawUserMessage = (userMessage ?? "").Trim();
+        var totalRedacted = 0;
+        var turnPseudonymMap = new PseudonymMap();
+        var safeUserMessage = ScrubSegment(rawUserMessage, turnPseudonymMap, scrubAsCloudHistory: false, ref totalRedacted);
         var hasUntrusted = false;
         var turnNonce = ContextWindowManager.GenerateSpotlightingNonce();
 
@@ -171,8 +173,11 @@ public sealed class AntigravityChatService : IChatService, IDisposable
         if (!string.IsNullOrWhiteSpace(preparedCurrentTurnPrompt))
         {
             hasUntrusted = attCount > 0 || ragCount > 0 || preparedCurrentTurnPrompt.Contains("<untrusted_data", StringComparison.OrdinalIgnoreCase);
-            var (safePrepared, prepRedacted) = ContextCaptureService.RedactSensitiveText(preparedCurrentTurnPrompt);
-            totalRedacted += prepRedacted;
+            var safePrepared = ScrubPreservingSpotlightingEnvelopes(
+                preparedCurrentTurnPrompt,
+                turnPseudonymMap,
+                scrubAsCloudHistory: false,
+                ref totalRedacted);
             ctx.AppendLine("## Current Turn Context (Spotlighting Nonce-Protected)");
             ctx.AppendLine(safePrepared.Trim());
             ctx.AppendLine();
@@ -217,18 +222,21 @@ public sealed class AntigravityChatService : IChatService, IDisposable
         var historyCount = 0;
         if (windowedHistory is { Count: > 0 })
         {
+            var historyMap = new PseudonymMap();
             ctx.AppendLine("## Conversation History");
             foreach (var msg in windowedHistory)
             {
                 if (string.IsNullOrWhiteSpace(msg.Content))
                     continue;
-                var (_, count) = ContextCaptureService.RedactSensitiveText(msg.Content);
-                totalRedacted += count;
-                // V8.1.1 Round 11 P0-02: Pass RAW msg.Content so ScrubTextForCloudHistory preserves
-                // finance keyword context before generic phone redaction replaces 10-digit amounts.
-                var scrubbedHistory = ContextWindowManager.ScrubTextForCloudHistory(msg.Content, isWorkMode: false);
+                // V8.1.1 Round 11/12 P0-02 & P1-05: Preserve legitimate Spotlighting envelopes
+                // (e.g. conversation_compaction_summary) while scrubbing & neutralizing their inner body.
+                var scrubbedHistory = ScrubPreservingSpotlightingEnvelopes(
+                    msg.Content,
+                    historyMap,
+                    scrubAsCloudHistory: true,
+                    ref totalRedacted);
                 var role = string.IsNullOrWhiteSpace(msg.Role) ? "user" : msg.Role.Trim().ToLowerInvariant();
-                ctx.AppendLine($"[{role}]: {ContextWindowManager.SanitizeUntrustedDelimiters(scrubbedHistory)}");
+                ctx.AppendLine($"[{role}]: {scrubbedHistory}");
                 historyCount++;
             }
             ctx.AppendLine();
@@ -1019,12 +1027,79 @@ public sealed class AntigravityChatService : IChatService, IDisposable
             ProjectId: projectId);
     }
 
+    private static readonly Regex LegitimateUntrustedEnvelopeRegex = new(
+        @"(?<open><untrusted_data\s+kind=""(?<kind>recalled_memory|desktop_context|local_knowledge_rag|local_knowledge_base|conversation_compaction_summary)""\s+nonce=""(?<nonce>[0-9a-f]{16})"">)\r?\n(?<body>[\s\S]*?)\r?\n(?<close></untrusted_data>)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant,
+        TimeSpan.FromMilliseconds(250));
+
+    private static string ScrubSegment(string segment, PseudonymMap map, bool scrubAsCloudHistory, ref int totalRedacted)
+    {
+        if (string.IsNullOrEmpty(segment))
+            return "";
+
+        if (scrubAsCloudHistory)
+        {
+            var (_, redCount) = ContextCaptureService.RedactSensitiveText(segment);
+            totalRedacted += redCount;
+            var scrubbed = ContextWindowManager.ScrubTextForCloudHistory(segment, isWorkMode: false, map);
+            if (!string.Equals(scrubbed, segment, StringComparison.Ordinal))
+                totalRedacted++;
+            return ContextWindowManager.SanitizeUntrustedDelimiters(scrubbed);
+        }
+
+        var rawHasFinance = ReversiblePseudonymizer.HasFinanceKeywordContext(segment);
+        var (redacted, count) = ContextCaptureService.RedactSensitiveText(segment);
+        totalRedacted += count;
+        var pseudo = ReversiblePseudonymizer.Pseudonymize(redacted, map, forceFinanceContext: rawHasFinance);
+        if (!string.Equals(pseudo, redacted, StringComparison.Ordinal))
+            totalRedacted++;
+        return ContextWindowManager.SanitizeUntrustedDelimiters(pseudo);
+    }
+
+    private static string ScrubPreservingSpotlightingEnvelopes(
+        string text,
+        PseudonymMap map,
+        bool scrubAsCloudHistory,
+        ref int totalRedacted)
+    {
+        if (string.IsNullOrEmpty(text))
+            return "";
+
+        var matches = LegitimateUntrustedEnvelopeRegex.Matches(text);
+        if (matches.Count == 0)
+            return ScrubSegment(text, map, scrubAsCloudHistory, ref totalRedacted);
+
+        var sb = new StringBuilder(text.Length);
+        var cursor = 0;
+        foreach (Match m in matches)
+        {
+            if (m.Index > cursor)
+                sb.Append(ScrubSegment(text[cursor..m.Index], map, scrubAsCloudHistory, ref totalRedacted));
+
+            var open = m.Groups["open"].Value;
+            var body = m.Groups["body"].Value;
+            var close = m.Groups["close"].Value;
+            var safeBody = ScrubSegment(body, map, scrubAsCloudHistory, ref totalRedacted);
+            sb.Append(open);
+            sb.Append('\n');
+            sb.Append(safeBody);
+            sb.Append('\n');
+            sb.Append(close);
+            cursor = m.Index + m.Length;
+        }
+
+        if (cursor < text.Length)
+            sb.Append(ScrubSegment(text[cursor..], map, scrubAsCloudHistory, ref totalRedacted));
+
+        return sb.ToString();
+    }
+
     private static string ScrubOutboundBlock(string block, ref int totalRedacted)
     {
         if (string.IsNullOrEmpty(block))
             return "";
 
-        // V8.1.1 B5 & Round 9/10/11 P0-02:
+        // V8.1.1 B5 & Round 9/10/11/12 P0-02:
         // 1. Strip ONLY multi-line PEM private keys BEFORE line splitting so raw non-PEM lines
         //    keep full L2/L3 classification & finance context (e.g. 10-digit amounts not prematurely
         //    turned into [REDACTED_PHONE]).
@@ -1033,7 +1108,7 @@ public sealed class AntigravityChatService : IChatService, IDisposable
         //    intervening lines like "(previously\n8200)" until a blank line, while preserving
         //    non-numeric benign lines like "Normal coding tip: use async/await.").
         // 3. Pseudonymize & scrub surviving lines with pre-redaction finance context preserved.
-        var normalized = block.Replace("\r\n", "\n");
+        var normalized = block.Replace("\r\n", "\n").Replace('\r', '\n');
         var (pemStripped, pemCount) = ContextCaptureService.RedactPemBlocks(normalized);
         totalRedacted += pemCount;
 

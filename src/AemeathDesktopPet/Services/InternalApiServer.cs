@@ -488,7 +488,7 @@ public class InternalApiServer : IDisposable
                 }, JsonOpts));
             }
 
-            var effectiveScopes = scopes.Count > 0 ? scopes : cls.Scopes;
+            var effectiveScopes = PrivacySensitivityClassifier.UnionCanonicalScopes(scopes, cls.Scopes);
             var proposal = _memory.QueuePendingProposal(
                 proposedContent: rawContent,
                 category: category,

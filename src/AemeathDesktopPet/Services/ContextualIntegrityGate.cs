@@ -116,6 +116,49 @@ public static class ReversiblePseudonymizer
         RegexOptions.Compiled,
         RegexMatchTimeout);
 
+    private static readonly Regex StandaloneYearPrefixRegex = new(
+        @"(?i)(?:\b(?:in|year|since|until|during|circa)\b[ \t]{1,3})$",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
+
+    private static readonly Regex StandaloneNonFinanceLabelPrefixRegex = new(
+        @"(?i)(?:\b(?:room|rm\.?|floor|suite|apt\.?|unit|building|bldg\.?|port|line|step|chapter|section|version|ver\.?|issue|pr)\b[ \t]{1,3})$",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
+
+    private static readonly Regex FourDigitYearRegex = new(
+        @"^(?:19|20)\d{2}$",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
+
+    private static readonly Regex FinanceShorthandUnitTailRegex = new(
+        @"(?:[kKmMwW]|万|千)$",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
+
+    internal static bool IsNonFinanceStandaloneMatch(string norm, Match m)
+    {
+        var prefixStart = Math.Max(0, m.Index - 24);
+        var prefix = norm[prefixStart..m.Index];
+        var suffixStart = m.Index + m.Length;
+        var suffixLen = Math.Min(4, norm.Length - suffixStart);
+        var suffix = suffixLen > 0 ? norm.Substring(suffixStart, suffixLen) : "";
+
+        if (FourDigitYearRegex.IsMatch(m.Value)
+            && (StandaloneYearPrefixRegex.IsMatch(prefix) || suffix.StartsWith('年')))
+        {
+            return true;
+        }
+
+        if (!FinanceShorthandUnitTailRegex.IsMatch(m.Value)
+            && StandaloneNonFinanceLabelPrefixRegex.IsMatch(prefix))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
     internal static bool HasFinanceKeywordContext(string? text)
     {
         if (string.IsNullOrWhiteSpace(text))
@@ -123,15 +166,31 @@ public static class ReversiblePseudonymizer
         return FinanceKeywordContextRegex.IsMatch(PrivacySensitivityClassifier.CollapseHorizontalWhitespace(text));
     }
 
-    internal static bool HasFinanceContinuationAmount(string? text)
+    internal static bool HasStandaloneFinanceAmount(string? text)
     {
         if (string.IsNullOrWhiteSpace(text))
             return false;
         var norm = PrivacySensitivityClassifier.CollapseHorizontalWhitespace(text);
-        return StandaloneFinanceAmountRegex.IsMatch(norm)
-            || PrefixAmountRegex.IsMatch(norm)
-            || PostfixAmountRegex.IsMatch(norm);
+        foreach (Match m in StandaloneFinanceAmountRegex.Matches(norm))
+        {
+            if (!IsNonFinanceStandaloneMatch(norm, m))
+                return true;
+        }
+        return false;
     }
+
+    internal static bool HasFinanceAmount(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return false;
+        var norm = PrivacySensitivityClassifier.CollapseHorizontalWhitespace(text);
+        return PrefixAmountRegex.IsMatch(norm)
+            || PostfixAmountRegex.IsMatch(norm)
+            || HasStandaloneFinanceAmount(norm);
+    }
+
+    internal static bool HasFinanceContinuationAmount(string? text)
+        => HasFinanceAmount(text);
 
     // Specific hospital / bank / company proper nouns
     private static readonly Regex CnOrgRegex = new(
@@ -181,7 +240,11 @@ public static class ReversiblePseudonymizer
         text = PostfixAmountRegex.Replace(text, m => map.GetOrCreatePlaceholder("AMOUNT", m.Value));
         if (forceFinanceContext || FinanceKeywordContextRegex.IsMatch(normalizedPlaintext))
         {
-            text = StandaloneFinanceAmountRegex.Replace(text, m => map.GetOrCreatePlaceholder("AMOUNT", m.Value));
+            var currentText = text;
+            text = StandaloneFinanceAmountRegex.Replace(currentText, m =>
+                IsNonFinanceStandaloneMatch(currentText, m)
+                    ? m.Value
+                    : map.GetOrCreatePlaceholder("AMOUNT", m.Value));
         }
         text = CnOrgRegex.Replace(text, m => map.GetOrCreatePlaceholder("ORG", m.Value));
 

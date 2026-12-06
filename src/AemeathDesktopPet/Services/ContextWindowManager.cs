@@ -235,7 +235,13 @@ public sealed class ContextWindowManager
         var combinedMemoryBlock = MergeMemoryBlocks(pinnedTurnBlock, dynamicMemoryBlock);
 
         var offloadedCount = 0;
-        var turnContainsUntrusted = (attachments is { Count: > 0 }) || (ragHits is { Count: > 0 });
+        // V8.1.1 Round 12 NEW-2: Also taint turns when recalled/pinned memory or user input carries
+        // untrusted provenance markers (e.g. [Source: Web], [Source: MCP], [Source: Tool]) without
+        // falsely tainting clean normal memories wrapped in <untrusted_data kind="recalled_memory">.
+        var turnContainsUntrusted = (attachments is { Count: > 0 })
+            || (ragHits is { Count: > 0 })
+            || ContainsUntrustedSourceMarker(combinedMemoryBlock)
+            || ContainsUntrustedSourceMarker(userInput);
         var currentTurnPrompt = BuildDynamicTurnTail(
             threadId ?? "ephemeral",
             userInput ?? "",
@@ -304,6 +310,8 @@ public sealed class ContextWindowManager
         if (summaryMessage != null)
             finalHistory.Add(summaryMessage);
         finalHistory.AddRange(maskedHistory);
+        if (!turnContainsUntrusted && finalHistory.Any(m => ContainsUntrustedProvenanceTag(m.Content)))
+            turnContainsUntrusted = true;
 
         // Hard safety trim if a single small-context model (e.g. 8K Ollama) still exceeds 95% budget
         var hardMax = (int)(profile.EffectiveBudgetTokens * 0.95);
@@ -735,6 +743,28 @@ public sealed class ContextWindowManager
         if (!string.IsNullOrEmpty(effectiveNonce))
             safeBody = safeBody.Replace(effectiveNonce, "[nonce_scrubbed]", StringComparison.OrdinalIgnoreCase);
         return $"<untrusted_data kind=\"{kind}\" nonce=\"{effectiveNonce}\">\n{safeBody}\n</untrusted_data>";
+    }
+
+    /// <summary>
+    /// V8.1.1 Round 12 NEW-2: Detects external untrusted provenance markers ([Source: Web],
+    /// [Source: MCP], [Source: Tool], [Source: Attachment]) inside recalled memory, history, or prompts.
+    /// </summary>
+    public static bool ContainsUntrustedProvenanceTag(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return false;
+        return text.Contains("[Source: Web", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("[Source: MCP", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("[Source: Tool", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("[Source: Attachment", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool ContainsUntrustedSourceMarker(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return false;
+        return ContainsUntrustedProvenanceTag(text)
+            || text.Contains("<untrusted_data", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>

@@ -1236,10 +1236,11 @@ public sealed partial class CanonicalMemoryManager
             return null;
         }
 
-        // V8.1.1 B6 & Round 3: Restrict proposal scopes AND category strictly to canonical allowlists
-        // so free-text tags/categories can never leak PII into plaintext `category`, `scope_tags`, or `search_summary`!
+        // V8.1.1 B6 & Round 3/12: Restrict proposal scopes AND category strictly to canonical allowlists
+        // and union caller scopes with inferred scopes (dropping "general" when specific scopes exist)
+        // so caller ["general"] can never erase inferred ["finance"]/["health"]!
         var sanitizedScopes = PrivacySensitivityClassifier.FilterCanonicalScopes(scopes);
-        var resolvedScopes = sanitizedScopes.Count > 0 ? sanitizedScopes : classification.Scopes;
+        var resolvedScopes = PrivacySensitivityClassifier.UnionCanonicalScopes(sanitizedScopes, classification.Scopes);
         var canonicalCategory = PrivacySensitivityClassifier.NormalizeCanonicalCategory(category);
         var resolvedKind = string.IsNullOrWhiteSpace(proposalKind) ? "sensitive_l2" : proposalKind.Trim();
         var proposal = new PendingMemoryProposal

@@ -623,16 +623,25 @@ public sealed class CrossDeviceSyncService
         {
             if (!remote.IsEncrypted)
             {
-                // V8.1.1 Round 4 P0-09: ALWAYS regenerate local SearchSummary from decrypted plaintext Content
-                // using the current strengthened redactor — NEVER trust a remote peer's SearchSummary verbatim!
-                var summary = ReversiblePseudonymizer.BuildSafeSearchSummary(remote.Content, canonicalScopes);
+                // V8.1.1 Round 4/12 P0-09: ALWAYS regenerate local SearchSummary & upgrade canonical scopes
+                // from decrypted plaintext Content using the current strengthened classifier/redactor!
+                var rawHasFinance = ReversiblePseudonymizer.HasFinanceKeywordContext(remote.Content);
+                var mergedPlainScopes = PrivacySensitivityClassifier.UnionCanonicalScopes(
+                    canonicalScopes,
+                    PrivacySensitivityClassifier.InferScopes(remote.Content, remote.Category));
+                var summary = ReversiblePseudonymizer.BuildSafeSearchSummary(
+                    remote.Content,
+                    mergedPlainScopes,
+                    forceFinanceContext: rawHasFinance);
                 var encrypted = _memoryCrypto.PrepareForEncryptedStorage(remote, summary);
-                encrypted.ScopeTagsJson = remote.ScopeTagsJson;
+                encrypted.ScopeTagsJson = PrivacySensitivityClassifier.SerializeScopeTags(mergedPlainScopes);
                 encrypted.EntitiesJson = JsonSerializer.Serialize(CanonicalMemoryManager.ExtractEntities(summary));
                 return encrypted;
             }
 
-            var cleanSummary = AssistantDatabase.RescrubLegacyEncryptedSummary(remote.SearchSummary ?? "", canonicalScopes);
+            var mergedScopes = AssistantDatabase.MergeLegacyEncryptedScopes(remote.SearchSummary ?? "", remote.Category, canonicalScopes);
+            remote.ScopeTagsJson = PrivacySensitivityClassifier.SerializeScopeTags(mergedScopes);
+            var cleanSummary = AssistantDatabase.RescrubLegacyEncryptedSummary(remote.SearchSummary ?? "", mergedScopes);
             remote.SearchSummary = cleanSummary;
             remote.EntitiesJson = string.IsNullOrWhiteSpace(cleanSummary)
                 ? "[]"
@@ -642,7 +651,9 @@ public sealed class CrossDeviceSyncService
 
         if (remote.IsEncrypted)
         {
-            var cleanSummary = AssistantDatabase.RescrubLegacyEncryptedSummary(remote.SearchSummary ?? "", canonicalScopes);
+            var mergedScopes = AssistantDatabase.MergeLegacyEncryptedScopes(remote.SearchSummary ?? "", remote.Category, canonicalScopes);
+            remote.ScopeTagsJson = PrivacySensitivityClassifier.SerializeScopeTags(mergedScopes);
+            var cleanSummary = AssistantDatabase.RescrubLegacyEncryptedSummary(remote.SearchSummary ?? "", mergedScopes);
             remote.SearchSummary = cleanSummary;
             remote.EntitiesJson = string.IsNullOrWhiteSpace(cleanSummary)
                 ? "[]"
