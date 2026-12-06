@@ -212,6 +212,12 @@ public sealed class CrossDeviceSyncService
                         ? PlanConversationMergeOps(payload.Threads, payload.Messages)
                         : (new List<ConversationThreadRecord>(), new List<ConversationMessageRecord>());
 
+                    // V8.1.1: Write scratch notes BEFORE advancing the peer sequence cursor so a file-write
+                    // failure never skips the packet permanently!
+                    var noteChg = sc.SyncNotes
+                        ? MergeScratchNotes(payload.ScratchNotes, sourceWasEncrypted: envelope.Encrypted)
+                        : 0;
+
                     var (mChg, rChg, tChg, msgChg) = _db.ApplySyncPeerImportAtomic(
                         peerCursorKey,
                         envelope.Seq,
@@ -225,9 +231,8 @@ public sealed class CrossDeviceSyncService
                     impRem += rChg;
                     impThreads += tChg;
                     impMsgs += msgChg;
+                    impNotes += noteChg;
 
-                    if (sc.SyncNotes)
-                        impNotes += MergeScratchNotes(payload.ScratchNotes, sourceWasEncrypted: envelope.Encrypted);
                     if (sc.SyncPersona && payload.Persona != null && (!sc.EncryptPayload || envelope.Encrypted))
                         personaUpdated |= MergePersona(payload.Persona);
                 }
@@ -318,6 +323,15 @@ public sealed class CrossDeviceSyncService
                 }
                 else
                 {
+                    // V8.1.1 B1 Defense in Depth: in plain sync, ALWAYS re-classify plaintext content
+                    // and refuse to export anything above L0_General even if a legacy/external writer
+                    // mislabeled an L1/L2/L3 row as L0!
+                    if (!sc.EncryptPayload)
+                    {
+                        var liveTier = PrivacySensitivityClassifier.Classify(item.Content, item.Category, explicitTier: null).Tier;
+                        if (liveTier != MemorySensitivityTier.L0_General)
+                            continue;
+                    }
                     payload.Memories.Add(CloneForSync(item, item.Content, clearLocalCipher: true));
                 }
             }
@@ -546,6 +560,15 @@ public sealed class CrossDeviceSyncService
             var localUtc = NormalizeUtc(local.UpdatedAtUtc);
             if (remoteUtc > localUtc || (remoteUtc == localUtc && remote.Revision > local.Revision))
             {
+                // V8.1.1 P1-04: Guarantee monotonic revision bump when overwriting an existing memory's
+                // content/summary/status so concurrent vector workers targeting the old revision abort cleanly!
+                var changed = !string.Equals(local.Content ?? "", preparedRemote.Content ?? "", StringComparison.Ordinal)
+                              || !string.Equals(local.SearchSummary ?? "", preparedRemote.SearchSummary ?? "", StringComparison.Ordinal)
+                              || !string.Equals(local.Status ?? "", preparedRemote.Status ?? "", StringComparison.OrdinalIgnoreCase)
+                              || !string.Equals(local.SensitivityTier ?? "", preparedRemote.SensitivityTier ?? "", StringComparison.OrdinalIgnoreCase);
+                if (changed && preparedRemote.Revision <= local.Revision)
+                    preparedRemote.Revision = Math.Max(local.Revision, preparedRemote.Revision) + 1;
+
                 ops.Add((preparedRemote, IsForgetAction: false, PreventRelearn: remote.PreventRelearn));
                 localById[remote.Id] = preparedRemote;
             }
@@ -640,9 +663,8 @@ public sealed class CrossDeviceSyncService
         var msgOps = new List<ConversationMessageRecord>();
         var localThreads = _db.ListConversationThreads(limit: 500)
             .ToDictionary(t => t.Id, StringComparer.Ordinal);
-        var incognitoIds = new HashSet<string>(
-            localThreads.Values.Where(t => t.IsIncognito).Select(t => t.Id),
-            StringComparer.Ordinal);
+        // V8.1.1 P0-06: Load ALL incognito thread IDs (no 500-row cap!) so large histories never miss one
+        var incognitoIds = _db.ListAllIncognitoThreadIds();
 
         if (threads != null && threads.Count > 0)
         {

@@ -1193,7 +1193,10 @@ public sealed partial class CanonicalMemoryManager
             return null;
         }
 
-        var resolvedScopes = scopes is { Count: > 0 } ? scopes : classification.Scopes;
+        // V8.1.1 B6: Restrict proposal scopes strictly to canonical domain allowlist so free-text
+        // tags can never leak PII into plaintext `scope_tags` or `search_summary`!
+        var sanitizedScopes = PrivacySensitivityClassifier.FilterCanonicalScopes(scopes);
+        var resolvedScopes = sanitizedScopes.Count > 0 ? sanitizedScopes : classification.Scopes;
         var resolvedKind = string.IsNullOrWhiteSpace(proposalKind) ? "sensitive_l2" : proposalKind.Trim();
         var proposal = new PendingMemoryProposal
         {
@@ -1471,9 +1474,10 @@ public sealed partial class CanonicalMemoryManager
 
         try
         {
+            // V8.1.1 B6: Disable auto-redirects on WPF -> Sidecar loopback HTTP client
             using var http = _httpHandler != null
                 ? new HttpClient(_httpHandler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(5) }
-                : new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+                : new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }, disposeHandler: true) { Timeout = TimeSpan.FromSeconds(5) };
 
             // V8.1.1 P0-10: Host -> Sidecar delete NEVER sends plaintext content/query — memory_id (+ optional content_hash) only!
             object body = string.IsNullOrWhiteSpace(contentHash)

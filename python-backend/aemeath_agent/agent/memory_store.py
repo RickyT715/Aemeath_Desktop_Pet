@@ -135,8 +135,23 @@ class JsonPersistentStore(InMemoryStore):
         self._flush()
 
     def delete(self, namespace: tuple[str, ...], key: str) -> None:
+        key_str = str(key)
+        ns_data = self._data.get(namespace)
+        had_item = ns_data is not None and key_str in ns_data
+        previous_item = ns_data[key_str] if had_item else None
+        ns_vectors = getattr(self, "_vectors", {}).get(namespace)
+        had_vector = ns_vectors is not None and key_str in ns_vectors
+        previous_vector = ns_vectors[key_str] if had_vector else None
+
         super().delete(namespace, key)
-        self._flush(strict=True)
+        try:
+            self._flush(strict=True)
+        except Exception:
+            if had_item and previous_item is not None:
+                self._data[namespace][key_str] = previous_item
+            if had_vector and previous_vector is not None:
+                self._vectors[namespace][key_str] = previous_vector
+            raise
 
 
 # ---------------------------------------------------------------------------

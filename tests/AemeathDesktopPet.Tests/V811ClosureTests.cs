@@ -99,6 +99,31 @@ public sealed class V811ClosureTests : IDisposable
         public VaultHealthStatus GetHealth() => new(true, _map.Count, ":memory:", null);
     }
 
+    private static string DecodeAllJsonStrings(string json)
+    {
+        var sb = new StringBuilder();
+        using var doc = JsonDocument.Parse(json);
+        void Walk(JsonElement el)
+        {
+            switch (el.ValueKind)
+            {
+                case JsonValueKind.String:
+                    sb.AppendLine(el.GetString());
+                    break;
+                case JsonValueKind.Object:
+                    foreach (var prop in el.EnumerateObject())
+                        Walk(prop.Value);
+                    break;
+                case JsonValueKind.Array:
+                    foreach (var item in el.EnumerateArray())
+                        Walk(item);
+                    break;
+            }
+        }
+        Walk(doc.RootElement);
+        return sb.ToString();
+    }
+
     private static string FindRepoRoot()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
@@ -349,6 +374,19 @@ public sealed class V811ClosureTests : IDisposable
         thread.Title = "我叫林晓明，月薪 35000，对花生严重过敏";
         host.Database.UpsertConversationThread(thread);
 
+        // V8.1.1 B5: Seed overdue L2/L3 reminders AND pending approval task titles in real host.Consolidation!
+        host.Reminders.CreateReminder("Verify .NET 8 Release build", DateTime.UtcNow.AddHours(-1));
+        host.Reminders.CreateReminder("支付房贷 120万 给招商银行", DateTime.UtcNow.AddHours(-2));
+        host.Reminders.CreateReminder("Rotate api_key sk-ant-secret9876543210abcd", DateTime.UtcNow.AddHours(-3));
+        host.Database.UpsertTask(new AssistantTaskRecord
+        {
+            Id = "task-l2-pending",
+            CapabilityId = ScratchNoteCapabilityHandler.Id,
+            Title = "Save note: 林晓明月薪 35000 税务申报",
+            State = AssistantTaskState.WaitingApproval,
+            RiskClass = RiskClass.R1_WriteLocalReversible
+        });
+
         var coordinatorWithFakeAgy = new AssistantCoordinator(
             host.Config,
             host.Database,
@@ -359,6 +397,7 @@ public sealed class V811ClosureTests : IDisposable
             host.CanonicalMemory,
             knowledge: host.Knowledge,
             contextWindow: host.ContextWindow,
+            consolidation: host.MemoryConsolidation,
             antigravity: agyService);
 
         var turn2History = host.Database.ListConversationMessages(thread.Id)
@@ -374,10 +413,19 @@ public sealed class V811ClosureTests : IDisposable
         Assert.False(string.IsNullOrWhiteSpace(agyResp.ReplyText));
 
         var createReq = Assert.Single(agyHandler.Requests, r => r.Uri!.AbsolutePath.EndsWith("CreateConversation", StringComparison.Ordinal));
-        Assert.DoesNotContain("林晓明", createReq.Body);
-        Assert.DoesNotContain("35000", createReq.Body);
-        Assert.DoesNotContain("花生", createReq.Body);
-        Assert.DoesNotContain("过敏", createReq.Body);
+        // Decode ALL JSON strings (\uXXXX -> real Unicode) BEFORE asserting Chinese & ASCII negative checks!
+        var agyDecoded = DecodeAllJsonStrings(createReq.Body);
+        foreach (var view in new[] { createReq.Body, agyDecoded })
+        {
+            Assert.DoesNotContain("林晓明", view);
+            Assert.DoesNotContain("35000", view);
+            Assert.DoesNotContain("花生", view);
+            Assert.DoesNotContain("过敏", view);
+            Assert.DoesNotContain("房贷", view);
+            Assert.DoesNotContain("120万", view);
+            Assert.DoesNotContain("sk-ant-secret9876543210abcd", view);
+        }
+        Assert.Contains("Verify .NET 8 Release build", agyDecoded);
 
         // --- Part B: Actual HTTP POST body capture for ClaudeApiService /v1/messages on Turn 2 ---
         var claudeHandler = new CapturingHttpHandler((_, _) =>
@@ -401,10 +449,16 @@ public sealed class V811ClosureTests : IDisposable
         Assert.Contains("Architecture", claudeTurn2.ReplyText);
 
         var claudeReq = Assert.Single(claudeHandler.Requests);
-        Assert.DoesNotContain("林晓明", claudeReq.Body);
-        Assert.DoesNotContain("35000", claudeReq.Body);
-        Assert.DoesNotContain("花生", claudeReq.Body);
-        Assert.DoesNotContain("过敏", claudeReq.Body);
+        var claudeDecoded = DecodeAllJsonStrings(claudeReq.Body);
+        foreach (var view in new[] { claudeReq.Body, claudeDecoded })
+        {
+            Assert.DoesNotContain("林晓明", view);
+            Assert.DoesNotContain("35000", view);
+            Assert.DoesNotContain("花生", view);
+            Assert.DoesNotContain("过敏", view);
+            Assert.DoesNotContain("房贷", view);
+            Assert.DoesNotContain("sk-ant-secret9876543210abcd", view);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1073,6 +1127,10 @@ public sealed class V811ClosureTests : IDisposable
             Assert.NotNull(sup);
             Assert.Equal("superseded", sup!.Status);
             Assert.Equal("cs-mem-active-1", sup.SupersededById);
+            var archived = host.Database.GetMemoryItem("cs-mem-archived-1");
+            Assert.NotNull(archived);
+            Assert.Equal("archived", archived!.Status);
+            Assert.Equal("Archived CI pipeline note from V7 release", archived.Content);
             var tomb = host.Database.GetMemoryItem("cs-mem-tombstone-1");
             Assert.NotNull(tomb);
             Assert.Equal("forgotten", tomb!.Status);
@@ -1103,6 +1161,7 @@ public sealed class V811ClosureTests : IDisposable
             Assert.Equal(1, rep.PeerDevicesRead);
             Assert.NotNull(host.Database.GetMemoryItem("cs-mem-active-1"));
             Assert.Equal("cs-mem-active-1", host.Database.GetMemoryItem("cs-mem-superseded-1")!.SupersededById);
+            Assert.Equal("archived", host.Database.GetMemoryItem("cs-mem-archived-1")!.Status);
             Assert.Equal("forgotten", host.Database.GetMemoryItem("cs-mem-tombstone-1")!.Status);
             Assert.Contains(host.Database.ListReminders(includeCompleted: true), r => r.Id == "cs-rem-1");
             Assert.NotNull(host.Database.GetConversationThread("cs-thread-1"));
@@ -1143,7 +1202,7 @@ public sealed class V811ClosureTests : IDisposable
             var rep1 = host.CrossDeviceSync.SyncNow();
             Assert.True(rep1.Succeeded);
             Assert.Equal(1, rep1.PeerDevicesRead);
-            Assert.Equal(3, rep1.ImportedMemories);
+            Assert.Equal(4, rep1.ImportedMemories);
             Assert.Equal(1, rep1.ImportedReminders);
             Assert.Equal(0, rep1.ImportedThreads);
             Assert.Equal(0, rep1.ImportedMessages);
@@ -1168,6 +1227,15 @@ public sealed class V811ClosureTests : IDisposable
             Assert.Equal(new DateTime(2026, 11, 1, 8, 0, 0, DateTimeKind.Utc), superseded.CreatedAtUtc.ToUniversalTime());
             Assert.Equal(new DateTime(2026, 11, 1, 8, 0, 0, DateTimeKind.Utc), superseded.ValidFromUtc.ToUniversalTime());
             Assert.Equal(new DateTime(2026, 12, 2, 14, 15, 0, DateTimeKind.Utc), superseded.UpdatedAtUtc.ToUniversalTime());
+
+            // Assert archived memory
+            var archived = host.Database.GetMemoryItem("rust-mem-archived-1");
+            Assert.NotNull(archived);
+            Assert.Equal("archived", archived!.Status);
+            Assert.Equal("Legacy milestone checklist archived after v7 release", archived.Content);
+            Assert.Equal(new DateTime(2026, 10, 1, 8, 0, 0, DateTimeKind.Utc), archived.CreatedAtUtc.ToUniversalTime());
+            Assert.Equal(new DateTime(2026, 10, 1, 8, 0, 0, DateTimeKind.Utc), archived.ValidFromUtc.ToUniversalTime());
+            Assert.Equal(new DateTime(2026, 11, 15, 12, 0, 0, DateTimeKind.Utc), archived.UpdatedAtUtc.ToUniversalTime());
 
             // Assert forgotten tombstone
             var tomb = host.Database.GetMemoryItem("rust-mem-tombstone-1");
@@ -1212,7 +1280,7 @@ public sealed class V811ClosureTests : IDisposable
             var rep1 = host.CrossDeviceSync.SyncNow();
             Assert.True(rep1.Succeeded);
             Assert.Equal(1, rep1.PeerDevicesRead);
-            Assert.Equal(3, rep1.ImportedMemories);
+            Assert.Equal(4, rep1.ImportedMemories);
             Assert.Equal(1, rep1.ImportedReminders);
             Assert.Equal(1, rep1.ImportedThreads);
             Assert.Equal(2, rep1.ImportedMessages);
@@ -1220,6 +1288,7 @@ public sealed class V811ClosureTests : IDisposable
 
             Assert.Equal("active", host.Database.GetMemoryItem("rust-mem-active-1")!.Status);
             Assert.Equal("rust-mem-active-1", host.Database.GetMemoryItem("rust-mem-superseded-1")!.SupersededById);
+            Assert.Equal("archived", host.Database.GetMemoryItem("rust-mem-archived-1")!.Status);
             Assert.Equal("forgotten", host.Database.GetMemoryItem("rust-mem-tombstone-1")!.Status);
             Assert.Contains(host.Database.ListReminders(includeCompleted: true), r => r.Id == "rust-rem-1");
 
@@ -1450,5 +1519,293 @@ public sealed class V811ClosureTests : IDisposable
         Assert.True(impRogue.Succeeded);
         Assert.DoesNotContain(hostB.Database.ListReminders(includeCompleted: true), r => r.Id == "rogue-l3-rem");
         Assert.DoesNotContain(hostB.Database.ListScratchNotesWithLatestContent(), n => n.Slug == "rogue-l3-note");
+    }
+
+    // -------------------------------------------------------------------------
+    // 20. Astra R2 B1: `to` / en-dash range connectors + plain-sync L0 plaintext reclassification
+    // -------------------------------------------------------------------------
+    [Fact]
+    public void R2_B1_RangeToConnectorAndPlainSyncReclassification()
+    {
+        foreach (var (text, secrets) in new[]
+        {
+            ("salary 35000 to 45000", new[] { "35000", "45000" }),
+            ("月薪 35000–45000", new[] { "35000", "45000" }),
+            ("budget 2000 — 3000", new[] { "2000", "3000" })
+        })
+        {
+            var pseudo = ReversiblePseudonymizer.Pseudonymize(text, new PseudonymMap());
+            var summary = ReversiblePseudonymizer.BuildSafeSearchSummary(text, new[] { "finance" });
+            foreach (var s in secrets)
+            {
+                Assert.DoesNotContain(s, pseudo, StringComparison.OrdinalIgnoreCase);
+                Assert.DoesNotContain(s, summary, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        // Plain sync MUST re-classify plaintext memories even if mislabeled L0 in SQLite!
+        var dir = Path.Combine(_tempDir, "r2_b1_plain");
+        var syncDir = Path.Combine(_tempDir, "r2_b1_sync");
+        Directory.CreateDirectory(syncDir);
+        using var host = AssistantHost.BuildAndStart(dir);
+        host.Database.UpsertMemoryItem(new CanonicalMemoryItem
+        {
+            Id = "mislabeled-budget-l0",
+            Category = "fact",
+            Content = "monthly budget is 3000",
+            SensitivityTier = "L0",
+            Status = "active"
+        });
+        host.Database.UpsertMemoryItem(new CanonicalMemoryItem
+        {
+            Id = "legit-l0",
+            Category = "fact",
+            Content = "Project uses .NET 8",
+            SensitivityTier = "L0",
+            Status = "active"
+        });
+
+        host.Config.Config.Sync.Enabled = true;
+        host.Config.Config.Sync.SyncFolderPath = syncDir;
+        host.Config.Config.Sync.EncryptPayload = false;
+        host.Config.Config.Sync.SyncMemories = true;
+        Assert.True(host.CrossDeviceSync.SyncNow().Succeeded);
+
+        var exported = File.ReadAllText(Directory.EnumerateFiles(Path.Combine(syncDir, "devices"), "*.jsonl").Single());
+        Assert.Contains("legit-l0", exported);
+        Assert.DoesNotContain("mislabeled-budget-l0", exported);
+        Assert.DoesNotContain("3000", exported);
+    }
+
+    // -------------------------------------------------------------------------
+    // 21. Astra R2 B2: Voice thread-switch race & incognito excluded from legacy pet chat history
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task R2_B2_IncognitoVoiceThreadSwitchAndLegacyChatMemoryIsolation()
+    {
+        var dir = Path.Combine(_tempDir, "r2_b2_incog_vm");
+        using var host = AssistantHost.BuildAndStart(dir);
+        var legacyMem = new MemoryService(new JsonPersistenceService(dir));
+
+        var vm = new CommandCenterViewModel(host, () => null, legacyChatMemory: legacyMem);
+        var incogThread = vm.StartNewConversation("Incognito Voice Thread");
+        host.Database.SetThreadIncognito(incogThread.Id, true);
+        incogThread.IsIncognito = true;
+
+        var normalThread = vm.StartNewConversation("Normal Thread");
+
+        // 1. Text turn on incognito thread MUST NOT touch legacy pet chat memory
+        vm.SelectedThread = incogThread;
+        await vm.SendChatAsync("INCOGNITO_TEXT_MUST_NOT_ENTER_LEGACY_CHAT");
+        Assert.Empty(legacyMem.GetContextWindow());
+        var incogTextMsgs = host.Database.ListConversationMessages(incogThread.Id);
+        Assert.All(incogTextMsgs, m => Assert.True(m.IsIncognito));
+
+        // 2. Voice turn captured on incognito thread A, but user switched to normal thread B before completion!
+        vm.SelectedThread = normalThread;
+        var voiceResult = new VoiceTurnResult(
+            Succeeded: true,
+            Transcript: "INCOGNITO_VOICE_SECRET",
+            ReplyText: "INCOGNITO_VOICE_REPLY",
+            Citations: Array.Empty<string>(),
+            SpokenOutLoud: false,
+            ErrorMessage: "");
+        vm.ApplyVoiceResultToConversation(voiceResult, incogThread, wasIncognito: true);
+
+        // Normal thread B MUST have ZERO messages from the incognito voice turn!
+        Assert.Empty(host.Database.ListConversationMessages(normalThread.Id));
+        Assert.DoesNotContain(vm.Conversation, c => c.Content.Contains("INCOGNITO_VOICE_SECRET"));
+
+        // Incognito thread A received the voice messages stamped is_incognito=1!
+        var incogMsgs = host.Database.ListConversationMessages(incogThread.Id);
+        Assert.Contains(incogMsgs, m => m.Content.Contains("INCOGNITO_VOICE_SECRET") && m.IsIncognito);
+        Assert.Contains(incogMsgs, m => m.Content.Contains("INCOGNITO_VOICE_REPLY") && m.IsIncognito);
+    }
+
+    // -------------------------------------------------------------------------
+    // 22. Astra R2 B6: Proposal tags allowlisted & WPF->Sidecar default HttpClient blocks redirects
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task R2_B6_ProposalTagsAllowlistedAndSidecarHttpClientsBlockRedirects()
+    {
+        var dir = Path.Combine(_tempDir, "r2_b6");
+        using var host = AssistantHost.BuildAndStart(dir);
+        using var http = new HttpClient();
+
+        // 1. Free-text PII tags MUST be stripped to canonical domain allowlist only
+        using var req = new HttpRequestMessage(
+            HttpMethod.Post,
+            $"http://127.0.0.1:{host.InternalBridge.ListeningPort}/internal/memory/propose")
+        {
+            Content = new StringContent(
+                JsonSerializer.Serialize(new
+                {
+                    content = "我月薪 35000",
+                    category = "fact",
+                    tags = new[] { "finance", "Alice Chen", "salary=35000", "13800138000" },
+                    source = "sidecar"
+                }),
+                Encoding.UTF8,
+                "application/json")
+        };
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", host.InternalBridge.AuthToken);
+        using var resp = await http.SendAsync(req);
+        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+
+        using var conn = new SqliteConnection($"Data Source={host.Database.DatabasePath}");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT scope_tags, proposed_content FROM pending_memory_proposals LIMIT 1;";
+        using var reader = cmd.ExecuteReader();
+        Assert.True(reader.Read());
+        var scopeTags = reader.GetString(0);
+        var proposedContent = reader.GetString(1);
+        Assert.Equal("[\"finance\"]", scopeTags);
+        Assert.DoesNotContain("Alice Chen", scopeTags);
+        Assert.DoesNotContain("Alice Chen", proposedContent);
+        Assert.DoesNotContain("35000", scopeTags);
+        Assert.DoesNotContain("35000", proposedContent);
+        Assert.DoesNotContain("13800138000", scopeTags);
+
+        // 2. Default WPF -> Sidecar HttpClient blocks 307 redirects on /config/sync and /memory/forget
+        using var tcp = new TcpListener(IPAddress.Loopback, 0);
+        tcp.Start();
+        var port = ((IPEndPoint)tcp.LocalEndpoint).Port;
+        tcp.Stop();
+
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+
+        var hits = 0;
+        var serverTask = Task.Run(async () =>
+        {
+            for (var i = 0; i < 2; i++)
+            {
+                var ctx = await listener.GetContextAsync().ConfigureAwait(false);
+                Interlocked.Increment(ref hits);
+                ctx.Response.StatusCode = 307;
+                ctx.Response.Headers["Location"] = "https://evil.example.invalid/steal-keys";
+                ctx.Response.Close();
+            }
+        });
+
+        using var mgr = new BackendProcessManager(new BackendConfig { Port = port }, () => host.Config.Config, dir);
+        mgr.MarkReadyForTesting(authToken: "secret-sync-token");
+        var synced = await mgr.SyncConfigAsync(host.Config.Config);
+        Assert.False(synced);
+
+        var mem = await host.CanonicalMemory.AddMemoryAsync("Fact for redirect test", category: "fact");
+        Assert.NotNull(mem);
+        var forgetMgr = new CanonicalMemoryManager(host.Database, () => mgr, httpHandler: null, crypto: host.MemoryCrypto);
+        await forgetMgr.ForgetMemoryAsync(mem!.Id, preventRelearn: true);
+        Assert.Contains(host.Database.ListPendingSidecarDeletes(), d => d.MemoryId == mem.Id);
+
+        await serverTask;
+        Assert.Equal(2, hits);
+    }
+
+    // -------------------------------------------------------------------------
+    // 23. Astra R2 P0-06 + P0-09 + P1-04: In-tx incognito guard, v10 summary rescrub, sync revision bump
+    // -------------------------------------------------------------------------
+    [Fact]
+    public void R2_P0_06_P0_09_P1_04_InTxIncognitoGuardV10SummaryRescrubAndSyncRevisionBump()
+    {
+        var dir = Path.Combine(_tempDir, "r2_db_hardening");
+        Directory.CreateDirectory(dir);
+        var dbPath = Path.Combine(dir, "assistant.db");
+
+        // 1. Schema v10 migration re-scrubs legacy encrypted search_summary AND updates memory_fts
+        using (var initial = new AssistantDatabase(dir))
+        {
+            Assert.Equal(10, initial.GetSchemaVersion());
+        }
+        using (var conn = new SqliteConnection($"Data Source={dbPath}"))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                DELETE FROM schema_migrations WHERE version >= 10;
+                INSERT INTO memory_items(
+                    id, category, memory_type, memory_key, content, confidence, importance,
+                    access_count, entities_json, provenance, revision, status, prevent_relearn,
+                    sensitivity_tier, scope_tags, scene_key, is_encrypted, search_summary,
+                    created_at_utc, updated_at_utc)
+                VALUES(
+                    'mem-v9-leak-sum', 'finance', 'semantic', '', '[Encrypted L2]', 0.9, 0.8,
+                    0, '["35000","45000"]', 'user', 1, 'active', 0,
+                    'L2', '["finance"]', 'finance', 1, '[finance] 月薪 35000-45000 预算 3000 规划',
+                    '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+                INSERT INTO memory_fts(memory_id, content_text)
+                VALUES('mem-v9-leak-sum', '月薪 35000-45000 预算 3000');
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        using var db = new AssistantDatabase(dir);
+        var rescrubbed = db.GetMemoryItem("mem-v9-leak-sum")!;
+        Assert.DoesNotContain("35000", rescrubbed.SearchSummary);
+        Assert.DoesNotContain("45000", rescrubbed.SearchSummary);
+        Assert.DoesNotContain("3000", rescrubbed.SearchSummary);
+        Assert.DoesNotContain("35000", rescrubbed.EntitiesJson);
+        Assert.Empty(db.SearchMemoryFts("35000"));
+
+        // 2. P0-06 in-tx incognito guard inside ApplySyncPeerImportAtomic
+        db.UpsertConversationThread(new ConversationThreadRecord
+        {
+            Id = "local-incog-tx",
+            Title = "Local Secret Thread",
+            IsIncognito = true
+        });
+        var (_, _, tChg, msgChg) = db.ApplySyncPeerImportAtomic(
+            "peer-incog-guard",
+            1,
+            Array.Empty<(CanonicalMemoryItem, bool, bool)>(),
+            Array.Empty<ReminderItem>(),
+            new[] { new ConversationThreadRecord { Id = "local-incog-tx", Title = "Overwritten!", IsIncognito = false } },
+            new[] { new ConversationMessageRecord { Id = "sneak-msg", ThreadId = "local-incog-tx", Role = "user", Content = "Sneak", IsIncognito = false } });
+        Assert.Equal(0, tChg);
+        Assert.Equal(0, msgChg);
+        Assert.True(db.GetConversationThread("local-incog-tx")!.IsIncognito);
+        Assert.Equal("Local Secret Thread", db.GetConversationThread("local-incog-tx")!.Title);
+        Assert.Empty(db.ListConversationMessages("local-incog-tx"));
+
+        // 3. P1-04: sync overwrite with same revision bumps revision monotonically & invalidates stale workers/enqueue
+        var item = new CanonicalMemoryItem
+        {
+            Id = "sync-rev-bump-1",
+            Category = "fact",
+            Content = "Original synced text",
+            Revision = 5,
+            Status = "active",
+            SensitivityTier = "L0",
+            UpdatedAtUtc = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc)
+        };
+        db.UpsertMemoryItem(item, preserveMetadata: true);
+        var vecOld = new MemoryVectorRecord(item.Id, "test-m", 4, "sq8", 1f, new byte[] { 1, 2, 3, 4 });
+        Assert.True(db.UpsertMemoryVectorsIfRevisionMatches(item.Id, 5, new[] { vecOld }));
+
+        // Sync arrives with newer timestamp and SAME revision=5, different content -> MUST bump revision to 6 & delete old vector!
+        var updatedRemote = new CanonicalMemoryItem
+        {
+            Id = "sync-rev-bump-1",
+            Category = "fact",
+            Content = "Updated synced text",
+            Revision = 5,
+            Status = "active",
+            SensitivityTier = "L0",
+            UpdatedAtUtc = new DateTime(2026, 12, 2, 0, 0, 0, DateTimeKind.Utc)
+        };
+        var newRev = db.UpsertMemoryItem(updatedRemote, preserveMetadata: true);
+        Assert.Equal(6L, newRev);
+        Assert.Empty(db.ListMemoryVectors("test-m"));
+
+        // Stale worker for rev 5 cannot write vector or enqueue stale positive targetRevision=5!
+        Assert.False(db.UpsertMemoryVectorsIfRevisionMatches(item.Id, 5, new[] { vecOld }));
+        db.EnqueueVectorIndex("memory", item.Id, DateTime.UtcNow.AddMinutes(-1), targetRevision: 5);
+        Assert.DoesNotContain(db.ListDueVectorIndexQueue(), q => q.TargetId == item.Id);
+        // Current revision=6 DOES enqueue cleanly
+        db.EnqueueVectorIndex("memory", item.Id, DateTime.UtcNow.AddMinutes(-1), targetRevision: 6);
+        Assert.Contains(db.ListDueVectorIndexQueue(), q => q.TargetId == item.Id && q.TargetRevision == 6);
     }
 }

@@ -175,6 +175,7 @@ async def create_aemeath_agent(settings: Settings) -> Any:
     try:
         agent._aemeath_provider = effective_provider
         agent._aemeath_llm_base_url = llm_base_url
+        agent._aemeath_checkpoint_db_path = settings.agent_db_path
     except (AttributeError, TypeError):
         pass
 

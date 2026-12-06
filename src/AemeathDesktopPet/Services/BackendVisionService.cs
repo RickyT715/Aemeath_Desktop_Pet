@@ -22,7 +22,7 @@ public class BackendVisionService : IDisposable
     public BackendVisionService(BackendProcessManager backend)
     {
         _backend = backend;
-        _http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        _http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }, disposeHandler: true) { Timeout = TimeSpan.FromSeconds(30) };
     }
 
     public bool IsAvailable => _backend.IsReady;

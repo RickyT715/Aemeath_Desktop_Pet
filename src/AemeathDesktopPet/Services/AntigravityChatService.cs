@@ -143,16 +143,24 @@ public sealed class AntigravityChatService : IChatService, IDisposable
 
         if (!string.IsNullOrWhiteSpace(workingBrief))
         {
-            ctx.AppendLine("## Active Working Brief & Open Loops");
-            ctx.AppendLine(workingBrief.Trim());
-            ctx.AppendLine();
+            var safeBrief = ScrubOutboundBlock(workingBrief, ref totalRedacted);
+            if (!string.IsNullOrWhiteSpace(safeBrief))
+            {
+                ctx.AppendLine("## Active Working Brief & Open Loops");
+                ctx.AppendLine(safeBrief);
+                ctx.AppendLine();
+            }
         }
 
         if (!string.IsNullOrWhiteSpace(activeSkillsBlock))
         {
-            ctx.AppendLine("## Active Skills");
-            ctx.AppendLine(activeSkillsBlock.Trim());
-            ctx.AppendLine();
+            var safeSkills = ScrubOutboundBlock(activeSkillsBlock, ref totalRedacted);
+            if (!string.IsNullOrWhiteSpace(safeSkills))
+            {
+                ctx.AppendLine("## Active Skills");
+                ctx.AppendLine(safeSkills);
+                ctx.AppendLine();
+            }
         }
 
         var attCount = attachments?.Count ?? 0;
@@ -1007,6 +1015,41 @@ public sealed class AntigravityChatService : IChatService, IDisposable
             RunState: runState,
             UpdateTime: updateTime,
             ProjectId: projectId);
+    }
+
+    private static string ScrubOutboundBlock(string block, ref int totalRedacted)
+    {
+        var kept = new List<string>();
+        foreach (var rawLine in block.Replace("\r\n", "\n").Split('\n'))
+        {
+            var line = rawLine.TrimEnd();
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                kept.Add("");
+                continue;
+            }
+
+            var rawTier = PrivacySensitivityClassifier.Classify(line, null, null).Tier;
+            if (rawTier == MemorySensitivityTier.L3_VaultSecret)
+            {
+                totalRedacted++;
+                continue;
+            }
+
+            var (redacted, count) = ContextCaptureService.RedactSensitiveText(line);
+            totalRedacted += count;
+            var scrubbed = ContextWindowManager.ScrubTextForCloudHistory(redacted, isWorkMode: false);
+            var scrubbedTier = PrivacySensitivityClassifier.Classify(scrubbed, null, null).Tier;
+            if (rawTier >= MemorySensitivityTier.L2_SensitivePrivate || scrubbedTier >= MemorySensitivityTier.L2_SensitivePrivate)
+            {
+                totalRedacted++;
+                continue;
+            }
+
+            kept.Add(ContextWindowManager.SanitizeUntrustedDelimiters(scrubbed));
+        }
+
+        return string.Join("\n", kept).Trim();
     }
 
     private static string ScrubOutboundTitle(string rawTitle)

@@ -252,6 +252,32 @@ public static class PrivacySensitivityClassifier
         return new PrivacyClassificationResult(tier, scopes, sceneKey, memType, defaultImp);
     }
 
+    private static readonly HashSet<string> CanonicalScopeAllowlist = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "work", "dining", "health", "finance", "relationship", "schedule",
+        "hobby", "location", "travel", "shopping", "fitness", "identity",
+        "personal", "general"
+    };
+
+    /// <summary>
+    /// V8.1.1 B6: Restricts scope tags to the canonical domain allowlist so free-text tags
+    /// (e.g. from Sidecar proposals) can NEVER leak PII into plaintext `scope_tags` or `search_summary`.
+    /// </summary>
+    public static List<string> FilterCanonicalScopes(IEnumerable<string>? rawScopes)
+    {
+        var result = new List<string>();
+        if (rawScopes == null)
+            return result;
+
+        foreach (var raw in rawScopes)
+        {
+            var normalized = (raw ?? "").Trim().ToLowerInvariant();
+            if (CanonicalScopeAllowlist.Contains(normalized) && !result.Contains(normalized, StringComparer.Ordinal))
+                result.Add(normalized);
+        }
+        return result;
+    }
+
     public static List<string> InferScopes(string text, string? category = null)
     {
         var scopes = new List<string>();

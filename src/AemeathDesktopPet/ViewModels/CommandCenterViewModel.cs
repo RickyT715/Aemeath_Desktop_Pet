@@ -1033,6 +1033,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
             .ToList();
 
         var isWorkMode = _host.ContextWindow.IsWorkModeActive();
+        var turnIsIncognito = activeThread.IsIncognito || _host.Coordinator.IsThreadIncognito(activeThread.Id);
         var llmSafeUserText = ContextWindowManager.ScrubTextForCloudHistory(text, isWorkMode: isWorkMode);
 
         // V8.1.1 P0-02: Auto-title fresh threads strictly from scrubbed safe text (never raw first input!)
@@ -1040,7 +1041,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         {
             activeThread.Title = ContextWindowManager.BuildSafeThreadTitle(
                 text,
-                isIncognito: activeThread.IsIncognito,
+                isIncognito: turnIsIncognito,
                 maxChars: 36);
             _host.Database.UpsertConversationThread(activeThread);
         }
@@ -1053,9 +1054,11 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
             Content = text,
             LlmSafeContent = llmSafeUserText,
             ProviderLabel = "",
-            IsIncognito = activeThread.IsIncognito
+            IsIncognito = turnIsIncognito
         });
-        _legacyChatMemory?.AddMessage(new ChatMessage("user", llmSafeUserText));
+        // V8.1.1 B2: NEVER write incognito turns into shared legacy pet chat history!
+        if (!turnIsIncognito)
+            _legacyChatMemory?.AddMessage(new ChatMessage("user", llmSafeUserText));
 
         IsBusy = true;
         RefreshStatus(isThinking: true);
@@ -1094,7 +1097,8 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
             var citationsText = resp.Citations.Count > 0 ? string.Join("  ", resp.Citations) : "";
             var latencyMs = Math.Max(1, (int)sw.ElapsedMilliseconds);
 
-            if (!placeholderAdded)
+            var isStillSelected = _selectedThread?.Id == activeThread.Id;
+            if (isStillSelected && !placeholderAdded)
                 Conversation.Add(assistantVm);
 
             assistantVm.Content = resp.ReplyText;
@@ -1107,6 +1111,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
                 ? resp.LlmSafeReplyText
                 : ContextWindowManager.ScrubTextForCloudHistory(resp.ReplyText, isWorkMode: false);
 
+            var replyIsIncognito = turnIsIncognito || _host.Coordinator.IsThreadIncognito(activeThread.Id);
             _host.Database.AppendConversationMessage(new ConversationMessageRecord
             {
                 ThreadId = activeThread.Id,
@@ -1115,11 +1120,16 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
                 LlmSafeContent = llmSafeAssistantText,
                 ProviderLabel = providerLabel,
                 LatencyMs = latencyMs,
-                CitationsJson = JsonSerializer.Serialize(resp.Citations)
+                CitationsJson = JsonSerializer.Serialize(resp.Citations),
+                IsIncognito = replyIsIncognito
             });
 
-            _legacyChatMemory?.AddMessage(new ChatMessage("assistant", llmSafeAssistantText));
-            _legacyChatMemory?.Save();
+            // V8.1.1 B2: NEVER persist incognito turns into shared legacy pet chat history!
+            if (!replyIsIncognito)
+            {
+                _legacyChatMemory?.AddMessage(new ChatMessage("assistant", llmSafeAssistantText));
+                _legacyChatMemory?.Save();
+            }
             RefreshConversationThreads();
             RefreshContextBudget(resp.ContextBudget);
 
@@ -1704,11 +1714,12 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
     {
         if (_host.VoiceSession.State == VoiceSessionState.Listening)
         {
-            // V8.1.1 P0-04: Always scope Command Center voice turns to the active thread ID
-            // so Sidecar checkpoints and incognito state stay strictly isolated per thread!
+            // V8.1.1 P0-04 & B2: Capture activeThread AND incognito state BEFORE awaiting voice processing
+            // so switching threads mid-transcription can NEVER misroute incognito voice output into a normal thread!
             if (_selectedThread == null)
                 StartNewConversation("General Assistant");
             var activeThread = _selectedThread!;
+            var wasIncognito = activeThread.IsIncognito || _host.Coordinator.IsThreadIncognito(activeThread.Id);
             var threadHistory = _host.Database.ListConversationMessages(activeThread.Id, limit: 20)
                 .Select(m => new ChatMessage(m.Role, !string.IsNullOrWhiteSpace(m.LlmSafeContent) ? m.LlmSafeContent : m.Content))
                 .ToList();
@@ -1716,7 +1727,7 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
                 _host.Sidecar.CreateLiveChatService(threadId: activeThread.Id) ?? _getChatService(),
                 threadHistory,
                 threadId: activeThread.Id);
-            ApplyVoiceResultToConversation(result);
+            ApplyVoiceResultToConversation(result, activeThread, wasIncognito);
             return;
         }
 
@@ -1734,51 +1745,62 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
         RefreshAudit();
     }
 
-    private void ApplyVoiceResultToConversation(VoiceTurnResult result)
+    internal void ApplyVoiceResultToConversation(
+        VoiceTurnResult result,
+        ConversationThreadRecord targetThread,
+        bool wasIncognito)
     {
-        if (_selectedThread == null)
-            StartNewConversation("General Assistant");
-        var activeThread = _selectedThread!;
-
         var isWorkMode = _host.ContextWindow.IsWorkModeActive();
+        var effectiveIncognito = wasIncognito
+            || targetThread.IsIncognito
+            || _host.Coordinator.IsThreadIncognito(targetThread.Id);
+        var isTargetVisible = _selectedThread?.Id == targetThread.Id;
 
         if (!string.IsNullOrWhiteSpace(result.Transcript))
         {
             var userContent = $"[Voice] {result.Transcript}";
-            Conversation.Add(new ConversationMessageVm
+            if (isTargetVisible)
             {
-                Role = "user",
-                Content = userContent
-            });
+                Conversation.Add(new ConversationMessageVm
+                {
+                    Role = "user",
+                    Content = userContent
+                });
+            }
             _host.Database.AppendConversationMessage(new ConversationMessageRecord
             {
-                ThreadId = activeThread.Id,
+                ThreadId = targetThread.Id,
                 Role = "user",
                 Content = userContent,
                 LlmSafeContent = ContextWindowManager.ScrubTextForCloudHistory(userContent, isWorkMode),
-                ProviderLabel = "Voice"
+                ProviderLabel = "Voice",
+                IsIncognito = effectiveIncognito
             });
         }
 
         if (result.Succeeded && !string.IsNullOrWhiteSpace(result.ReplyText))
         {
-            Conversation.Add(new ConversationMessageVm
+            if (isTargetVisible)
             {
-                Role = "assistant",
-                Content = result.ReplyText,
-                ProviderLabel = result.SpokenOutLoud ? "Voice + TTS" : "Voice",
-                CitationsText = result.Citations.Count > 0 ? string.Join("  ", result.Citations) : ""
-            });
+                Conversation.Add(new ConversationMessageVm
+                {
+                    Role = "assistant",
+                    Content = result.ReplyText,
+                    ProviderLabel = result.SpokenOutLoud ? "Voice + TTS" : "Voice",
+                    CitationsText = result.Citations.Count > 0 ? string.Join("  ", result.Citations) : ""
+                });
+            }
             _host.Database.AppendConversationMessage(new ConversationMessageRecord
             {
-                ThreadId = activeThread.Id,
+                ThreadId = targetThread.Id,
                 Role = "assistant",
                 Content = result.ReplyText,
                 LlmSafeContent = !string.IsNullOrWhiteSpace(result.LlmSafeReplyText)
                     ? result.LlmSafeReplyText
                     : ContextWindowManager.ScrubTextForCloudHistory(result.ReplyText, isWorkMode),
                 ProviderLabel = result.SpokenOutLoud ? "Voice + TTS" : "Voice",
-                CitationsJson = JsonSerializer.Serialize(result.Citations)
+                CitationsJson = JsonSerializer.Serialize(result.Citations),
+                IsIncognito = effectiveIncognito
             });
             StatusNotice = result.SpokenOutLoud
                 ? "Voice turn completed and spoken aloud."

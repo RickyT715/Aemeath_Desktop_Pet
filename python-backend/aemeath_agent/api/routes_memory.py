@@ -3,8 +3,10 @@
 import json
 import logging
 import os
+import sys
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
 
@@ -642,6 +644,19 @@ async def memory_status() -> MemoryStatusResponse:
 # ---------------------------------------------------------------------------
 
 
+def _has_persisted_chromadb_files(chromadb_path: str) -> bool:
+    """Return True if a persisted ChromaDB directory exists on disk with files inside."""
+    if not chromadb_path:
+        return False
+    root = Path(chromadb_path)
+    if not root.is_dir():
+        return False
+    try:
+        return any(entry.is_file() for entry in root.rglob("*"))
+    except OSError:
+        return True
+
+
 @router.delete("/forget", response_model=MemoryForgetResponse)
 async def forget_memories(request: MemoryForgetRequest) -> MemoryForgetResponse:
     """Delete memories by EXACT memory_id and/or content_hash only.
@@ -668,7 +683,15 @@ async def forget_memories(request: MemoryForgetRequest) -> MemoryForgetResponse:
         from aemeath_agent.rag.memory_vectorstore import get_memory_vectorstore
 
         vs = get_memory_vectorstore()
-        if vs is not None:
+        if vs is None:
+            mv_mod = sys.modules.get("aemeath_agent.rag.memory_vectorstore")
+            get_init_err = getattr(mv_mod, "get_memory_vectorstore_init_error", None)
+            init_err = get_init_err() if callable(get_init_err) else None
+            if isinstance(init_err, str) and init_err.strip():
+                errors.append(f"chromadb: init_failed ({init_err.strip()})")
+            elif _has_persisted_chromadb_files(get_settings().chromadb_path):
+                errors.append("chromadb: persisted_store_unavailable")
+        else:
             ids_to_delete: list[str] = []
             collection = getattr(vs, "_collection", None)
             if collection is not None and hasattr(collection, "get"):

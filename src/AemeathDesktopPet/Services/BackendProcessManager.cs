@@ -75,9 +75,10 @@ public class BackendProcessManager : IDisposable
         _getWpfBridge = getWpfBridge;
         _dataDir = AppDataRoot.ResolveDataDirectory(dataDir);
         _ownsHttp = httpHandler == null;
+        // V8.1.1 B6: Disable auto-redirects on WPF -> Sidecar loopback HTTP client (/config/sync carries secrets!)
         _http = httpHandler != null
             ? new HttpClient(httpHandler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(5) }
-            : new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+            : new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }, disposeHandler: true) { Timeout = TimeSpan.FromSeconds(5) };
     }
 
     /// <summary>

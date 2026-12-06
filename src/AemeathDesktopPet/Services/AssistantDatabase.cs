@@ -633,29 +633,72 @@ public sealed class AssistantDatabase : IDisposable
             backfill.ExecuteNonQuery();
         }
 
-        var entityUpdates = new List<(string Id, string Json)>();
+        // V8.1.1 P0-09: For every encrypted row, re-scrub legacy search_summary with strengthened V8.1.1
+        // redactor BEFORE recomputing entities_json, and synchronize memory_items + memory_fts!
+        var encryptedUpdates = new List<(string Id, string CleanSummary, string EntitiesJson, string Category, string ScopeTags, string SceneKey, string Status, string Tier)>();
         using (var sel = conn.CreateCommand())
         {
             sel.Transaction = tx;
-            sel.CommandText = "SELECT id, COALESCE(search_summary, '') FROM memory_items WHERE is_encrypted = 1;";
+            sel.CommandText = """
+                SELECT id, COALESCE(search_summary, ''), COALESCE(category, ''),
+                       COALESCE(scope_tags, '[]'), COALESCE(scene_key, ''),
+                       COALESCE(status, 'active'), COALESCE(sensitivity_tier, 'L0')
+                FROM memory_items
+                WHERE is_encrypted = 1;
+                """;
             using var reader = sel.ExecuteReader();
             while (reader.Read())
             {
-                var summary = reader.GetString(1);
-                var json = string.IsNullOrWhiteSpace(summary)
+                var rawSummary = reader.GetString(1);
+                var cleanSummary = RescrubLegacyEncryptedSummary(rawSummary);
+                var entitiesJson = string.IsNullOrWhiteSpace(cleanSummary)
                     ? "[]"
-                    : JsonSerializer.Serialize(CanonicalMemoryManager.ExtractEntities(summary));
-                entityUpdates.Add((reader.GetString(0), json));
+                    : JsonSerializer.Serialize(CanonicalMemoryManager.ExtractEntities(cleanSummary));
+                encryptedUpdates.Add((
+                    reader.GetString(0),
+                    cleanSummary,
+                    entitiesJson,
+                    reader.GetString(2),
+                    reader.GetString(3),
+                    reader.GetString(4),
+                    reader.GetString(5),
+                    reader.GetString(6)));
             }
         }
-        foreach (var (id, json) in entityUpdates)
+        foreach (var row in encryptedUpdates)
         {
-            using var upd = conn.CreateCommand();
-            upd.Transaction = tx;
-            upd.CommandText = "UPDATE memory_items SET entities_json = @e WHERE id = @id;";
-            upd.Parameters.AddWithValue("@e", json);
-            upd.Parameters.AddWithValue("@id", id);
-            upd.ExecuteNonQuery();
+            using (var upd = conn.CreateCommand())
+            {
+                upd.Transaction = tx;
+                upd.CommandText = "UPDATE memory_items SET search_summary = @sum, entities_json = @e WHERE id = @id;";
+                upd.Parameters.AddWithValue("@sum", row.CleanSummary);
+                upd.Parameters.AddWithValue("@e", row.EntitiesJson);
+                upd.Parameters.AddWithValue("@id", row.Id);
+                upd.ExecuteNonQuery();
+            }
+
+            using (var delFts = conn.CreateCommand())
+            {
+                delFts.Transaction = tx;
+                delFts.CommandText = "DELETE FROM memory_fts WHERE memory_id = @id;";
+                delFts.Parameters.AddWithValue("@id", row.Id);
+                delFts.ExecuteNonQuery();
+            }
+
+            if (string.Equals(row.Status, "active", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(row.Tier, "L3", StringComparison.OrdinalIgnoreCase))
+            {
+                var rawIndexable = $"{row.Category} {row.ScopeTags} {row.CleanSummary}".Trim();
+                if (!string.IsNullOrWhiteSpace(rawIndexable))
+                {
+                    using var insFts = conn.CreateCommand();
+                    insFts.Transaction = tx;
+                    insFts.CommandText = "INSERT INTO memory_fts(memory_id, content_text) VALUES(@id, @text);";
+                    insFts.Parameters.AddWithValue("@id", row.Id);
+                    insFts.Parameters.AddWithValue("@text", BuildFtsIndexableText(row.SceneKey, rawIndexable));
+                    insFts.ExecuteNonQuery();
+                }
+            }
         }
 
         var auditUpdates = new List<(long Id, string Details)>();
@@ -705,6 +748,25 @@ public sealed class AssistantDatabase : IDisposable
         mark.CommandText = "INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc) VALUES (10, @now);";
         mark.Parameters.AddWithValue("@now", FormatIso(DateTime.UtcNow));
         mark.ExecuteNonQuery();
+    }
+
+    private static readonly Regex V10PlaceholderStripRegex = new(
+        @"\[(?:PERSON|ADDRESS|AMOUNT|CONTACT|ORG)_\d+\]",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static readonly Regex V10MultiSpaceRegex = new(
+        @"\s{2,}",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static string RescrubLegacyEncryptedSummary(string rawSummary)
+    {
+        if (string.IsNullOrWhiteSpace(rawSummary))
+            return "";
+        var (redacted, _) = ContextCaptureService.RedactSensitiveText(rawSummary);
+        var scrubbed = ReversiblePseudonymizer.Pseudonymize(redacted, new PseudonymMap());
+        scrubbed = V10PlaceholderStripRegex.Replace(scrubbed, " ");
+        scrubbed = V10MultiSpaceRegex.Replace(scrubbed, " ").Trim();
+        return scrubbed.Length > 260 ? scrubbed[..260] : scrubbed;
     }
 
     /// <summary>
@@ -953,29 +1015,31 @@ public sealed class AssistantDatabase : IDisposable
         if (string.IsNullOrWhiteSpace(item.ContentHash) && !item.IsEncrypted)
             item.ContentHash = MemoryCryptoService.ComputeNormalizedContentHash(item.Content);
 
-        // V8.1.1 P0-03: Detect whether an existing row's semantic/privacy fields are changing so old vectors
-        // are purged atomically INSIDE the same SQLite transaction as the content/FTS update!
-        var shouldDeleteVectors = invalidateVectors
-            || item.Status != "active"
-            || string.Equals(item.SensitivityTier, "L3", StringComparison.OrdinalIgnoreCase);
-        if (!shouldDeleteVectors)
+        // V8.1.1 P0-03 & P1-04: Inspect existing row atomically inside the write transaction so:
+        // (1) semantic/privacy/status changes ALWAYS purge old vectors + stale queue rows in-tx;
+        // (2) sync overwrites whose incoming revision <= existing revision bump revision monotonically!
+        var hasPrev = false;
+        long prevRevision = 0;
+        var semanticChanged = false;
+        using (var prevCmd = conn.CreateCommand())
         {
-            using var prevCmd = conn.CreateCommand();
             prevCmd.Transaction = tx;
             prevCmd.CommandText = """
-                SELECT content, search_summary, is_encrypted, sensitivity_tier, status, content_hash
+                SELECT content, search_summary, is_encrypted, sensitivity_tier, status, content_hash, revision
                 FROM memory_items WHERE id = @id LIMIT 1;
                 """;
             prevCmd.Parameters.AddWithValue("@id", item.Id);
             using var prevReader = prevCmd.ExecuteReader();
             if (prevReader.Read())
             {
+                hasPrev = true;
                 var prevContent = prevReader.IsDBNull(0) ? "" : prevReader.GetString(0);
                 var prevSummary = prevReader.IsDBNull(1) ? "" : prevReader.GetString(1);
                 var prevEnc = !prevReader.IsDBNull(2) && prevReader.GetInt32(2) == 1;
                 var prevTier = prevReader.IsDBNull(3) ? "L0" : prevReader.GetString(3);
                 var prevStatus = prevReader.IsDBNull(4) ? "active" : prevReader.GetString(4);
                 var prevHash = prevReader.IsDBNull(5) ? "" : prevReader.GetString(5);
+                prevRevision = prevReader.IsDBNull(6) ? 0 : prevReader.GetInt64(6);
 
                 if (!string.Equals(prevContent, item.Content ?? "", StringComparison.Ordinal)
                     || !string.Equals(prevSummary, item.SearchSummary ?? "", StringComparison.Ordinal)
@@ -984,10 +1048,15 @@ public sealed class AssistantDatabase : IDisposable
                     || !string.Equals(prevStatus, item.Status ?? "active", StringComparison.OrdinalIgnoreCase)
                     || !string.Equals(prevHash, item.ContentHash ?? "", StringComparison.OrdinalIgnoreCase))
                 {
-                    shouldDeleteVectors = true;
+                    semanticChanged = true;
                 }
             }
         }
+
+        var shouldDeleteVectors = invalidateVectors
+            || semanticChanged
+            || item.Status != "active"
+            || string.Equals(item.SensitivityTier, "L3", StringComparison.OrdinalIgnoreCase);
 
         // Check prevent_relearn tombstone for matching normalized content or SHA-256 content_hash (supports encrypted L2)
         if (item.Status == "active")
@@ -1020,11 +1089,16 @@ public sealed class AssistantDatabase : IDisposable
                 return -1;
         }
 
-        // Compute monotonic revision unless preserving remote peer revision during sync import
+        // Compute monotonic revision unless preserving remote peer revision during sync import.
+        // V8.1.1 P1-04: If a sync update overwrites semantic/privacy/status fields with revision <= prevRevision,
+        // bump revision strictly above both so in-flight vector workers for the old content CANNOT commit!
         long nextRev;
         if (preserveMetadata && item.Revision > 0)
         {
-            nextRev = item.Revision;
+            nextRev = hasPrev && semanticChanged && item.Revision <= prevRevision
+                ? Math.Max(prevRevision, item.Revision) + 1
+                : item.Revision;
+            item.Revision = nextRev;
         }
         else
         {
@@ -3117,6 +3191,18 @@ public sealed class AssistantDatabase : IDisposable
         }
     }
 
+    public HashSet<string> ListAllIncognitoThreadIds()
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT id FROM conversation_threads WHERE COALESCE(is_incognito, 0) = 1;";
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            ids.Add(reader.GetString(0));
+        return ids;
+    }
+
     public List<ConversationThreadRecord> ListConversationThreads(string? searchQuery = null, int limit = 50)
     {
         using var conn = OpenConnection();
@@ -4674,28 +4760,51 @@ public sealed class AssistantDatabase : IDisposable
             using var tx = conn.BeginTransaction();
 
             var effectiveRevision = targetRevision;
-            if (string.Equals(targetKind, "memory", StringComparison.OrdinalIgnoreCase) && effectiveRevision <= 0)
+            if (string.Equals(targetKind, "memory", StringComparison.OrdinalIgnoreCase))
             {
-                // V8.1.1 P1: Stamp current active non-L3 memory revision instead of wildcard 0!
-                using var lookup = conn.CreateCommand();
-                lookup.Transaction = tx;
-                lookup.CommandText = """
-                    SELECT revision FROM memory_items
-                    WHERE id = @tid AND status = 'active' AND COALESCE(sensitivity_tier, 'L0') != 'L3'
-                    LIMIT 1;
-                    """;
-                lookup.Parameters.AddWithValue("@tid", targetId);
-                var obj = lookup.ExecuteScalar();
-                if (obj == null || obj == DBNull.Value)
-                {
-                    tx.Commit();
-                    return;
-                }
-                effectiveRevision = Convert.ToInt64(obj, CultureInfo.InvariantCulture);
                 if (effectiveRevision <= 0)
                 {
-                    tx.Commit();
-                    return;
+                    // V8.1.1 P1: Stamp current active non-L3 memory revision instead of wildcard 0!
+                    using var lookup = conn.CreateCommand();
+                    lookup.Transaction = tx;
+                    lookup.CommandText = """
+                        SELECT revision FROM memory_items
+                        WHERE id = @tid AND status = 'active' AND COALESCE(sensitivity_tier, 'L0') != 'L3'
+                        LIMIT 1;
+                        """;
+                    lookup.Parameters.AddWithValue("@tid", targetId);
+                    var obj = lookup.ExecuteScalar();
+                    if (obj == null || obj == DBNull.Value)
+                    {
+                        tx.Commit();
+                        return;
+                    }
+                    effectiveRevision = Convert.ToInt64(obj, CultureInfo.InvariantCulture);
+                    if (effectiveRevision <= 0)
+                    {
+                        tx.Commit();
+                        return;
+                    }
+                }
+                else
+                {
+                    // V8.1.1 P1-04: Even with explicit positive targetRevision, verify in-tx that the row is
+                    // STILL active, non-L3, AND at that exact revision so stale enqueue calls are ignored!
+                    using var verify = conn.CreateCommand();
+                    verify.Transaction = tx;
+                    verify.CommandText = """
+                        SELECT COUNT(1) FROM memory_items
+                        WHERE id = @tid AND status = 'active'
+                          AND COALESCE(sensitivity_tier, 'L0') != 'L3'
+                          AND revision = @rev;
+                        """;
+                    verify.Parameters.AddWithValue("@tid", targetId);
+                    verify.Parameters.AddWithValue("@rev", effectiveRevision);
+                    if (Convert.ToInt64(verify.ExecuteScalar(), CultureInfo.InvariantCulture) == 0)
+                    {
+                        tx.Commit();
+                        return;
+                    }
                 }
             }
 
@@ -5038,21 +5147,23 @@ public sealed class AssistantDatabase : IDisposable
                     continue;
                 using var cmd = conn.CreateCommand();
                 cmd.Transaction = tx;
+                // V8.1.1 P0-06: Guard in-tx against overwriting an existing local incognito thread!
                 cmd.CommandText = """
                     INSERT INTO conversation_threads(id, title, is_pinned, is_incognito, created_at_utc, updated_at_utc)
                     VALUES(@id, @title, @pinned, 0, @created, @updated)
                     ON CONFLICT(id) DO UPDATE SET
                         title = excluded.title,
                         is_pinned = excluded.is_pinned,
-                        updated_at_utc = excluded.updated_at_utc;
+                        updated_at_utc = excluded.updated_at_utc
+                    WHERE COALESCE(conversation_threads.is_incognito, 0) = 0;
                     """;
                 cmd.Parameters.AddWithValue("@id", thread.Id);
                 cmd.Parameters.AddWithValue("@title", thread.Title);
                 cmd.Parameters.AddWithValue("@pinned", thread.IsPinned ? 1 : 0);
                 cmd.Parameters.AddWithValue("@created", FormatIso(thread.CreatedAtUtc));
                 cmd.Parameters.AddWithValue("@updated", FormatIso(thread.UpdatedAtUtc == default ? DateTime.UtcNow : thread.UpdatedAtUtc));
-                cmd.ExecuteNonQuery();
-                threadChanged++;
+                if (cmd.ExecuteNonQuery() > 0)
+                    threadChanged++;
             }
 
             foreach (var msg in messagesToInsert)
@@ -5061,10 +5172,14 @@ public sealed class AssistantDatabase : IDisposable
                     continue;
                 using var cmd = conn.CreateCommand();
                 cmd.Transaction = tx;
+                // V8.1.1 P0-06: Guard in-tx against inserting synced messages into any local incognito thread!
                 cmd.CommandText = """
                     INSERT OR IGNORE INTO conversation_messages(
                         id, thread_id, role, content, llm_safe_content, provider_label, latency_ms, citations_json, created_at_utc, is_incognito)
-                    VALUES(@id, @tid, @role, @content, @safeContent, @prov, @lat, @cites, @created, 0);
+                    SELECT @id, @tid, @role, @content, @safeContent, @prov, @lat, @cites, @created, 0
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM conversation_threads WHERE id = @tid AND COALESCE(is_incognito, 0) = 1
+                    );
                     """;
                 cmd.Parameters.AddWithValue("@id", msg.Id);
                 cmd.Parameters.AddWithValue("@tid", msg.ThreadId);

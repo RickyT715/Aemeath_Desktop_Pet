@@ -431,7 +431,7 @@ public class InternalApiServer : IDisposable
                 _ => rawCat
             };
 
-            var scopes = new List<string>();
+            var rawTags = new List<string>();
             if (doc.RootElement.TryGetProperty("tags", out var tagsProp) && tagsProp.ValueKind == JsonValueKind.Array)
             {
                 foreach (var el in tagsProp.EnumerateArray())
@@ -439,11 +439,15 @@ public class InternalApiServer : IDisposable
                     if (el.ValueKind == JsonValueKind.String)
                     {
                         var tag = (el.GetString() ?? "").Trim();
-                        if (!string.IsNullOrEmpty(tag) && !scopes.Contains(tag, StringComparer.OrdinalIgnoreCase))
-                            scopes.Add(tag);
+                        if (!string.IsNullOrEmpty(tag))
+                            rawTags.Add(tag);
                     }
                 }
             }
+
+            // V8.1.1 B6: Restrict incoming proposal tags strictly to canonical domain scopes
+            // so free-text tags can NEVER leak PII into plaintext scope_tags or search_summary!
+            var scopes = PrivacySensitivityClassifier.FilterCanonicalScopes(rawTags);
 
             // Re-classify on the authoritative host before queuing; L3 vault secrets are never queued
             var cls = PrivacySensitivityClassifier.Classify(rawContent, category, explicitTier: null);

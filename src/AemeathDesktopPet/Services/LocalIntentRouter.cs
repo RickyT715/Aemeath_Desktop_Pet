@@ -831,7 +831,11 @@ public sealed partial class AssistantCoordinator
                 : $"{pinnedBlock}\n\n{memBlock.PromptMarkdown}".Trim();
         }
 
-        var workingBrief = _consolidation?.BuildWorkingBrief(maxMemories: 0, includePinnedMemories: false);
+        var workingBrief = _consolidation?.BuildWorkingBrief(
+            maxMemories: 0,
+            includePinnedMemories: false,
+            isWorkMode: isWorkMode,
+            scrubForCloud: true);
         var skillsBlock = _skills?.BuildActiveSkillPromptBlock(text);
         string? safeThreadTitle = null;
         if (!string.IsNullOrWhiteSpace(threadId))

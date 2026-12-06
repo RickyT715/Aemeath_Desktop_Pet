@@ -46,10 +46,10 @@ public static class ReversiblePseudonymizer
         @"\b\d{1,5}\s+[A-Z][A-Za-z0-9.\s]{2,28}\b(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Way|Court|Ct)\.?\b",
         RegexOptions.Compiled);
 
-    // Unit-less or shorthand monetary amounts (including ranges like "月薪 35000-45000", "salary 120k-150k")
+    // Unit-less or shorthand monetary amounts (including ranges like "月薪 35000-45000", "salary 35000 to 45000")
     // following all salary/income/budget/finance keywords classified as L2 by PrivacySensitivityClassifier.
     private static readonly Regex KeywordAmountRegex = new(
-        @"(?<prefix>(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|预算|奖金|存款|积蓄|房贷|车贷|负债|欠款|信用卡账单|资产|股票持仓|理财|报税|税前|税后|\bnet\s+worth\b|\bsalary\b|\bincome\b|\bbudget\b|\bwages?\b|\bpay\b|\bcompensation\b|\bbonus\b|\bsavings\b|\bmortgage\b|\bdebt\b|\bloans?\b)(?:\s*(?:是|为|约|大约|大概|大概是|约为|左右|：|:|=|≈|~|\b(?:is|of|around|about|at)\b)){0,3}\s*)(?<amount>(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kKmMwW]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|RMB|USD|CNY))?(?:\s*[-~～至到]\s*(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kKmMwW]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|RMB|USD|CNY))?)?)",
+        @"(?<prefix>(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|预算|奖金|存款|积蓄|房贷|车贷|负债|欠款|信用卡账单|资产|股票持仓|理财|报税|税前|税后|\bnet\s+worth\b|\bsalary\b|\bincome\b|\bbudget\b|\bwages?\b|\bpay\b|\bcompensation\b|\bbonus\b|\bsavings\b|\bmortgage\b|\bdebt\b|\bloans?\b)(?:\s*(?:是|为|约|大约|大概|大概是|约为|左右|：|:|=|≈|~|\b(?:is|of|around|about|at)\b)){0,3}\s*)(?<amount>(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kKmMwW]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|RMB|USD|CNY))?(?:\s*(?:[-~～–—至到]|\bto\b)\s*(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kKmMwW]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|RMB|USD|CNY))?)?)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     // Monetary amounts (preserve prefix label like "月预算", replace exact number + currency)

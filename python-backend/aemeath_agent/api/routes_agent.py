@@ -10,11 +10,21 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver
 from sse_starlette.sse import EventSourceResponse
 
+from aemeath_agent.agent.checkpointer import (
+    get_active_checkpointer_db_path,
+    is_thread_tainted,
+    mark_thread_tainted,
+)
 from aemeath_agent.agent.graph import create_incognito_agent
-from aemeath_agent.agent.request_context import mark_request_tainted, scoped_request_context
+from aemeath_agent.agent.request_context import (
+    get_request_context,
+    mark_request_tainted,
+    scoped_request_context,
+)
 from aemeath_agent.api.auth import require_auth
 from aemeath_agent.api.models import AgentRequest, AgentResponse
 from aemeath_agent.api.sse import build_sse_payload
+from aemeath_agent.config import get_settings
 
 router = APIRouter(prefix="/agent", tags=["agent"], dependencies=[Depends(require_auth)])
 logger = logging.getLogger(__name__)
@@ -138,19 +148,66 @@ def _resolve_request_flags(request: AgentRequest) -> tuple[bool, bool, str, bool
     return is_incognito, is_work_mode, destination, tainted
 
 
+def _build_effective_thread_id(
+    thread_id: str,
+    *,
+    is_incognito: bool = False,
+    is_work_mode: bool = False,
+    destination: str = "cloud_llm",
+    provider: str | None = None,
+) -> str:
+    """Partition LangGraph checkpoint keys by incognito, Work Mode, and trust boundary.
+
+    Local-Ollama turns (`provider == "ollama"` and `destination == "local_ollama"`) use
+    an isolated `local_ollama::` namespace so switching Ollama -> Cloud never restores
+    unredacted local L2 history into a cloud model.
+    """
+    base = (thread_id or "default").strip() or "default"
+    if is_incognito:
+        return f"__incognito__{base}__{uuid.uuid4().hex[:12]}"
+
+    active_provider = (
+        provider.strip().lower() if isinstance(provider, str) else get_agent_provider()
+    )
+    norm_dest = (destination or "cloud_llm").strip().lower() or "cloud_llm"
+    is_local_ollama = active_provider == "ollama" and norm_dest == "local_ollama"
+
+    if is_work_mode:
+        return f"work::local_ollama::{base}" if is_local_ollama else f"work::{base}"
+    return f"local_ollama::{base}" if is_local_ollama else base
+
+
 def _build_config(
     thread_id: str,
     *,
     is_incognito: bool = False,
     is_work_mode: bool = False,
+    destination: str = "cloud_llm",
 ) -> dict[str, Any]:
-    """Build LangGraph configurable dict with strict thread, Work Mode, and incognito isolation."""
-    effective_thread = (thread_id or "default").strip() or "default"
-    if is_incognito:
-        effective_thread = f"__incognito__{effective_thread}__{uuid.uuid4().hex[:12]}"
-    elif is_work_mode:
-        effective_thread = f"work::{effective_thread}"
+    """Build LangGraph configurable dict with thread, Work Mode, trust, and incognito isolation."""
+    effective_thread = _build_effective_thread_id(
+        thread_id,
+        is_incognito=is_incognito,
+        is_work_mode=is_work_mode,
+        destination=destination,
+    )
     return {"configurable": {"thread_id": effective_thread, "user_id": "owner"}}
+
+
+def _resolve_taint_db_path(agent: Any) -> str:
+    """Resolve the checkpoint SQLite DB path for persistent tainted-thread tracking."""
+    agent_db = getattr(agent, "_aemeath_checkpoint_db_path", None)
+    if isinstance(agent_db, str) and agent_db.strip():
+        return agent_db.strip()
+    active_db = get_active_checkpointer_db_path()
+    if active_db:
+        return active_db
+    checkpointer = getattr(agent, "checkpointer", None)
+    if isinstance(checkpointer, BaseCheckpointSaver) and not isinstance(
+        checkpointer, InMemorySaver
+    ):
+        return get_settings().agent_db_path
+    return f":memory:{id(agent)}"
 
 
 async def _clear_incognito_checkpoint(agent: Any, ephemeral_thread_id: str) -> None:
@@ -209,6 +266,7 @@ async def stream_agent(request: AgentRequest) -> EventSourceResponse:
             request.thread_id,
             is_incognito=is_incognito,
             is_work_mode=is_work_mode,
+            destination=destination,
         )
         effective_thread_id = config["configurable"]["thread_id"]
         input_messages: dict[str, Any] = {
@@ -219,6 +277,7 @@ async def stream_agent(request: AgentRequest) -> EventSourceResponse:
             input_messages["context"] = request.context
 
         active_agent: Any = None
+        taint_db_path = _resolve_taint_db_path(_agent)
         with scoped_request_context(
             thread_id=request.thread_id,
             is_incognito=is_incognito,
@@ -226,7 +285,13 @@ async def stream_agent(request: AgentRequest) -> EventSourceResponse:
             destination=destination,
             tainted=tainted,
         ):
-            if tainted:
+            if not is_incognito:
+                if tainted:
+                    mark_request_tainted("host_request")
+                    mark_thread_tainted(taint_db_path, effective_thread_id)
+                elif is_thread_tainted(taint_db_path, effective_thread_id):
+                    mark_request_tainted("checkpoint_history")
+            elif tainted:
                 mark_request_tainted("host_request")
             try:
                 active_agent = _select_agent_for_request(is_incognito=is_incognito)
@@ -260,6 +325,8 @@ async def stream_agent(request: AgentRequest) -> EventSourceResponse:
             finally:
                 if is_incognito and active_agent is not None:
                     await _clear_incognito_checkpoint(active_agent, effective_thread_id)
+                elif not is_incognito and get_request_context().tainted:
+                    mark_thread_tainted(taint_db_path, effective_thread_id)
 
         yield build_sse_payload("done")
 
@@ -281,6 +348,7 @@ async def invoke_agent(request: AgentRequest) -> AgentResponse:
         request.thread_id,
         is_incognito=is_incognito,
         is_work_mode=is_work_mode,
+        destination=destination,
     )
     effective_thread_id = config["configurable"]["thread_id"]
     input_messages: dict[str, Any] = {"messages": [{"role": "user", "content": request.message}]}
@@ -289,6 +357,7 @@ async def invoke_agent(request: AgentRequest) -> AgentResponse:
         input_messages["context"] = request.context
 
     active_agent: Any = None
+    taint_db_path = _resolve_taint_db_path(_agent)
     with scoped_request_context(
         thread_id=request.thread_id,
         is_incognito=is_incognito,
@@ -296,7 +365,13 @@ async def invoke_agent(request: AgentRequest) -> AgentResponse:
         destination=destination,
         tainted=tainted,
     ):
-        if tainted:
+        if not is_incognito:
+            if tainted:
+                mark_request_tainted("host_request")
+                mark_thread_tainted(taint_db_path, effective_thread_id)
+            elif is_thread_tainted(taint_db_path, effective_thread_id):
+                mark_request_tainted("checkpoint_history")
+        elif tainted:
             mark_request_tainted("host_request")
         try:
             active_agent = _select_agent_for_request(is_incognito=is_incognito)
@@ -331,3 +406,5 @@ async def invoke_agent(request: AgentRequest) -> AgentResponse:
         finally:
             if is_incognito and active_agent is not None:
                 await _clear_incognito_checkpoint(active_agent, effective_thread_id)
+            elif not is_incognito and get_request_context().tainted:
+                mark_thread_tainted(taint_db_path, effective_thread_id)

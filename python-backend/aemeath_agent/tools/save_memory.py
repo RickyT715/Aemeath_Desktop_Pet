@@ -48,9 +48,15 @@ _CN_ID_CHECK_CHARS = "10X98765432"
 _L2_PATTERN = re.compile(
     r"(?i)(过敏|哮喘|糖尿病|高血压|医院|焦虑|抑郁|失眠|工资|月薪|年薪|日薪|时薪|薪资|薪水|薪酬|"
     r"收入|奖金|存款|积蓄|负债|欠款|房贷|车贷|信用卡账单|资产|股票持仓|理财|报税|税前|税后|月预算|"
+    r"预算[ \t]{0,3}(?:大约是|大概是|约为|大约|大概|是|为|约|：|:|=)?[ \t]{0,3}\d|"
     r"家庭住址|住址|住在|手机号|我叫[\u4e00-\u9fffA-Za-z]{2,8}|"
     r"allergic|allergy|medical|diagnosis|salary|income|wages?|compensation|bonus(?:es)?|savings|"
-    r"net\s{1,3}worth|mortgage|debt|loans?|home\s{1,3}address|phone\s{1,3}number|"
+    r"net\s{1,3}worth|mortgage|debt|loans?|\bmonthly[ \t]{1,3}budget\b|"
+    r"\bbudget(?:[ \t]{0,3}(?:\b(?:is|of|around|about|at)\b|[:=])){0,2}"
+    r"[ \t]{0,3}(?:\$|¥|￥)?\d|"
+    r"(?:\b(?:RMB|USD|CNY|EUR|HKD)|¥|￥|\$)[ \t]{0,3}\d(?:,?\d){0,15}|"
+    r"(?<![\d,])\d(?:,?\d){0,15}(?:\.\d{1,4})?[ \t]{0,3}(?:万元|万块|千元|美元)|"
+    r"home\s{1,3}address|phone\s{1,3}number|"
     r"my\s{1,3}(?:real\s{1,3})?name\s{1,3}is|\b1[3-9]\d{9}\b|"
     r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}"
     r"(?:\.[A-Za-z0-9-]{1,63}){0,5}\.[A-Za-z]{2,16}\b)"
@@ -135,7 +141,7 @@ _KEYWORD_AMOUNT_RE = re.compile(
     + _AMOUNT_CURRENCY_OPT
     + _AMOUNT_NUMBER
     + _AMOUNT_SUFFIX_OPT
-    + r"(?:[ \t]{0,2}[-~～至到][ \t]{0,2}"
+    + r"(?:[ \t]{0,2}(?:[-–—~～至到]|\bto\b)[ \t]{0,2}"
     + _AMOUNT_CURRENCY_OPT
     + _AMOUNT_NUMBER
     + _AMOUNT_SUFFIX_OPT
@@ -299,14 +305,25 @@ def _parse_host_proposal_response(data: object) -> SaveMemoryOutcome:
         )
     status = str(data.get("status", "")).strip().lower()
     if status == "queued":
-        if data.get("is_encrypted") is False:
+        if data.get("is_encrypted") is not True:
             return SaveMemoryOutcome(
                 outcome="error",
                 allowed_for_plain_cache=False,
                 message="Host memory proposal was not encrypted; refusing direct SQLite write.",
                 tier="L2",
             )
-        proposal_id = str(data.get("proposal_id") or "")
+        raw_proposal_id = data.get("proposal_id")
+        if not isinstance(raw_proposal_id, str) or not raw_proposal_id.strip():
+            return SaveMemoryOutcome(
+                outcome="error",
+                allowed_for_plain_cache=False,
+                message=(
+                    "Host memory proposal returned empty proposal_id; "
+                    "refusing direct SQLite write."
+                ),
+                tier="L2",
+            )
+        proposal_id = raw_proposal_id.strip()
         resp_tier = str(data.get("sensitivity_tier") or "L2")
         return SaveMemoryOutcome(
             outcome="queued",

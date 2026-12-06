@@ -42,9 +42,10 @@ public class BackendAgentService : IChatService, IDisposable
         _isWorkModeProvider = isWorkModeProvider;
         _destinationProvider = destinationProvider;
         _ownsHttp = httpHandler == null;
+        // V8.1.1 B6: Disable auto-redirects on WPF -> Sidecar loopback HTTP client
         _http = httpHandler != null
             ? new HttpClient(httpHandler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(60) }
-            : new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+            : new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }, disposeHandler: true) { Timeout = TimeSpan.FromSeconds(60) };
     }
 
     public bool IsAvailable => _backend.IsReady && !_backend.IsDegraded;
