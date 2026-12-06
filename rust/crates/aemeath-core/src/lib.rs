@@ -8,7 +8,10 @@ pub mod vault;
 
 pub use backup::{BackupManifest, DataBackupService};
 pub use config::{AppConfig, DeviceProfile, ExecutionProfile};
-pub use db::{build_fts5_or_query, expand_cjk_for_fts, is_memory_expired, AssistantDatabase};
+pub use db::{
+    build_fts5_or_query, expand_cjk_for_fts, is_memory_expired, AssistantDatabase,
+    SyncImportCommitResult,
+};
 pub use models::*;
 pub use paths::{
     atomic_write_bytes, compute_normalized_content_hash, resolve_data_directory,
@@ -684,5 +687,331 @@ mod tests {
         assert_eq!(forget_log.details, "memory_id=mem-zero-res tier=L2");
         assert!(!forget_log.details.contains("XYZ-9876"));
         assert!(!forget_log.details.contains("diagnosis"));
+    }
+
+    #[test]
+    fn v811_p0_09_v9_to_v10_migration_scrubs_legacy_bare_range_summary_and_currencies() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("assistant.db");
+
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_utc TEXT NOT NULL);
+                INSERT INTO schema_migrations VALUES (9, '2026-01-01T00:00:00Z');
+
+                CREATE TABLE memory_items (
+                    id TEXT PRIMARY KEY,
+                    category TEXT NOT NULL DEFAULT 'fact',
+                    memory_key TEXT NOT NULL DEFAULT '',
+                    content TEXT NOT NULL,
+                    confidence REAL NOT NULL DEFAULT 0.8,
+                    provenance TEXT NOT NULL DEFAULT 'user',
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    prevent_relearn INTEGER NOT NULL DEFAULT 0,
+                    expires_at_utc TEXT,
+                    created_at_utc TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL,
+                    valid_from_utc TEXT NOT NULL DEFAULT '',
+                    valid_until_utc TEXT,
+                    superseded_by_id TEXT NOT NULL DEFAULT '',
+                    memory_type TEXT NOT NULL DEFAULT 'semantic',
+                    importance REAL NOT NULL DEFAULT 0.6,
+                    access_count INTEGER NOT NULL DEFAULT 0,
+                    last_accessed_utc TEXT,
+                    entities_json TEXT NOT NULL DEFAULT '[]',
+                    sensitivity_tier TEXT NOT NULL DEFAULT 'L0',
+                    scope_tags TEXT NOT NULL DEFAULT '["general"]',
+                    scene_key TEXT NOT NULL DEFAULT 'general_profile',
+                    is_encrypted INTEGER NOT NULL DEFAULT 0,
+                    ciphertext_blob BLOB,
+                    nonce_b64 TEXT NOT NULL DEFAULT '',
+                    tag_b64 TEXT NOT NULL DEFAULT '',
+                    search_summary TEXT NOT NULL DEFAULT '',
+                    evidence_quote TEXT NOT NULL DEFAULT '',
+                    content_hash TEXT NOT NULL DEFAULT '',
+                    ttl_days INTEGER,
+                    aad_version INTEGER NOT NULL DEFAULT 0,
+                    stability_days REAL NOT NULL DEFAULT 7.0,
+                    cited_used_count INTEGER NOT NULL DEFAULT 0,
+                    is_pinned INTEGER NOT NULL DEFAULT 0,
+                    polarity INTEGER NOT NULL DEFAULT 1,
+                    speaker_source TEXT NOT NULL DEFAULT 'user',
+                    invalidated_at_utc TEXT,
+                    last_cited_utc TEXT NOT NULL DEFAULT ''
+                );
+
+                -- Legacy v9 summaries produced when baseline stripped the left side of a range
+                -- ("月薪 35000元 到 45000" -> "月薪 到 45000"), or missed "was" / CJK-adjacent currencies
+                INSERT INTO memory_items(id, category, content, revision, status, entities_json, sensitivity_tier, is_encrypted, search_summary, created_at_utc, updated_at_utc) VALUES
+                  ('legacy-cn-range', 'finance', '[Encrypted Private Memory]', 1, 'active', '["月薪","45000"]', 'L2', 1, '[finance] 月薪 到 45000 过敏', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z'),
+                  ('legacy-en-range', 'finance', '[Encrypted Private Memory]', 1, 'active', '["salary","45000","35000"]', 'L2', 1, '[finance] salary to 45000 and salary was 35000', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z'),
+                  ('legacy-ccy', 'finance', '[Encrypted Private Memory]', 1, 'active', '["3000","500","250"]', 'L2', 1, '[finance] 本月结余USD 3000 EUR 500 £250', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z');
+
+                CREATE VIRTUAL TABLE memory_fts USING fts5(memory_id UNINDEXED, content_text);
+                INSERT INTO memory_fts(memory_id, content_text) VALUES
+                  ('legacy-cn-range', 'finance 月薪 到 45000'),
+                  ('legacy-en-range', 'finance salary to 45000 salary was 35000'),
+                  ('legacy-ccy', 'finance 本月结余USD 3000 EUR 500 250');
+
+                CREATE TABLE audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp_utc TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    details TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE conversation_threads (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    is_pinned INTEGER NOT NULL DEFAULT 0,
+                    is_incognito INTEGER NOT NULL DEFAULT 0,
+                    created_at_utc TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL
+                );
+
+                CREATE TABLE conversation_messages (
+                    id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    llm_safe_content TEXT NOT NULL DEFAULT '',
+                    provider_label TEXT NOT NULL DEFAULT 'Local',
+                    latency_ms INTEGER NOT NULL DEFAULT 0,
+                    citations_json TEXT NOT NULL DEFAULT '[]',
+                    created_at_utc TEXT NOT NULL
+                );
+                "#,
+            )
+            .unwrap();
+        }
+
+        let db = AssistantDatabase::open(dir.path()).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 10);
+
+        let cn = db.get_memory_by_id("legacy-cn-range").unwrap().unwrap();
+        assert!(
+            !cn.search_summary.contains("45000"),
+            "{}",
+            cn.search_summary
+        );
+        assert!(!cn.entities_json.contains("45000"), "{}", cn.entities_json);
+        assert!(db.search_memory_fts("45000", 10).unwrap().is_empty());
+
+        let en = db.get_memory_by_id("legacy-en-range").unwrap().unwrap();
+        assert!(
+            !en.search_summary.contains("45000"),
+            "{}",
+            en.search_summary
+        );
+        assert!(
+            !en.search_summary.contains("35000"),
+            "{}",
+            en.search_summary
+        );
+        assert!(!en.entities_json.contains("45000"), "{}", en.entities_json);
+        assert!(!en.entities_json.contains("35000"), "{}", en.entities_json);
+        assert!(db.search_memory_fts("35000", 10).unwrap().is_empty());
+
+        let ccy = db.get_memory_by_id("legacy-ccy").unwrap().unwrap();
+        for leaked in ["3000", "500", "250"] {
+            assert!(
+                !ccy.search_summary.contains(leaked),
+                "Leaked '{leaked}' in {}",
+                ccy.search_summary
+            );
+            assert!(
+                !ccy.entities_json.contains(leaked),
+                "Leaked '{leaked}' in {}",
+                ccy.entities_json
+            );
+            assert!(db.search_memory_fts(leaked, 10).unwrap().is_empty());
+        }
+        assert!(
+            ccy.search_summary.contains("本月结余"),
+            "CJK prefix before USD must be preserved: {}",
+            ccy.search_summary
+        );
+    }
+
+    #[test]
+    fn v811_p1_04_apply_sync_import_atomic_enforces_in_tx_tombstone_supremacy_and_monotonic_revision(
+    ) {
+        let db = AssistantDatabase::open_in_memory().unwrap();
+
+        // 1. In-tx Tombstone Supremacy by ID: local forget commits AFTER sync plan was built
+        let local_id_item = CanonicalMemoryItem {
+            id: "race-id-1".into(),
+            category: "work".into(),
+            content: "Secret project alpha".into(),
+            status: "active".into(),
+            revision: 1,
+            content_hash: compute_normalized_content_hash("Secret project alpha"),
+            created_at_utc: "2026-06-01T00:00:00Z".into(),
+            updated_at_utc: "2026-06-01T00:00:00Z".into(),
+            valid_from_utc: "2026-06-01T00:00:00Z".into(),
+            ..Default::default()
+        };
+        db.upsert_memory_item(&local_id_item).unwrap();
+
+        // Sync plan captured an updated active row BEFORE concurrent local forget committed
+        let mut stale_plan_for_id = local_id_item.clone();
+        stale_plan_for_id.content = "Resurrected project alpha".into();
+        stale_plan_for_id.content_hash =
+            compute_normalized_content_hash("Resurrected project alpha");
+        stale_plan_for_id.revision = 4;
+        stale_plan_for_id.updated_at_utc = "2026-06-05T00:00:00Z".into();
+
+        // Concurrent local forget commits first
+        assert!(db.forget_memory_item("race-id-1", false).unwrap());
+
+        let c1 = db
+            .apply_sync_import_atomic(
+                "peer-race",
+                1,
+                false,
+                &[stale_plan_for_id],
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap();
+        assert!(c1.applied_memories.is_empty());
+        assert_eq!(c1.skipped_tombstoned_memories, 1);
+        let after_id = db.get_memory_by_id("race-id-1").unwrap().unwrap();
+        assert_eq!(after_id.status, "forgotten");
+        assert!(db.search_memory_fts("Resurrected", 10).unwrap().is_empty());
+
+        // 2. In-tx Tombstone Supremacy by content_hash: different ID carrying forgotten prevent_relearn hash
+        let local_hash_item = CanonicalMemoryItem {
+            id: "race-hash-local".into(),
+            category: "work".into(),
+            content: "Never relearn this phrase".into(),
+            status: "active".into(),
+            revision: 1,
+            content_hash: compute_normalized_content_hash("Never relearn this phrase"),
+            created_at_utc: "2026-06-01T00:00:00Z".into(),
+            updated_at_utc: "2026-06-01T00:00:00Z".into(),
+            valid_from_utc: "2026-06-01T00:00:00Z".into(),
+            ..Default::default()
+        };
+        db.upsert_memory_item(&local_hash_item).unwrap();
+        assert!(db.forget_memory_item("race-hash-local", true).unwrap());
+
+        let remote_same_hash = CanonicalMemoryItem {
+            id: "race-hash-remote".into(),
+            category: "work".into(),
+            content: "Never relearn this phrase".into(),
+            status: "active".into(),
+            revision: 3,
+            content_hash: compute_normalized_content_hash("Never relearn this phrase"),
+            created_at_utc: "2026-06-02T00:00:00Z".into(),
+            updated_at_utc: "2026-06-02T00:00:00Z".into(),
+            valid_from_utc: "2026-06-02T00:00:00Z".into(),
+            ..Default::default()
+        };
+        let c2 = db
+            .apply_sync_import_atomic(
+                "peer-race",
+                2,
+                false,
+                &[remote_same_hash],
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap();
+        assert!(c2.applied_memories.is_empty());
+        assert_eq!(c2.skipped_tombstoned_memories, 1);
+        assert!(db.get_memory_by_id("race-hash-remote").unwrap().is_none());
+
+        // 3. In-tx Monotonic Revision: metadata-only newer sync with smaller remote revision NEVER decreases revision
+        let meta_local = CanonicalMemoryItem {
+            id: "meta-mono-1".into(),
+            category: "work".into(),
+            content: "Stable build convention".into(),
+            status: "active".into(),
+            revision: 5,
+            importance: 0.4,
+            content_hash: compute_normalized_content_hash("Stable build convention"),
+            created_at_utc: "2026-06-01T00:00:00Z".into(),
+            updated_at_utc: "2026-06-01T00:00:00Z".into(),
+            valid_from_utc: "2026-06-01T00:00:00Z".into(),
+            ..Default::default()
+        };
+        db.upsert_memory_item(&meta_local).unwrap();
+
+        let mut meta_remote = meta_local.clone();
+        meta_remote.revision = 2;
+        meta_remote.importance = 0.9;
+        meta_remote.updated_at_utc = "2026-06-03T00:00:00Z".into();
+
+        let c3 = db
+            .apply_sync_import_atomic("peer-race", 3, false, &[meta_remote], &[], &[], &[], &[])
+            .unwrap();
+        assert_eq!(c3.applied_memories.len(), 1);
+        assert_eq!(c3.applied_memories[0].revision, 5);
+        let after_meta = db.get_memory_by_id("meta-mono-1").unwrap().unwrap();
+        assert_eq!(
+            after_meta.revision, 5,
+            "Metadata-only sync with smaller remote revision must NEVER decrease local revision!"
+        );
+        assert!((after_meta.importance - 0.9).abs() < 1e-6);
+
+        // 4. In-tx Monotonic Revision + Stale Vector/Queue Purge on Semantic Change
+        let vec_rec = MemoryVectorRecord {
+            memory_id: "meta-mono-1".into(),
+            model: "test-model".into(),
+            dimensions: 4,
+            vector_blob: vec![1, 2, 3, 4],
+            quantization: "sq8".into(),
+            scale: 1.0,
+        };
+        assert!(db
+            .upsert_memory_vector_if_revision_matches(&vec_rec, 5, true)
+            .unwrap());
+        db.enqueue_vector_index_with_revision("memory", "meta-mono-1", 5)
+            .unwrap();
+        assert_eq!(db.count_memory_vectors().unwrap(), 1);
+        assert_eq!(db.list_due_vector_index_jobs(10).unwrap().len(), 1);
+
+        let mut semantic_remote = after_meta.clone();
+        semantic_remote.revision = 2;
+        semantic_remote.content = "Changed build convention".into();
+        semantic_remote.content_hash = compute_normalized_content_hash("Changed build convention");
+        semantic_remote.updated_at_utc = "2026-06-04T00:00:00Z".into();
+
+        let c4 = db
+            .apply_sync_import_atomic(
+                "peer-race",
+                4,
+                false,
+                &[semantic_remote],
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(c4.applied_memories.len(), 1);
+        assert_eq!(c4.applied_memories[0].revision, 6);
+        let after_sem = db.get_memory_by_id("meta-mono-1").unwrap().unwrap();
+        assert_eq!(after_sem.revision, 6);
+        assert_eq!(after_sem.content, "Changed build convention");
+        assert_eq!(
+            db.count_memory_vectors().unwrap(),
+            0,
+            "Semantic sync change must purge stale memory_vectors in-tx!"
+        );
+        assert!(
+            db.list_due_vector_index_jobs(10).unwrap().is_empty(),
+            "Semantic sync change must purge older vector_index_queue rows in-tx!"
+        );
     }
 }

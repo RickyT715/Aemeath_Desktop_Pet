@@ -869,7 +869,6 @@ impl CrossDeviceSyncService {
 
         let mut memories_to_upsert: Vec<CanonicalMemoryItem> = Vec::new();
         let mut forget_ids: Vec<(String, bool)> = Vec::new();
-        let mut active_imported_for_vectors: Vec<CanonicalMemoryItem> = Vec::new();
 
         for m in peer.memories {
             if m.id.trim().is_empty() {
@@ -1008,23 +1007,10 @@ impl CrossDeviceSyncService {
                 created_at_utc.clone()
             };
 
-            // P1-04 revision bump: when sync overwrites an existing memory whose content/summary/status
-            // changed OR incoming revision <= local revision, strictly advance revision so in-flight
-            // vector workers holding the old revision can never write back stale vectors!
+            // P1-04: pass raw incoming revision into `apply_sync_import_atomic`, which enforces
+            // tombstone supremacy, LWW freshness, and monotonic revision against LIVE rows inside
+            // the `BEGIN IMMEDIATE` transaction (never regressing revision or resurrecting tombstones).
             let incoming_rev = m.revision.max(1);
-            let effective_revision = if let Some(local) = existing_local {
-                let changed = local.status != m.status
-                    || local.content_hash != computed_hash
-                    || (!local.is_encrypted && local.content != m.content)
-                    || (!m.search_summary.is_empty() && local.search_summary != m.search_summary);
-                if changed || incoming_rev <= local.revision {
-                    local.revision.max(incoming_rev) + 1
-                } else {
-                    incoming_rev
-                }
-            } else {
-                incoming_rev
-            };
 
             let scopes = PrivacySensitivityClassifier::parse_scope_tags(&m.scope_tags_json);
             let entities = if effective_tier == MemorySensitivityTier::L2SensitivePrivate {
@@ -1043,7 +1029,7 @@ impl CrossDeviceSyncService {
                 } else {
                     m.provenance
                 },
-                revision: effective_revision,
+                revision: incoming_rev,
                 status: m.status,
                 prevent_relearn: m.prevent_relearn,
                 expires_at_utc: normalize_opt_ts(m.expires_at_utc),
@@ -1087,12 +1073,8 @@ impl CrossDeviceSyncService {
                     .prepare_for_encrypted_storage(&item, &summary)?;
             }
 
-            if item.status == "active" {
-                active_imported_for_vectors.push(item.clone());
-            }
             local_by_id.insert(item.id.clone(), item.clone());
             memories_to_upsert.push(item);
-            report.imported_memories += 1;
         }
 
         // Reminders LWW merge (parsed UTC timestamp comparison -> idempotent; plain sync admits L0 only!)
@@ -1217,7 +1199,7 @@ impl CrossDeviceSyncService {
         }
 
         // Commit ALL peer updates + sync_peer_cursors atomically in ONE SQLite transaction!
-        let inserted_msgs = db.apply_sync_import_atomic(
+        let commit = db.apply_sync_import_atomic(
             peer_device_id,
             peer_seq,
             envelope_encrypted,
@@ -1227,10 +1209,13 @@ impl CrossDeviceSyncService {
             &threads_to_upsert,
             &messages_to_upsert,
         )?;
-        report.imported_messages += inserted_msgs;
+        report.imported_memories += commit.applied_memories.len();
+        report.imported_messages += commit.inserted_messages;
 
-        for item in &active_imported_for_vectors {
-            let _ = self.memory.vectors().index_memory_sync(item);
+        for item in &commit.applied_memories {
+            if item.status.eq_ignore_ascii_case("active") {
+                let _ = self.memory.vectors().index_memory_sync(item);
+            }
         }
 
         Ok(())

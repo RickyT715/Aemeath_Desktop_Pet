@@ -3424,4 +3424,135 @@ mod tests {
             "Archiving a memory via sync MUST purge its memory_vectors in the sync transaction!"
         );
     }
+
+    #[test]
+    fn v811_p0_01_finance_classification_and_redaction_covers_verbs_currencies_and_legacy_ranges() {
+        for sample in [
+            "本月结余USD 3000",
+            "EUR 500",
+            "£250",
+            "€1,200.50",
+            "GBP 800",
+            "JPY 50000",
+            "salary was 35000",
+            "wages were approx. 42000",
+            "budget is around 3000",
+            "预算有3000",
+            "存款达50万",
+        ] {
+            let res = PrivacySensitivityClassifier::classify(sample, "fact");
+            assert_eq!(
+                res.tier,
+                MemorySensitivityTier::L2SensitivePrivate,
+                "Expected L2SensitivePrivate for '{sample}', got {:?} ({})",
+                res.tier,
+                res.reason
+            );
+        }
+
+        // Must NOT false-positive on ASCII words ending with currency code substrings like "eur"
+        let benign = PrivacySensitivityClassifier::classify("Amateur 500 competition", "fact");
+        assert_eq!(benign.tier, MemorySensitivityTier::L0General);
+
+        // Redaction + round-trip restoration
+        for (input, forbidden, expected_preserved) in [
+            ("本月结余USD 3000", "3000", "本月结余"),
+            ("EUR 500 for flight", "500", "for flight"),
+            ("Paid £250 and €1,200", "250", "Paid"),
+            ("salary was 35000 last year", "35000", "salary was"),
+            ("wages were roughly 42000", "42000", "wages were roughly"),
+            ("月薪 到 45000", "45000", "月薪"),
+            ("salary to 45000", "45000", "salary"),
+            ("月薪大约有 35000 到 45000", "45000", "月薪"),
+        ] {
+            let mut map = PseudonymMap::default();
+            let scrubbed = ReversiblePseudonymizer::pseudonymize(input, &mut map);
+            assert!(
+                !scrubbed.contains(forbidden),
+                "Scrubbed '{input}' still leaked '{forbidden}': {scrubbed}"
+            );
+            assert!(
+                scrubbed.contains(expected_preserved),
+                "Scrubbed '{input}' lost preserved text '{expected_preserved}': {scrubbed}"
+            );
+            assert_eq!(
+                map.restore(&scrubbed),
+                input,
+                "Option B restore mismatch for '{input}' (scrubbed='{scrubbed}')"
+            );
+        }
+    }
+
+    #[test]
+    fn v811_p1_04_sync_metadata_only_update_never_decreases_revision() {
+        let dir = tempdir().unwrap();
+        let devices = dir.path().join("devices");
+        std::fs::create_dir_all(&devices).unwrap();
+
+        let mgr = make_manager();
+        let db = mgr.db();
+        let local_item = CanonicalMemoryItem {
+            id: "sync-meta-mono".into(),
+            category: "work".into(),
+            memory_key: "docs.style".into(),
+            content: "Team writes concise RFC documents".into(),
+            sensitivity_tier: "L0".into(),
+            scope_tags: r#"["work"]"#.into(),
+            status: "active".into(),
+            revision: 5,
+            importance: 0.4,
+            content_hash: aemeath_core::compute_normalized_content_hash(
+                "Team writes concise RFC documents",
+            ),
+            created_at_utc: "2026-01-01T00:00:00Z".into(),
+            updated_at_utc: "2026-06-01T00:00:00Z".into(),
+            valid_from_utc: "2026-01-01T00:00:00Z".into(),
+            ..Default::default()
+        };
+        db.upsert_memory_item(&local_item).unwrap();
+
+        // Peer sends metadata-only update (newer updatedAtUtc, higher importance, smaller revision=2)
+        let peer_payload = serde_json::json!({
+            "memories": [{
+                "id": "sync-meta-mono",
+                "category": "work",
+                "memoryKey": "docs.style",
+                "content": "Team writes concise RFC documents",
+                "sensitivityTier": "L0",
+                "scopeTagsJson": "[\"work\"]",
+                "status": "active",
+                "revision": 2,
+                "importance": 0.92,
+                "createdAtUtc": "2026-01-01T00:00:00Z",
+                "updatedAtUtc": "2026-06-02T00:00:00Z",
+                "validFromUtc": "2026-01-01T00:00:00Z"
+            }],
+            "reminders": [],
+            "threads": [],
+            "messages": []
+        });
+        let peer_env = serde_json::json!({
+            "schemaVersion": 2,
+            "deviceId": "peer-meta",
+            "deviceName": "PeerMeta",
+            "exportedAtUtc": "2026-06-02T00:00:00Z",
+            "seq": 1,
+            "envelopeAadVersion": 1,
+            "encrypted": false,
+            "payloadJson": peer_payload.to_string()
+        });
+        std::fs::write(devices.join("peer-meta.jsonl"), format!("{peer_env}\n")).unwrap();
+
+        let rep = CrossDeviceSyncService::new(mgr.clone())
+            .sync_now(dir.path(), "local-meta", None)
+            .unwrap();
+        assert_eq!(rep.imported_memories, 1);
+
+        let updated = db.get_memory_by_id("sync-meta-mono").unwrap().unwrap();
+        assert_eq!(
+            updated.revision, 5,
+            "Metadata-only sync with newer timestamp and smaller remote revision must NOT decrease local revision!"
+        );
+        assert!((updated.importance - 0.92).abs() < 1e-6);
+    }
 }

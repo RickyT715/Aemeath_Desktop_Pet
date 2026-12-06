@@ -167,17 +167,37 @@ fn summary_keyword_amount_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?P<prefix>(?i:(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|每月预算|预算|奖金|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalary\b|\bincome\b|\bbudget\b|\bwages?\b|\bpay\b|\bcompensation\b|\bbonus\b|\bsavings\b|\bmortgage\b|\bdebt\b|\bnet\s*worth\b|\bloans?\b))\s*(?:(?:是|为|约|大概|大约|左右|[:：=]|(?i:\b(?:is|of|around|about)\b))\s*){0,3})(?P<val>(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kKmMwW]\b|万元|万块|万|千元|千|元|块钱|块))?(?:\s*(?:[-~–—]|到|至|\bto\b)\s*(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kKmMwW]\b|万元|万块|万|千元|千|元|块钱|块))?)?)",
+            r"(?i)(?P<prefix>(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|每月预算|预算|奖金|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalary\b|\bincome\b|\bbudget\b|\bwages?\b|\bpay\b|\bcompensation\b|\bbonus\b|\bsavings\b|\bmortgage\b|\bdebt\b|\bnet\s*worth\b|\bloans?\b)\s*(?:(?:是|为|有|达|约|大概|大约|左右|[:：=]|[-~～–—]|到|至|\b(?:is|are|was|were|of|around|about|approximately|roughly|at|to)\b|\bapprox(?:\.|\b))\s*){0,4})(?P<val>(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|\$|¥|￥|€|£)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?(?:\s*(?:[-~～–—]|到|至|\bto\b)\s*(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|\$|¥|￥|€|£)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?)?)",
         )
         .unwrap()
     })
 }
 
-fn summary_amount_re() -> &'static Regex {
+fn summary_amount_prefix_code_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s*(?:万元|万块|千元|元|块钱|人民币|美元|RMB|USD|CNY))",
+            r"(?i)(?P<pre>^|[^A-Za-z])(?P<val>(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:[-~～–—]|到|至|\bto\b)\s*(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|¥|￥|\$|€|£)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块))?)?)",
+        )
+        .unwrap()
+    })
+}
+
+fn summary_amount_symbol_unit_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:(?:¥|￥|\$|€|£)\s*\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s*(?:万元|万块|千元|元|块钱|人民币|美元|欧元|港币|英镑|日元))(?:\s*(?:[-~～–—]|到|至|\bto\b)\s*(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|¥|￥|\$|€|£)\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元))?)?",
+        )
+        .unwrap()
+    })
+}
+
+fn summary_amount_suffix_code_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?P<val>\d[\d,]*(?:\.\d+)?\s*(?:RMB|USD|CNY|EUR|HKD|GBP|JPY))(?P<post>$|[^A-Za-z])",
         )
         .unwrap()
     })
@@ -252,7 +272,19 @@ pub fn scrub_search_summary_for_v10(summary: &str) -> String {
                 format!("{} ", &caps["prefix"])
             })
             .into_owned();
-        text = summary_amount_re().replace_all(&text, " ").into_owned();
+        text = summary_amount_prefix_code_re()
+            .replace_all(&text, |caps: &regex::Captures<'_>| {
+                format!("{} ", &caps["pre"])
+            })
+            .into_owned();
+        text = summary_amount_symbol_unit_re()
+            .replace_all(&text, " ")
+            .into_owned();
+        text = summary_amount_suffix_code_re()
+            .replace_all(&text, |caps: &regex::Captures<'_>| {
+                format!(" {}", &caps["post"])
+            })
+            .into_owned();
     }
     text = summary_cn_org_re().replace_all(&text, " ").into_owned();
     text = summary_placeholder_re()

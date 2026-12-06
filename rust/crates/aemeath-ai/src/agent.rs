@@ -160,8 +160,17 @@ impl NativeReactAgent {
             req.thread_id.trim()
         };
 
+        // P0-06: Capture turn-start incognito state BEFORE persisting the user message and BEFORE
+        // any awaited LLM call so toggling incognito off mid-turn can never downgrade this turn's
+        // user or assistant messages to `is_incognito = 0` or allow memory extraction.
+        let turn_started_incognito = self
+            .db
+            .get_thread(thread_id)?
+            .map(|t| t.is_incognito)
+            .unwrap_or(false);
+
         // Persist user turn with both local `content` and scrubbed `llm_safe_content` (P0-02).
-        // `append_message` atomically stamps `is_incognito` from the thread state.
+        // `append_message` atomically ORs `m.is_incognito` with the live thread state.
         let now_iso = Utc::now().to_rfc3339();
         let mut user_safe_map = PseudonymMap::default();
         let user_llm_safe = ReversiblePseudonymizer::pseudonymize(&req.message, &mut user_safe_map);
@@ -171,7 +180,7 @@ impl NativeReactAgent {
             role: "user".into(),
             content: req.message.clone(),
             llm_safe_content: user_llm_safe,
-            is_incognito: false,
+            is_incognito: turn_started_incognito,
             provider_label: "User".into(),
             latency_ms: 0,
             citations_json: "[]".into(),
@@ -184,7 +193,7 @@ impl NativeReactAgent {
                 let is_default_title = thread.title.trim().is_empty()
                     || thread.title == "Conversation"
                     || thread.title == "New Conversation";
-                if is_default_title && !thread.is_incognito {
+                if is_default_title && !turn_started_incognito && !thread.is_incognito {
                     thread.title = derive_safe_thread_title(&req.message);
                     thread.updated_at_utc = now_iso;
                     let _ = self.db.upsert_thread(&thread);
@@ -206,6 +215,7 @@ impl NativeReactAgent {
                 "Local",
                 start.elapsed().as_millis() as i64,
                 &[],
+                turn_started_incognito,
             );
             return Ok(AgentInvokeResponse {
                 reply: safe_local_reply,
@@ -217,11 +227,12 @@ impl NativeReactAgent {
             });
         }
 
-        let is_incognito = self
-            .db
-            .get_thread(thread_id)?
-            .map(|t| t.is_incognito)
-            .unwrap_or(false);
+        let is_incognito = turn_started_incognito
+            || self
+                .db
+                .get_thread(thread_id)?
+                .map(|t| t.is_incognito)
+                .unwrap_or(false);
 
         // 2. P0-08 Real Network Boundary + Coverage-Gated V8.1 Recall + Nissenbaum Contextual Integrity Gate
         let destination = resolve_egress_destination(config);
@@ -341,7 +352,15 @@ impl NativeReactAgent {
         let cited_ids = self.record_grounded_citations(&mem_block.included_ids, &restored_reply);
 
         // 6. Option A: automatic preference extraction (suppressed in /incognito threads and tainted turns!)
-        if !is_incognito {
+        let final_incognito = is_incognito
+            || self
+                .db
+                .get_thread(thread_id)
+                .ok()
+                .flatten()
+                .map(|t| t.is_incognito)
+                .unwrap_or(false);
+        if !final_incognito {
             let _ = self
                 .extractor
                 .process_user_turn(&req.message, turn_had_untrusted);
@@ -360,6 +379,7 @@ impl NativeReactAgent {
             &final_provider,
             latency_ms,
             &cited_ids,
+            final_incognito,
         );
 
         Ok(AgentInvokeResponse {
@@ -985,6 +1005,7 @@ impl NativeReactAgent {
         cited
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_assistant_turn(
         &self,
         thread_id: &str,
@@ -993,6 +1014,7 @@ impl NativeReactAgent {
         provider: &str,
         latency_ms: i64,
         cited_ids: &[String],
+        is_incognito: bool,
     ) {
         let citations_json = serde_json::to_string(cited_ids).unwrap_or_else(|_| "[]".into());
         let _ = self.db.append_message(&ConversationMessage {
@@ -1001,7 +1023,7 @@ impl NativeReactAgent {
             role: "assistant".into(),
             content: reply.to_string(),
             llm_safe_content: llm_safe_reply.to_string(),
-            is_incognito: false,
+            is_incognito,
             provider_label: provider.to_string(),
             latency_ms,
             citations_json,

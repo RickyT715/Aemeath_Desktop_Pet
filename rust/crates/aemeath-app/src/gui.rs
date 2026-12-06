@@ -1106,10 +1106,9 @@ impl AemeathGuiApp {
             if ui.button("Seal in DPAPI Vault").clicked()
                 && !self.secret_value_input.trim().is_empty()
             {
-                self.host.secrets.set_secret(
-                    key_choices[self.secret_key_idx],
-                    self.secret_value_input.trim(),
-                );
+                let key = key_choices[self.secret_key_idx];
+                let val = normalize_secret_input_for_vault(key, &self.secret_value_input);
+                self.host.secrets.set_secret(key, val);
                 self.secret_value_input.clear();
                 self.status_banner = "Secret sealed in Windows DPAPI secrets.vault".into();
             }
@@ -1159,11 +1158,8 @@ impl AemeathGuiApp {
             {
                 let dev_id = self.host.device_profile.lock().unwrap().device_id.clone();
                 let dev_name = self.host.device_profile.lock().unwrap().device_name.clone();
-                let pass_owned = if !self.sync_passphrase_input.trim().is_empty() {
-                    Some(self.sync_passphrase_input.trim().to_string())
-                } else {
-                    vault_sync_pass
-                };
+                let pass_owned =
+                    resolve_gui_sync_passphrase(&self.sync_passphrase_input, vault_sync_pass);
                 match self.host.sync_service.sync_now_with_name(
                     &PathBuf::from(self.sync_folder_input.trim()),
                     &dev_id,
@@ -1248,4 +1244,57 @@ fn apply_wcag_dark_theme(ctx: &egui::Context) {
     visuals.panel_fill = Color32::from_rgb(22, 25, 34);
     visuals.override_text_color = Some(Color32::from_rgb(232, 236, 244));
     ctx.set_visuals(visuals);
+}
+
+/// P1-01: Preserve exact leading/trailing whitespace for `SYNC_PASSPHRASE` (matching `sync.rs`
+/// and WPF `SettingsWindow.xaml.cs`), while trimming API keys / webhook URLs.
+pub(crate) fn normalize_secret_input_for_vault<'a>(key: &str, raw: &'a str) -> &'a str {
+    if key == secret_keys::SYNC_PASSPHRASE {
+        raw
+    } else {
+        raw.trim()
+    }
+}
+
+/// P1-01: Selects the effective E2EE sync passphrase without trimming leading/trailing
+/// whitespace from non-empty inputs (matching `sync.rs` and WPF `SettingsWindow.xaml.cs`).
+pub(crate) fn resolve_gui_sync_passphrase(
+    input: &str,
+    vault_pass: Option<String>,
+) -> Option<String> {
+    if !input.trim().is_empty() {
+        Some(input.to_string())
+    } else {
+        vault_pass.filter(|s| !s.trim().is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v811_p1_01_gui_preserves_sync_passphrase_whitespace() {
+        let spaced = "  pass-with-spaces-2026  ";
+        assert_eq!(
+            normalize_secret_input_for_vault(secret_keys::SYNC_PASSPHRASE, spaced),
+            spaced,
+            "Vault save for SYNC_PASSPHRASE must preserve leading/trailing whitespace!"
+        );
+        assert_eq!(
+            normalize_secret_input_for_vault(secret_keys::ANTHROPIC_API_KEY, "  sk-ant-123  "),
+            "sk-ant-123"
+        );
+        assert_eq!(
+            resolve_gui_sync_passphrase(spaced, None).as_deref(),
+            Some(spaced),
+            "Sync Now input must preserve leading/trailing whitespace!"
+        );
+        assert_eq!(
+            resolve_gui_sync_passphrase("   ", Some(spaced.to_string())).as_deref(),
+            Some(spaced),
+            "Whitespace-only input falls back to vault passphrase without trimming it!"
+        );
+        assert_eq!(resolve_gui_sync_passphrase("   ", None), None);
+    }
 }

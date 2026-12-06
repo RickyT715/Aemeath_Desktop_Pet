@@ -908,7 +908,7 @@ impl AssistantDatabase {
     pub fn upsert_memory_item(&self, item: &CanonicalMemoryItem) -> Result<()> {
         self.with_write_conn(|guard| {
             let tx = guard.transaction()?;
-            upsert_memory_item_in_tx(&tx, item)?;
+            let _ = upsert_memory_item_in_tx(&tx, item)?;
             tx.commit()?;
             Ok(())
         })
@@ -988,7 +988,7 @@ impl AssistantDatabase {
                 retired_ids.push(old_id.clone());
             }
 
-            upsert_memory_item_in_tx(&tx, new_item)?;
+            let _ = upsert_memory_item_in_tx(&tx, new_item)?;
 
             for old_id in &retired_ids {
                 tx.execute(
@@ -2159,7 +2159,11 @@ impl AssistantDatabase {
 
     /// Atomically commits a peer cross-device sync envelope (memories, tombstones, reminders,
     /// non-incognito threads/messages) together with the peer's monotonic `sync_peer_cursors`
-    /// entry in ONE SQLite transaction. Returns the number of newly inserted conversation messages.
+    /// entry in ONE `BEGIN IMMEDIATE` SQLite transaction.
+    ///
+    /// Enforces in-transaction tombstone supremacy (by ID and `content_hash`), LWW freshness,
+    /// and monotonic revision calculation against LIVE `memory_items` rows so a concurrent
+    /// local forget or edit can never be resurrected or regressed by a stale sync plan.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_sync_import_atomic(
         &self,
@@ -2171,10 +2175,10 @@ impl AssistantDatabase {
         reminders_to_upsert: &[Reminder],
         threads_to_upsert: &[ConversationThread],
         messages_to_upsert: &[ConversationMessage],
-    ) -> Result<usize> {
+    ) -> Result<SyncImportCommitResult> {
         let now = Utc::now().to_rfc3339();
         let mut had_forget = false;
-        let inserted_messages = self.with_write_conn(|guard| {
+        let commit_result = self.with_write_conn(|guard| {
             let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
             let last_seq: i64 = tx
@@ -2200,17 +2204,146 @@ impl AssistantDatabase {
                 }
             }
 
+            let mut applied_memories = Vec::new();
+            let mut skipped_tombstoned_memories = 0usize;
+
             for item in memories_to_upsert {
-                tx.execute(
-                    "DELETE FROM memory_vectors WHERE memory_id = ?1",
-                    params![item.id],
-                )?;
-                tx.execute(
-                    "DELETE FROM vector_index_queue
-                     WHERE target_kind = 'memory' AND target_id = ?1 AND target_revision < ?2",
-                    params![item.id, item.revision],
-                )?;
-                upsert_memory_item_in_tx(&tx, item)?;
+                let live: Option<LiveMemoryRow> = tx
+                    .query_row(
+                        "SELECT status, prevent_relearn, revision, content, is_encrypted, content_hash, search_summary, updated_at_utc
+                         FROM memory_items WHERE id = ?1",
+                        params![item.id],
+                        |r| {
+                            Ok(LiveMemoryRow {
+                                status: r.get(0)?,
+                                prevent_relearn: r.get::<_, i32>(1)? != 0,
+                                revision: r.get(2)?,
+                                content: r.get(3)?,
+                                is_encrypted: r.get::<_, i32>(4)? != 0,
+                                content_hash: r.get(5)?,
+                                search_summary: r.get(6)?,
+                                updated_at_utc: r.get(7)?,
+                            })
+                        },
+                    )
+                    .optional()?;
+
+                let is_incoming_tombstone =
+                    item.status.eq_ignore_ascii_case("forgotten") || item.prevent_relearn;
+                if is_incoming_tombstone {
+                    if let Some(live_row) = live {
+                        if !live_row.status.eq_ignore_ascii_case("forgotten") {
+                            if forget_memory_item_in_tx(&tx, &item.id, item.prevent_relearn, &now)? {
+                                had_forget = true;
+                            }
+                        } else if item.prevent_relearn && !live_row.prevent_relearn {
+                            tx.execute(
+                                "UPDATE memory_items
+                                 SET prevent_relearn = 1,
+                                     content_hash = CASE WHEN content_hash = '' THEN ?2 ELSE content_hash END,
+                                     updated_at_utc = ?3
+                                 WHERE id = ?1",
+                                params![item.id, item.content_hash, now],
+                            )?;
+                        }
+                    } else {
+                        let mut tomb = item.clone();
+                        tomb.status = "forgotten".to_string();
+                        tomb.revision = tomb.revision.max(1);
+                        let _ = upsert_memory_item_in_tx(&tx, &tomb)?;
+                    }
+                    continue;
+                }
+
+                // In-tx Tombstone Supremacy #1: never resurrect a live forgotten/prevent_relearn row by ID.
+                if let Some(ref live_row) = live {
+                    if live_row.status.eq_ignore_ascii_case("forgotten") || live_row.prevent_relearn {
+                        skipped_tombstoned_memories += 1;
+                        continue;
+                    }
+                }
+
+                // In-tx Tombstone Supremacy #2: never resurrect content blocked by any live prevent_relearn tombstone.
+                let effective_hash = if !item.content_hash.trim().is_empty() {
+                    item.content_hash.trim().to_string()
+                } else if !item.is_encrypted {
+                    compute_normalized_content_hash(&item.content)
+                } else {
+                    String::new()
+                };
+                if !effective_hash.is_empty() {
+                    let blocked_by_hash: bool = tx
+                        .query_row(
+                            "SELECT 1 FROM memory_items
+                             WHERE status = 'forgotten' AND prevent_relearn = 1
+                               AND LOWER(content_hash) = LOWER(?1)
+                             LIMIT 1",
+                            params![effective_hash],
+                            |_| Ok(true),
+                        )
+                        .optional()?
+                        .unwrap_or(false);
+                    if blocked_by_hash {
+                        skipped_tombstoned_memories += 1;
+                        continue;
+                    }
+                }
+
+                // In-tx LWW freshness & monotonic revision against LIVE row.
+                let incoming_rev = item.revision.max(1);
+                let (changed, effective_rev) = if let Some(ref live_row) = live {
+                    if !is_remote_memory_newer_in_tx(
+                        &item.updated_at_utc,
+                        incoming_rev,
+                        &live_row.updated_at_utc,
+                        live_row.revision,
+                    ) {
+                        continue;
+                    }
+                    let changed = !live_row.status.eq_ignore_ascii_case(&item.status)
+                        || !live_row.content_hash.eq_ignore_ascii_case(&effective_hash)
+                        || (!live_row.is_encrypted
+                            && !item.is_encrypted
+                            && live_row.content != item.content)
+                        || (live_row.is_encrypted != item.is_encrypted)
+                        || (!item.search_summary.is_empty()
+                            && live_row.search_summary != item.search_summary);
+                    let base_rev = live_row.revision.max(incoming_rev);
+                    let rev = if changed { base_rev + 1 } else { base_rev };
+                    (changed, rev)
+                } else {
+                    (true, incoming_rev)
+                };
+
+                let mut effective = item.clone();
+                effective.revision = effective_rev;
+                if effective.content_hash.trim().is_empty() && !effective_hash.is_empty() {
+                    effective.content_hash = effective_hash;
+                }
+
+                if changed || !effective.status.eq_ignore_ascii_case("active") {
+                    tx.execute(
+                        "DELETE FROM memory_vectors WHERE memory_id = ?1",
+                        params![effective.id],
+                    )?;
+                }
+                if !effective.status.eq_ignore_ascii_case("active") {
+                    tx.execute(
+                        "DELETE FROM vector_index_queue
+                         WHERE target_kind = 'memory' AND target_id = ?1",
+                        params![effective.id],
+                    )?;
+                } else {
+                    tx.execute(
+                        "DELETE FROM vector_index_queue
+                         WHERE target_kind = 'memory' AND target_id = ?1 AND target_revision < ?2",
+                        params![effective.id, effective.revision],
+                    )?;
+                }
+
+                if upsert_memory_item_in_tx(&tx, &effective)? {
+                    applied_memories.push(effective);
+                }
             }
 
             for r in reminders_to_upsert {
@@ -2312,13 +2445,17 @@ impl AssistantDatabase {
             }
 
             tx.commit()?;
-            Ok(msg_inserted)
+            Ok(SyncImportCommitResult {
+                applied_memories,
+                skipped_tombstoned_memories,
+                inserted_messages: msg_inserted,
+            })
         })?;
 
         if had_forget {
             let _ = self.wal_checkpoint_truncate();
         }
-        Ok(inserted_messages)
+        Ok(commit_result)
     }
 
     pub fn list_tasks(&self, state_filter: Option<&str>) -> Result<Vec<AssistantTask>> {
@@ -2946,11 +3083,51 @@ fn is_raw_memory_expired(
     false
 }
 
+/// Outcome of an atomic cross-device sync envelope commit.
+#[derive(Debug, Default, Clone)]
+pub struct SyncImportCommitResult {
+    /// Non-tombstone memories actually upserted in-transaction (with their final committed `revision`).
+    pub applied_memories: Vec<CanonicalMemoryItem>,
+    /// Non-tombstone memories skipped in-transaction because a live tombstone existed by ID or `content_hash`.
+    pub skipped_tombstoned_memories: usize,
+    /// Number of newly inserted conversation messages.
+    pub inserted_messages: usize,
+}
+
+struct LiveMemoryRow {
+    status: String,
+    prevent_relearn: bool,
+    revision: i32,
+    content: String,
+    is_encrypted: bool,
+    content_hash: String,
+    search_summary: String,
+    updated_at_utc: String,
+}
+
+fn parse_utc_in_tx(ts: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(ts.trim())
+        .ok()
+        .map(|d| d.with_timezone(&Utc))
+}
+
+fn is_remote_memory_newer_in_tx(
+    remote_ts: &str,
+    remote_rev: i32,
+    local_ts: &str,
+    local_rev: i32,
+) -> bool {
+    match (parse_utc_in_tx(remote_ts), parse_utc_in_tx(local_ts)) {
+        (Some(r), Some(l)) => r > l || (r == l && remote_rev > local_rev),
+        _ => remote_ts > local_ts || (remote_ts == local_ts && remote_rev > local_rev),
+    }
+}
+
 fn upsert_memory_item_in_tx(
     tx: &rusqlite::Transaction<'_>,
     item: &CanonicalMemoryItem,
-) -> Result<()> {
-    tx.execute(
+) -> Result<bool> {
+    let rows_changed = tx.execute(
         "INSERT INTO memory_items (
             id, category, memory_key, content, confidence, provenance, revision, status,
             prevent_relearn, expires_at_utc, created_at_utc, updated_at_utc,
@@ -2988,7 +3165,8 @@ fn upsert_memory_item_in_tx(
             stability_days=excluded.stability_days, cited_used_count=excluded.cited_used_count,
             is_pinned=excluded.is_pinned, polarity=excluded.polarity,
             speaker_source=excluded.speaker_source, invalidated_at_utc=excluded.invalidated_at_utc,
-            last_cited_utc=excluded.last_cited_utc",
+            last_cited_utc=excluded.last_cited_utc
+         WHERE memory_items.status != 'forgotten' OR excluded.status = 'forgotten'",
         params![
             item.id,
             item.category,
@@ -3031,6 +3209,9 @@ fn upsert_memory_item_in_tx(
             item.last_cited_utc
         ],
     )?;
+    if rows_changed == 0 {
+        return Ok(false);
+    }
 
     // Sync FTS5: active non-L3 only; L2 indexes ONLY scrubbed search_summary
     tx.execute(
@@ -3057,7 +3238,7 @@ fn upsert_memory_item_in_tx(
             )?;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn forget_memory_item_in_tx(

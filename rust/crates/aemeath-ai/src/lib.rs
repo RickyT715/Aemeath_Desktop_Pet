@@ -908,4 +908,102 @@ mod tests {
             .expect("Expected health thread row");
         assert_eq!(health_thread.title, "Private Conversation");
     }
+
+    #[tokio::test]
+    async fn v811_p0_06_mid_turn_incognito_toggle_off_keeps_turn_messages_incognito() {
+        use aemeath_memory::CrossDeviceSyncService;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (_dir, db, memory, agent) = make_test_agent();
+        let thread_id = "incog-midturn-race";
+        let now = chrono::Utc::now().to_rfc3339();
+        db.upsert_thread(&aemeath_core::ConversationThread {
+            id: thread_id.into(),
+            title: "Incognito Turn".into(),
+            is_pinned: false,
+            is_incognito: true,
+            created_at_utc: now.clone(),
+            updated_at_utc: now,
+        })
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let db_for_srv = db.clone();
+
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 16384];
+                let _ = sock.read(&mut buf).await;
+
+                // Simulate user toggling `/incognito off` while waiting for the LLM response!
+                db_for_srv.set_thread_incognito(thread_id, false).unwrap();
+
+                let body = serde_json::json!({
+                    "choices": [{"message": {"content": "Secret incognito assistant reply."}}],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 6}
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = AppConfig {
+            ai_provider: "openai_compat".into(),
+            execution_profile: aemeath_core::ExecutionProfile::Hybrid,
+            openai_compat_base_url: format!("http://{addr}"),
+            openai_compat_model: "mock-model".into(),
+            ..Default::default()
+        };
+
+        let resp = agent
+            .invoke(
+                &AgentInvokeRequest {
+                    message: "我平时喜欢喝冰美式，请记住这条无痕测试消息".into(),
+                    thread_id: thread_id.into(),
+                    context: serde_json::json!({}),
+                    screenshot: None,
+                },
+                &cfg,
+            )
+            .await
+            .unwrap();
+        assert!(resp.reply.contains("Secret incognito assistant reply."));
+
+        // Thread is now non-incognito because it was toggled off mid-turn
+        let thread = db.get_thread(thread_id).unwrap().unwrap();
+        assert!(!thread.is_incognito);
+
+        // BOTH the user message AND the assistant reply from the incognito turn MUST stay stamped is_incognito=1!
+        let msgs = db.list_messages(thread_id).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert!(
+            msgs.iter().all(|m| m.is_incognito),
+            "Both user and assistant messages from an incognito-started turn MUST remain is_incognito=1 even after mid-turn toggle-off: {msgs:?}"
+        );
+        // Option A extraction was also suppressed for the incognito turn
+        assert!(db.list_memories(true).unwrap().is_empty());
+        assert!(db.list_pending_proposals(true).unwrap().is_empty());
+
+        // E2EE cross-device sync MUST NOT export either message from that incognito turn!
+        let sync_dir = tempdir().unwrap();
+        let pass = "midturn-incog-sync-2026";
+        CrossDeviceSyncService::new(memory)
+            .sync_now(sync_dir.path(), "dev-incog-a", Some(pass))
+            .unwrap();
+
+        let (_dir_b, db_b, memory_b, _agent_b) = make_test_agent();
+        CrossDeviceSyncService::new(memory_b)
+            .sync_now(sync_dir.path(), "dev-incog-b", Some(pass))
+            .unwrap();
+        assert!(
+            db_b.list_messages(thread_id).unwrap().is_empty(),
+            "Assistant reply from mid-turn toggled-off incognito turn MUST NEVER leak into E2EE sync!"
+        );
+    }
 }
