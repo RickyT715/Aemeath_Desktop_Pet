@@ -98,6 +98,12 @@ public partial class SettingsWindow : Window
         CatNameBox.Text = c.CatName;
         EnableAmbientPlanesCheck.IsChecked = c.EnableAmbientPaperPlanes;
         SelectComboByTag(PlaneFreqCombo, c.PaperPlaneFrequencyMinutes.ToString());
+        KeepPetAboveFullscreenCheck.IsChecked = c.KeepPetAboveFullscreen;
+        AutoClickThroughInFullscreenCheck.IsChecked = c.AutoClickThroughInFullscreen;
+        EnableWindowPerchingCheck.IsChecked = c.EnableWindowPerching;
+        EnableCodingCompanionReactionsCheck.IsChecked = c.EnableCodingCompanionReactions;
+        EnableShutdownWaveCheck.IsChecked = c.EnableShutdownWave;
+        EnableWeatherReactionsCheck.IsChecked = c.EnableWeatherReactions;
 
         // Music
         MusicFolderBox.Text = c.MusicFolderPath;
@@ -585,6 +591,13 @@ public partial class SettingsWindow : Window
         if (PlaneFreqCombo.SelectedItem is ComboBoxItem freqItem && freqItem.Tag is string freqTag
             && int.TryParse(freqTag, out int freq))
             c.PaperPlaneFrequencyMinutes = freq;
+
+        c.KeepPetAboveFullscreen = KeepPetAboveFullscreenCheck.IsChecked == true;
+        c.AutoClickThroughInFullscreen = AutoClickThroughInFullscreenCheck.IsChecked == true;
+        c.EnableWindowPerching = EnableWindowPerchingCheck.IsChecked == true;
+        c.EnableCodingCompanionReactions = EnableCodingCompanionReactionsCheck.IsChecked == true;
+        c.EnableShutdownWave = EnableShutdownWaveCheck.IsChecked == true;
+        c.EnableWeatherReactions = EnableWeatherReactionsCheck.IsChecked == true;
 
         // Music
         c.MusicFolderPath = MusicFolderBox.Text;

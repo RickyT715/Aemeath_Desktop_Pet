@@ -19,13 +19,23 @@ public class WindowEdgeManager
     public bool IsNearWindowEdge { get; private set; }
     public bool IsNearScreenEdge { get; private set; }
     public bool IsNearTaskbar { get; private set; }
+    public IntPtr NearbyWindowHwnd { get; private set; }
     public string? NearbyWindowTitle { get; private set; }
     public Rect NearbyWindowBounds { get; private set; }
 
+    // Active perched window tracking (SitWindowBar / LieOnWindow)
+    public IntPtr PerchedHwnd { get; private set; }
+    public Rect LastPerchedBounds { get; private set; }
+
     /// <summary>
-    /// Fired when the window the pet was perched on closes or moves away.
+    /// Fired when the window the pet was perched on closes, minimizes, or goes fullscreen.
     /// </summary>
     public event Action? PerchedWindowClosed;
+
+    /// <summary>
+    /// Fired when the actively perched window moves, reporting (deltaX, deltaY) in DIPs.
+    /// </summary>
+    public event Action<double, double>? PerchedWindowMoved;
 
     /// <summary>
     /// Fired when a suitable window edge is found/lost.
@@ -52,19 +62,52 @@ public class WindowEdgeManager
     {
         _pollTimer.Stop();
         UninstallHook();
+        ClearPerchedWindow();
     }
 
     /// <summary>
-    /// Finds a window title bar near the pet's current position.
-    /// Returns null if no suitable edge found.
+    /// Locks perch tracking onto a specific non-fullscreen window handle so Aemeath
+    /// rides along when the user drags that window.
     /// </summary>
-    public (string title, Rect bounds)? FindNearbyEdge(double petX, double petY, double size)
+    public void SetPerchedWindow(IntPtr hwnd, Rect bounds)
     {
-        var windows = _env.GetVisibleWindows();
+        if (hwnd == IntPtr.Zero || bounds.Top <= 2)
+        {
+            ClearPerchedWindow();
+            return;
+        }
+
+        PerchedHwnd = hwnd;
+        LastPerchedBounds = bounds;
+        _pollTimer.Interval = TimeSpan.FromMilliseconds(50);
+    }
+
+    /// <summary>
+    /// Clears active window perch tracking.
+    /// </summary>
+    public void ClearPerchedWindow()
+    {
+        PerchedHwnd = IntPtr.Zero;
+        LastPerchedBounds = default;
+    }
+
+    /// <summary>
+    /// Finds a non-fullscreen window title bar near the pet's current position.
+    /// Returns null if no suitable edge found (fullscreen windows with Top &lt;= 2 are skipped).
+    /// </summary>
+    public (IntPtr hwnd, string title, Rect bounds)? FindNearbyWindow(
+        double petX, double petY, double size,
+        IReadOnlyList<(IntPtr hwnd, Rect bounds, string title)>? windowsOverride = null)
+    {
+        var windows = windowsOverride ?? _env.GetVisibleWindows();
         double proximity = 30; // pixels
 
-        foreach (var (_, bounds, title) in windows)
+        foreach (var (hwnd, bounds, title) in windows)
         {
+            // Skip fullscreen / maximized edge-flush windows (Top <= 2)
+            if (bounds.Top <= 2)
+                continue;
+
             // Check if pet is near the top edge (title bar) of any window
             double topEdge = bounds.Top;
             double petBottom = petY + size;
@@ -73,11 +116,21 @@ public class WindowEdgeManager
             if (Math.Abs(petBottom - topEdge) < proximity
                 && petX + size > bounds.Left && petX < bounds.Right)
             {
-                return (title, bounds);
+                return (hwnd, title, bounds);
             }
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// Finds a window title bar near the pet's current position.
+    /// Returns null if no suitable edge found.
+    /// </summary>
+    public (string title, Rect bounds)? FindNearbyEdge(double petX, double petY, double size)
+    {
+        var found = FindNearbyWindow(petX, petY, size);
+        return found.HasValue ? (found.Value.title, found.Value.bounds) : null;
     }
 
     /// <summary>
@@ -86,7 +139,6 @@ public class WindowEdgeManager
     public void Update(double petX, double petY, double size)
     {
         var workArea = _env.GetWorkArea();
-        var screenBounds = _env.GetScreenBounds();
 
         // Screen edge detection
         IsNearScreenEdge = petX <= workArea.Left + 20
@@ -97,9 +149,10 @@ public class WindowEdgeManager
         IsNearTaskbar = petY + size >= workArea.Bottom - 10;
 
         // Window edge detection
-        var edge = FindNearbyEdge(petX, petY, size);
+        var edge = FindNearbyWindow(petX, petY, size);
         bool wasNearEdge = IsNearWindowEdge;
         IsNearWindowEdge = edge.HasValue;
+        NearbyWindowHwnd = edge?.hwnd ?? IntPtr.Zero;
         NearbyWindowTitle = edge?.title;
         NearbyWindowBounds = edge?.bounds ?? default;
 
@@ -107,31 +160,94 @@ public class WindowEdgeManager
             NearbyEdgeChanged?.Invoke(IsNearWindowEdge);
     }
 
-    private void OnPollTick(object? sender, EventArgs e)
+    /// <summary>
+    /// Evaluates active perched window movement or closure against a snapshot of visible windows.
+    /// Exposed internally for deterministic testing.
+    /// </summary>
+    internal void CheckPerchedWindow(IReadOnlyList<(IntPtr hwnd, Rect bounds, string title)> windows)
     {
-        // When perched on a window, poll faster to detect window close
+        if (PerchedHwnd != IntPtr.Zero)
+        {
+            _pollTimer.Interval = TimeSpan.FromMilliseconds(50);
+
+            foreach (var (hwnd, bounds, title) in windows)
+            {
+                if (hwnd != PerchedHwnd)
+                    continue;
+
+                // Fullscreen takeover invalidates perching -> fall cleanly
+                if (bounds.Top <= 2)
+                {
+                    ClearPerchedWindow();
+                    IsNearWindowEdge = false;
+                    NearbyWindowHwnd = IntPtr.Zero;
+                    NearbyWindowTitle = null;
+                    PerchedWindowClosed?.Invoke();
+                    NearbyEdgeChanged?.Invoke(false);
+                    return;
+                }
+
+                double dx = bounds.Left - LastPerchedBounds.Left;
+                double dy = bounds.Top - LastPerchedBounds.Top;
+                if (Math.Abs(dx) > 0.5 || Math.Abs(dy) > 0.5)
+                {
+                    LastPerchedBounds = bounds;
+                    NearbyWindowBounds = bounds;
+                    NearbyWindowTitle = title;
+                    PerchedWindowMoved?.Invoke(dx, dy);
+                }
+                return;
+            }
+
+            // Perched window closed or minimized
+            ClearPerchedWindow();
+            IsNearWindowEdge = false;
+            NearbyWindowHwnd = IntPtr.Zero;
+            NearbyWindowTitle = null;
+            PerchedWindowClosed?.Invoke();
+            NearbyEdgeChanged?.Invoke(false);
+            return;
+        }
+
+        // When merely near a window edge (not locked), poll faster to detect window close
         if (IsNearWindowEdge)
         {
             _pollTimer.Interval = TimeSpan.FromMilliseconds(100);
 
-            // Check if the window we were near still exists
             if (NearbyWindowTitle is not null)
             {
-                var windows = _env.GetVisibleWindows();
                 bool found = false;
-                foreach (var (_, _, title) in windows)
+                foreach (var (hwnd, bounds, title) in windows)
                 {
-                    if (title == NearbyWindowTitle)
-                    { found = true; break; }
+                    if ((NearbyWindowHwnd != IntPtr.Zero && hwnd == NearbyWindowHwnd)
+                        || (NearbyWindowHwnd == IntPtr.Zero && title == NearbyWindowTitle))
+                    {
+                        if (bounds.Top > 2)
+                            found = true;
+                        break;
+                    }
                 }
                 if (!found)
                 {
                     IsNearWindowEdge = false;
+                    NearbyWindowHwnd = IntPtr.Zero;
                     NearbyWindowTitle = null;
                     PerchedWindowClosed?.Invoke();
                     NearbyEdgeChanged?.Invoke(false);
                 }
             }
+        }
+        else
+        {
+            _pollTimer.Interval = TimeSpan.FromMilliseconds(500);
+        }
+    }
+
+    private void OnPollTick(object? sender, EventArgs e)
+    {
+        if (PerchedHwnd != IntPtr.Zero || IsNearWindowEdge)
+        {
+            CheckPerchedWindow(_env.GetVisibleWindows());
         }
         else
         {
@@ -167,10 +283,9 @@ public class WindowEdgeManager
     private void OnWinEvent(IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
         int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
     {
-        // A window moved — if we're perched, check if our window moved
-        if (IsNearWindowEdge)
+        // A window moved — if we're perched or near an edge, accelerate poll checks
+        if (PerchedHwnd != IntPtr.Zero || IsNearWindowEdge)
         {
-            // Let the poll timer handle the detailed check
             _pollTimer.Interval = TimeSpan.FromMilliseconds(50);
         }
     }

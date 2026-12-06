@@ -70,13 +70,19 @@ public class GlitchEffect
     /// </summary>
     public void TriggerGlitch()
     {
+        TriggerPulse(_rng.Next(300, 800));
+    }
+
+    /// <summary>
+    /// Force a glitch pulse with a specific duration in milliseconds (e.g., subtle 250ms pulse on HologramHack).
+    /// </summary>
+    public void TriggerPulse(int durationMs)
+    {
         if (_isGlitching || !IsEnabled)
             return;
 
         _isGlitching = true;
-        // 300-800ms duration at 50ms per frame = 6-16 frames
-        int durationMs = _rng.Next(300, 800);
-        _glitchTotalFrames = durationMs / 50;
+        _glitchTotalFrames = Math.Max(1, durationMs / 50);
         _glitchFramesRemaining = _glitchTotalFrames;
 
         GlitchStarted?.Invoke();

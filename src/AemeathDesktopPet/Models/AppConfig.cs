@@ -24,6 +24,14 @@ public class AppConfig
     public bool DeferRemindersInFullscreen { get; set; }
     public bool SpeakCommandCenterReplies { get; set; }
 
+    // V8.2 Animation, Fullscreen Non-Hiding & Companion Reaction Settings
+    public bool KeepPetAboveFullscreen { get; set; } = true;
+    public bool AutoClickThroughInFullscreen { get; set; }
+    public bool EnableWindowPerching { get; set; } = true;
+    public bool EnableCodingCompanionReactions { get; set; } = true;
+    public bool EnableShutdownWave { get; set; } = true;
+    public bool EnableWeatherReactions { get; set; }
+
     // Unified Persona (single source of truth across Pet Chat, Command Center, Antigravity & Python sidecar)
     public PersonaConfig Persona { get; set; } = new();
 

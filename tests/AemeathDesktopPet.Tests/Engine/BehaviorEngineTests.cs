@@ -155,11 +155,13 @@ public class BehaviorEngineTests
     }
 
     [Fact]
-    public void GetAnimation_Sleep_MapsToSign()
+    public void GetAnimation_Sleep_MapsToSleepCurl()
     {
-        // Sleep now has an explicit mapping to sign.gif (closest to drowsy)
+        // V8.2 upgraded Sleep to dedicated sleep_curl.gif at 6 FPS
         var anim = BehaviorEngine.GetAnimation(PetState.Sleep);
-        Assert.Equal("sign", anim.GifFileName);
+        Assert.Equal("sleep_curl", anim.GifFileName);
+        Assert.Equal(6.0, anim.Fps);
+        Assert.True(anim.Loop);
     }
 
     [Fact]
@@ -308,13 +310,18 @@ public class BehaviorEngineTests
             engine.SimulateBehaviorTick();
         }
 
-        // Should see at least some of the idle transition states (expanded table)
+        // Should see at least some of the idle transition states (expanded 41-state table)
         var validStates = new HashSet<PetState>
         {
             PetState.Idle, PetState.FlyRight, PetState.FlyLeft,
             PetState.Sing, PetState.Laugh, PetState.Sigh,
             PetState.PlayGame, PetState.PaperPlane, PetState.LookAtUser,
             PetState.PetCat, PetState.Sleep,
+            PetState.StretchYawn, PetState.ReadBook, PetState.TypeOnLaptop,
+            PetState.SipDrink, PetState.IdolDance, PetState.HologramHack,
+            PetState.PomodoroFocus, PetState.PomodoroBreak, PetState.WeatherReact,
+            PetState.SleepyNod, PetState.SitWindowBar, PetState.LieOnWindow,
+            PetState.HideTaskbar, PetState.Wave,
         };
 
         foreach (var state in seenStates)
@@ -324,10 +331,12 @@ public class BehaviorEngineTests
     }
 
     [Fact]
-    public void SimulateBehaviorTick_SkipsSleep()
+    public void SimulateBehaviorTick_SkipsSleep_WhenTiredAtNight()
     {
         var engine = CreateEngine();
         engine.Start();
+        engine.SetStatsContext(60, 50);
+        engine.Context.TimePeriodOverride = TimeAwareness.TimePeriod.Night;
         engine.ForceState(PetState.Sleep);
 
         engine._stateEnteredAt = DateTime.UtcNow.AddSeconds(-100);
@@ -336,6 +345,23 @@ public class BehaviorEngineTests
         engine.SimulateBehaviorTick();
 
         Assert.Equal(PetState.Sleep, engine.CurrentState);
+    }
+
+    [Fact]
+    public void SimulateBehaviorTick_Sleep_AutoWakesToStretchYawn_WhenRested()
+    {
+        var engine = CreateEngine();
+        engine.Start();
+        engine.SetStatsContext(60, 85);
+        engine.Context.TimePeriodOverride = TimeAwareness.TimePeriod.Night;
+        engine.ForceState(PetState.Sleep);
+
+        engine._stateEnteredAt = DateTime.UtcNow.AddSeconds(-100);
+        engine._stateDuration = 1.0;
+
+        engine.SimulateBehaviorTick();
+
+        Assert.Equal(PetState.StretchYawn, engine.CurrentState);
     }
 
     [Fact]
@@ -369,11 +395,11 @@ public class BehaviorEngineTests
         engine.ForceState(PetState.FlyRight, 5.0);
         Assert.Equal(PetState.Idle, engine.PreviousState);
 
-        engine.ForceState(PetState.Wave, 1.5);
+        engine.ForceState(PetState.Laugh, 2.0);
         Assert.Equal(PetState.FlyRight, engine.PreviousState);
 
-        engine.ForceState(PetState.Laugh, 2.0);
-        Assert.Equal(PetState.Wave, engine.PreviousState);
+        engine.ForceState(PetState.Wave, 1.5);
+        Assert.Equal(PetState.Laugh, engine.PreviousState);
     }
 
     [Fact]

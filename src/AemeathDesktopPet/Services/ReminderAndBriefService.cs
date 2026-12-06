@@ -84,6 +84,7 @@ public sealed partial class ReminderAndBriefService
     private readonly AssistantDatabase _db;
 
     public event Action? RemindersChanged;
+    public event Action<ReminderItem>? ReminderCompleted;
 
     public ReminderAndBriefService(AssistantDatabase db)
     {
@@ -159,6 +160,7 @@ public sealed partial class ReminderAndBriefService
         _db.UpsertReminder(item);
         _db.AppendAudit("reminder", "complete", "completed", item.Title);
         RemindersChanged?.Invoke();
+        ReminderCompleted?.Invoke(item);
         return true;
     }
 

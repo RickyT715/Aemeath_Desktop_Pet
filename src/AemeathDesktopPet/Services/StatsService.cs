@@ -13,6 +13,12 @@ public class StatsService
 
     public AemeathStats Stats { get; private set; } = new();
 
+    /// <summary>
+    /// Optional provider returning Aemeath's current FSM state so Sleep regenerates Energy
+    /// and PomodoroFocus halts idle mood drift.
+    /// </summary>
+    public Func<PetState>? CurrentStateProvider { get; set; }
+
     public event Action? StatsChanged;
 
     public StatsService(JsonPersistenceService persistence)
@@ -96,17 +102,85 @@ public class StatsService
         StatsChanged?.Invoke();
     }
 
-    // --- Periodic energy decay ---
+    public void OnShyBlush()
+    {
+        Stats.Adjust(StatType.Mood, 4);
+        Stats.Adjust(StatType.Affection, 5);
+        StatsChanged?.Invoke();
+    }
+
+    public void OnCelebrated()
+    {
+        Stats.Adjust(StatType.Mood, 5);
+        Stats.Adjust(StatType.Affection, 2);
+        StatsChanged?.Invoke();
+    }
+
+    public void OnSippedDrink()
+    {
+        Stats.Adjust(StatType.Energy, 4);
+        Stats.Adjust(StatType.Mood, 2);
+        StatsChanged?.Invoke();
+    }
+
+    public void OnIdolDanced()
+    {
+        Stats.Adjust(StatType.Mood, 6);
+        Stats.Adjust(StatType.Energy, -5);
+        Stats.Adjust(StatType.Affection, 1);
+        StatsChanged?.Invoke();
+    }
+
+    public void OnPomodoroBreak()
+    {
+        Stats.Adjust(StatType.Energy, 6);
+        Stats.Adjust(StatType.Mood, 4);
+        StatsChanged?.Invoke();
+    }
+
+    public void OnStretchYawn()
+    {
+        Stats.Adjust(StatType.Energy, 2);
+        Stats.Adjust(StatType.Mood, 1);
+        StatsChanged?.Invoke();
+    }
+
+    public void OnWaveGoodbye()
+    {
+        Stats.Adjust(StatType.Affection, 1);
+        StatsChanged?.Invoke();
+    }
+
+    // --- Periodic energy decay / sleep regeneration ---
 
     private void OnDecayTick(object? sender, EventArgs e)
     {
-        // -1 energy every 5 minutes of active use
-        Stats.Adjust(StatType.Energy, -1);
-        // slight mood drift toward 50
-        if (Stats.Mood > 55)
-            Stats.Adjust(StatType.Mood, -0.5);
-        else if (Stats.Mood < 45)
-            Stats.Adjust(StatType.Mood, 0.5);
+        SimulateDecayTick();
+    }
+
+    internal void SimulateDecayTick()
+    {
+        var currentState = CurrentStateProvider?.Invoke();
+
+        if (currentState == PetState.Sleep)
+        {
+            // Regenerate +2 Energy while sleeping
+            Stats.Adjust(StatType.Energy, 2);
+        }
+        else
+        {
+            // -1 energy every 5 minutes of active use
+            Stats.Adjust(StatType.Energy, -1);
+        }
+
+        // Slight mood drift toward 50 (paused during steady PomodoroFocus)
+        if (currentState != PetState.PomodoroFocus)
+        {
+            if (Stats.Mood > 55)
+                Stats.Adjust(StatType.Mood, -0.5);
+            else if (Stats.Mood < 45)
+                Stats.Adjust(StatType.Mood, 0.5);
+        }
 
         StatsChanged?.Invoke();
     }
