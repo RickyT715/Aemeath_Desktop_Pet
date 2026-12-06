@@ -3916,4 +3916,137 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn v811_r7_p0_01_p0_02_pay_range_tail_no_steal_asthma_l2_and_plain_sync_gate() {
+        // 1. P0-01 / P0-05 / P0-06: "pay is 9500" -> L2 + finance scope + masked + blocked from plain sync;
+        //    "pay attention" / "pay for lunch" stay L0!
+        for benign in ["pay attention", "pay attention to details", "pay for lunch"] {
+            let cls = PrivacySensitivityClassifier::classify(benign, "fact");
+            assert_eq!(
+                cls.tier,
+                MemorySensitivityTier::L0General,
+                "Expected L0 for benign '{benign}'"
+            );
+        }
+        for pay_text in ["pay is 9500", "My pay:\n9500", "pay around USD 9500"] {
+            let cls = PrivacySensitivityClassifier::classify(pay_text, "fact");
+            assert_eq!(
+                cls.tier,
+                MemorySensitivityTier::L2SensitivePrivate,
+                "Expected L2 for '{pay_text}'"
+            );
+            assert!(
+                cls.scopes.iter().any(|s| s == "finance"),
+                "Expected finance scope for '{pay_text}': {:?}",
+                cls.scopes
+            );
+            let mut map = PseudonymMap::default();
+            let scrubbed = ReversiblePseudonymizer::pseudonymize(pay_text, &mut map);
+            assert!(!scrubbed.contains("9500"), "Leaked 9500 in '{scrubbed}'");
+            assert_eq!(map.restore(&scrubbed), pay_text);
+            let summary = ReversiblePseudonymizer::build_safe_search_summary(pay_text, &cls.scopes);
+            assert!(
+                !summary.contains("9500"),
+                "Leaked 9500 in summary '{summary}'"
+            );
+        }
+
+        // Plain sync MUST NOT export "pay is 9500" even if forcibly inserted as L0
+        let mgr = make_manager();
+        let plain_dir = tempdir().unwrap();
+        let forced_pay = CanonicalMemoryItem {
+            id: "forced-pay-l0".into(),
+            category: "fact".into(),
+            content: "pay is 9500".into(),
+            sensitivity_tier: "L0".into(),
+            scope_tags: r#"["general"]"#.into(),
+            status: "active".into(),
+            revision: 1,
+            created_at_utc: "2026-06-01T00:00:00Z".into(),
+            updated_at_utc: "2026-06-01T00:00:00Z".into(),
+            valid_from_utc: "2026-06-01T00:00:00Z".into(),
+            ..Default::default()
+        };
+        mgr.db().upsert_memory_item(&forced_pay).unwrap();
+        CrossDeviceSyncService::new(mgr)
+            .sync_now(plain_dir.path(), "dev-pay-gate", None)
+            .unwrap();
+        let env_raw =
+            std::fs::read_to_string(plain_dir.path().join("devices").join("dev-pay-gate.jsonl"))
+                .unwrap();
+        let env_json: serde_json::Value = serde_json::from_str(env_raw.trim()).unwrap();
+        let payload_json: serde_json::Value =
+            serde_json::from_str(env_json["payloadJson"].as_str().unwrap()).unwrap();
+        assert!(
+            payload_json["memories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m["id"].as_str() != Some("forced-pay-l0")),
+            "Plain sync MUST exclude 'pay is 9500'"
+        );
+
+        // 2. P0-01: Adjacent ranges MUST NOT steal the following amount's leading currency code or symbol
+        for (input, forbidden) in [
+            ("EUR 500 to 700 USD 42000", vec!["500", "700", "42000"]),
+            ("EUR 500 to 700 EUR 800", vec!["500", "700", "800"]),
+            ("EUR 500 to 700 £250", vec!["500", "700", "250"]),
+            ("$500 to 700 £250", vec!["500", "700", "250"]),
+            ("500 EUR to 700 USD 42000", vec!["500", "700", "42000"]),
+            (
+                "Salary 35000 to 42000 USD 50000",
+                vec!["35000", "42000", "50000"],
+            ),
+        ] {
+            let cls = PrivacySensitivityClassifier::classify(input, "fact");
+            assert_eq!(
+                cls.tier,
+                MemorySensitivityTier::L2SensitivePrivate,
+                "{input}"
+            );
+            let mut map = PseudonymMap::default();
+            let scrubbed = ReversiblePseudonymizer::pseudonymize(input, &mut map);
+            for bad in &forbidden {
+                assert!(
+                    !scrubbed.contains(bad),
+                    "Pseudonymize leaked '{bad}' for '{input}': {scrubbed}"
+                );
+            }
+            assert_eq!(map.restore(&scrubbed), input);
+            let summary = ReversiblePseudonymizer::build_safe_search_summary(input, &cls.scopes);
+            let v10_scrub = aemeath_core::scrub_search_summary_for_v10(input);
+            for bad in &forbidden {
+                assert!(!summary.contains(bad), "Summary leaked '{bad}': {summary}");
+                assert!(
+                    !v10_scrub.contains(bad),
+                    "v10 scrub leaked '{bad}': {v10_scrub}"
+                );
+            }
+        }
+
+        // 3. P0-02: Chronic health conditions classify L2 + health scope in Rust (matching C# & Python)
+        for health_text in [
+            "我有哮喘",
+            "我有糖尿病",
+            "我有高血压",
+            "我经常失眠",
+            "I have asthma",
+            "I have diabetes",
+            "I have hypertension",
+            "I struggle with insomnia",
+        ] {
+            let cls = PrivacySensitivityClassifier::classify(health_text, "fact");
+            assert_eq!(
+                cls.tier,
+                MemorySensitivityTier::L2SensitivePrivate,
+                "Expected L2 for '{health_text}'"
+            );
+            assert!(
+                cls.scopes.iter().any(|s| s == "health"),
+                "Expected health scope for '{health_text}': {:?}",
+                cls.scopes
+            );
+        }
+    }
 }

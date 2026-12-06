@@ -1394,17 +1394,27 @@ mod tests {
             ..Default::default()
         };
         db.upsert_memory_item(&enc_item).unwrap();
+        // Queue a pending neural vector job targeting revision=2 before reinforcement
+        db.enqueue_vector_index_with_revision("memory", "reinf-l2", 2)
+            .unwrap();
 
         let touched = db
             .touch_memory_reinforce("reinf-l2", 0.95, 0.9, true)
             .unwrap()
             .expect("Active row should reinforce");
-        assert_eq!(touched.revision, 3);
+        // P1-02 parity with WPF: metadata-only reinforce preserves revision so pending vector queue jobs stay valid!
+        assert_eq!(touched.revision, 2);
         assert_eq!(touched.access_count, 2);
         assert!(touched.is_pinned);
         assert!(touched.is_encrypted);
         assert_eq!(touched.sensitivity_tier, "L2");
         assert_eq!(touched.ciphertext_blob, Some(vec![9, 8, 7]));
+        let queued = db.list_due_vector_index_jobs(20).unwrap();
+        let job = queued
+            .iter()
+            .find(|j| j.target_id == "reinf-l2")
+            .expect("Queued vector job must still exist");
+        assert_eq!(job.target_revision, touched.revision);
 
         // Supersede reinf-l2 -> touch_memory_reinforce MUST return None and keep it superseded!
         let replacement = CanonicalMemoryItem {
@@ -1442,5 +1452,77 @@ mod tests {
             db.get_memory_by_id("reinf-l2-new").unwrap().unwrap().status,
             "forgotten"
         );
+
+        // 3. Round 7 P1-02: TRIM + LOWER slot convergence when legacy/synced active rows have padded uppercase keys
+        let legacy_a = CanonicalMemoryItem {
+            id: "slot-a".into(),
+            category: "location".into(),
+            memory_key: "location.home".into(),
+            content: "Lives in Osaka".into(),
+            status: "active".into(),
+            revision: 1,
+            created_at_utc: "2026-06-01T00:00:00Z".into(),
+            updated_at_utc: "2026-06-01T00:00:00Z".into(),
+            valid_from_utc: "2026-06-01T00:00:00Z".into(),
+            ..Default::default()
+        };
+        let legacy_b = CanonicalMemoryItem {
+            id: "slot-b".into(),
+            category: "location".into(),
+            memory_key: "  LOCATION.HOME  ".into(),
+            content: "Lives in Kobe".into(),
+            status: "active".into(),
+            revision: 1,
+            created_at_utc: "2026-06-01T01:00:00Z".into(),
+            updated_at_utc: "2026-06-01T01:00:00Z".into(),
+            valid_from_utc: "2026-06-01T01:00:00Z".into(),
+            ..Default::default()
+        };
+        db.upsert_memory_item(&legacy_a).unwrap();
+        db.upsert_memory_item(&legacy_b).unwrap();
+        let slot_c = CanonicalMemoryItem {
+            id: "slot-c".into(),
+            category: "location".into(),
+            memory_key: "location.home".into(),
+            content: "Lives in Kyoto".into(),
+            status: "active".into(),
+            revision: 1,
+            created_at_utc: "2026-06-02T00:00:00Z".into(),
+            updated_at_utc: "2026-06-02T00:00:00Z".into(),
+            valid_from_utc: "2026-06-02T00:00:00Z".into(),
+            ..Default::default()
+        };
+        let retired = db
+            .supersede_and_insert_memory_atomic(&[], &slot_c, false)
+            .unwrap();
+        assert_eq!(retired.len(), 2);
+        assert_eq!(
+            db.get_memory_by_id("slot-a").unwrap().unwrap().status,
+            "superseded"
+        );
+        assert_eq!(
+            db.get_memory_by_id("slot-b").unwrap().unwrap().status,
+            "superseded"
+        );
+        let active_home: Vec<_> = db
+            .list_memories(true)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.memory_key.trim().eq_ignore_ascii_case("location.home"))
+            .collect();
+        assert_eq!(active_home.len(), 1);
+        assert_eq!(active_home[0].id, "slot-c");
+
+        // 4. Round 7 P0-01 / P0-09: range-tail in v10 summary scrub never steals following currency code
+        let scrubbed_range = crate::text::scrub_search_summary_for_v10(
+            "[finance,orchidmarker] EUR 500 to 700 USD 42000",
+        );
+        assert!(scrubbed_range.starts_with("[finance]"));
+        for bad in ["orchidmarker", "500", "700", "42000"] {
+            assert!(
+                !scrubbed_range.contains(bad),
+                "scrub_search_summary_for_v10 leaked '{bad}': {scrubbed_range}"
+            );
+        }
     }
 }

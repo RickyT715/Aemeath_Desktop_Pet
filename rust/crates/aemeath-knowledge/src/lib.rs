@@ -335,7 +335,7 @@ mod tests {
                 .map_err(Into::into)
             })
             .unwrap();
-        assert!(new_hash.starts_with("v4.2-trunc-pem:"));
+        assert!(new_hash.starts_with("v4.3-trunc-pem:"));
 
         // Newly `.aemeathignore`-excluded doc is immediately blocked in expand_chunk_context AND purged on re-scan!
         let extra_hits = rag.search_sync("UniquePurgeMarker7744", 5).unwrap();
@@ -737,7 +737,7 @@ mod tests {
         for (label, sep) in [("lf", "\n"), ("crlf", "\r\n")] {
             let dir = tempdir().unwrap();
             let db = Arc::new(AssistantDatabase::open(dir.path()).unwrap());
-            let rag = LocalKnowledgeService::new(db, None, None);
+            let rag = LocalKnowledgeService::new(db.clone(), None, None);
 
             // Short 4-char unpadded Base64 line `aB3x` IMMEDIATELY after DEK-Info + blank separator!
             let doc = [
@@ -788,6 +788,88 @@ mod tests {
                 tail.content, "Post-block note: safe instructions remain visible.",
                 "{label}"
             );
+
+            // Round 7 NEW-3: simulate an existing v4.2-trunc-pem index containing leaked `aB3x`
+            // and prove bumped INDEXER_VERSION (`v4.3-trunc-pem`) re-indexes the unchanged file!
+            db.with_write_conn(|c| {
+                    c.execute(
+                        "UPDATE knowledge_documents SET content_hash = 'v4.2-trunc-pem:stalehash' WHERE id = ?1",
+                        [doc_id.as_str()],
+                    )?;
+                    c.execute(
+                        "UPDATE knowledge_chunks SET content = 'aB3x\nMIIEpAIBAAKCAQEA_FOLLOWING_SECRET_LINE_9999' WHERE doc_id = ?1",
+                        [doc_id.as_str()],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let reindex_rep = rag.index_folder(dir.path(), Some("ShortFirst")).unwrap();
+            assert_eq!(
+                reindex_rep.files_indexed, 1,
+                "{label}: v4.2-trunc-pem doc MUST be re-indexed under v4.3-trunc-pem!"
+            );
+            let hits_after = rag.search_sync("Short Tail First Line Key", 5).unwrap();
+            assert!(!hits_after.is_empty(), "{label}");
+            for h in &hits_after {
+                assert!(!h.content.contains("aB3x"), "{label}: {}", h.content);
+                assert!(
+                    !h.content.contains("FOLLOWING_SECRET_LINE_9999"),
+                    "{label}: {}",
+                    h.content
+                );
+            }
         }
+    }
+
+    #[test]
+    fn v811_r7_p0_02_work_mode_history_redacts_standalone_asthma_turn() {
+        let db = Arc::new(AssistantDatabase::open_in_memory().unwrap());
+        let t0 = Utc::now();
+        // Turn 1 recorded in Home Mode: standalone chronic health fact ("我有哮喘")
+        db.append_message(&ConversationMessage {
+            id: "asthma-1".into(),
+            thread_id: "t-asthma".into(),
+            role: "user".into(),
+            content: "我有哮喘".into(),
+            llm_safe_content: "我有哮喘".into(),
+            is_incognito: false,
+            provider_label: "User".into(),
+            latency_ms: 0,
+            citations_json: "[]".into(),
+            created_at_utc: t0.to_rfc3339(),
+        })
+        .unwrap();
+        // Turn 2 in Work Mode: ordinary technical question
+        db.append_message(&ConversationMessage {
+            id: "work-2".into(),
+            thread_id: "t-asthma".into(),
+            role: "user".into(),
+            content: "请帮我总结这个 Rust 模块的架构".into(),
+            llm_safe_content: "请帮我总结这个 Rust 模块的架构".into(),
+            is_incognito: false,
+            provider_label: "User".into(),
+            latency_ms: 0,
+            citations_json: "[]".into(),
+            created_at_utc: (t0 + chrono::Duration::seconds(5)).to_rfc3339(),
+        })
+        .unwrap();
+
+        let ctx = ContextWindowManager::new(db, 8000);
+        let work_win = ctx
+            .build_window_for_destination(
+                "t-asthma",
+                "prefix",
+                None,
+                aemeath_core::MemoryEgressDestination::CloudLlm,
+                true,
+            )
+            .unwrap();
+        assert_eq!(work_win.messages.len(), 2);
+        assert!(
+            !work_win.messages[0].1.contains("哮喘"),
+            "Work Mode Turn 2 MUST NOT leak prior Home Mode '我有哮喘': {}",
+            work_win.messages[0].1
+        );
+        assert!(work_win.messages[0].1.contains("Work Mode"));
     }
 }

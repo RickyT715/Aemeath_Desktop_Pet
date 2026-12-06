@@ -19,7 +19,7 @@ use walkdir::WalkDir;
 const MAX_TEXT_FILE_BYTES: u64 = 1_048_576;
 const CHUNK_LINES: usize = 24;
 const CHUNK_OVERLAP: usize = 4;
-const INDEXER_VERSION: &str = "v4.2-trunc-pem";
+const INDEXER_VERSION: &str = "v4.3-trunc-pem";
 
 const ALLOWED_EXTS: &[&str] = &[
     "md", "txt", "rs", "cs", "py", "json", "yaml", "yml", "xml", "csv", "log", "toml", "ini",

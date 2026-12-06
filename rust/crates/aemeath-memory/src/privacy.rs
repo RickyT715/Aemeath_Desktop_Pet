@@ -88,7 +88,7 @@ static CARD_CANDIDATE_RE: LazyLock<Regex> =
 
 static L2_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:过敏|allergic|allergy|病史|住院|处方|服药|吃药|手术|诊断|血压|血糖|抑郁|焦虑症|医生|医院|诊所|月薪|年薪|日薪|时薪|月预算|每月预算|预算\s*(?:(?:是|为|有|达|约|大约|大概|左右|：|:|=)\s*){0,4}(?:(?:(?:^|[^A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)\s*)?\d|工资|薪资|薪水|薪酬|收入|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalar(?:y|ies)\b|\bbonus(?:es)?\b|\bincomes?\b|monthly\s+budgets?|\bbudgets?\s*(?:(?:\b(?:is|are|was|were|of|around|about|approximately|roughly|nearly|at)\b|\bapprox(?:\.|\b)|[:=])\s*){0,4}(?:(?:(?:^|[^A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)\s*)?\d|\bnet\s*worth\b|\bsavings?\b|\bmortgages?\b|\bdebts?\b|\bwages?\b|\bearnings?\b|\bcompensation\b|\bloans?\b|(?:(?:^|[^A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)\s*\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s*(?:万元|万块|千元|元|块钱|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?:$|[^A-Za-z]))|住址|家庭住址|住在|门牌号|小区|街道|address|live\s+at|手机号|电话号|微信号|我叫|真名叫|真名是|本名叫|妻子叫|老婆叫|丈夫叫|老公叫|父母|爸爸|妈妈|女儿|儿子|my\s+real\s+name\s+is|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b|\b1[3-9]\d{9}\b)",
+        r"(?i)(?:过敏|allergic|allergy|病史|住院|处方|服药|吃药|手术|诊断|血压|血糖|抑郁|焦虑症|医生|医院|诊所|哮喘|糖尿病|高血压|失眠|\basthma\b|\bdiabetes\b|\bhypertension\b|\binsomnia\b|月薪|年薪|日薪|时薪|月预算|每月预算|预算\s*(?:(?:是|为|有|达|约|大约|大概|左右|：|:|=)\s*){0,4}(?:(?:(?:^|[^A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)\s*)?\d|工资|薪资|薪水|薪酬|收入|奖金|补贴|年终奖|分红|结余|存款|积蓄|负债|欠款|房贷|车贷|资产|股票持仓|理财|信用卡账单|报税|税前|税后|银行账户|\bsalar(?:y|ies)\b|\bbonus(?:es)?\b|\bincomes?\b|monthly\s+budgets?|\b(?:budgets?|pay)\s*(?:(?:\b(?:is|are|was|were|of|around|about|approximately|roughly|nearly|at)\b|\bapprox(?:\.|\b)|[:=])\s*){0,4}(?:(?:(?:^|[^A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)\s*)?\d|\bnet\s*worth\b|\bsavings?\b|\bmortgages?\b|\bdebts?\b|\bwages?\b|\bearnings?\b|\bcompensation\b|\bloans?\b|(?:(?:^|[^A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)\s*\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s*(?:万元|万块|千元|元|块钱|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?:$|[^A-Za-z]))|住址|家庭住址|住在|门牌号|小区|街道|address|live\s+at|手机号|电话号|微信号|我叫|真名叫|真名是|本名叫|妻子叫|老婆叫|丈夫叫|老公叫|父母|爸爸|妈妈|女儿|儿子|my\s+real\s+name\s+is|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b|\b1[3-9]\d{9}\b)",
     )
     .unwrap()
 });
@@ -303,8 +303,31 @@ impl PrivacySensitivityClassifier {
         if Self::contains_any(
             lower_text,
             &[
-                "过敏", "花生", "海鲜", "健康", "医疗", "医院", "药", "睡眠", "失眠", "体检",
-                "血压", "血糖", "allergy", "peanut", "health", "doctor", "sleep", "medical",
+                "过敏",
+                "花生",
+                "海鲜",
+                "健康",
+                "医疗",
+                "医院",
+                "药",
+                "睡眠",
+                "失眠",
+                "体检",
+                "血压",
+                "血糖",
+                "哮喘",
+                "糖尿病",
+                "高血压",
+                "allergy",
+                "peanut",
+                "health",
+                "doctor",
+                "sleep",
+                "medical",
+                "asthma",
+                "diabetes",
+                "hypertension",
+                "insomnia",
             ],
         ) || cat_lower == "health"
         {
@@ -383,6 +406,7 @@ impl PrivacySensitivityClassifier {
             || AMOUNT_PREFIX_SYMBOL_RE.is_match(lower_text)
             || AMOUNT_POSTFIX_UNIT_RE.is_match(lower_text)
             || AMOUNT_SUFFIX_CODE_RE.is_match(lower_text)
+            || KEYWORD_AMOUNT_RE.is_match(lower_text)
             || cat_lower == "finance"
         {
             push_unique("finance");
@@ -573,18 +597,19 @@ static EN_ADDR_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b\d{1,5}\s+[A-Z][A-Za-z0-9.\s]{2,28}\b(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Way|Court|Ct)\.?\b").unwrap()
 });
 // Currency-code prefix amounts (e.g. "本月结余USD 3000", "EUR 500 to 700", "GBP 200-300") preserving any
-// preceding non-ASCII character (such as CJK) while avoiding false matches inside words like "Amateur 500".
+// preceding non-ASCII character (such as CJK) while avoiding false matches inside words like "Amateur 500"
+// and avoiding stealing a following amount's leading ISO code/symbol in e.g. "EUR 500 to 700 USD 42000".
 static AMOUNT_PREFIX_CODE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?P<pre>^|[^A-Za-z])(?P<val>(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万|千))?(?:\s*(?:[-~～–—]|到|至|\bto\b)\s*(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|¥|￥|\$|€|£)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万|千))?|\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?))?)",
+        r"(?i)(?P<pre>^|[^A-Za-z])(?P<val>(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万|千))?(?:\s*(?:[-~～–—]|到|至|\bto\b)\s*(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|¥|￥|\$|€|£)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万|千))?|\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元))?))?)",
     )
     .unwrap()
 });
 // Prefixed currency-symbol amounts (e.g. "£250", "€1,200", "$500-700", "¥3000～5000") — runs BEFORE postfix units
-// so adjacent amounts like "500 £250" never steal the leading symbol from "£250".
+// so adjacent amounts like "500 £250" or "$500 to 700 £250" never steal the leading symbol from "£250".
 static AMOUNT_PREFIX_SYMBOL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:¥|￥|\$|€|£)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万|千))?(?:\s*(?:[-~～–—]|到|至|\bto\b)\s*(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|¥|￥|\$|€|£)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万|千))?|\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£))?))?",
+        r"(?i)(?:¥|￥|\$|€|£)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万|千))?(?:\s*(?:[-~～–—]|到|至|\bto\b)\s*(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|¥|￥|\$|€|£)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万|千))?|\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元))?))?",
     )
     .unwrap()
 });
@@ -598,7 +623,7 @@ static AMOUNT_POSTFIX_UNIT_RE: LazyLock<Regex> = LazyLock::new(|| {
 // Trailing currency-code amounts and ranges (e.g. "3000 USD", "500 EUR to 700", "500EUR本月"), preserving any trailing non-ASCII char.
 static AMOUNT_SUFFIX_CODE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?P<val>\d[\d,]*(?:\.\d+)?\s*(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?:\s*(?:[-~～–—]|到|至|\bto\b)\s*(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|¥|￥|\$|€|£)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万|千))?|\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元|€|£|(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)\b))?))?)(?P<post>$|[^A-Za-z])",
+        r"(?i)(?P<val>\d[\d,]*(?:\.\d+)?\s*(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?:\s*(?:[-~～–—]|到|至|\bto\b)\s*(?:(?:RMB|USD|CNY|EUR|HKD|GBP|JPY|¥|￥|\$|€|£)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万|千))?|\d[\d,]*(?:\.\d+)?(?:\s*(?:[kmw]\b|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|港币|英镑|日元))?))?)(?P<post>$|[^A-Za-z])",
     )
     .unwrap()
 });

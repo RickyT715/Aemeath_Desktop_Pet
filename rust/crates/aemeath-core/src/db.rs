@@ -918,10 +918,11 @@ impl AssistantDatabase {
         })
     }
 
-    /// P1-02 / P0-03: Atomically reinforces metadata (`revision`, `access_count`, `confidence`,
-    /// `importance`, `is_pinned`, `updated_at_utc`) ONLY while `status = 'active'`.
-    /// Never writes `status`, `content`, `sensitivity_tier`, `is_encrypted`, or ciphertext, so a
-    /// stale reinforcement snapshot can never resurrect a superseded/forgotten row or downgrade L2.
+    /// P1-02 / P0-03: Atomically reinforces metadata (`access_count`, `confidence`, `importance`,
+    /// `is_pinned`, `updated_at_utc`) ONLY while `status = 'active'`.
+    /// Deliberately preserves `revision` (matching WPF `TouchMemoryReinforce`) so pending
+    /// `vector_index_queue` tasks for the same semantic content are not dropped as revision-mismatched,
+    /// and never writes `status`, `content`, `sensitivity_tier`, `is_encrypted`, or ciphertext.
     pub fn touch_memory_reinforce(
         &self,
         id: &str,
@@ -936,8 +937,7 @@ impl AssistantDatabase {
             let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let changed = tx.execute(
                 "UPDATE memory_items
-                 SET revision = revision + 1,
-                     access_count = access_count + 1,
+                 SET access_count = access_count + 1,
                      confidence = MAX(confidence, ?2),
                      importance = MAX(importance, ?3),
                      is_pinned = CASE WHEN ?4 != 0 THEN 1 ELSE is_pinned END,
@@ -983,12 +983,12 @@ impl AssistantDatabase {
             let mut retired_ids = Vec::new();
             let mut target_ids: Vec<String> = supersede_ids.to_vec();
 
-            // Select active same-slot predecessors INSIDE the write transaction
+            // Select active same-slot predecessors INSIDE the write transaction (TRIM + LOWER parity with WPF)
             if !new_item.memory_key.trim().is_empty() {
                 let mut slot_stmt = tx.prepare(
                     "SELECT id FROM memory_items
                      WHERE status = 'active'
-                       AND LOWER(memory_key) = LOWER(?1)
+                       AND LOWER(TRIM(memory_key)) = LOWER(TRIM(?1))
                        AND id != ?2",
                 )?;
                 let slot_ids: Vec<String> = slot_stmt
