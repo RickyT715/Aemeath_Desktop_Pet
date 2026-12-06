@@ -151,6 +151,16 @@ public sealed class AssistantTaskRecord
     public string ErrorMessage { get; set; } = "";
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
     public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
+
+    public string RiskBadge => RiskClass switch
+    {
+        RiskClass.R0_ReadLocal => "R0 Read",
+        RiskClass.R1_WriteLocalReversible => "R1 Local",
+        RiskClass.R2_ReadExternal => "R2 Net Read",
+        RiskClass.R3_MutateExternal => "R3 External",
+        RiskClass.R4_SystemAdmin => "R4 Admin",
+        _ => "R1"
+    };
 }
 
 public sealed class ApprovalDecisionRecord
@@ -206,6 +216,21 @@ public sealed class AuditLogEntry
     public string Details { get; set; } = "";
 
     public string TimestampLocal => TimestampUtc.ToLocalTime().ToString("HH:mm:ss");
+
+    public string OutcomeSeverity
+    {
+        get
+        {
+            var o = (Outcome ?? "").Trim().ToLowerInvariant();
+            if (o is "blocked" or "failed" or "denied" or "error" or "rejected")
+                return "Error";
+            if (o is "redacted" or "queued" or "pending" or "warning" or "deferred" or "skipped" or "recovered" or "degraded")
+                return "Warning";
+            if (o is "completed" or "healthy" or "approved" or "enabled" or "updated" or "synced" or "ok" or "success")
+                return "Success";
+            return "Info";
+        }
+    }
 }
 
 /// <summary>

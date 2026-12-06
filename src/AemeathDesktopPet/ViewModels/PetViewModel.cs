@@ -507,6 +507,7 @@ public class PetViewModel : INotifyPropertyChanged
         {
             var c = _config.Config;
             c.EnableDesktopPet = false;
+            c.EnableBlackCat = false;
             c.EnableProactiveChatter = false;
             c.ScreenAwareness.Enabled = false;
             c.ActivityMonitor.Enabled = false;

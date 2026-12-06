@@ -84,6 +84,11 @@ public partial class PetWindow : Window
             {
                 Left = _vm.PetX;
                 Top = _vm.PetY;
+                if (SpeechBubblePopup.IsOpen)
+                {
+                    SpeechBubblePopup.HorizontalOffset += 0.01;
+                    SpeechBubblePopup.HorizontalOffset -= 0.01;
+                }
             }
             if (args.PropertyName == nameof(PetViewModel.SpriteSize))
             {
@@ -94,6 +99,14 @@ public partial class PetWindow : Window
             {
                 Dispatcher.BeginInvoke(UpdateAssistantStatusVisuals);
             }
+        };
+
+        SpeechBubbleControl.VisibilityStateChanged += isVisible =>
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                SpeechBubblePopup.IsOpen = isVisible && IsVisible;
+            });
         };
 
         Loaded += OnLoaded;
@@ -425,6 +438,8 @@ public partial class PetWindow : Window
         if (!petEnabled)
         {
             _idleBubbleTimer.Stop();
+            SpeechBubbleControl.Hide();
+            SpeechBubblePopup.IsOpen = false;
             _vm.PausePetVisualEngines();
             if (_catWindow != null)
             {
@@ -486,7 +501,13 @@ public partial class PetWindow : Window
             _vm.AssistantHost,
             () => _vm.Chat,
             () => _vm.BackendManager,
-            _vm.Memory)
+            _vm.Memory,
+            onWorkModeOrPetChanged: () => Dispatcher.BeginInvoke(() =>
+            {
+                _vm.ApplySettings();
+                UpdateScreenWatchBadge();
+                ApplyDesktopPetVisibility(initialStartup: false);
+            }))
         {
             SelectedSection = initialSection
         };
@@ -517,7 +538,7 @@ public partial class PetWindow : Window
         _quickInputWindow.Show();
     }
 
-    private void StatusPill_Click(object sender, MouseButtonEventArgs e)
+    private void StatusPill_Click(object sender, RoutedEventArgs e)
     {
         e.Handled = true;
         var target = _vm.AssistantStatus.State switch
@@ -529,7 +550,7 @@ public partial class PetWindow : Window
         OpenCommandCenter(target);
     }
 
-    private void ScreenWatchBadge_Click(object sender, MouseButtonEventArgs e)
+    private void ScreenWatchBadge_Click(object sender, RoutedEventArgs e)
     {
         e.Handled = true;
         _vm.AssistantHost?.ContextCapture.ClearAll("Stopped from PetWindow indicator");
@@ -577,7 +598,9 @@ public partial class PetWindow : Window
             _vm.Tts, _vm.VoiceInput, _vm.Stt,
             () => _vm.Config.Config,
             _vm.MemoryBridge);
-        _chatWindow = new ChatWindow(chatVm);
+        _chatWindow = new ChatWindow(
+            chatVm,
+            openCommandCenterAction: () => OpenCommandCenter(CommandCenterSection.Conversation));
         _chatWindow.Closed += (_, _) =>
         {
             _vm.OnChatClosed();
