@@ -762,7 +762,7 @@ public sealed class AssistantDatabase : IDisposable
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     private static readonly Regex V10LeadingScopeBracketRegex = new(
-        @"^(?:\s*\[(?<tags>[^\]\r\n]{1,1024})\]){1,8}",
+        @"^(?:\s*\[(?<tags>[^\]\r\n]{1,1024})(?:\]|$)){1,8}",
         RegexOptions.Compiled | RegexOptions.CultureInvariant,
         TimeSpan.FromMilliseconds(250));
 

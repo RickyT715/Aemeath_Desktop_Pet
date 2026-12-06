@@ -552,7 +552,7 @@ public sealed class CrossDeviceSyncService
                 // so they ALWAYS commit atomically (never dropped by LWW!) AND enqueue pending_sidecar_deletes!
                 ops.Add((preparedRemote, IsForgetAction: remoteTombstone, PreventRelearn: remote.PreventRelearn));
                 localById[remote.Id] = preparedRemote;
-                if (remoteTombstone && !string.IsNullOrWhiteSpace(remote.ContentHash))
+                if (remoteTombstone && remote.PreventRelearn && !string.IsNullOrWhiteSpace(remote.ContentHash))
                     localTombstoneHashes.Add(remote.ContentHash);
                 continue;
             }
@@ -573,7 +573,7 @@ public sealed class CrossDeviceSyncService
                     ops.Add((preparedRemote, IsForgetAction: true, PreventRelearn: remote.PreventRelearn || local.PreventRelearn));
                     localById[remote.Id] = preparedRemote;
                 }
-                if (!string.IsNullOrWhiteSpace(remote.ContentHash))
+                if ((remote.PreventRelearn || local.PreventRelearn) && !string.IsNullOrWhiteSpace(remote.ContentHash))
                     localTombstoneHashes.Add(remote.ContentHash);
                 continue;
             }

@@ -3927,4 +3927,146 @@ public sealed class V811ClosureTests : IDisposable
         }
         Assert.False(tStreamClean, "SSE `done` with explicit `data.tainted: false` must stay clean");
     }
+
+    // -------------------------------------------------------------------------
+    // 42. Astra R8 P0-02/P0-01/P0-09/P1-04/NEW-2: Skill secondary budget, tight currency, truncated scope, same-snapshot weak relearn & offline taint
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task R8_P0_02_P0_01_P0_09_P1_04_NEW_2_SkillSecondaryBudgetTruncatedScopeSameSnapshotWeakRelearnAndOfflineTaint()
+    {
+        // 1. P0-02 & P0-01: Pre-pseudonymized rawTier drops "My budget is 9500 (previously 8200)" completely,
+        //    secondary finance numbers mask 8200, and tight "EUR 500 to 700USD 42000" masks all 3 amounts!
+        var pkg = AntigravityChatService.BuildContextPackage(
+            userMessage: "Review my build script",
+            activeSkillsBlock: "Skill header\nMy budget is 9500 (previously 8200)\nMy salary:\n42000\nSafe skill line");
+        Assert.DoesNotContain("9500", pkg.CombinedPrompt);
+        Assert.DoesNotContain("8200", pkg.CombinedPrompt);
+        Assert.DoesNotContain("42000", pkg.CombinedPrompt);
+        Assert.Contains("Safe skill line", pkg.CombinedPrompt);
+
+        var payWithPrev = ReversiblePseudonymizer.Pseudonymize("My pay is 9500 (previously 8200)", new PseudonymMap());
+        Assert.DoesNotContain("9500", payWithPrev);
+        Assert.DoesNotContain("8200", payWithPrev);
+        var paySummary = ReversiblePseudonymizer.BuildSafeSearchSummary("My pay is 9500 (previously 8200)", new[] { "finance" });
+        Assert.DoesNotContain("9500", paySummary);
+        Assert.DoesNotContain("8200", paySummary);
+
+        var tightAdjacent = ReversiblePseudonymizer.Pseudonymize("EUR 500 to 700USD 42000", new PseudonymMap());
+        Assert.DoesNotContain("500", tightAdjacent);
+        Assert.DoesNotContain("700", tightAdjacent);
+        Assert.DoesNotContain("42000", tightAdjacent);
+
+        var yearPreserved = ReversiblePseudonymizer.Pseudonymize("In 2026 USD 42000", new PseudonymMap());
+        Assert.Contains("2026", yearPreserved);
+        Assert.DoesNotContain("42000", yearPreserved);
+
+        // 2. P0-09: Truncated 260-char v9 scope prefix WITHOUT closing `]` is stripped and canonical-filtered cleanly
+        var truncatedJunk = new string('z', 251);
+        var truncatedSummary = $"[finance,{truncatedJunk}";
+        Assert.Equal(260, truncatedSummary.Length);
+        var scrubbedTrunc = AssistantDatabase.RescrubLegacyEncryptedSummary(truncatedSummary);
+        Assert.DoesNotContain("zzz", scrubbedTrunc);
+        Assert.Equal("[finance]", scrubbedTrunc);
+
+        // 3. P1-04: Weak tombstones (known AND unknown ID) in the SAME sync snapshot never block a new different-ID re-learn with the same ContentHash!
+        var dir = Path.Combine(_tempDir, "r8_same_snap_weak_relearn");
+        using var host = AssistantHost.BuildAndStart(dir);
+        var syncDir = Path.Combine(_tempDir, "r8_sync_folder");
+        Directory.CreateDirectory(Path.Combine(syncDir, "devices"));
+        host.Config.Config.Sync.Enabled = true;
+        host.Config.Config.Sync.SyncFolderPath = syncDir;
+        host.Config.Config.Sync.EncryptPayload = false;
+
+        var knownOrig = await host.CanonicalMemory.AddMemoryAsync("Reusable checklist one", category: "fact", sensitivityTier: "L0");
+        Assert.NotNull(knownOrig);
+        var knownHash = knownOrig!.ContentHash;
+        var unknownHash = MemoryCryptoService.ComputeNormalizedContentHash("Reusable checklist two");
+
+        var sameSnapEnv = CrossDeviceSyncService.WrapEnvelope(
+            deviceId: "peer-r8-same-snap",
+            deviceName: "PeerSameSnap",
+            payload: new SyncSnapshotPayload
+            {
+                Memories =
+                [
+                    // Unknown-ID weak tombstone carrying unknownHash
+                    new CanonicalMemoryItem
+                    {
+                        Id = "unknown-weak-tomb-r8",
+                        Category = "fact",
+                        Status = "forgotten",
+                        PreventRelearn = false,
+                        Revision = 2,
+                        ContentHash = unknownHash,
+                        CreatedAtUtc = DateTime.UtcNow.AddMinutes(-10),
+                        UpdatedAtUtc = DateTime.UtcNow.AddMinutes(-5)
+                    },
+                    // Known-ID weak tombstone carrying knownHash
+                    new CanonicalMemoryItem
+                    {
+                        Id = knownOrig.Id,
+                        Category = "fact",
+                        Status = "forgotten",
+                        PreventRelearn = false,
+                        Revision = knownOrig.Revision + 1,
+                        ContentHash = knownHash,
+                        CreatedAtUtc = knownOrig.CreatedAtUtc,
+                        UpdatedAtUtc = DateTime.UtcNow.AddMinutes(-4)
+                    },
+                    // Legitimate different-ID re-learns in the SAME snapshot with the EXACT same ContentHashes!
+                    new CanonicalMemoryItem
+                    {
+                        Id = "relearned-from-unknown-weak-r8",
+                        Category = "fact",
+                        Content = "Reusable checklist two",
+                        SensitivityTier = "L0",
+                        Status = "active",
+                        Revision = 1,
+                        ContentHash = unknownHash,
+                        CreatedAtUtc = DateTime.UtcNow.AddMinutes(-2),
+                        UpdatedAtUtc = DateTime.UtcNow.AddMinutes(-2)
+                    },
+                    new CanonicalMemoryItem
+                    {
+                        Id = "relearned-from-known-weak-r8",
+                        Category = "fact",
+                        Content = "Reusable checklist one",
+                        SensitivityTier = "L0",
+                        Status = "active",
+                        Revision = 1,
+                        ContentHash = knownHash,
+                        CreatedAtUtc = DateTime.UtcNow.AddMinutes(-1),
+                        UpdatedAtUtc = DateTime.UtcNow.AddMinutes(-1)
+                    }
+                ]
+            },
+            encrypt: false,
+            passphrase: "",
+            seq: 1);
+        File.WriteAllText(
+            Path.Combine(syncDir, "devices", "peer-r8-same-snap.jsonl"),
+            JsonSerializer.Serialize(sameSnapEnv, CamelJsonOpts) + "\n",
+            Encoding.UTF8);
+        Assert.True(host.CrossDeviceSync.SyncNow().Succeeded);
+
+        Assert.Equal("forgotten", host.Database.GetMemoryItem(knownOrig.Id)!.Status);
+        Assert.Equal("forgotten", host.Database.GetMemoryItem("unknown-weak-tomb-r8")!.Status);
+        Assert.Equal("active", host.Database.GetMemoryItem("relearned-from-unknown-weak-r8")?.Status);
+        Assert.Equal("active", host.Database.GetMemoryItem("relearned-from-known-weak-r8")?.Status);
+
+        // 4. NEW-2: Offline (!IsAvailable) early returns on BOTH /agent/invoke and /agent/stream fail closed as tainted!
+        using var offlineMgr = new BackendProcessManager(new BackendConfig { Port = 19998 }, () => host.Config.Config, dir);
+        using var offlineSidecar = new BackendAgentService(offlineMgr, () => new AemeathStats(), "default");
+        Assert.False(offlineSidecar.IsAvailable);
+
+        var offlineInvokeTaint = false;
+        _ = await offlineSidecar.SendMessageWithOptionsAsync("hi", Array.Empty<ChatMessage>(), onTaintedObserved: t => offlineInvokeTaint |= t);
+        Assert.True(offlineInvokeTaint, "Offline !IsAvailable /agent/invoke fallback MUST fail-closed as tainted");
+
+        var offlineStreamTaint = false;
+        await foreach (var _ in offlineSidecar.StreamMessageWithOptionsAsync("hi", Array.Empty<ChatMessage>(), onTaintedObserved: t => offlineStreamTaint |= t))
+        {
+        }
+        Assert.True(offlineStreamTaint, "Offline !IsAvailable /agent/stream fallback MUST fail-closed as tainted");
+    }
 }

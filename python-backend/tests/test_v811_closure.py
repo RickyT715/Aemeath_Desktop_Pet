@@ -3456,3 +3456,66 @@ def test_r6_standalone_l2_multiline_salary_and_bare_yuan_never_leak_plaintext_pr
             assert "[AMOUNT_REDACTED]" in proposed_content
     finally:
         settings.wpf_internal_token = orig_token
+
+
+def test_r8_english_health_l2_secondary_finance_amount_and_tight_adjacent_currency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 8 P0-05/P0-01: English health L2 parity, secondary finance numbers & tight ISO."""
+    db_path = tmp_path / "assistant.db"
+    _init_canonical_db(db_path)
+    conn_init = sqlite3.connect(str(db_path))
+    conn_init.execute(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts "
+        "USING fts5(memory_id UNINDEXED, content_text)"
+    )
+    conn_init.commit()
+    conn_init.close()
+    monkeypatch.setenv("AEMEATH_DATA_DIR", str(tmp_path))
+
+    # 1. Tightly adjacent currency codes mask all three amounts
+    tight = _mask_l2_pii_summary("EUR 500 to 700USD 42000")
+    for tok in ("500", "700", "42000"):
+        assert tok not in tight, tight
+
+    settings = get_settings()
+    orig_token = settings.wpf_internal_token
+    settings.wpf_internal_token = ""  # standalone mode
+    try:
+        # 2. English health conditions classify L2 and never land in plaintext memory_items / FTS
+        for health_text in (
+            "I have asthma",
+            "I have diabetes",
+            "I take hypertension medication",
+        ):
+            assert _classify_sensitivity(health_text, "facts") == "L2", health_text
+            res = json.loads(save_memory.invoke({"content": health_text, "category": "facts"}))
+            assert res["status"] == "pending_confirmation", (health_text, res)
+            assert res["tier"] == "L2", (health_text, res)
+
+        # 3. Secondary standalone amount in finance sentence masks BOTH 9500 and 8200 in proposal
+        pay_res = json.loads(
+            save_memory.invoke(
+                {"content": "My pay is 9500 (previously 8200)", "category": "facts"}
+            )
+        )
+        assert pay_res["status"] == "pending_confirmation", pay_res
+        assert pay_res["tier"] == "L2", pay_res
+
+        conn = sqlite3.connect(str(db_path))
+        prop_rows = conn.execute(
+            "SELECT proposed_content, sensitivity_tier, status FROM pending_memory_proposals"
+        ).fetchall()
+        mem_rows = conn.execute("SELECT id FROM memory_items").fetchall()
+        fts_rows = conn.execute("SELECT memory_id FROM memory_fts").fetchall()
+        conn.close()
+
+        assert len(prop_rows) == 4
+        assert len(mem_rows) == 0
+        assert len(fts_rows) == 0
+        pay_props = [p[0] for p in prop_rows if "pay" in p[0].lower()]
+        assert len(pay_props) == 1
+        assert "9500" not in pay_props[0]
+        assert "8200" not in pay_props[0]
+    finally:
+        settings.wpf_internal_token = orig_token

@@ -1032,17 +1032,25 @@ public sealed class AntigravityChatService : IChatService, IDisposable
         if (!string.Equals(wholePseudonymized, wholeRedacted, StringComparison.Ordinal))
             totalRedacted++;
 
+        var rawLines = wholeRedacted.Split('\n');
+        var pseudoLines = wholePseudonymized.Split('\n');
         var kept = new List<string>();
-        foreach (var rawLine in wholePseudonymized.Split('\n'))
+        for (var i = 0; i < pseudoLines.Length; i++)
         {
-            var line = rawLine.TrimEnd();
+            var origLine = i < rawLines.Length ? rawLines[i].TrimEnd() : "";
+            var line = pseudoLines[i].TrimEnd();
             if (string.IsNullOrWhiteSpace(line))
             {
                 kept.Add("");
                 continue;
             }
 
-            var rawTier = PrivacySensitivityClassifier.Classify(line, null, null).Tier;
+            // V8.1.1 Round 8 P0-02: Classify BOTH the pre-pseudonymized raw line AND the pseudonymized
+            // line so "My budget is 9500 (previously 8200)" still classifies L2 and is dropped completely,
+            // while multi-line "My salary:\n42000" already has "42000" masked on line 2!
+            var origTier = PrivacySensitivityClassifier.Classify(origLine, null, null).Tier;
+            var pseudoTier = PrivacySensitivityClassifier.Classify(line, null, null).Tier;
+            var rawTier = (MemorySensitivityTier)Math.Max((int)origTier, (int)pseudoTier);
             if (rawTier == MemorySensitivityTier.L3_VaultSecret)
             {
                 totalRedacted++;

@@ -82,7 +82,8 @@ _AMOUNT_RANGE_TAIL_OPT = (
 )
 
 _L2_PATTERN = re.compile(
-    r"(?i)(过敏|哮喘|糖尿病|高血压|医院|焦虑|抑郁|失眠|"
+    r"(?i)(过敏|哮喘|糖尿病|高血压|心脏病|胃病|抑郁|焦虑|失眠|体检|病例|诊断|住院|手术|吃药|服药|处方|"
+    r"抑郁症|双相|心理咨询|看医生|医院|诊所|怀孕|生理期|痛经|"
     + _CN_FINANCE_KEYWORDS_STRICT
     + r"|预算(?:[ \t]{0,3}"
     + _CN_FINANCE_FILLER
@@ -90,7 +91,9 @@ _L2_PATTERN = re.compile(
     + _AMOUNT_CURRENCY_OPT
     + r"\d|"
     r"家庭住址|住址|住在|手机号|我叫[\u4e00-\u9fffA-Za-z]{2,8}|"
-    r"allergic|allergy|medical|diagnosis|"
+    r"allergic|allergy|asthma|diabetes|hypertension|medication|prescription|diagnosis|"
+    r"surgery|hospital|clinic|doctor|therapy|therapist|anxiety|depression|insomnia|"
+    r"medical\s{1,3}condition|chronic\s{1,3}pain|medical|"
     + _EN_FINANCE_KEYWORDS_STRICT
     + r"|(?<![A-Za-z])(?:budgets?|pay)(?![A-Za-z])(?:[ \t]{0,3}(?:"
     + _EN_FINANCE_FILLER
@@ -217,6 +220,25 @@ _POSTFIX_AMOUNT_RE = re.compile(
     + _AMOUNT_RANGE_TAIL_OPT,
     re.IGNORECASE,
 )
+_FINANCE_KEYWORD_CONTEXT_RE = re.compile(
+    r"(?i)("
+    + _CN_FINANCE_KEYWORDS_STRICT
+    + r"|预算(?:[ \t]{0,3}"
+    + _CN_FINANCE_FILLER
+    + r"){0,3}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?"
+    + _AMOUNT_CURRENCY_OPT
+    + r"\d|"
+    + _EN_FINANCE_KEYWORDS_STRICT
+    + r"|(?<![A-Za-z])(?:budgets?|pay)(?![A-Za-z])(?:[ \t]{0,3}(?:"
+    + _EN_FINANCE_FILLER
+    + r"|[:：=~≈～\-–—])){0,3}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?"
+    + _AMOUNT_CURRENCY_OPT
+    + r"\d)"
+)
+_STANDALONE_FINANCE_AMOUNT_RE = re.compile(
+    r"(?<![A-Za-z0-9_.,/\-])\d(?:,?\d){1,15}(?:\.\d{1,4})?"
+    r"(?:[ \t]{0,2}(?:[kKmMwW](?![A-Za-z])|万|千))?(?![A-Za-z0-9_/\-])"
+)
 _CN_ORG_RE = re.compile(r"[\u4e00-\u9fff]{2,10}(?:医院|诊所|银行|有限公司|股份有限公司|集团)")
 
 _CANONICAL_CATEGORIES = frozenset(
@@ -283,6 +305,7 @@ def _mask_l2_pii_summary(content: str) -> str:
     if not text:
         return "[L2 Redacted Pending Approval]"
 
+    raw_content = text
     text = _EMAIL_RE.sub("[CONTACT_REDACTED]", text)
     text = _CN_PHONE_RE.sub("[PHONE_REDACTED]", text)
     text = _INTL_PHONE_RE.sub("[PHONE_REDACTED]", text)
@@ -291,8 +314,14 @@ def _mask_l2_pii_summary(content: str) -> str:
     text = _CN_ADDR_RE.sub("[ADDRESS_REDACTED]", text)
     text = _EN_ADDR_RE.sub("[ADDRESS_REDACTED]", text)
     text = _KEYWORD_AMOUNT_RE.sub(r"\g<prefix>[AMOUNT_REDACTED]", text)
-    text = _PREFIX_AMOUNT_RE.sub("[AMOUNT_REDACTED]", text)
+    for _ in range(4):
+        updated = _PREFIX_AMOUNT_RE.sub("[AMOUNT_REDACTED]", text)
+        if updated == text:
+            break
+        text = updated
     text = _POSTFIX_AMOUNT_RE.sub("[AMOUNT_REDACTED]", text)
+    if _FINANCE_KEYWORD_CONTEXT_RE.search(raw_content):
+        text = _STANDALONE_FINANCE_AMOUNT_RE.sub("[AMOUNT_REDACTED]", text)
     text = _CN_ORG_RE.sub("[ORG_REDACTED]", text)
     text = " ".join(text.split())
     return f"[L2 Redacted Pending Approval] {text}"[:260]

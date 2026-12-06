@@ -89,7 +89,12 @@ public class BackendAgentService : IChatService, IDisposable
         Action<bool>? onTaintedObserved = null)
     {
         if (!IsAvailable)
+        {
+            // V8.1.1 Round 8 NEW-2: Fail-closed when Sidecar is unavailable so offline fallback
+            // replies are never treated as explicitly confirmed clean turns.
+            onTaintedObserved?.Invoke(true);
             return OfflineResponses.GetContextual(_getStats(), DateTime.Now);
+        }
 
         try
         {
@@ -180,6 +185,9 @@ public class BackendAgentService : IChatService, IDisposable
     {
         if (!IsAvailable)
         {
+            // V8.1.1 Round 8 NEW-2: Fail-closed when Sidecar is unavailable so offline fallback
+            // replies are never treated as explicitly confirmed clean turns.
+            onTaintedObserved?.Invoke(true);
             yield return OfflineResponses.GetContextual(_getStats(), DateTime.Now);
             yield break;
         }

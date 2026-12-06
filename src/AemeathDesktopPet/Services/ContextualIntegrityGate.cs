@@ -98,6 +98,22 @@ public static class ReversiblePseudonymizer
         RegexOptions.Compiled | RegexOptions.IgnoreCase,
         RegexMatchTimeout);
 
+    // V8.1.1 Round 8 P0-01/P0-05: Matches finance-keyword statements (excluding currency-only mentions
+    // like "In 2026 USD 42000" / "Room 500 £250") so secondary standalone amounts (e.g. "My pay is 9500 (previously 8200)")
+    // are also masked without clobbering calendar years or room numbers in non-keyword sentences.
+    private static readonly Regex FinanceKeywordContextRegex = new(
+        @"(?i)(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|奖金|补贴|年终奖|分红|结余|存款|积蓄|房贷|车贷|负债|欠款|信用卡账单|资产|股票持仓|理财|报税|税前|税后|银行账户|"
+        + @"预算(?:[ \t]{0,3}(?:大约是|大概是|约为|大约|大概|左右|是|为|约|有|达|：|:|=|≈|~|[-–—~～至到])){0,3}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}\d|"
+        + @"\b(?:net[ \t]{1,3}worth|monthly[ \t]{1,3}budgets?|salar(?:y|ies)|incomes?|wages?|earnings?|compensation|bonus(?:es)?|savings?|mortgages?|debts?|loans?)\b|"
+        + @"\b(?:budgets?|pay)\b(?:[ \t]{0,3}(?:\b(?:is|are|was|were|of|around|about|approx|approximately|roughly|nearly|at|to)\b\.?|[:=≈~–—-])){0,3}[ \t]{0,3}(?:\r?\n[ \t]{0,3})?(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}\d)",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
+
+    private static readonly Regex StandaloneFinanceAmountRegex = new(
+        @"(?<![A-Za-z0-9_.,/\-])\d(?:,?\d){1,15}(?:\.\d{1,4})?(?:[ \t]{0,2}(?:[kKmMwW](?![A-Za-z])|万|千))?(?![A-Za-z0-9_/\-])",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
+
     // Specific hospital / bank / company proper nouns
     private static readonly Regex CnOrgRegex = new(
         @"[\u4e00-\u9fff]{2,10}(?:医院|诊所|银行|有限公司|股份有限公司|集团)",
@@ -135,8 +151,18 @@ public static class ReversiblePseudonymizer
 
         text = KeywordAmountRegex.Replace(text, m =>
             m.Groups["prefix"].Value + map.GetOrCreatePlaceholder("AMOUNT", m.Groups["amount"].Value));
-        text = PrefixAmountRegex.Replace(text, m => map.GetOrCreatePlaceholder("AMOUNT", m.Value));
+        for (var pass = 0; pass < 4; pass++)
+        {
+            var updated = PrefixAmountRegex.Replace(text, m => map.GetOrCreatePlaceholder("AMOUNT", m.Value));
+            if (string.Equals(updated, text, StringComparison.Ordinal))
+                break;
+            text = updated;
+        }
         text = PostfixAmountRegex.Replace(text, m => map.GetOrCreatePlaceholder("AMOUNT", m.Value));
+        if (FinanceKeywordContextRegex.IsMatch(plaintext))
+        {
+            text = StandaloneFinanceAmountRegex.Replace(text, m => map.GetOrCreatePlaceholder("AMOUNT", m.Value));
+        }
         text = CnOrgRegex.Replace(text, m => map.GetOrCreatePlaceholder("ORG", m.Value));
 
         return text;
