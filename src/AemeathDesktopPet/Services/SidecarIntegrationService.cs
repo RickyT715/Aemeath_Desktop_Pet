@@ -81,7 +81,12 @@ public sealed class SidecarIntegrationService : IDisposable
             await StopCoreAsync().ConfigureAwait(false);
 
             var cfgCopy = _config.Config.Backend;
-            var mgr = new BackendProcessManager(cfgCopy, () => _config.Config, _dataRoot.DirectoryPath);
+            var mgr = new BackendProcessManager(
+                cfgCopy,
+                () => _config.Config,
+                _dataRoot.DirectoryPath,
+                httpHandler: null,
+                getWpfBridge: _getWpfBridge);
             _manager = mgr;
             mgr.BackendReady += (_, _) =>
             {
@@ -184,11 +189,9 @@ public sealed class SidecarIntegrationService : IDisposable
             return null;
 
         bool IsWorkMode() => !_config.Config.EnableDesktopPet && !_config.Config.EnableProactiveChatter;
-        string ResolveDestination() =>
-            string.Equals(_config.Config.AiProvider, "ollama", StringComparison.OrdinalIgnoreCase)
-            && OllamaChatService.IsLoopbackEndpoint(_config.Config.OllamaChatBaseUrl)
-                ? "local_ollama"
-                : "cloud_llm";
+        // V8.1.1 NEW-1: Treat Sidecar as local_ollama ONLY when its live /health / /v1/readiness
+        // truthfully reported provider == "ollama" with a verified loopback llm_base_url!
+        string ResolveDestination() => mgr.IsVerifiedLocalOllama ? "local_ollama" : "cloud_llm";
 
         // V8.1 P0-04: when caller supplies an explicit WPF threadId, return a thread-scoped BackendAgentService
         // instead of reusing one shared fixed _threadId across distinct WPF threads!
@@ -224,11 +227,15 @@ public sealed class SidecarIntegrationService : IDisposable
 
     public ISpeechToTextService? CreateLiveSttService()
     {
+        // V8.1.1 Round 4 P0-08: Never expose sidecar cloud Whisper STT under LocalOnly profile!
+        if (_config.Config.ResolveExecutionProfile() == ExecutionProfile.LocalOnly)
+            return null;
+
         var mgr = _manager;
         if (mgr is not { IsReady: true })
             return null;
 
-        _cachedSttService ??= new BackendSttService(mgr);
+        _cachedSttService ??= new BackendSttService(mgr, () => _config.Config.ResolveExecutionProfile());
         return _cachedSttService;
     }
 

@@ -354,6 +354,12 @@ public sealed class ConversationMessageRecord
     public int LatencyMs { get; set; }
     public string CitationsJson { get; set; } = "[]";
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+
+    /// <summary>
+    /// Schema v10: stamped at write time from the thread's incognito state and never cleared,
+    /// so messages written while incognito are permanently excluded from sync/export.
+    /// </summary>
+    public bool IsIncognito { get; set; }
 }
 
 public sealed class McpToolPinRecord

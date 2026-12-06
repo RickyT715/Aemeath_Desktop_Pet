@@ -113,7 +113,7 @@ public sealed class VoiceAssistantSessionService : IDisposable
         if (string.IsNullOrWhiteSpace(text))
             return;
         var tts = _getTts();
-        if (tts is not { IsAvailable: true })
+        if (tts is not { IsAvailable: true } || !IsTtsAllowedByExecutionProfile(tts))
             return;
         var speakText = text.Length > 360 ? text[..360] : text;
         try
@@ -126,6 +126,26 @@ public sealed class VoiceAssistantSessionService : IDisposable
         }
     }
 
+    private bool IsTtsAllowedByExecutionProfile(ITtsService? tts)
+    {
+        var profile = _config.Config.ResolveExecutionProfile();
+        if (_policy.IsCloudEgressAllowed(profile))
+            return true;
+
+        // V8.1.1 Round 5 P0-08: Under LocalOnly, block ALL cloud TtsVoiceService providers;
+        // permit ONLY strictly loopback LocalTts / GptSovits (or non-network local stubs).
+        if (tts is not TtsVoiceService)
+            return true;
+
+        var ttsCfg = _config.Config.Tts;
+        var provider = (ttsCfg.Provider ?? "").Trim().ToLowerInvariant();
+        if (provider == "local_tts")
+            return OllamaChatService.IsLoopbackEndpoint(ttsCfg.LocalTtsUrl);
+        if (provider == "gptsovits")
+            return OllamaChatService.IsLoopbackEndpoint(ttsCfg.GptsovitsUrl);
+        return false;
+    }
+
     /// <summary>
     /// Starts push-to-talk listening. Immediately interrupts any active TTS output (barge-in).
     /// </summary>
@@ -133,6 +153,7 @@ public sealed class VoiceAssistantSessionService : IDisposable
     {
         // Barge-in: immediately stop any spoken reply or pending turn
         Interrupt(logAudit: false);
+        LastTranscript = "";
 
         try
         {
@@ -157,8 +178,14 @@ public sealed class VoiceAssistantSessionService : IDisposable
     public async Task<VoiceTurnResult> StopListeningAndProcessAsync(
         IChatService? chatOverride = null,
         IReadOnlyList<ChatMessage>? history = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? threadId = null,
+        bool? forceIncognito = null)
     {
+        // V8.1.1 Round 5 P0-04: Clear LastTranscript at turn start so a failed turn can NEVER leak a prior
+        // (potentially incognito!) transcript into a subsequent normal thread!
+        LastTranscript = "";
+
         byte[] wav;
         try
         {
@@ -171,6 +198,7 @@ public sealed class VoiceAssistantSessionService : IDisposable
 
         if (wav.Length < MinWavPayloadBytes)
         {
+            LastTranscript = "";
             SetState(VoiceSessionState.Idle);
             return new VoiceTurnResult(false, "", "", Array.Empty<string>(), false, "No voice audio captured (clip too short).");
         }
@@ -186,16 +214,17 @@ public sealed class VoiceAssistantSessionService : IDisposable
                 return FailTurn("Speech-to-Text provider is not configured. Configure local Backend STT or Whisper/Gemini STT in Settings.");
             }
 
-            // Enforce LocalOnly egress policy for cloud STT providers (allow both local sidecar STT and loopback Whisper STT)
+            // V8.1.1 Round 4 P0-08: Enforce LocalOnly egress policy for ALL non-loopback STT providers.
+            // BackendSttService forwards to Python OpenAI Whisper, so ONLY LocalWhisperSttService is local!
             var profile = _config.Config.ResolveExecutionProfile();
-            var isLocalStt = stt is BackendSttService or LocalWhisperSttService;
+            var isLocalStt = stt is LocalWhisperSttService;
             if (!_policy.IsCloudEgressAllowed(profile) && !isLocalStt)
             {
-                _db.AppendAudit("policy", "voice_stt_cloud", "denied", "Blocked external STT call under Local-Only profile");
+                _db.AppendAudit("policy", "voice_stt_cloud", "denied", "Blocked external/sidecar-cloud STT call under Local-Only profile");
                 return FailTurn("[Local-Only Mode] Cloud STT is blocked by your execution profile. Switch to Hybrid/Cloud or configure Local Whisper STT.");
             }
 
-            SetState(VoiceSessionState.Transcribing);
+            SetStateIfOwner(linked, VoiceSessionState.Transcribing);
             string? transcript;
             try
             {
@@ -207,21 +236,21 @@ public sealed class VoiceAssistantSessionService : IDisposable
             }
             catch (OperationCanceledException)
             {
-                SetState(VoiceSessionState.Idle);
+                SetStateIfOwner(linked, VoiceSessionState.Idle);
                 return new VoiceTurnResult(false, "", "", Array.Empty<string>(), false, "Voice turn cancelled.");
             }
             catch (Exception ex)
             {
-                return FailTurn($"Transcription failed: {ex.Message}");
+                return FailTurnIfOwner(linked, $"Transcription failed: {ex.Message}");
             }
 
             if (string.IsNullOrWhiteSpace(transcript))
             {
-                SetState(VoiceSessionState.Idle);
+                SetStateIfOwner(linked, VoiceSessionState.Idle);
                 return new VoiceTurnResult(false, "", "", Array.Empty<string>(), false, "Could not recognize speech (empty transcript).");
             }
 
-            return await ExecuteTranscriptPipelineAsync(transcript.Trim(), chatOverride, history, token).ConfigureAwait(false);
+            return await ExecuteTranscriptPipelineAsync(transcript.Trim(), chatOverride, history, linked, threadId, forceIncognito).ConfigureAwait(false);
         }
         finally
         {
@@ -236,8 +265,11 @@ public sealed class VoiceAssistantSessionService : IDisposable
         string transcript,
         IChatService? chatOverride = null,
         IReadOnlyList<ChatMessage>? history = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? threadId = null,
+        bool? forceIncognito = null)
     {
+        LastTranscript = "";
         if (string.IsNullOrWhiteSpace(transcript))
             return new VoiceTurnResult(false, "", "", Array.Empty<string>(), false, "Empty transcript.");
 
@@ -245,7 +277,7 @@ public sealed class VoiceAssistantSessionService : IDisposable
         var linked = CreateLinkedTurnCts(ct);
         try
         {
-            return await ExecuteTranscriptPipelineAsync(transcript.Trim(), chatOverride, history, linked.Token).ConfigureAwait(false);
+            return await ExecuteTranscriptPipelineAsync(transcript.Trim(), chatOverride, history, linked, threadId, forceIncognito).ConfigureAwait(false);
         }
         finally
         {
@@ -295,6 +327,7 @@ public sealed class VoiceAssistantSessionService : IDisposable
             // Ignore TTS stop errors
         }
 
+        LastTranscript = "";
         SetState(VoiceSessionState.Idle);
         if (logAudit)
             _db.AppendAudit("voice", "interrupt", "completed", "Voice session interrupted (barge-in/stop)");
@@ -304,10 +337,14 @@ public sealed class VoiceAssistantSessionService : IDisposable
         string transcript,
         IChatService? chatOverride,
         IReadOnlyList<ChatMessage>? history,
-        CancellationToken token)
+        CancellationTokenSource ownerCts,
+        string? threadId = null,
+        bool? forceIncognito = null)
     {
-        LastTranscript = transcript;
-        SetState(VoiceSessionState.Thinking);
+        var token = ownerCts.Token;
+        var effectiveIncognito = (forceIncognito == true) || _coordinator.IsThreadIncognito(threadId);
+        LastTranscript = effectiveIncognito ? "" : transcript;
+        SetStateIfOwner(ownerCts, VoiceSessionState.Thinking);
 
         AssistantTurnResponse response;
         try
@@ -316,24 +353,27 @@ public sealed class VoiceAssistantSessionService : IDisposable
                 transcript,
                 chatOverride ?? _getChat(),
                 history,
-                token);
+                token,
+                threadId: threadId,
+                forceIncognito: forceIncognito);
             token.ThrowIfCancellationRequested();
         }
         catch (OperationCanceledException)
         {
-            SetState(VoiceSessionState.Idle);
-            return new VoiceTurnResult(false, transcript, "", Array.Empty<string>(), false, "Voice turn cancelled.");
+            LastTranscript = "";
+            SetStateIfOwner(ownerCts, VoiceSessionState.Idle);
+            return new VoiceTurnResult(false, "", "", Array.Empty<string>(), false, "Voice turn cancelled.");
         }
         catch (Exception ex)
         {
-            return FailTurn($"Assistant error: {ex.Message}");
+            return FailTurnIfOwner(ownerCts, $"Assistant error: {ex.Message}");
         }
 
         var spoken = false;
         var tts = _getTts();
-        if (AutoSpeakReplies && tts is { IsAvailable: true } && !string.IsNullOrWhiteSpace(response.ReplyText))
+        if (AutoSpeakReplies && tts is { IsAvailable: true } && IsTtsAllowedByExecutionProfile(tts) && !string.IsNullOrWhiteSpace(response.ReplyText))
         {
-            SetState(VoiceSessionState.Speaking);
+            SetStateIfOwner(ownerCts, VoiceSessionState.Speaking);
             try
             {
                 var speakText = response.ReplyText.Length > 360
@@ -353,7 +393,7 @@ public sealed class VoiceAssistantSessionService : IDisposable
             }
         }
 
-        SetState(VoiceSessionState.Idle);
+        SetStateIfOwner(ownerCts, VoiceSessionState.Idle);
         _db.AppendAudit("voice", "turn", "completed", $"spoken={spoken} chars={response.ReplyText.Length}");
         var result = new VoiceTurnResult(
             true,
@@ -364,6 +404,29 @@ public sealed class VoiceAssistantSessionService : IDisposable
             LlmSafeReplyText: response.LlmSafeReplyText);
         TurnCompleted?.Invoke(result);
         return result;
+    }
+
+    private void SetStateIfOwner(CancellationTokenSource ownerCts, VoiceSessionState next)
+    {
+        bool changed;
+        lock (_sync)
+        {
+            if (!ReferenceEquals(_activeTurnCts, ownerCts))
+                return;
+            changed = _state != next;
+            _state = next;
+        }
+        if (changed)
+            StateChanged?.Invoke(next);
+    }
+
+    private VoiceTurnResult FailTurnIfOwner(CancellationTokenSource ownerCts, string error)
+    {
+        LastError = error;
+        LastTranscript = "";
+        SetStateIfOwner(ownerCts, VoiceSessionState.Error);
+        _db.AppendAudit("voice", "turn", "error", error);
+        return new VoiceTurnResult(false, "", "", Array.Empty<string>(), false, error);
     }
 
     private CancellationTokenSource CreateLinkedTurnCts(CancellationToken externalCt)
@@ -406,9 +469,10 @@ public sealed class VoiceAssistantSessionService : IDisposable
     private VoiceTurnResult FailTurn(string error)
     {
         LastError = error;
+        LastTranscript = "";
         SetState(VoiceSessionState.Error);
         _db.AppendAudit("voice", "turn", "error", error);
-        var res = new VoiceTurnResult(false, LastTranscript, "", Array.Empty<string>(), false, error);
+        var res = new VoiceTurnResult(false, "", "", Array.Empty<string>(), false, error);
         TurnCompleted?.Invoke(res);
         return res;
     }

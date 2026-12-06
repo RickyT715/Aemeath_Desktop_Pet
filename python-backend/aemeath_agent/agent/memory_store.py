@@ -9,6 +9,7 @@ but every mutation is flushed to disk.
 import json
 import logging
 import os
+from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -72,6 +73,16 @@ class JsonPersistentStore(InMemoryStore):
         super().__init__()
         self._json_path = Path(json_path) if json_path else _default_store_path()
         self._json_path.parent.mkdir(parents=True, exist_ok=True)
+        self._load_error: str | None = None
+        self._load()
+
+    @property
+    def load_error(self) -> str | None:
+        """Return the last load failure message, or None when the file loaded cleanly."""
+        return self._load_error
+
+    def reload(self) -> None:
+        """Reload store contents from disk, clearing load_error on success."""
         self._load()
 
     # -- persistence helpers ------------------------------------------------
@@ -79,18 +90,29 @@ class JsonPersistentStore(InMemoryStore):
     def _load(self) -> None:
         """Load previously persisted items into the in-memory store."""
         if not self._json_path.exists():
+            self._data = defaultdict(dict)
+            self._load_error = None
             logger.info("No existing memory file at %s — starting fresh", self._json_path)
             return
 
         try:
             raw = json.loads(self._json_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError(
+                    f"Expected JSON object in memory store, got {type(raw).__name__}"
+                )
+            staged: dict[tuple[str, ...], dict[str, Item]] = defaultdict(dict)
             count = 0
             for ns_key, items in raw.items():
+                if not isinstance(ns_key, str) or not isinstance(items, dict):
+                    raise ValueError(f"Invalid namespace entry for {ns_key!r}")
                 namespace = tuple(ns_key.split("::"))
                 for key, entry in items.items():
+                    if not isinstance(entry, dict):
+                        raise ValueError(f"Invalid item entry for {ns_key!r}/{key!r}")
                     created = datetime.fromisoformat(entry["created_at"])
                     updated = datetime.fromisoformat(entry["updated_at"])
-                    self._data[namespace][key] = Item(
+                    staged[namespace][key] = Item(
                         value=entry["value"],
                         key=key,
                         namespace=namespace,
@@ -98,12 +120,24 @@ class JsonPersistentStore(InMemoryStore):
                         updated_at=updated,
                     )
                     count += 1
+            self._data = staged
+            self._load_error = None
             logger.info("Loaded %d memory items from %s", count, self._json_path)
-        except Exception:
+        except Exception as exc:
+            self._load_error = f"{type(exc).__name__}: {exc}"
             logger.exception("Failed to load memory store from %s", self._json_path)
 
-    def _flush(self) -> None:
+    def _flush(self, *, strict: bool = False) -> None:
         """Write the full in-memory state to the JSON file."""
+        if self._load_error is not None:
+            msg = (
+                f"Refusing to overwrite memory store at {self._json_path} "
+                f"while load_error is active: {self._load_error}"
+            )
+            logger.warning(msg)
+            if strict:
+                raise RuntimeError(msg)
+            return
         try:
             serializable: dict[str, dict[str, Any]] = {}
             for namespace, items in self._data.items():
@@ -118,6 +152,8 @@ class JsonPersistentStore(InMemoryStore):
             _atomic_write_json(self._json_path, serializable)
         except Exception:
             logger.exception("Failed to flush memory store to %s", self._json_path)
+            if strict:
+                raise
 
     # -- override mutation methods to auto-flush ----------------------------
 
@@ -133,8 +169,23 @@ class JsonPersistentStore(InMemoryStore):
         self._flush()
 
     def delete(self, namespace: tuple[str, ...], key: str) -> None:
+        key_str = str(key)
+        ns_data = self._data.get(namespace)
+        had_item = ns_data is not None and key_str in ns_data
+        previous_item = ns_data[key_str] if had_item else None
+        ns_vectors = getattr(self, "_vectors", {}).get(namespace)
+        had_vector = ns_vectors is not None and key_str in ns_vectors
+        previous_vector = ns_vectors[key_str] if had_vector else None
+
         super().delete(namespace, key)
-        self._flush()
+        try:
+            self._flush(strict=True)
+        except Exception:
+            if had_item and previous_item is not None:
+                self._data[namespace][key_str] = previous_item
+            if had_vector and previous_vector is not None:
+                self._vectors[namespace][key_str] = previous_vector
+            raise
 
 
 # ---------------------------------------------------------------------------

@@ -358,8 +358,8 @@ public sealed class V81SecurityAndParityTests : IDisposable
         using var hostB = AssistantHost.BuildAndStart(dirB);
 
         // Schema v9 verified
-        Assert.Equal(9, hostA.Database.GetSchemaVersion());
-        Assert.Equal(9, hostB.Database.GetSchemaVersion());
+        Assert.Equal(10, hostA.Database.GetSchemaVersion());
+        Assert.Equal(10, hostB.Database.GetSchemaVersion());
 
         foreach (var (h, name) in new[] { (hostA, "WorkPC"), (hostB, "HomePC") })
         {

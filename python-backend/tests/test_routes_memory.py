@@ -269,24 +269,30 @@ class TestDistillEndpoint:
 
 
 class TestForgetEndpoint:
-    def test_forget_no_query_returns_zero(self):
+    def test_forget_empty_request_returns_400(self):
         client = _make_client()
         resp = client.request("DELETE", "/memory/forget", json={})
 
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["deleted_count"] == 0
+        assert resp.status_code == 400
 
-    def test_forget_with_query_searches_and_deletes(self):
-        # Mock vectorstore search returning matches
-        mock_doc = MagicMock()
-        mock_doc.metadata = {"id": "doc1"}
+    def test_forget_query_only_returns_400(self):
+        client = _make_client()
+        resp = client.request("DELETE", "/memory/forget", json={"query": "calculus exam"})
+
+        assert resp.status_code == 400
+
+    def test_forget_with_exact_memory_id_deletes(self):
+        mock_collection = MagicMock()
+        mock_collection.get.return_value = {
+            "ids": ["doc1", "doc2"],
+            "documents": ["calculus exam", "unrelated note"],
+            "metadatas": [{"memory_id": "mem-1"}, {"memory_id": "mem-2"}],
+        }
         mock_vs = MagicMock()
-        mock_vs.similarity_search_with_relevance_scores.return_value = [(mock_doc, 0.8)]
+        mock_vs._collection = mock_collection
 
-        # Mock persistent store
         mock_store = MagicMock()
-        mock_store._data = {}  # No items in persistent store
+        mock_store._data = {}
 
         with patch.dict(
             "sys.modules",
@@ -300,12 +306,13 @@ class TestForgetEndpoint:
             },
         ):
             client = _make_client()
-            resp = client.request("DELETE", "/memory/forget", json={"query": "calculus exam"})
+            resp = client.request("DELETE", "/memory/forget", json={"memory_id": "mem-1"})
 
         assert resp.status_code == 200
         data = resp.json()
         assert data["deleted_count"] == 1
-        mock_vs.delete.assert_called_once()
+        mock_vs.delete.assert_called_once_with(ids=["doc1"])
+        mock_vs.similarity_search_with_relevance_scores.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

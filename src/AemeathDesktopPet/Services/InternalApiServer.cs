@@ -151,23 +151,24 @@ public class InternalApiServer : IDisposable
             var path = request.Url?.AbsolutePath ?? "";
             var method = request.HttpMethod;
 
-            string json = path switch
+            var (statusCode, json) = path switch
             {
-                "/internal/health" when method == "GET" => "{\"status\":\"ok\"}",
-                "/internal/stats" when method == "GET" => HandleGetStats(),
-                "/internal/screen" when method == "GET" => HandleGetScreen(),
-                "/internal/music/control" when method == "POST" => await HandleMusicControlAsync(request).ConfigureAwait(false),
-                "/internal/pet/state" when method == "GET" => HandleGetPetState(),
-                "/internal/rag/search" when method == "POST" => await HandleRagSearchAsync(request).ConfigureAwait(false),
-                "/internal/memory/search" when method == "POST" => await HandleMemorySearchAsync(request).ConfigureAwait(false),
-                "/api/v1/memory/search" when method == "POST" => await HandleMemorySearchAsync(request).ConfigureAwait(false),
-                "/internal/mcp" when method == "POST" => await HandleMcpRpcAsync(request).ConfigureAwait(false),
+                "/internal/health" when method == "GET" => (200, "{\"status\":\"ok\"}"),
+                "/internal/stats" when method == "GET" => (200, HandleGetStats()),
+                "/internal/screen" when method == "GET" => (200, HandleGetScreen()),
+                "/internal/music/control" when method == "POST" => (200, await HandleMusicControlAsync(request).ConfigureAwait(false)),
+                "/internal/pet/state" when method == "GET" => (200, HandleGetPetState()),
+                "/internal/rag/search" when method == "POST" => (200, await HandleRagSearchAsync(request).ConfigureAwait(false)),
+                "/internal/memory/search" when method == "POST" => (200, await HandleMemorySearchAsync(request).ConfigureAwait(false)),
+                "/api/v1/memory/search" when method == "POST" => (200, await HandleMemorySearchAsync(request).ConfigureAwait(false)),
+                "/internal/memory/propose" when method == "POST" => await HandleMemoryProposeAsync(request).ConfigureAwait(false),
+                "/internal/mcp" when method == "POST" => (200, await HandleMcpRpcAsync(request).ConfigureAwait(false)),
                 _ => throw new InvalidOperationException("Not found")
             };
 
             var bytes = Encoding.UTF8.GetBytes(json);
             response.ContentType = "application/json";
-            response.StatusCode = 200;
+            response.StatusCode = statusCode;
             response.ContentLength64 = bytes.Length;
             await response.OutputStream.WriteAsync(bytes).ConfigureAwait(false);
         }
@@ -379,6 +380,150 @@ public class InternalApiServer : IDisposable
         {
             memories = results.ToArray()
         }, JsonOpts);
+    }
+
+    private const int MaxProposalBodyBytes = 64 * 1024;
+
+    private static async Task<(string? Body, bool TooLarge)> ReadBoundedBodyAsync(
+        HttpListenerRequest request,
+        int maxBytes)
+    {
+        if (request.ContentLength64 > maxBytes)
+            return (null, true);
+
+        using var ms = new MemoryStream();
+        var buffer = new byte[4096];
+        var totalRead = 0;
+        while (true)
+        {
+            var toRead = Math.Min(buffer.Length, (maxBytes + 1) - totalRead);
+            var read = await request.InputStream.ReadAsync(buffer.AsMemory(0, toRead)).ConfigureAwait(false);
+            if (read <= 0)
+                break;
+            totalRead += read;
+            if (totalRead > maxBytes)
+                return (null, true);
+            ms.Write(buffer, 0, read);
+        }
+
+        return (Encoding.UTF8.GetString(ms.ToArray()), false);
+    }
+
+    /// <summary>
+    /// V8.1.1 P0-05: Authenticated host endpoint for Sidecar L2 memory proposals.
+    /// Fail-closed: requires host MemoryCryptoService so every queued L2 proposal is stored
+    /// encrypted at rest (`is_encrypted=1`, AES-256-GCM + AAD) — NEVER plaintext SQLite fallback!
+    /// </summary>
+    private async Task<(int StatusCode, string Json)> HandleMemoryProposeAsync(HttpListenerRequest request)
+    {
+        if (_memory == null || _memory.Crypto == null)
+        {
+            return (503, JsonSerializer.Serialize(new
+            {
+                error = "host_memory_encryption_unavailable"
+            }, JsonOpts));
+        }
+
+        var (body, tooLarge) = await ReadBoundedBodyAsync(request, MaxProposalBodyBytes).ConfigureAwait(false);
+        if (tooLarge)
+        {
+            return (413, JsonSerializer.Serialize(new { error = "payload_too_large" }, JsonOpts));
+        }
+
+        JsonDocument doc;
+        try
+        {
+            doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "{}" : body);
+        }
+        catch
+        {
+            return (400, JsonSerializer.Serialize(new { error = "invalid_json" }, JsonOpts));
+        }
+
+        using (doc)
+        {
+            var rawContent = doc.RootElement.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String
+                ? (c.GetString() ?? "").Trim()
+                : "";
+            if (string.IsNullOrWhiteSpace(rawContent))
+            {
+                return (400, JsonSerializer.Serialize(new { error = "content_required" }, JsonOpts));
+            }
+
+            var rawCat = doc.RootElement.TryGetProperty("category", out var catProp) && catProp.ValueKind == JsonValueKind.String
+                ? (catProp.GetString() ?? "fact").Trim().ToLowerInvariant()
+                : "fact";
+
+            // V8.1.1 Round 3: Normalize persisted category against strict canonical allowlist
+            // AFTER running sensitivity classification on rawCat so secret/health/finance hints still
+            // escalate sensitivity while free-text PII can NEVER be stored in `category`!
+            var category = PrivacySensitivityClassifier.NormalizeCanonicalCategory(rawCat);
+
+            var rawTags = new List<string>();
+            if (doc.RootElement.TryGetProperty("tags", out var tagsProp) && tagsProp.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var el in tagsProp.EnumerateArray())
+                {
+                    if (el.ValueKind == JsonValueKind.String)
+                    {
+                        var tag = (el.GetString() ?? "").Trim();
+                        if (!string.IsNullOrEmpty(tag))
+                            rawTags.Add(tag);
+                    }
+                }
+            }
+
+            // V8.1.1 B6: Restrict incoming proposal tags strictly to canonical domain scopes
+            // so free-text tags can NEVER leak PII into plaintext scope_tags or search_summary!
+            var scopes = PrivacySensitivityClassifier.FilterCanonicalScopes(rawTags);
+
+            // Re-classify on the authoritative host before queuing; L3 vault secrets are never queued
+            var cls = PrivacySensitivityClassifier.Classify(rawContent, rawCat, explicitTier: null);
+            if (cls.Tier == Models.MemorySensitivityTier.L3_VaultSecret)
+            {
+                return (200, JsonSerializer.Serialize(new
+                {
+                    status = "skipped",
+                    reason = "l3_vault_secret"
+                }, JsonOpts));
+            }
+
+            var effectiveScopes = PrivacySensitivityClassifier.UnionCanonicalScopes(scopes, cls.Scopes);
+            var proposal = _memory.QueuePendingProposal(
+                proposedContent: rawContent,
+                category: category,
+                memoryType: cls.SuggestedMemoryType,
+                sensitivityTier: "L2",
+                scopes: effectiveScopes,
+                sceneKey: cls.SceneKey,
+                confidence: 0.74,
+                evidenceQuote: "",
+                proposalKind: "sensitive_l2");
+
+            if (proposal == null)
+            {
+                return (200, JsonSerializer.Serialize(new
+                {
+                    status = "skipped"
+                }, JsonOpts));
+            }
+
+            if (!proposal.IsEncrypted)
+            {
+                return (503, JsonSerializer.Serialize(new
+                {
+                    error = "proposal_encryption_failed"
+                }, JsonOpts));
+            }
+
+            return (200, JsonSerializer.Serialize(new
+            {
+                status = "queued",
+                proposal_id = proposal.Id,
+                sensitivity_tier = proposal.SensitivityTier,
+                is_encrypted = true
+            }, JsonOpts));
+        }
     }
 
     private static Models.MemoryEgressDestination ParseEgressDestination(string raw)

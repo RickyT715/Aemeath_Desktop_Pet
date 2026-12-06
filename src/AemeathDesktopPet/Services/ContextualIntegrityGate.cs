@@ -14,54 +14,286 @@ namespace AemeathDesktopPet.Services;
 /// </summary>
 public static class ReversiblePseudonymizer
 {
+    private static readonly TimeSpan RegexMatchTimeout = TimeSpan.FromMilliseconds(250);
+
     private static readonly Regex EmailRegex = new(
-        @"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9.-])",
-        RegexOptions.Compiled);
+        @"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,5}\.[A-Za-z]{2,16}(?![A-Za-z0-9.-])",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
     private static readonly Regex CnPhoneRegex = new(
         @"(?<!\d)1[3-9]\d{9}(?!\d)",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
     private static readonly Regex IntlPhoneRegex = new(
-        @"(?<!\d)(?:\+\d{1,3}[-\s]?)?\(?\d{3}\)?[-\s]?\d{3,4}[-\s]?\d{4}(?!\d)",
-        RegexOptions.Compiled);
+        @"(?<!\d)(?:\+\d{1,3}[- \t]?)?\(?\d{3}\)?[- \t]?\d{3,4}[- \t]?\d{4}(?!\d)",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
     // Chinese name introduced by explicit cue: 我叫林晓明 / 妻子叫王芳 / 朋友李华
     private static readonly Regex CnIntroducedNameRegex = new(
         @"(?<prefix>(?:我叫|真名叫|真名是|本名叫|本名是|名字叫|名字是|妻子叫|老婆叫|丈夫叫|老公叫|伴侣叫|朋友叫|医生叫|联系人(?:是|叫)?))(?<name>[\u4e00-\u9fff]{2,4})",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
-    // English name introduced by explicit cue: My name is Alice Chen / Dr. John Smith
+    // English name introduced by explicit cue: My name is Alice Chen / My name is: Alice Chen / Dr. John Smith
+    // Uses horizontal whitespace [ \t] so multi-line blocks never collapse lines across \n.
     private static readonly Regex EnIntroducedNameRegex = new(
-        @"(?<prefix>(?i:(?:my\s+(?:real\s+)?name\s+is|called|wife\s+is|husband\s+is|doctor\s+is|dr\.?))\s+)(?<name>[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)",
-        RegexOptions.Compiled);
+        @"(?<prefix>(?i:(?:my[ \t]{1,3}(?:real[ \t]{1,3})?name[ \t]{1,3}is|called|wife[ \t]{1,3}is|husband[ \t]{1,3}is|doctor[ \t]{1,3}is|dr\.?))[:：]?[ \t]{1,3})(?<name>[A-Z][a-z]{1,32}(?:[ \t][A-Z][a-z]{1,32})?)",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
     // Chinese district/street address: 朝阳区建国路88号 / 上海市浦东新区世纪大道100号 / 住在阳光花园3栋
     private static readonly Regex CnAddressRegex = new(
         @"(?:[\u4e00-\u9fff]{2,6}(?:省|市))?[\u4e00-\u9fff]{2,8}(?:区|县|镇|街道)[\u4e00-\u9fff0-9\-]{2,24}(?:路|街|道|巷|小区|花园|大厦|广场|苑|号|栋|单元|室)?|(?<=住在)[\u4e00-\u9fff0-9\-]{3,20}(?:小区|花园|路|街|号|栋|区|市)?",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
     // English street address: 123 Main Street / 450 Park Ave
     private static readonly Regex EnAddressRegex = new(
-        @"\b\d{1,5}\s+[A-Z][A-Za-z0-9.\s]{2,28}\b(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Way|Court|Ct)\.?\b",
-        RegexOptions.Compiled);
+        @"\b\d{1,5}[ \t]{1,3}[A-Z][A-Za-z0-9. \t]{2,28}\b(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Way|Court|Ct)\.?\b",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
-    // Monetary amounts (preserve prefix label like "月预算", replace exact number + currency)
-    private static readonly Regex AmountRegex = new(
-        @"(?:(?:RMB|USD|CNY|EUR|HKD|\$|¥|￥)\s*\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s*(?:万元|万块|千元|元|块钱|人民币|美元|RMB|USD|CNY))",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private const string AmountCurrencyPrefixOpt = @"(?:(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])|\$|¥|￥|€|£)[ \t]{0,3})?";
+    private const string AmountNumberCore = @"(?<![\d,，])\d(?:[,，]?\d){0,15}(?:[.．]\d{1,4})?";
+    private const string AmountPostfixSymbolOrIso = @"(?:(?:\$|¥|￥|€|£|(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])))(?![ \t]{0,3}\d))";
+    private const string AmountUnitSuffixOpt = @"(?:[ \t]{0,2}(?:[kKmMwW](?![A-Za-z])|万元|万块|万|千元|千|元|块钱|块|人民币|美元|欧元|英镑|日元|港币|" + AmountPostfixSymbolOrIso + @"))?";
+    private const string AmountRangeTailOpt =
+        @"(?:[ \t]{0,2}(?:[-~～–—至到]|\bto\b)[ \t]{0,2}"
+        + AmountCurrencyPrefixOpt + AmountNumberCore + AmountUnitSuffixOpt + @")?";
+
+    // Unit-less or shorthand monetary amounts (including ranges like "月薪 35000-45000", "salary 35000 to 45000",
+    // filler verbs like "salary was 35000", and legacy v9 range remnants like "月薪 到 45000" / "salary to 45000")
+    // following all salary/income/budget/finance keywords classified as L2 by PrivacySensitivityClassifier.
+    private static readonly Regex KeywordAmountRegex = new(
+        @"(?<prefix>(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|预算|奖金|补贴|年终奖|分红|结余|存款|积蓄|房贷|车贷|负债|欠款|信用卡账单|资产|股票持仓|理财|报税|税前|税后|银行账户|"
+        + @"\bnet[ \t]{1,3}worth\b|\bsalar(?:y|ies)\b|\bincomes?\b|\bbudgets?\b|\bwages?\b|\bearnings?\b|\bpay\b|\bcompensation\b|\bbonus(?:es)?\b|\bsavings?\b|\bmortgages?\b|\bdebts?\b|\bloans?\b)"
+        + @"(?:[ \t]{0,3}(?:大约是|大概是|约为|大约|大概|左右|是|为|约|有|达|：|:|=|≈|~|[-–—~～至到]|\b(?:is|are|was|were|of|around|about|approx|approximately|roughly|nearly|at|to)\b\.?)){0,4}[ \t]{0,3}(?:(?:\r?\n|\r)[ \t]{0,3})?)"
+        + @"(?<amount>"
+        + AmountCurrencyPrefixOpt + AmountNumberCore + AmountUnitSuffixOpt
+        + AmountRangeTailOpt
+        + @")",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase,
+        RegexMatchTimeout);
+
+    // Pass 1: Currency-prefixed monetary amounts (and optional range tails), e.g. "USD 42000", "$42000", "EUR 500 to 700", "£250", "¥3000～5000".
+    // Splitting prefix-currency replacement strictly before postfix-currency prevents left-to-right token stealing on "In 2026 USD 42000" / "Room 500 £250".
+    private static readonly Regex PrefixAmountRegex = new(
+        @"(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)(?![A-Za-z])|\$|¥|￥|€|£)[ \t]{0,3}"
+        + AmountNumberCore
+        + @"(?:[ \t]{0,2}(?:万元|万块|千元|块钱|万|千|元|块|[kKmMwW](?![A-Za-z])))?"
+        + AmountRangeTailOpt,
+        RegexOptions.Compiled | RegexOptions.IgnoreCase,
+        RegexMatchTimeout);
+
+    // Pass 2: Currency-postfixed monetary amounts (and optional range tails), e.g. "500€ to 700€", "35000元 到 45000", "3000 USD".
+    // Negative lookahead (?![ \t]{0,3}\d) after ambiguous symbols/ISO codes provides defense-in-depth against stealing a following prefix currency.
+    private static readonly Regex PostfixAmountRegex = new(
+        AmountNumberCore
+        + @"[ \t]{0,3}(?:万元|万块|千元|元|块钱|人民币|美元|欧元|英镑|日元|港币|"
+        + AmountPostfixSymbolOrIso
+        + @")"
+        + AmountRangeTailOpt,
+        RegexOptions.Compiled | RegexOptions.IgnoreCase,
+        RegexMatchTimeout);
+
+    // V8.1.1 Round 8/13 P0-01/P0-05: Matches finance-keyword statements (excluding currency-only mentions
+    // like "In 2026 USD 42000" / "Room 500 £250") using the exact 3-way CN/EN filler parity set
+    // (including "My pay: (previously 8200)" and "预算：（之前 8200）") so secondary standalone amounts
+    // are classified, scoped, and masked identically per paragraph across C#, Python, and Rust.
+    private static readonly Regex FinanceKeywordContextRegex = new(
+        @"(?i)(?:月薪|年薪|日薪|时薪|工资|薪资|薪水|薪酬|收入|月预算|奖金|补贴|年终奖|分红|结余|存款|积蓄|房贷|车贷|负债|欠款|信用卡账单|资产|股票持仓|理财|报税|税前|税后|银行账户|"
+        + @"预算(?:[ \t]{0,3}(?:[:：=~≈～\-–—]|大约是|大概是|约为|大约|大概|左右|高达|超过|低于|是|为|约|有|达|到|至)){1,3}|"
+        + @"预算(?:[ \t]{0,3}(?:大约是|大概是|约为|大约|大概|左右|高达|超过|低于|是|为|约|有|达|到|至|[:：=~≈～\-–—])){0,3}[ \t]{0,3}(?:(?:\r?\n|\r)[ \t]{0,3})?(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}(?:\d|\[REDACTED_(?:PHONE|SSN)\])|"
+        + @"\b(?:net[ \t]{1,3}worth|monthly[ \t]{1,3}budgets?|salar(?:y|ies)|incomes?|wages?|earnings?|compensation|bonus(?:es)?|savings?|mortgages?|debts?|loans?)\b|"
+        + @"\b(?:budgets?|pay)\b(?:[ \t]{0,3}(?:[:：=~≈～\-–—]|\b(?:is|are|was|were|around|about|approx\.?|approximately|roughly|near|nearly|up[ \t]{1,3}to|at[ \t]{1,3}least|at[ \t]{1,3}most|from|to|of)\b)){1,3}|"
+        + @"\b(?:budgets?|pay)\b(?:[ \t]{0,3}(?:\b(?:is|are|was|were|of|around|about|approx|approximately|roughly|nearly|at|to)\b\.?|[:：=~≈～\-–—])){0,3}[ \t]{0,3}(?:(?:\r?\n|\r)[ \t]{0,3})?(?:(?<![A-Za-z])(?:RMB|USD|CNY|EUR|HKD|GBP|JPY)|¥|￥|\$|€|£)?[ \t]{0,3}(?:\d|\[REDACTED_(?:PHONE|SSN)\]))",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
+
+    private static readonly Regex StandaloneFinanceAmountRegex = new(
+        @"(?<![\dA-Za-z_.,，．/\-])(?:(?:\d(?:[,，]?\d){1,15}(?:[.．]\d{1,4})?|\d[.．]\d{1,4})(?:[ \t]{0,2}(?:[kKmMwW](?![A-Za-z])|万|千))?|\d[ \t]{0,2}(?:[kKmMwW](?![A-Za-z])|万|千))(?![\dA-Za-z_/\-])",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
+
+    private static readonly Regex StandaloneYearPrefixRegex = new(
+        @"(?i)(?:\b(?:in|year|since|until|during|circa)\b[ \t]{1,3})$",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
+
+    private static readonly Regex StandaloneNonFinanceLabelPrefixRegex = new(
+        @"(?i)(?:\b(?:room|rm\.?|floor|suite|apt\.?|unit|building|bldg\.?|port|line|step|chapter|section|version|ver\.?|issue|pr)\b[ \t]{1,3})$",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
+
+    private static readonly Regex FourDigitYearRegex = new(
+        @"^(?:19|20)\d{2}$",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
+
+    private static readonly Regex FinanceShorthandUnitTailRegex = new(
+        @"(?:[kKmMwW]|万|千)$",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
+
+    internal static bool IsNonFinanceStandaloneMatch(string norm, Match m)
+    {
+        var prefixStart = Math.Max(0, m.Index - 24);
+        var prefix = norm[prefixStart..m.Index];
+        var suffixStart = m.Index + m.Length;
+        var suffixLen = Math.Min(4, norm.Length - suffixStart);
+        var suffix = suffixLen > 0 ? norm.Substring(suffixStart, suffixLen) : "";
+
+        if (FourDigitYearRegex.IsMatch(m.Value)
+            && (StandaloneYearPrefixRegex.IsMatch(prefix) || suffix.StartsWith('年')))
+        {
+            return true;
+        }
+
+        if (!FinanceShorthandUnitTailRegex.IsMatch(m.Value)
+            && StandaloneNonFinanceLabelPrefixRegex.IsMatch(prefix))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    internal static bool HasFinanceKeywordContext(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return false;
+        return FinanceKeywordContextRegex.IsMatch(PrivacySensitivityClassifier.CollapseHorizontalWhitespace(text));
+    }
+
+    internal static bool HasStandaloneFinanceAmount(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return false;
+        var norm = PrivacySensitivityClassifier.CollapseHorizontalWhitespace(text);
+        foreach (Match m in StandaloneFinanceAmountRegex.Matches(norm))
+        {
+            if (!IsNonFinanceStandaloneMatch(norm, m))
+                return true;
+        }
+        return false;
+    }
+
+    internal static bool HasFinanceAmount(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return false;
+        var norm = PrivacySensitivityClassifier.CollapseHorizontalWhitespace(text);
+        return PrefixAmountRegex.IsMatch(norm)
+            || PostfixAmountRegex.IsMatch(norm)
+            || HasStandaloneFinanceAmount(norm);
+    }
+
+    internal static bool HasFinanceContinuationAmount(string? text)
+        => HasFinanceAmount(text);
 
     // Specific hospital / bank / company proper nouns
     private static readonly Regex CnOrgRegex = new(
         @"[\u4e00-\u9fff]{2,10}(?:医院|诊所|银行|有限公司|股份有限公司|集团)",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
 
-    public static string Pseudonymize(string plaintext, PseudonymMap map)
+    private static readonly Regex PlaceholderStripRegex = new(
+        @"\[(?:PERSON|ADDRESS|AMOUNT|CONTACT|ORG)_\d{1,6}\]",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
+
+    private static readonly Regex MultiSpaceCollapseRegex = new(
+        @"\s{2,}",
+        RegexOptions.Compiled,
+        RegexMatchTimeout);
+
+    /// <summary>
+    /// V8.1.1 Round 13: Atomic O(N) paragraph splitter treating \r\n as ONE line break (never splitting
+    /// single CRLF into a blank-line paragraph break) and preserving exact original separators.
+    /// </summary>
+    internal static List<(string Text, bool IsSeparator)> SplitParagraphsWithSeparators(string text)
     {
-        if (string.IsNullOrWhiteSpace(plaintext))
-            return "";
+        var lines = new List<(string Content, string LineBreak)>();
+        var pos = 0;
+        while (pos < text.Length)
+        {
+            var start = pos;
+            while (pos < text.Length && text[pos] != '\r' && text[pos] != '\n')
+                pos++;
+            var content = text[start..pos];
+            var lb = "";
+            if (pos < text.Length)
+            {
+                if (text[pos] == '\r' && pos + 1 < text.Length && text[pos + 1] == '\n')
+                {
+                    lb = "\r\n";
+                    pos += 2;
+                }
+                else
+                {
+                    lb = text[pos].ToString();
+                    pos += 1;
+                }
+            }
+            lines.Add((content, lb));
+        }
 
-        var text = plaintext;
+        var parts = new List<(string Text, bool IsSeparator)>();
+        var cur = new StringBuilder();
+        var curIsSep = false;
+        var hasCur = false;
+
+        for (var i = 0; i < lines.Count; i++)
+        {
+            var isBlank = string.IsNullOrWhiteSpace(lines[i].Content);
+            if (!isBlank)
+            {
+                if (hasCur && curIsSep)
+                {
+                    parts.Add((cur.ToString(), true));
+                    cur.Clear();
+                }
+                curIsSep = false;
+                hasCur = true;
+                cur.Append(lines[i].Content);
+                if (i + 1 < lines.Count && !string.IsNullOrWhiteSpace(lines[i + 1].Content))
+                {
+                    cur.Append(lines[i].LineBreak);
+                }
+                else if (!string.IsNullOrEmpty(lines[i].LineBreak))
+                {
+                    parts.Add((cur.ToString(), false));
+                    cur.Clear();
+                    curIsSep = true;
+                    cur.Append(lines[i].LineBreak);
+                }
+            }
+            else
+            {
+                if (hasCur && !curIsSep)
+                {
+                    parts.Add((cur.ToString(), false));
+                    cur.Clear();
+                }
+                curIsSep = true;
+                hasCur = true;
+                cur.Append(lines[i].Content);
+                cur.Append(lines[i].LineBreak);
+            }
+        }
+
+        if (hasCur && cur.Length > 0)
+            parts.Add((cur.ToString(), curIsSep));
+
+        return parts;
+    }
+
+    private static string PseudonymizeParagraph(string normalizedParagraph, PseudonymMap map, bool forceFinanceContext)
+    {
+        var text = normalizedParagraph;
 
         text = EmailRegex.Replace(text, m => map.GetOrCreatePlaceholder("CONTACT", m.Value));
         text = CnPhoneRegex.Replace(text, m => map.GetOrCreatePlaceholder("CONTACT", m.Value));
@@ -75,10 +307,45 @@ public static class ReversiblePseudonymizer
         text = CnAddressRegex.Replace(text, m => map.GetOrCreatePlaceholder("ADDRESS", m.Value));
         text = EnAddressRegex.Replace(text, m => map.GetOrCreatePlaceholder("ADDRESS", m.Value));
 
-        text = AmountRegex.Replace(text, m => map.GetOrCreatePlaceholder("AMOUNT", m.Value));
+        text = KeywordAmountRegex.Replace(text, m =>
+            m.Groups["prefix"].Value + map.GetOrCreatePlaceholder("AMOUNT", m.Groups["amount"].Value));
+        for (var pass = 0; pass < 4; pass++)
+        {
+            var updated = PrefixAmountRegex.Replace(text, m => map.GetOrCreatePlaceholder("AMOUNT", m.Value));
+            if (string.Equals(updated, text, StringComparison.Ordinal))
+                break;
+            text = updated;
+        }
+        text = PostfixAmountRegex.Replace(text, m => map.GetOrCreatePlaceholder("AMOUNT", m.Value));
+        if (forceFinanceContext || FinanceKeywordContextRegex.IsMatch(normalizedParagraph))
+        {
+            var currentText = text;
+            text = StandaloneFinanceAmountRegex.Replace(currentText, m =>
+                IsNonFinanceStandaloneMatch(currentText, m)
+                    ? m.Value
+                    : map.GetOrCreatePlaceholder("AMOUNT", m.Value));
+        }
         text = CnOrgRegex.Replace(text, m => map.GetOrCreatePlaceholder("ORG", m.Value));
 
         return text;
+    }
+
+    public static string Pseudonymize(string plaintext, PseudonymMap map, bool forceFinanceContext = false)
+    {
+        if (string.IsNullOrWhiteSpace(plaintext))
+            return "";
+
+        var normalizedPlaintext = PrivacySensitivityClassifier.CollapseHorizontalWhitespace(plaintext);
+        var parts = SplitParagraphsWithSeparators(normalizedPlaintext);
+        if (parts.Count == 1 && !parts[0].IsSeparator)
+            return PseudonymizeParagraph(parts[0].Text, map, forceFinanceContext);
+
+        var sb = new StringBuilder(normalizedPlaintext.Length);
+        foreach (var (partText, isSep) in parts)
+        {
+            sb.Append(isSep ? partText : PseudonymizeParagraph(partText, map, forceFinanceContext));
+        }
+        return sb.ToString();
     }
 
     /// <summary>
@@ -86,14 +353,14 @@ public static class ReversiblePseudonymizer
     /// so FTS5 and dense vector indexing can recall relevant L2 constraints on-device
     /// WITHOUT writing raw PII (names, phones, addresses, exact salaries) into plaintext columns.
     /// </summary>
-    public static string BuildSafeSearchSummary(string plaintext, IReadOnlyList<string> scopes)
+    public static string BuildSafeSearchSummary(string plaintext, IReadOnlyList<string> scopes, bool forceFinanceContext = false)
     {
         var tempMap = new PseudonymMap();
-        var scrubbed = Pseudonymize(plaintext, tempMap);
+        var scrubbed = Pseudonymize(plaintext, tempMap, forceFinanceContext: forceFinanceContext);
 
         // Strip placeholder brackets so FTS/vector index keeps pure semantic terms without leaking identifiers
-        scrubbed = Regex.Replace(scrubbed, @"\[(?:PERSON|ADDRESS|AMOUNT|CONTACT|ORG)_\d+\]", " ", RegexOptions.Compiled);
-        scrubbed = Regex.Replace(scrubbed, @"\s{2,}", " ", RegexOptions.Compiled).Trim();
+        scrubbed = PlaceholderStripRegex.Replace(scrubbed, " ");
+        scrubbed = MultiSpaceCollapseRegex.Replace(scrubbed, " ").Trim();
 
         var scopePrefix = scopes.Count > 0 ? $"[{string.Join(",", scopes)}] " : "";
         var summary = $"{scopePrefix}{scrubbed}".Trim();

@@ -8,7 +8,7 @@ keep strictly isolated `thread_id`, `is_incognito`, `is_work_mode`, and
 turn cleanly.
 """
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
@@ -17,17 +17,24 @@ from dataclasses import dataclass
 class _TaintState:
     """Per-request mutable taint state shared across child tasks of ONE turn."""
 
-    __slots__ = ("tainted", "sources")
+    __slots__ = ("tainted", "sources", "_on_taint")
 
-    def __init__(self, tainted: bool = False) -> None:
+    def __init__(
+        self,
+        tainted: bool = False,
+        on_taint: Callable[[str], None] | None = None,
+    ) -> None:
         self.tainted: bool = bool(tainted)
         self.sources: list[str] = []
+        self._on_taint = on_taint
 
     def mark(self, source: str) -> None:
         self.tainted = True
-        clean = (source or "external").strip()
-        if clean and clean not in self.sources:
+        clean = (source or "external").strip() or "external"
+        if clean not in self.sources:
             self.sources.append(clean)
+        if self._on_taint is not None:
+            self._on_taint(clean)
 
 
 @dataclass(frozen=True)
@@ -114,6 +121,7 @@ def scoped_request_context(
     is_work_mode: bool = False,
     destination: str = "cloud_llm",
     tainted: bool = False,
+    on_taint: Callable[[str], None] | None = None,
 ) -> Iterator[RequestSecurityContext]:
     """Context manager binding an isolated per-request security context with child-task taint."""
     ctx = RequestSecurityContext(
@@ -121,7 +129,7 @@ def scoped_request_context(
         is_incognito=bool(is_incognito),
         is_work_mode=bool(is_work_mode),
         destination=(destination or "cloud_llm").strip().lower() or "cloud_llm",
-        _taint_state=_TaintState(tainted=bool(tainted)),
+        _taint_state=_TaintState(tainted=bool(tainted), on_taint=on_taint),
     )
     token = set_request_context(ctx)
     try:

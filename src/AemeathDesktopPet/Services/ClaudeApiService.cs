@@ -14,6 +14,7 @@ namespace AemeathDesktopPet.Services;
 public class ClaudeApiService : IChatService, IDisposable
 {
     private readonly HttpClient _http;
+    private readonly bool _ownsHttp;
     private readonly Func<AppConfig> _getConfig;
     private readonly Func<AemeathStats> _getStats;
 
@@ -22,15 +23,25 @@ public class ClaudeApiService : IChatService, IDisposable
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
     };
 
-    public ClaudeApiService(Func<AppConfig> getConfig, Func<AemeathStats> getStats)
+    public ClaudeApiService(
+        Func<AppConfig> getConfig,
+        Func<AemeathStats> getStats,
+        HttpMessageHandler? httpHandler = null)
     {
         _getConfig = getConfig;
         _getStats = getStats;
-        _http = new HttpClient
-        {
-            BaseAddress = new Uri("https://api.anthropic.com"),
-            Timeout = TimeSpan.FromSeconds(30)
-        };
+        _ownsHttp = httpHandler == null;
+        _http = httpHandler != null
+            ? new HttpClient(httpHandler, disposeHandler: false)
+            {
+                BaseAddress = new Uri("https://api.anthropic.com"),
+                Timeout = TimeSpan.FromSeconds(30)
+            }
+            : new HttpClient
+            {
+                BaseAddress = new Uri("https://api.anthropic.com"),
+                Timeout = TimeSpan.FromSeconds(30)
+            };
     }
 
     public bool IsAvailable => !string.IsNullOrWhiteSpace(_getConfig().ApiKey);
@@ -142,13 +153,24 @@ public class ClaudeApiService : IChatService, IDisposable
     {
         var config = _getConfig();
         var stats = _getStats();
-        var systemPrompt = ChatPromptBuilder.BuildSystemPrompt(stats, config, memoryContext);
+        // V8.1.1 P1: Keep privileged system prompt strictly free of recalled memories;
+        // place recalled memory context into a Spotlighted user-role data block instead!
+        var systemPrompt = ChatPromptBuilder.BuildSystemPrompt(stats, config, memory: null);
+        var memoryUserBlock = ChatPromptBuilder.BuildSpotlightedMemoryUserMessage(memoryContext);
 
         var messages = new List<object>();
+        var isWorkMode = ContextWindowManager.IsWorkModeActive(config);
+        var historyMap = new PseudonymMap();
         foreach (var msg in history)
         {
-            messages.Add(new { role = msg.Role, content = msg.Content });
+            // V8.1.1 Round 5/6 P0-02: Defense-in-depth scrubbing of outbound history messages to Claude cloud API (respecting Work Mode)
+            var safeHist = ContextWindowManager.ScrubTextForCloudHistory(msg.Content, isWorkMode, historyMap);
+            messages.Add(new { role = msg.Role, content = safeHist });
         }
+
+        var combinedUserText = string.IsNullOrWhiteSpace(memoryUserBlock)
+            ? userMessage
+            : $"{memoryUserBlock}\n\n{userMessage}";
 
         // Build user message content — with optional screenshot
         if (screenshot is { Length: > 0 })
@@ -156,13 +178,13 @@ public class ClaudeApiService : IChatService, IDisposable
             var contentParts = new object[]
             {
                 new { type = "image", source = new { type = "base64", media_type = ScreenCaptureService.DetectImageMimeType(screenshot), data = Convert.ToBase64String(screenshot) } },
-                new { type = "text", text = userMessage }
+                new { type = "text", text = combinedUserText }
             };
             messages.Add(new { role = "user", content = contentParts });
         }
         else
         {
-            messages.Add(new { role = "user", content = userMessage });
+            messages.Add(new { role = "user", content = combinedUserText });
         }
 
         // Pin static system prompt with Anthropic ephemeral cache_control for KV-cache savings
@@ -328,7 +350,8 @@ public class ClaudeApiService : IChatService, IDisposable
 
     public void Dispose()
     {
-        _http.Dispose();
+        if (_ownsHttp)
+            _http.Dispose();
         GC.SuppressFinalize(this);
     }
 }

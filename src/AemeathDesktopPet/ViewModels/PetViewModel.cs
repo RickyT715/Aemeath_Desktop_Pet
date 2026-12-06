@@ -165,7 +165,7 @@ public class PetViewModel : INotifyPropertyChanged
         _stats = new StatsService(_persistence);
         _memory = new MemoryService(_persistence);
         _chat = CreateChatService();
-        _tts = new TtsVoiceService(() => _config.Config.Tts, _environment);
+        _tts = new TtsVoiceService(() => _config.Config.Tts, _environment, () => _config.Config.ResolveExecutionProfile());
         _screenAwareness = new ScreenAwarenessService(
             () => _config.Config.ScreenAwareness,
             () => _stats.Stats,

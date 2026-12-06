@@ -16,7 +16,11 @@ from pathlib import Path
 
 from langchain_core.tools import tool
 
+from aemeath_agent.agent.request_context import get_request_context
+
 logger = logging.getLogger(__name__)
+
+_WRITE_ACTIONS = frozenset({"add", "complete", "delete"})
 
 _db_path: str = "data/todos.db"
 _explicit_override: bool = False
@@ -171,6 +175,27 @@ def manage_todo(action: str, task: str = "", task_id: int = 0, due_date: str = "
         due_date: Optional due date in YYYY-MM-DD format (for 'add').
     """
     try:
+        if action in _WRITE_ACTIONS:
+            ctx = get_request_context()
+            if ctx.is_incognito:
+                return json.dumps(
+                    {
+                        "status": "blocked",
+                        "outcome": "blocked",
+                        "message": "Blocked: incognito mode disables persistent todo writes.",
+                    }
+                )
+            if ctx.tainted:
+                return json.dumps(
+                    {
+                        "status": "blocked",
+                        "outcome": "blocked",
+                        "message": (
+                            "Blocked: untrusted external context cannot modify persistent todos."
+                        ),
+                    }
+                )
+
         canonical_db = _resolve_assistant_db()
         if canonical_db is not None:
             return _handle_canonical_assistant_db(canonical_db, action, task, task_id, due_date)

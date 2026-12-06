@@ -20,6 +20,8 @@ _AGENT_REBUILD_FIELDS = {
     "google_api_key",
     "openai_api_key",
     "proxy_base_url",
+    "ollama_chat_base_url",
+    "ollama_chat_model",
 }
 
 

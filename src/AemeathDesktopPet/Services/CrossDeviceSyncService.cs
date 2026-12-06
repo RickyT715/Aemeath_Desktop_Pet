@@ -159,6 +159,14 @@ public sealed class CrossDeviceSyncService
                     if (envelope == null)
                         continue;
 
+                    // V8.1.1 Round 5 P0-07: In E2EE mode (or any encrypted envelope), reject empty/whitespace DeviceId
+                    // strictly — NEVER fall back to unauthenticated filename as cursor key!
+                    if ((sc.EncryptPayload || envelope.Encrypted) && string.IsNullOrWhiteSpace(envelope.DeviceId))
+                    {
+                        _db.AppendAudit("sync", "reject_empty_device_id", "blocked", $"file={peerId}");
+                        continue;
+                    }
+
                     var peerCursorKey = SanitizeDeviceId(
                         !string.IsNullOrWhiteSpace(envelope.DeviceId) ? envelope.DeviceId : peerId);
 
@@ -170,8 +178,17 @@ public sealed class CrossDeviceSyncService
                         continue;
                     }
 
+                    // V8.1.1 P0-07 Strict E2EE first-packet rule: when local E2EE is enabled, reject ANY
+                    // envelope with envelopeAadVersion < 1 or seq < 1 REGARDLESS of last_seq (first packet included)!
+                    if (sc.EncryptPayload && (envelope.EnvelopeAadVersion < 1 || envelope.Seq < 1))
+                    {
+                        _db.AppendAudit("sync", "reject_unauthenticated_e2ee_header", "blocked",
+                            $"device={peerCursorKey} aad={envelope.EnvelopeAadVersion} seq={envelope.Seq}");
+                        continue;
+                    }
+
                     // V8.1 P0-07 Replay & Downgrade Protection: enforce persisted per-peer monotonic sequence cursor!
-                    if (envelope.Seq < 0 || (sc.EncryptPayload && envelope.SchemaVersion >= 2 && envelope.Seq <= 0))
+                    if (envelope.Seq < 0)
                     {
                         _db.AppendAudit("sync", "reject_invalid_seq", "blocked", $"device={peerCursorKey} seq={envelope.Seq}");
                         continue;
@@ -181,12 +198,6 @@ public sealed class CrossDeviceSyncService
                     if (lastSeq > 0 && envelope.Seq <= lastSeq)
                     {
                         _db.AppendAudit("sync", "skip_replayed_seq", "skipped", $"device={peerCursorKey} seq={envelope.Seq} last={lastSeq}");
-                        continue;
-                    }
-
-                    if (sc.EncryptPayload && lastSeq > 0 && envelope.EnvelopeAadVersion < 1)
-                    {
-                        _db.AppendAudit("sync", "reject_aad_downgrade", "blocked", $"device={peerCursorKey} aad={envelope.EnvelopeAadVersion} last={lastSeq}");
                         continue;
                     }
 
@@ -203,11 +214,17 @@ public sealed class CrossDeviceSyncService
                         ? PlanMemoryMergeOps(payload.Memories, sourceWasEncrypted: envelope.Encrypted)
                         : new List<(CanonicalMemoryItem Item, bool IsForgetAction, bool PreventRelearn)>();
                     var reminderOps = sc.SyncReminders
-                        ? PlanReminderMergeOps(payload.Reminders)
+                        ? PlanReminderMergeOps(payload.Reminders, sourceWasEncrypted: envelope.Encrypted)
                         : new List<ReminderItem>();
                     var (threadOps, messageOps) = (sc.SyncThreads && envelope.Encrypted)
                         ? PlanConversationMergeOps(payload.Threads, payload.Messages)
                         : (new List<ConversationThreadRecord>(), new List<ConversationMessageRecord>());
+
+                    // V8.1.1: Write scratch notes BEFORE advancing the peer sequence cursor so a file-write
+                    // failure never skips the packet permanently!
+                    var noteChg = sc.SyncNotes
+                        ? MergeScratchNotes(payload.ScratchNotes, sourceWasEncrypted: envelope.Encrypted)
+                        : 0;
 
                     var (mChg, rChg, tChg, msgChg) = _db.ApplySyncPeerImportAtomic(
                         peerCursorKey,
@@ -222,11 +239,10 @@ public sealed class CrossDeviceSyncService
                     impRem += rChg;
                     impThreads += tChg;
                     impMsgs += msgChg;
+                    impNotes += noteChg;
 
-                    if (sc.SyncNotes)
-                        impNotes += MergeScratchNotes(payload.ScratchNotes);
                     if (sc.SyncPersona && payload.Persona != null && (!sc.EncryptPayload || envelope.Encrypted))
-                        personaUpdated |= MergePersona(payload.Persona);
+                        personaUpdated |= MergePersona(payload.Persona, sourceWasEncrypted: envelope.Encrypted);
                 }
 
                 // 2. Build & write our own device snapshot envelope (Wire v2 with monotonic seq + Header AAD)
@@ -315,15 +331,30 @@ public sealed class CrossDeviceSyncService
                 }
                 else
                 {
+                    // V8.1.1 B1 Defense in Depth: in plain sync, ALWAYS re-classify plaintext content
+                    // and refuse to export anything above L0_General even if a legacy/external writer
+                    // mislabeled an L1/L2/L3 row as L0!
+                    if (!sc.EncryptPayload)
+                    {
+                        var liveTier = PrivacySensitivityClassifier.Classify(item.Content, item.Category, explicitTier: null).Tier;
+                        if (liveTier != MemorySensitivityTier.L0_General)
+                            continue;
+                    }
                     payload.Memories.Add(CloneForSync(item, item.Content, clearLocalCipher: true));
                 }
             }
         }
         if (sc.SyncReminders)
-            payload.Reminders = _db.ListReminders(includeCompleted: true);
+        {
+            var allReminders = _db.ListReminders(includeCompleted: true);
+            payload.Reminders = allReminders
+                .Where(r => IsReminderAllowedForSync(r, sc.EncryptPayload))
+                .ToList();
+        }
 
-        // V8.1 P0-06 & A1/A2: NEVER export threads/messages in unencrypted plain sync,
-        // and PERMANENTLY skip is_incognito == 1 threads even in E2EE encrypted sync!
+        // V8.1.1 P0-06 & A1/A2: NEVER export threads/messages in unencrypted plain sync,
+        // and PERMANENTLY exclude is_incognito == 1 threads AND is_incognito == 1 messages
+        // (even if the thread later toggled incognito off)!
         if (sc.SyncThreads && sc.EncryptPayload)
         {
             var nonIncognitoThreads = _db.ListConversationThreads(limit: 100)
@@ -331,18 +362,30 @@ public sealed class CrossDeviceSyncService
                 .ToList();
             payload.Threads = nonIncognitoThreads;
             foreach (var t in nonIncognitoThreads)
-                payload.Messages.AddRange(_db.ListConversationMessages(t.Id, limit: 200));
+            {
+                payload.Messages.AddRange(
+                    _db.ListConversationMessages(t.Id, limit: 200, excludeIncognito: true)
+                       .Where(m => !m.IsIncognito));
+            }
         }
         if (sc.SyncNotes)
-            payload.ScratchNotes = _db.ListScratchNotesWithLatestContent();
+        {
+            var allNotes = _db.ListScratchNotesWithLatestContent();
+            payload.ScratchNotes = allNotes
+                .Where(n => IsNoteAllowedForSync(n, sc.EncryptPayload))
+                .ToList();
+        }
         if (sc.SyncPersona)
         {
             var p = _config.Config.Persona;
+            var allowDisplayName = sc.EncryptPayload
+                || PrivacySensitivityClassifier.Classify(p.DisplayName ?? "").Tier == MemorySensitivityTier.L0_General;
             payload.Persona = new PersonaConfig
             {
                 PresetId = p.PresetId,
-                DisplayName = p.DisplayName,
-                CustomSystemPrompt = p.CustomSystemPrompt,
+                DisplayName = allowDisplayName ? (p.DisplayName ?? "") : "",
+                // V8.1.1 Round 5 P0-06: NEVER export free-text CustomSystemPrompt in plain unencrypted sync!
+                CustomSystemPrompt = sc.EncryptPayload ? (p.CustomSystemPrompt ?? "") : "",
                 UseRoleplayEmotes = p.UseRoleplayEmotes,
                 IncludePetStateInPrompt = p.IncludePetStateInPrompt,
                 UpdatedAtUtc = p.UpdatedAtUtc
@@ -447,10 +490,12 @@ public sealed class CrossDeviceSyncService
 
         var allLocal = _db.ListMemoryItems(statusFilter: null);
         var localById = allLocal.ToDictionary(m => m.Id, StringComparer.Ordinal);
+        // V8.1.1 Round 7 P1-04: Hash-based relearn blocklist applies ONLY to strong tombstones
+        // (m.PreventRelearn == true). Weak tombstones (status='forgotten', prevent_relearn=0) block
+        // SAME-ID resurrection via localById without blocking legitimate DIFFERENT-ID re-learning.
         var localTombstoneHashes = new HashSet<string>(
             allLocal
-                .Where(m => (m.PreventRelearn || string.Equals(m.Status, "forgotten", StringComparison.OrdinalIgnoreCase))
-                            && !string.IsNullOrWhiteSpace(m.ContentHash))
+                .Where(m => m.PreventRelearn && !string.IsNullOrWhiteSpace(m.ContentHash))
                 .Select(m => m.ContentHash),
             StringComparer.OrdinalIgnoreCase);
 
@@ -461,9 +506,14 @@ public sealed class CrossDeviceSyncService
 
             var remoteTombstone = remote.PreventRelearn || string.Equals(remote.Status, "forgotten", StringComparison.OrdinalIgnoreCase);
             var declaredTier = MemorySensitivityHelper.Parse(remote.SensitivityTier);
-            var classifiedTier = !remoteTombstone && !remote.IsEncrypted && !string.IsNullOrWhiteSpace(remote.Content)
+            var remoteSummaryOnlyEncrypted = remote.IsEncrypted
+                || string.IsNullOrWhiteSpace(remote.Content)
+                || string.Equals(remote.Content.Trim(), MemoryCryptoService.EncryptedDiskPlaceholder, StringComparison.Ordinal);
+            var classifiedTier = !remoteTombstone && !remoteSummaryOnlyEncrypted
                 ? PrivacySensitivityClassifier.Classify(remote.Content, remote.Category).Tier
-                : declaredTier;
+                : (!remoteTombstone && !string.IsNullOrWhiteSpace(remote.SearchSummary)
+                    ? PrivacySensitivityClassifier.Classify(remote.SearchSummary, remote.Category).Tier
+                    : declaredTier);
             var tier = (MemorySensitivityTier)Math.Max((int)declaredTier, (int)classifiedTier);
 
             if (tier == MemorySensitivityTier.L3_VaultSecret)
@@ -482,9 +532,9 @@ public sealed class CrossDeviceSyncService
                 continue;
             }
 
-            // Ensure effective classified tier is propagated before local encrypted storage
-            if (!remoteTombstone && tier == MemorySensitivityTier.L2_SensitivePrivate)
-                remote.SensitivityTier = "L2";
+            // Ensure effective classified tier is propagated before local encrypted storage (both L1 and L2)
+            if (!remoteTombstone && tier >= MemorySensitivityTier.L1_PersonalPreference)
+                remote.SensitivityTier = MemorySensitivityHelper.ToCode(tier);
 
             // Normalize all deserialized timestamps to UTC so Rust RFC3339 `+00:00` (parsed as Local by STJ)
             // compares identically against SQLite UTC ticks on every timezone!
@@ -503,9 +553,11 @@ public sealed class CrossDeviceSyncService
 
             if (!localById.TryGetValue(remote.Id, out var local))
             {
-                ops.Add((preparedRemote, IsForgetAction: false, PreventRelearn: remote.PreventRelearn));
+                // V8.1.1 Round 5 P1-03/P1-04: Unknown-ID remote tombstones MUST emit IsForgetAction: true
+                // so they ALWAYS commit atomically (never dropped by LWW!) AND enqueue pending_sidecar_deletes!
+                ops.Add((preparedRemote, IsForgetAction: remoteTombstone, PreventRelearn: remote.PreventRelearn));
                 localById[remote.Id] = preparedRemote;
-                if (remoteTombstone && !string.IsNullOrWhiteSpace(remote.ContentHash))
+                if (remoteTombstone && remote.PreventRelearn && !string.IsNullOrWhiteSpace(remote.ContentHash))
                     localTombstoneHashes.Add(remote.ContentHash);
                 continue;
             }
@@ -513,21 +565,38 @@ public sealed class CrossDeviceSyncService
             // Security invariant: PreventRelearn / forgotten tombstones ALWAYS win across devices!
             var localTombstone = local.PreventRelearn || string.Equals(local.Status, "forgotten", StringComparison.OrdinalIgnoreCase);
 
-            if (localTombstone && !remoteTombstone)
-                continue;
-
-            if (remoteTombstone && !localTombstone)
+            if (remoteTombstone)
             {
-                ops.Add((preparedRemote, IsForgetAction: true, PreventRelearn: remote.PreventRelearn));
-                if (!string.IsNullOrWhiteSpace(remote.ContentHash))
+                // V8.1.1 Round 4: Handle remote tombstones unconditionally so a newer weak remote
+                // tombstone NEVER falls through to LWW upsert and downgrades a strong local tombstone,
+                // while a strong remote tombstone (even older) upgrades a weak local tombstone.
+                var upgradesLocalTombstone = remote.PreventRelearn
+                    && (!local.PreventRelearn
+                        || (string.IsNullOrWhiteSpace(local.ContentHash) && !string.IsNullOrWhiteSpace(remote.ContentHash)));
+                if (!localTombstone || upgradesLocalTombstone)
+                {
+                    ops.Add((preparedRemote, IsForgetAction: true, PreventRelearn: remote.PreventRelearn || local.PreventRelearn));
+                    localById[remote.Id] = preparedRemote;
+                }
+                // V8.1.1 Round 9 P1-04: Only add remote.ContentHash to localTombstoneHashes when the REMOTE
+                // tombstone itself is strong (remote.PreventRelearn). Local strong tombstones already seeded
+                // local.ContentHash above; never let a weak remote tombstone poison the strong blocklist with H2!
+                if (remote.PreventRelearn && !string.IsNullOrWhiteSpace(remote.ContentHash))
                     localTombstoneHashes.Add(remote.ContentHash);
                 continue;
             }
+
+            if (localTombstone)
+                continue;
 
             var remoteUtc = NormalizeUtc(remote.UpdatedAtUtc);
             var localUtc = NormalizeUtc(local.UpdatedAtUtc);
             if (remoteUtc > localUtc || (remoteUtc == localUtc && remote.Revision > local.Revision))
             {
+                // V8.1.1 Round 4 P1-04: Pass raw remote.Revision into the atomic tx so UpsertMemoryItemInTx
+                // evaluates BOTH the in-tx LWW tie-break AND the monotonic revision bump against LIVE state!
+                preparedRemote.Revision = Math.Max(1, remote.Revision);
+
                 ops.Add((preparedRemote, IsForgetAction: false, PreventRelearn: remote.PreventRelearn));
                 localById[remote.Id] = preparedRemote;
             }
@@ -549,22 +618,84 @@ public sealed class CrossDeviceSyncService
         if (isTombstone)
             return BuildMinimalTombstoneForSync(remote);
 
+        // V8.1.1 Round 5 P0-09: Sanitize peer scope_tags strictly against canonical domain allowlist
+        // BEFORE building SearchSummary or persisting to SQLite/memory_fts!
+        var canonicalScopes = PrivacySensitivityClassifier.ParseScopeTags(remote.ScopeTagsJson);
+        remote.ScopeTagsJson = PrivacySensitivityClassifier.SerializeScopeTags(canonicalScopes);
+
         var tier = MemorySensitivityHelper.Parse(remote.SensitivityTier);
-        if (tier == MemorySensitivityTier.L2_SensitivePrivate && _memoryCrypto != null && !remote.IsEncrypted)
+        var isSummaryOnlyEncrypted = remote.IsEncrypted
+            || string.IsNullOrWhiteSpace(remote.Content)
+            || string.Equals(remote.Content.Trim(), MemoryCryptoService.EncryptedDiskPlaceholder, StringComparison.Ordinal);
+        if (tier == MemorySensitivityTier.L2_SensitivePrivate && _memoryCrypto != null)
         {
-            var scopes = PrivacySensitivityClassifier.ParseScopeTags(remote.ScopeTagsJson);
-            var summary = string.IsNullOrWhiteSpace(remote.SearchSummary)
-                ? ReversiblePseudonymizer.BuildSafeSearchSummary(remote.Content, scopes)
-                : remote.SearchSummary;
-            var encrypted = _memoryCrypto.PrepareForEncryptedStorage(remote, summary);
-            encrypted.EntitiesJson = JsonSerializer.Serialize(CanonicalMemoryManager.ExtractEntities(summary));
-            return encrypted;
+            if (!isSummaryOnlyEncrypted)
+            {
+                // V8.1.1 Round 4/12/13 P0-09: ALWAYS regenerate local SearchSummary & upgrade canonical scopes
+                // from decrypted plaintext Content using the current strengthened classifier/redactor!
+                var mergedPlainScopes = PrivacySensitivityClassifier.UnionCanonicalScopes(
+                    canonicalScopes,
+                    PrivacySensitivityClassifier.InferScopes(remote.Content, remote.Category));
+                var summary = ReversiblePseudonymizer.BuildSafeSearchSummary(
+                    remote.Content,
+                    mergedPlainScopes);
+                var encrypted = _memoryCrypto.PrepareForEncryptedStorage(remote, summary);
+                encrypted.ScopeTagsJson = PrivacySensitivityClassifier.SerializeScopeTags(mergedPlainScopes);
+                encrypted.EntitiesJson = JsonSerializer.Serialize(CanonicalMemoryManager.ExtractEntities(summary));
+                return encrypted;
+            }
+
+            // V8.1.1 Round 13 P0-09: Summary-only E2EE rows (e.g. Rust Wire v2 carrying placeholder/empty
+            // content without row-level `isEncrypted` bool) preserve encrypted state, upgrade canonical scopes
+            // from SearchSummary, and rescrub SearchSummary + EntitiesJson!
+            remote.IsEncrypted = true;
+            remote.Content = MemoryCryptoService.EncryptedDiskPlaceholder;
+            var mergedScopes = AssistantDatabase.MergeLegacyEncryptedScopes(remote.SearchSummary ?? "", remote.Category, canonicalScopes);
+            remote.ScopeTagsJson = PrivacySensitivityClassifier.SerializeScopeTags(mergedScopes);
+            var cleanSummary = AssistantDatabase.RescrubLegacyEncryptedSummary(remote.SearchSummary ?? "", mergedScopes);
+            remote.SearchSummary = cleanSummary;
+            remote.EntitiesJson = string.IsNullOrWhiteSpace(cleanSummary)
+                ? "[]"
+                : JsonSerializer.Serialize(CanonicalMemoryManager.ExtractEntities(cleanSummary));
+            return remote;
+        }
+
+        if (isSummaryOnlyEncrypted && (remote.IsEncrypted || !string.IsNullOrWhiteSpace(remote.SearchSummary)))
+        {
+            remote.IsEncrypted = true;
+            remote.Content = MemoryCryptoService.EncryptedDiskPlaceholder;
+            var mergedScopes = AssistantDatabase.MergeLegacyEncryptedScopes(remote.SearchSummary ?? "", remote.Category, canonicalScopes);
+            remote.ScopeTagsJson = PrivacySensitivityClassifier.SerializeScopeTags(mergedScopes);
+            var cleanSummary = AssistantDatabase.RescrubLegacyEncryptedSummary(remote.SearchSummary ?? "", mergedScopes);
+            remote.SearchSummary = cleanSummary;
+            remote.EntitiesJson = string.IsNullOrWhiteSpace(cleanSummary)
+                ? "[]"
+                : JsonSerializer.Serialize(CanonicalMemoryManager.ExtractEntities(cleanSummary));
         }
 
         return remote;
     }
 
-    private List<ReminderItem> PlanReminderMergeOps(List<ReminderItem>? incoming)
+    /// <summary>
+    /// V8.1.1 P0-06: L3 Vault secrets NEVER sync (not even under E2EE); plain sync allows ONLY L0.
+    /// </summary>
+    private static bool IsReminderAllowedForSync(ReminderItem reminder, bool encrypted)
+    {
+        var tier = PrivacySensitivityClassifier.Classify($"{reminder.Title}\n{reminder.Notes}", "reminder").Tier;
+        if (tier == MemorySensitivityTier.L3_VaultSecret)
+            return false;
+        return encrypted || tier == MemorySensitivityTier.L0_General;
+    }
+
+    private static bool IsNoteAllowedForSync(ScratchNoteSyncEntry note, bool encrypted)
+    {
+        var tier = PrivacySensitivityClassifier.Classify($"{note.Title}\n{note.Content}", "note").Tier;
+        if (tier == MemorySensitivityTier.L3_VaultSecret)
+            return false;
+        return encrypted || tier == MemorySensitivityTier.L0_General;
+    }
+
+    private List<ReminderItem> PlanReminderMergeOps(List<ReminderItem>? incoming, bool sourceWasEncrypted)
     {
         var ops = new List<ReminderItem>();
         if (incoming == null || incoming.Count == 0)
@@ -576,6 +707,8 @@ public sealed class CrossDeviceSyncService
         foreach (var remote in incoming)
         {
             if (string.IsNullOrWhiteSpace(remote.Id))
+                continue;
+            if (!IsReminderAllowedForSync(remote, sourceWasEncrypted))
                 continue;
 
             remote.CreatedAtUtc = NormalizeUtc(remote.CreatedAtUtc);
@@ -601,9 +734,8 @@ public sealed class CrossDeviceSyncService
         var msgOps = new List<ConversationMessageRecord>();
         var localThreads = _db.ListConversationThreads(limit: 500)
             .ToDictionary(t => t.Id, StringComparer.Ordinal);
-        var incognitoIds = new HashSet<string>(
-            localThreads.Values.Where(t => t.IsIncognito).Select(t => t.Id),
-            StringComparer.Ordinal);
+        // V8.1.1 P0-06: Load ALL incognito thread IDs (no 500-row cap!) so large histories never miss one
+        var incognitoIds = _db.ListAllIncognitoThreadIds();
 
         if (threads != null && threads.Count > 0)
         {
@@ -638,7 +770,7 @@ public sealed class CrossDeviceSyncService
             {
                 if (string.IsNullOrWhiteSpace(msg.Id) || string.IsNullOrWhiteSpace(msg.ThreadId))
                     continue;
-                if (incognitoIds.Contains(msg.ThreadId))
+                if (msg.IsIncognito || incognitoIds.Contains(msg.ThreadId))
                     continue;
                 msg.CreatedAtUtc = NormalizeUtc(msg.CreatedAtUtc);
                 msgOps.Add(msg);
@@ -648,7 +780,7 @@ public sealed class CrossDeviceSyncService
         return (threadOps, msgOps);
     }
 
-    private int MergeScratchNotes(List<ScratchNoteSyncEntry>? notes)
+    private int MergeScratchNotes(List<ScratchNoteSyncEntry>? notes, bool sourceWasEncrypted)
     {
         if (notes == null || notes.Count == 0)
             return 0;
@@ -660,6 +792,8 @@ public sealed class CrossDeviceSyncService
         foreach (var remote in notes)
         {
             if (string.IsNullOrWhiteSpace(remote.Slug))
+                continue;
+            if (!IsNoteAllowedForSync(remote, sourceWasEncrypted))
                 continue;
 
             var remoteUtc = NormalizeUtc(remote.UpdatedAtUtc);
@@ -690,7 +824,7 @@ public sealed class CrossDeviceSyncService
         return changed;
     }
 
-    private bool MergePersona(PersonaConfig remote)
+    private bool MergePersona(PersonaConfig remote, bool sourceWasEncrypted = true)
     {
         var local = _config.Config.Persona;
         var remoteUtc = NormalizeUtc(remote.UpdatedAtUtc);
@@ -698,8 +832,14 @@ public sealed class CrossDeviceSyncService
             return false;
 
         local.PresetId = remote.PresetId;
-        local.DisplayName = remote.DisplayName;
-        local.CustomSystemPrompt = remote.CustomSystemPrompt;
+        if (sourceWasEncrypted
+            || PrivacySensitivityClassifier.Classify(remote.DisplayName ?? "").Tier == MemorySensitivityTier.L0_General)
+        {
+            local.DisplayName = remote.DisplayName ?? "";
+        }
+        // V8.1.1 Round 5 P0-06: Only merge free-text CustomSystemPrompt from E2EE envelopes
+        if (sourceWasEncrypted)
+            local.CustomSystemPrompt = remote.CustomSystemPrompt;
         local.UseRoleplayEmotes = remote.UseRoleplayEmotes;
         local.IncludePetStateInPrompt = remote.IncludePetStateInPrompt;
         local.UpdatedAtUtc = remoteUtc;
@@ -722,6 +862,9 @@ public sealed class CrossDeviceSyncService
         string passphrase,
         long seq = 1)
     {
+        if (encrypt && string.IsNullOrWhiteSpace(deviceId))
+            throw new ArgumentException("DeviceId is required for encrypted sync envelopes.", nameof(deviceId));
+
         var payloadJson = JsonSerializer.Serialize(payload, JsonOpts);
         var env = new SyncEnvelope
         {
@@ -774,8 +917,9 @@ public sealed class CrossDeviceSyncService
                 if (string.IsNullOrWhiteSpace(passphrase))
                     return null;
 
-                // Reject AAD-stripping downgrade attempts on v2+ envelopes
-                if (envelope.SchemaVersion >= 2 && envelope.EnvelopeAadVersion < 1)
+                // V8.1.1 P0-07 Strict E2EE first-packet rule: EVERY encrypted envelope MUST carry
+                // a non-empty authenticated DeviceId, header AAD (envelopeAadVersion >= 1), and seq >= 1.
+                if (string.IsNullOrWhiteSpace(envelope.DeviceId) || envelope.EnvelopeAadVersion < 1 || envelope.Seq < 1)
                     return null;
 
                 var salt = Convert.FromBase64String(envelope.SaltBase64);
@@ -791,15 +935,8 @@ public sealed class CrossDeviceSyncService
                 var plainBytes = new byte[cipherBytes.Length];
                 using (var aes = new AesGcm(key, 16))
                 {
-                    if (envelope.EnvelopeAadVersion >= 1)
-                    {
-                        var aad = BuildEnvelopeAad(envelope.DeviceId, envelope.SchemaVersion, envelope.Seq, envelope.Encrypted);
-                        aes.Decrypt(nonce, cipherBytes, tag, plainBytes, aad);
-                    }
-                    else
-                    {
-                        aes.Decrypt(nonce, cipherBytes, tag, plainBytes);
-                    }
+                    var aad = BuildEnvelopeAad(envelope.DeviceId, envelope.SchemaVersion, envelope.Seq, envelope.Encrypted);
+                    aes.Decrypt(nonce, cipherBytes, tag, plainBytes, aad);
                 }
                 json = Encoding.UTF8.GetString(plainBytes);
             }
