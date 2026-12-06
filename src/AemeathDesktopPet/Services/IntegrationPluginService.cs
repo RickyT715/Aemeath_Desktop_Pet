@@ -121,6 +121,7 @@ public sealed partial class IntegrationPluginService
         if (isWork)
         {
             config.EnableDesktopPet = false;
+            config.EnableBlackCat = false;
             config.EnableProactiveChatter = false;
             config.ScreenAwareness.Enabled = false;
             config.ActivityMonitor.Enabled = false;

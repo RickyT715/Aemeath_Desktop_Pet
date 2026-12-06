@@ -12,6 +12,7 @@ public partial class SpeechBubble : UserControl
     private int _typingIndex;
 
     public event Action? Dismissed;
+    public event Action<bool>? VisibilityStateChanged;
 
     public SpeechBubble()
     {
@@ -43,6 +44,7 @@ public partial class SpeechBubble : UserControl
         _typingTimer.Stop();
         MessageText.Text = text;
         Visibility = Visibility.Visible;
+        VisibilityStateChanged?.Invoke(true);
 
         _dismissTimer.Interval = TimeSpan.FromSeconds(dismissSeconds);
         _dismissTimer.Start();
@@ -60,6 +62,7 @@ public partial class SpeechBubble : UserControl
         _typingIndex = 0;
         MessageText.Text = "";
         Visibility = Visibility.Visible;
+        VisibilityStateChanged?.Invoke(true);
 
         _typingTimer.Start();
         _dismissTimer.Interval = TimeSpan.FromSeconds(dismissSeconds);
@@ -78,6 +81,7 @@ public partial class SpeechBubble : UserControl
         _dismissTimer.Start();
 
         Visibility = Visibility.Visible;
+        VisibilityStateChanged?.Invoke(true);
     }
 
     /// <summary>
@@ -95,6 +99,7 @@ public partial class SpeechBubble : UserControl
         _typingTimer.Stop();
         _dismissTimer.Stop();
         Visibility = Visibility.Collapsed;
+        VisibilityStateChanged?.Invoke(false);
         Dismissed?.Invoke();
     }
 

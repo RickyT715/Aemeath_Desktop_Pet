@@ -984,7 +984,7 @@ public sealed partial class AssistantCoordinator
         return thread?.IsIncognito == true;
     }
 
-    private void SetThreadIncognitoState(string? threadId, bool enabled)
+    public void SetThreadIncognitoState(string? threadId, bool enabled)
     {
         if (string.IsNullOrWhiteSpace(threadId))
         {

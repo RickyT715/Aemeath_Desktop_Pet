@@ -36,6 +36,10 @@ public partial class App : Application
         }
 
         AssistantHost = Host.AssistantHost.BuildAndStart(dataDir);
+        ThemeService.ApplyTheme(
+            AssistantHost.Config.Config.Theme,
+            AssistantHost.Config.Config.ReduceMotion,
+            this);
 
         DispatcherUnhandledException += (_, args) =>
         {
