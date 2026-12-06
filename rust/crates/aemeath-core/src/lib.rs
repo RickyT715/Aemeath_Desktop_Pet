@@ -1729,4 +1729,24 @@ mod tests {
         assert_eq!(scrubbed_trunc, "[finance]");
         assert!(!scrubbed_trunc.contains('z'));
     }
+
+    #[test]
+    fn app_config_theme_and_reduce_motion_defaults_and_roundtrip() {
+        let dir = tempdir().unwrap();
+        // Legacy JSON missing `theme` and `reduce_motion` deserializes safely with defaults
+        let legacy: AppConfig = serde_json::from_str(r#"{"work_mode": false}"#).unwrap();
+        assert_eq!(legacy.theme, "dark");
+        assert!(!legacy.reduce_motion);
+
+        let cfg = AppConfig {
+            theme: "light".to_string(),
+            reduce_motion: true,
+            ..Default::default()
+        };
+        cfg.save(dir.path()).unwrap();
+
+        let reloaded = AppConfig::load_or_default(dir.path());
+        assert_eq!(reloaded.theme, "light");
+        assert!(reloaded.reduce_motion);
+    }
 }

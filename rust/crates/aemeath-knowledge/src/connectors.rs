@@ -15,11 +15,66 @@ impl LocalConnectorService {
         Self { db }
     }
 
+    pub fn list_sources(&self) -> Result<Vec<ConnectorSource>> {
+        self.db.list_connector_sources()
+    }
+
+    pub fn remove_source(&self, source_id: &str) -> Result<bool> {
+        self.db.delete_connector_source(source_id)
+    }
+
+    /// Re-syncs all enabled local read-only connector sources (`.ics`, `.eml`, `.mbox`) from disk.
+    pub fn sync_all_sources(&self) -> Result<(usize, usize)> {
+        let sources = self.db.list_connector_sources()?;
+        let mut synced_sources = 0usize;
+        let mut total_items = 0usize;
+        for src in sources {
+            if !src.enabled {
+                continue;
+            }
+            let path = Path::new(&src.source_path);
+            if !path.exists() {
+                continue;
+            }
+            let count = match src.kind.as_str() {
+                "calendar_ics" => self.import_ics_file(path)?,
+                "mail_eml" => self.import_eml_file(path)?,
+                "mail_mbox" => self.import_mbox_file(path)?,
+                _ => {
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    match ext.as_str() {
+                        "ics" => self.import_ics_file(path)?,
+                        "mbox" => self.import_mbox_file(path)?,
+                        _ => self.import_eml_file(path)?,
+                    }
+                }
+            };
+            synced_sources += 1;
+            total_items += count;
+        }
+        Ok((synced_sources, total_items))
+    }
+
+    fn resolve_or_create_source_id(&self, source_path: &str, prefix: &str) -> Result<String> {
+        if let Some(existing) = self.db.get_connector_source_by_path(source_path)? {
+            return Ok(existing.id);
+        }
+        Ok(format!(
+            "{prefix}-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ))
+    }
+
     /// Imports calendar events from a local `.ics` file (read-only, R0).
     pub fn import_ics_file(&self, path: &Path) -> Result<usize> {
         let raw = std::fs::read_to_string(path)?;
         let now = Utc::now().to_rfc3339();
-        let source_id = format!("ics-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let source_path = path.to_string_lossy().into_owned();
+        let source_id = self.resolve_or_create_source_id(&source_path, "ics")?;
         let display = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -32,7 +87,7 @@ impl LocalConnectorService {
         self.db.upsert_connector_source(&ConnectorSource {
             id: source_id.clone(),
             kind: "calendar_ics".to_string(),
-            source_path: path.to_string_lossy().into_owned(),
+            source_path,
             display_name: display,
             enabled: true,
             last_synced_utc: now.clone(),
@@ -66,7 +121,8 @@ impl LocalConnectorService {
     pub fn import_eml_file(&self, path: &Path) -> Result<usize> {
         let raw = std::fs::read_to_string(path)?;
         let now = Utc::now().to_rfc3339();
-        let source_id = format!("eml-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let source_path = path.to_string_lossy().into_owned();
+        let source_id = self.resolve_or_create_source_id(&source_path, "eml")?;
         let display = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -79,7 +135,7 @@ impl LocalConnectorService {
         self.db.upsert_connector_source(&ConnectorSource {
             id: source_id.clone(),
             kind: "mail_eml".to_string(),
-            source_path: path.to_string_lossy().into_owned(),
+            source_path,
             display_name: display,
             enabled: true,
             last_synced_utc: now.clone(),
@@ -106,7 +162,8 @@ impl LocalConnectorService {
     pub fn import_mbox_file(&self, path: &Path) -> Result<usize> {
         let raw = std::fs::read_to_string(path)?;
         let now = Utc::now().to_rfc3339();
-        let source_id = format!("mbox-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let source_path = path.to_string_lossy().into_owned();
+        let source_id = self.resolve_or_create_source_id(&source_path, "mbox")?;
         let display = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -131,7 +188,7 @@ impl LocalConnectorService {
         self.db.upsert_connector_source(&ConnectorSource {
             id: source_id.clone(),
             kind: "mail_mbox".to_string(),
-            source_path: path.to_string_lossy().into_owned(),
+            source_path,
             display_name: display,
             enabled: true,
             last_synced_utc: now.clone(),

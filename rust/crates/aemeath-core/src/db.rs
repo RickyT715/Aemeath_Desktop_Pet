@@ -2939,6 +2939,67 @@ impl AssistantDatabase {
         })
     }
 
+    pub fn get_connector_source_by_path(
+        &self,
+        source_path: &str,
+    ) -> Result<Option<ConnectorSource>> {
+        self.with_read_conn(|guard| {
+            guard
+                .query_row(
+                    "SELECT id, kind, source_path, display_name, enabled, last_synced_utc, item_count
+                     FROM connector_sources WHERE source_path=?1",
+                    params![source_path],
+                    |r| {
+                        Ok(ConnectorSource {
+                            id: r.get(0)?,
+                            kind: r.get(1)?,
+                            source_path: r.get(2)?,
+                            display_name: r.get(3)?,
+                            enabled: r.get::<_, i32>(4)? != 0,
+                            last_synced_utc: r.get(5)?,
+                            item_count: r.get(6)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(Into::into)
+        })
+    }
+
+    pub fn list_connector_sources(&self) -> Result<Vec<ConnectorSource>> {
+        self.with_read_conn(|guard| {
+            let mut stmt = guard.prepare(
+                "SELECT id, kind, source_path, display_name, enabled, last_synced_utc, item_count
+                 FROM connector_sources ORDER BY last_synced_utc DESC, display_name ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(ConnectorSource {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    source_path: r.get(2)?,
+                    display_name: r.get(3)?,
+                    enabled: r.get::<_, i32>(4)? != 0,
+                    last_synced_utc: r.get(5)?,
+                    item_count: r.get(6)?,
+                })
+            })?;
+            Ok(rows.filter_map(Result::ok).collect())
+        })
+    }
+
+    pub fn delete_connector_source(&self, id: &str) -> Result<bool> {
+        self.with_write_conn(|guard| {
+            let tx = guard.transaction()?;
+            tx.execute(
+                "DELETE FROM connector_items WHERE source_id=?1",
+                params![id],
+            )?;
+            let deleted = tx.execute("DELETE FROM connector_sources WHERE id=?1", params![id])?;
+            tx.commit()?;
+            Ok(deleted > 0)
+        })
+    }
+
     pub fn upsert_connector_item(&self, item: &ConnectorItem) -> Result<()> {
         self.with_write_conn(|guard| {
             guard.execute(

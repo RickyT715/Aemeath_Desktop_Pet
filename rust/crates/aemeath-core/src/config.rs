@@ -236,6 +236,14 @@ pub struct AppConfig {
     pub mcp_servers: Vec<McpServerEntry>,
     pub context_token_budget: usize,
     pub rag_allowed_roots: Vec<String>,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    #[serde(default)]
+    pub reduce_motion: bool,
+}
+
+fn default_theme() -> String {
+    "dark".to_string()
 }
 
 impl Default for AppConfig {
@@ -273,16 +281,19 @@ impl Default for AppConfig {
             mcp_servers: Vec::new(),
             context_token_budget: 24_000,
             rag_allowed_roots: Vec::new(),
+            theme: default_theme(),
+            reduce_motion: false,
         }
     }
 }
 
 impl AppConfig {
-    /// Applies the 1-click Work PC Mode preset: disables desktop pet, screen capture,
+    /// Applies the 1-click Work PC Mode preset: disables desktop pet, black cat, screen capture,
     /// activity tracking, and proactive chatter while preserving planner, calendar, and Feishu.
     pub fn apply_work_mode(&mut self) {
         self.work_mode = true;
         self.pet_enabled = false;
+        self.black_cat_enabled = false;
         self.proactive_chatter_enabled = false;
         self.vision.enabled = false;
         self.persona.preset = "aemeath_work".to_string();

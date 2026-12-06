@@ -906,4 +906,44 @@ mod tests {
         );
         assert!(work_win.messages[0].1.contains("Work Mode"));
     }
+
+    #[test]
+    fn connectors_list_resync_and_remove_sources_cleanly() {
+        let dir = tempdir().unwrap();
+        let ics = dir.path().join("team.ics");
+        std::fs::write(
+            &ics,
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:ev-sync-1\nSUMMARY:Design Review\nDTSTART:20261206T140000Z\nEND:VEVENT\nEND:VCALENDAR\n",
+        )
+        .unwrap();
+
+        let db = Arc::new(AssistantDatabase::open_in_memory().unwrap());
+        let svc = LocalConnectorService::new(db.clone());
+        assert_eq!(svc.import_ics_file(&ics).unwrap(), 1);
+        let sources = svc.list_sources().unwrap();
+        assert_eq!(sources.len(), 1);
+        let orig_id = sources[0].id.clone();
+
+        // Update file and re-sync all sources — source ID must stay stable without duplicating rows
+        std::fs::write(
+            &ics,
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:ev-sync-1\nSUMMARY:Design Review\nDTSTART:20261206T140000Z\nEND:VEVENT\nBEGIN:VEVENT\nUID:ev-sync-2\nSUMMARY:Ship Starlight UI\nDTSTART:20261206T160000Z\nEND:VEVENT\nEND:VCALENDAR\n",
+        )
+        .unwrap();
+        let (synced, items) = svc.sync_all_sources().unwrap();
+        assert_eq!(synced, 1);
+        assert_eq!(items, 2);
+        let after = svc.list_sources().unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].id, orig_id);
+        assert_eq!(after[0].item_count, 2);
+
+        // Removing the source also cleans up its connector items
+        assert!(svc.remove_source(&orig_id).unwrap());
+        assert!(svc.list_sources().unwrap().is_empty());
+        assert!(db
+            .list_connector_items(Some("calendar_event"), 10)
+            .unwrap()
+            .is_empty());
+    }
 }

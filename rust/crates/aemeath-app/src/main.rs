@@ -1,6 +1,7 @@
 mod bench;
 mod gui;
 mod runtime_host;
+mod theme;
 
 use crate::gui::AemeathGuiApp;
 use crate::runtime_host::AppHost;
@@ -63,6 +64,7 @@ fn main() -> Result<()> {
     let host = AppHost::initialize(None, self_test_mode)?;
     if force_work_mode {
         host.config.lock().unwrap().apply_work_mode();
+        host.device_profile.lock().unwrap().apply_work_preset();
     }
 
     // Start background loopback Axum HTTP+SSE bridge & Cron/VectorQueue scheduler
@@ -82,7 +84,7 @@ fn main() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Aemeath Desktop Pet & Personal AI Assistant (Rust)")
-            .with_inner_size([980.0, 660.0])
+            .with_inner_size([1020.0, 680.0])
             .with_min_inner_size([760.0, 520.0]),
         ..Default::default()
     };
@@ -107,12 +109,87 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// Generates a crisp procedural 16x16 RGBA Starlight Holo Aemeath halo & 4-point star tray icon.
+pub(crate) fn build_tray_icon_rgba() -> Vec<u8> {
+    const SIZE: usize = 16;
+    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+    let center = 7.5f32;
+
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let dx = x as f32 - center;
+            let dy = y as f32 - center;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let adx = dx.abs();
+            let ady = dy.abs();
+
+            // 4-point holographic star core: hyperbola-like diamond profile
+            let star_metric = (adx.powf(0.72) + ady.powf(0.72)).powf(1.0 / 0.72);
+            let px: [u8; 4] = if star_metric <= 1.85 {
+                // Luminous pure-white star core
+                [242, 248, 255, 255]
+            } else if star_metric <= 3.35 {
+                // Bright sky-cyan star rays (#96DCFF)
+                [150, 220, 255, 255]
+            } else if (dist - 5.9).abs() <= 0.95 {
+                // Outer holographic cyan halo ring (#72CEFF), with subtle sakura highlight at top-right
+                if dx > 2.2 && dy < -2.2 {
+                    [247, 168, 192, 255]
+                } else {
+                    [114, 206, 255, 255]
+                }
+            } else if dist <= 6.8 {
+                // Deep astral-navy circular medallion fill (#0E131F -> #132F47 inner glow)
+                let t = (1.0 - (dist / 6.8)).clamp(0.0, 1.0);
+                let r = (14.0 + t * 14.0) as u8;
+                let g = (20.0 + t * 34.0) as u8;
+                let b = (34.0 + t * 46.0) as u8;
+                [r, g, b, 255]
+            } else if dist <= 7.45 {
+                // Smooth outer edge anti-alias
+                let alpha = ((7.45 - dist) / 0.65 * 220.0).clamp(0.0, 220.0) as u8;
+                [114, 206, 255, alpha]
+            } else {
+                [0, 0, 0, 0]
+            };
+
+            let idx = (y * SIZE + x) * 4;
+            rgba[idx..idx + 4].copy_from_slice(&px);
+        }
+    }
+    rgba
+}
+
 fn try_init_system_tray() -> Option<tray_icon::TrayIcon> {
-    let rgba = vec![155u8; 16 * 16 * 4];
+    let rgba = build_tray_icon_rgba();
     let icon = tray_icon::Icon::from_rgba(rgba, 16, 16).ok()?;
     tray_icon::TrayIconBuilder::new()
-        .with_tooltip("Aemeath Desktop Pet (Rust)")
+        .with_tooltip("Aemeath Desktop Pet & Personal AI Assistant (Rust)")
         .with_icon(icon)
         .build()
         .ok()
+}
+
+#[cfg(test)]
+mod tray_tests {
+    use super::*;
+
+    #[test]
+    fn tray_icon_is_valid_crisp_starlight_rgba() {
+        let rgba = build_tray_icon_rgba();
+        assert_eq!(rgba.len(), 16 * 16 * 4);
+        // Corners must be transparent (circular medallion, not a solid square)
+        assert_eq!(rgba[3], 0, "Top-left corner should be transparent");
+        assert_eq!(
+            rgba[(15 * 16 + 15) * 4 + 3],
+            0,
+            "Bottom-right corner should be transparent"
+        );
+        // Center pixels must be luminous starlight (opaque bright white/cyan)
+        let center_idx = (8 * 16 + 8) * 4;
+        assert_eq!(rgba[center_idx + 3], 255);
+        assert!(rgba[center_idx + 2] >= 240);
+        // Must construct a valid tray_icon::Icon
+        assert!(tray_icon::Icon::from_rgba(rgba, 16, 16).is_ok());
+    }
 }

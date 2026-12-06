@@ -217,5 +217,10 @@ fn e2e_compiled_exe_live_gui_renders_all_6_tabs_and_pet_sprites() {
         serde_json::from_str(json_line.trim_start_matches("GUI_SELF_TEST_JSON:")).unwrap();
     assert_eq!(report["gui_self_test"], "PASS");
     assert_eq!(report["tabs_rendered"], 6);
+    assert_eq!(
+        report["themes_tested"],
+        serde_json::json!(["dark", "light"])
+    );
+    assert_eq!(report["wcag_aa_verified"], true);
     assert!(report["frames_rendered"].as_u64().unwrap() >= 12);
 }
