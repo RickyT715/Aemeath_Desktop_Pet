@@ -16,6 +16,7 @@ _rebuild_lock = asyncio.Lock()
 
 _AGENT_REBUILD_FIELDS = {
     "ai_provider",
+    "execution_profile",
     "anthropic_api_key",
     "google_api_key",
     "openai_api_key",

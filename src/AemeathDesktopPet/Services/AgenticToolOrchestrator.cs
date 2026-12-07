@@ -109,13 +109,20 @@ public sealed class GeminiToolCallingClient : IToolCallingModelClient, IDisposab
             parameters = JsonSerializer.Deserialize<JsonElement>(t.ParametersSchemaJson)
         }).ToList();
 
-        var payload = new
-        {
-            systemInstruction = new { parts = new object[] { new { text = stableSystemPrefix } } },
-            contents,
-            tools = new object[] { new { functionDeclarations = funcDeclarations } },
-            generationConfig = new { maxOutputTokens = 2048, temperature = 0.3 }
-        };
+        object payload = funcDeclarations.Count > 0
+            ? new
+            {
+                systemInstruction = new { parts = new object[] { new { text = stableSystemPrefix } } },
+                contents,
+                tools = new object[] { new { functionDeclarations = funcDeclarations } },
+                generationConfig = new { maxOutputTokens = 2048, temperature = 0.3 }
+            }
+            : new
+            {
+                systemInstruction = new { parts = new object[] { new { text = stableSystemPrefix } } },
+                contents,
+                generationConfig = new { maxOutputTokens = 2048, temperature = 0.3 }
+            };
 
         using var req = new HttpRequestMessage(HttpMethod.Post, $"/v1beta/models/{_model}:generateContent")
         {
@@ -248,14 +255,22 @@ public sealed class OpenAiToolCallingClient : IToolCallingModelClient, IDisposab
             }
         }).ToList();
 
-        var payload = new
-        {
-            model = ModelName,
-            messages = wireMessages,
-            tools = wireTools,
-            max_tokens = 2048,
-            temperature = 0.3
-        };
+        object payload = wireTools.Count > 0
+            ? new
+            {
+                model = ModelName,
+                messages = wireMessages,
+                tools = wireTools,
+                max_tokens = 2048,
+                temperature = 0.3
+            }
+            : new
+            {
+                model = ModelName,
+                messages = wireMessages,
+                max_tokens = 2048,
+                temperature = 0.3
+            };
 
         using var req = new HttpRequestMessage(HttpMethod.Post, endpoint)
         {
@@ -342,7 +357,11 @@ public sealed partial class AgenticToolOrchestrator
     private readonly ContextWindowManager _contextWindow;
     private readonly SkillEngineService _skills;
 
+    public const int MaxObservationChars = 3200;
+    public const int RecentFullObservationWindow = 2;
+
     public int MaxSteps { get; set; } = 6;
+    public int MaxTotalToolCalls { get; set; } = 12;
     public event Action<string>? ToolExecutionStarted;
 
     public AgenticToolOrchestrator(
@@ -421,9 +440,12 @@ public sealed partial class AgenticToolOrchestrator
         IReadOnlyList<ChatMessage>? history = null,
         IReadOnlyList<ContextAttachment>? attachments = null,
         CancellationToken ct = default,
-        bool? isWorkModeOverride = null)
+        bool? isWorkModeOverride = null,
+        bool? isIncognitoOverride = null)
     {
         var effectiveWorkMode = isWorkModeOverride ?? _contextWindow.IsWorkModeActive();
+        var effectiveIncognito = isIncognitoOverride
+            ?? (!string.IsNullOrWhiteSpace(threadId) && _db.GetConversationThread(threadId)?.IsIncognito == true);
         var egressDestination = ResolveEgressDestination(modelClient.ProviderName);
         var turnSpotlightingNonce = ContextWindowManager.GenerateSpotlightingNonce();
         var pseudonymMaps = new List<PseudonymMap>();
@@ -440,7 +462,8 @@ public sealed partial class AgenticToolOrchestrator
             ragHits: null,
             toolCatalogSummary: skillCatalog,
             isWorkModeOverride: effectiveWorkMode,
-            destination: egressDestination);
+            destination: egressDestination,
+            isIncognitoOverride: effectiveIncognito);
 
         var messages = prepared.WindowedHistory.Select(m => (m.Role, m.Content)).ToList();
 
@@ -458,20 +481,10 @@ public sealed partial class AgenticToolOrchestrator
             matchedSkills.Add(sk);
         }
 
-        HashSet<string>? skillAllowedTools = null;
-        var skillsWithToolRestrictions = matchedSkills.Where(s => s.AllowedTools is { Count: > 0 }).ToList();
-        if (skillsWithToolRestrictions.Count > 0)
-        {
-            skillAllowedTools = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var sk in skillsWithToolRestrictions)
-            {
-                foreach (var toolName in sk.AllowedTools)
-                {
-                    if (!string.IsNullOrWhiteSpace(toolName))
-                        skillAllowedTools.Add(toolName.Trim());
-                }
-            }
-        }
+        // V9 Package 5 Security Closure: Strict INTERSECTION across matched skills declaring non-empty AllowedTools
+        // (empty intersection => 0 tools permitted; skills with empty AllowedTools remain non-restrictive).
+        // Applied identically at BOTH provider schema advertisement AND tool dispatch!
+        HashSet<string>? skillAllowedTools = ComputeEffectiveSkillAllowedTools(matchedSkills);
 
         IReadOnlyList<AgentToolDefinition> activeToolDefinitions = skillAllowedTools != null
             ? CoreToolDefinitions.Where(t => skillAllowedTools.Contains(t.Name)).ToList()
@@ -496,17 +509,26 @@ public sealed partial class AgenticToolOrchestrator
         var taintSources = new List<string>();
         if (attachments is { Count: > 0 })
             taintSources.Add("desktop_context");
+        if (isTainted && taintSources.Count == 0)
+            taintSources.Add("persisted_thread_history");
 
         var trace = new List<AgentToolTraceStep>();
         var approvals = new List<AssistantTaskRecord>();
         var citations = new HashSet<string>(StringComparer.Ordinal);
         var seenCalls = new HashSet<string>(StringComparer.Ordinal);
+        var observationSlots = new List<(int MessageIndex, string ToolName, string Status, int RawCharCount, bool Masked)>();
         var steps = 0;
+        var totalToolCalls = 0;
+        var hitCallCap = false;
 
-        while (steps < MaxSteps)
+        while (steps < MaxSteps && !hitCallCap)
         {
             ct.ThrowIfCancellationRequested();
             steps++;
+
+            // V9 Package 4: Keep the 2 most recent tool observations full (within 3,200 chars) and mask
+            // older observations into 1-line deterministic execution traces containing ZERO raw untrusted text!
+            MaskOlderToolObservations(messages, observationSlots, RecentFullObservationWindow);
 
             // Manus Attention Recitation after step 3 to prevent long-loop drift
             if (steps >= 4)
@@ -530,7 +552,8 @@ public sealed partial class AgenticToolOrchestrator
                 foreach (var pmap in pseudonymMaps)
                     safeReply = pmap.Restore(safeReply);
 
-                if (recalledMemories.Count > 0)
+                // V9 Package 2: Suppress passive citation/access updates on incognito or tainted turns!
+                if (!effectiveIncognito && !isTainted && recalledMemories.Count > 0)
                 {
                     var citedIds = CanonicalMemoryManager.DetectCitedMemoryIds(
                         recalledMemories,
@@ -552,22 +575,37 @@ public sealed partial class AgenticToolOrchestrator
 
             foreach (var call in turn.ToolCalls)
             {
-                var dedupKey = $"{call.ToolName}::{call.ArgumentsJson}";
+                // V9 Package 4: Hard cap <=12 total tool calls across all rounds
+                if (totalToolCalls >= MaxTotalToolCalls)
+                {
+                    const string capMsg = "Tool execution call budget reached. Synthesize final answer from gathered evidence.";
+                    trace.Add(new AgentToolTraceStep(steps, call.ToolName, call.ArgumentsJson, "tool_call_budget_exceeded", isTainted, false, capMsg));
+                    hitCallCap = true;
+                    break;
+                }
+                totalToolCalls++;
+
+                var canonicalArgs = CanonicalizeToolArguments(call.ArgumentsJson);
+                var dedupKey = $"{call.ToolName.Trim().ToLowerInvariant()}::{canonicalArgs}";
                 if (!seenCalls.Add(dedupKey))
                 {
                     const string dupMsg = "Loop guard: identical tool call already executed in this turn. Synthesize your final answer.";
                     trace.Add(new AgentToolTraceStep(steps, call.ToolName, call.ArgumentsJson, "loop_prevented", isTainted, false, dupMsg));
+                    var dupIdx = messages.Count;
                     messages.Add(("user", $"[Tool Result: {call.ToolName}] {dupMsg}"));
+                    observationSlots.Add((dupIdx, call.ToolName, "loop_prevented", dupMsg.Length, false));
                     continue;
                 }
 
-                // V8 Security: Enforce SkillDefinition.AllowedTools allowlist at execution time too
+                // V8 + V9 Package 5 Security: Enforce intersected SkillDefinition.AllowedTools at dispatch too!
                 if (skillAllowedTools != null && !skillAllowedTools.Contains(call.ToolName))
                 {
                     var denyMsg = $"BLOCKED by Skill AllowedTools policy: tool '{call.ToolName}' is not permitted by the active skill(s).";
                     _db.AppendAudit("security", "skill_allowed_tools_denied", "blocked", $"Denied tool '{call.ToolName}' outside active skill AllowedTools.");
                     trace.Add(new AgentToolTraceStep(steps, call.ToolName, call.ArgumentsJson, "blocked_by_skill_policy", isTainted, false, denyMsg));
+                    var denyIdx = messages.Count;
                     messages.Add(("user", $"[Tool Result: {call.ToolName}] {denyMsg}"));
+                    observationSlots.Add((denyIdx, call.ToolName, "blocked_by_skill_policy", denyMsg.Length, false));
                     continue;
                 }
 
@@ -580,6 +618,7 @@ public sealed partial class AgenticToolOrchestrator
                         taintSources,
                         egressDestination,
                         effectiveWorkMode,
+                        effectiveIncognito,
                         ct).ConfigureAwait(false);
 
                 if (turnPseudonymMap is { Count: > 0 })
@@ -600,15 +639,25 @@ public sealed partial class AgenticToolOrchestrator
                 foreach (var c in newCites)
                     citations.Add(c);
 
-                var boundedOut = output.Length > 3200
-                    ? _contextWindow.TruncateAndOffload(threadId ?? "agent", $"tool_{steps}_{call.ToolName}", output, keepChars: 2400)
+                // V9 Package 4: Strictly enforce <=3,200-char observation bound on EVERY tool result (RAM-only in incognito!)
+                var rawOutLen = output.Length;
+                var boundedOut = output.Length > MaxObservationChars
+                    ? _contextWindow.TruncateAndOffload(
+                        threadId ?? "agent",
+                        $"tool_{steps}_{totalToolCalls}_{call.ToolName}",
+                        output,
+                        keepChars: 2400,
+                        allowDiskOffload: !effectiveIncognito)
                     : output;
+                if (boundedOut.Length > MaxObservationChars)
+                    boundedOut = ContextWindowManager.HeadTailTruncate(boundedOut, MaxObservationChars);
 
+                var outcome = blockedByTaint ? "blocked_by_camel_taint" : createdTask != null ? "queued_approval" : "completed";
                 trace.Add(new AgentToolTraceStep(
                     steps,
                     call.ToolName,
                     call.ArgumentsJson,
-                    blockedByTaint ? "blocked_by_camel_taint" : createdTask != null ? "queued_approval" : "completed",
+                    outcome,
                     isTainted,
                     blockedByTaint,
                     boundedOut.Length > 200 ? boundedOut[..200] + "..." : boundedOut));
@@ -616,14 +665,16 @@ public sealed partial class AgenticToolOrchestrator
                 var wrappedObs = newlyTainted
                     ? $"[Tool Result: {call.ToolName}]\n{ContextWindowManager.WrapUntrustedData(taintTag, boundedOut, turnSpotlightingNonce)}"
                     : $"[Tool Result: {call.ToolName}]\n{boundedOut}";
+                var obsIdx = messages.Count;
                 messages.Add(("user", wrappedObs));
+                observationSlots.Add((obsIdx, call.ToolName, outcome, rawOutLen, false));
             }
         }
 
-        // Step budget exhausted — return transparent summary
+        // Step or total tool-call budget exhausted — return deterministic summary
         var fallbackSummary = approvals.Count > 0
-            ? $"Reached tool step budget ({MaxSteps}). Queued {approvals.Count} reversible action(s) in Tasks & Approvals for your review."
-            : $"Reached tool step budget ({MaxSteps}). Completed {trace.Count} tool step(s).";
+            ? $"Reached tool execution budget ({steps}/{MaxSteps} steps, {totalToolCalls}/{MaxTotalToolCalls} tool calls). Queued {approvals.Count} reversible action(s) in Tasks & Approvals for your review."
+            : $"Reached tool execution budget ({steps}/{MaxSteps} steps, {totalToolCalls}/{MaxTotalToolCalls} tool calls). Completed {trace.Count} tool step(s).";
 
         return new AgentOrchestrationResult(
             FinalReply: fallbackSummary,
@@ -633,6 +684,104 @@ public sealed partial class AgenticToolOrchestrator
             ContextWasTainted: isTainted,
             StepsUsed: steps,
             HitStepBudget: true);
+    }
+
+    /// <summary>
+    /// V9 Package 5: Strict INTERSECTION of non-empty AllowedTools across all matched skills.
+    /// Skills with empty AllowedTools are non-restrictive; empty intersection permits zero tools.
+    /// </summary>
+    internal static HashSet<string>? ComputeEffectiveSkillAllowedTools(IReadOnlyList<SkillDefinition> matchedSkills)
+    {
+        HashSet<string>? intersection = null;
+        foreach (var sk in matchedSkills)
+        {
+            if (sk.AllowedTools == null)
+                continue;
+            var declared = sk.AllowedTools
+                .Where(t => !string.IsNullOrWhiteSpace(t))
+                .Select(t => t.Trim())
+                .ToList();
+            if (declared.Count == 0)
+                continue;
+
+            var currentSet = new HashSet<string>(declared, StringComparer.OrdinalIgnoreCase);
+            if (intersection == null)
+                intersection = currentSet;
+            else
+                intersection.IntersectWith(currentSet);
+        }
+        return intersection;
+    }
+
+    private static void MaskOlderToolObservations(
+        List<(string Role, string Content)> messages,
+        List<(int MessageIndex, string ToolName, string Status, int RawCharCount, bool Masked)> slots,
+        int keepRecent)
+    {
+        var cutoff = slots.Count - Math.Max(1, keepRecent);
+        for (var i = 0; i < cutoff; i++)
+        {
+            var slot = slots[i];
+            if (slot.Masked || slot.MessageIndex < 0 || slot.MessageIndex >= messages.Count)
+                continue;
+            var traceLine = $"[Prior tool step masked: {slot.ToolName} -> {slot.Status} ({slot.RawCharCount} chars)]";
+            messages[slot.MessageIndex] = (messages[slot.MessageIndex].Role, traceLine);
+            slots[i] = slot with { Masked = true };
+        }
+    }
+
+    internal static string CanonicalizeToolArguments(string? rawArgsJson)
+    {
+        var trimmed = (rawArgsJson ?? "").Trim();
+        if (string.IsNullOrEmpty(trimmed))
+            return "{}";
+        try
+        {
+            using var doc = JsonDocument.Parse(trimmed);
+            var sb = new StringBuilder();
+            WriteCanonicalJson(doc.RootElement, sb);
+            return sb.ToString();
+        }
+        catch
+        {
+            return trimmed;
+        }
+    }
+
+    private static void WriteCanonicalJson(JsonElement element, StringBuilder sb)
+    {
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+                sb.Append('{');
+                var props = element.EnumerateObject()
+                    .OrderBy(p => p.Name, StringComparer.Ordinal)
+                    .ToList();
+                for (var i = 0; i < props.Count; i++)
+                {
+                    if (i > 0)
+                        sb.Append(',');
+                    sb.Append(JsonSerializer.Serialize(props[i].Name));
+                    sb.Append(':');
+                    WriteCanonicalJson(props[i].Value, sb);
+                }
+                sb.Append('}');
+                break;
+            case JsonValueKind.Array:
+                sb.Append('[');
+                var idx = 0;
+                foreach (var item in element.EnumerateArray())
+                {
+                    if (idx++ > 0)
+                        sb.Append(',');
+                    WriteCanonicalJson(item, sb);
+                }
+                sb.Append(']');
+                break;
+            default:
+                sb.Append(element.GetRawText());
+                break;
+        }
     }
 
     private static MemoryEgressDestination ResolveEgressDestination(string? providerName)
@@ -652,6 +801,7 @@ public sealed partial class AgenticToolOrchestrator
             IReadOnlyList<string> taintSources,
             MemoryEgressDestination egressDestination,
             bool isWorkMode,
+            bool isIncognito,
             CancellationToken ct)
     {
         var cites = new List<string>();
@@ -704,11 +854,13 @@ public sealed partial class AgenticToolOrchestrator
                 {
                     var docId = GetString(args, "doc_id");
                     var startLine = args.TryGetProperty("start_line", out var sl) && sl.TryGetInt32(out var sv) ? sv : 1;
-                    var endLine = args.TryGetProperty("end_line", out var el) && el.TryGetInt32(out var ev) ? ev : startLine + 20;
-                    var padLines = args.TryGetProperty("pad_lines", out var pl) && pl.TryGetInt32(out var pv) ? Math.Clamp(pv, 0, 60) : 12;
+                    var endLine = args.TryGetProperty("end_line", out var el) && el.TryGetInt32(out var ev) ? ev : startLine + LocalKnowledgeService.MaxExpandLinesPerRead - 1;
+                    var padLines = args.TryGetProperty("pad_lines", out var pl) && pl.TryGetInt32(out var pv)
+                        ? Math.Clamp(pv, 0, LocalKnowledgeService.MaxExpandLinesPerRead)
+                        : 6;
                     var expanded = _knowledge.ExpandChunkContext(docId, startLine, endLine, padLines);
                     if (expanded == null)
-                        return ("Document or line range not found.", true, "local_knowledge_rag", false, null, cites, null, null);
+                        return ("Document or line range not found or stale.", true, "local_knowledge_rag", false, null, cites, null, null);
                     cites.Add(expanded.CitationLabel);
                     return ($"{expanded.CitationLabel}\n{expanded.Content}", true, "local_knowledge_rag", false, null, cites, null, null);
                 }
@@ -716,15 +868,19 @@ public sealed partial class AgenticToolOrchestrator
             case "recall_memory":
                 {
                     var q = GetString(args, "query");
-                    var lim = args.TryGetProperty("limit", out var l) && l.TryGetInt32(out var v) ? Math.Clamp(v, 1, 12) : 6;
-                    // V8 P0 Fix (SEC-01): ALWAYS route through ContextualIntegrityGate + Option B + WorkMode!
+                    var lim = args.TryGetProperty("limit", out var l) && l.TryGetInt32(out var v)
+                        ? Math.Clamp(v, 1, CanonicalMemoryManager.DefaultEvidenceRefCap)
+                        : CanonicalMemoryManager.DefaultEvidenceRefCap;
+                    // V8 P0 Fix (SEC-01) + V9 Package 2: ALWAYS route through ContextualIntegrityGate + Option B + WorkMode + MMR!
                     // Raw decrypted L2 plaintext NEVER enters tool output sent to Cloud LLMs!
                     var memBlock = await _memory.PreparePromptBlockAsync(
                         q,
                         egressDestination,
                         isWorkMode: isWorkMode,
                         maxItems: lim,
-                        ct: ct).ConfigureAwait(false);
+                        ct: ct,
+                        isIncognito: isIncognito,
+                        isTainted: isTainted).ConfigureAwait(false);
 
                     if (string.IsNullOrWhiteSpace(memBlock.PromptMarkdown))
                         return ("No matching canonical memories.", false, "", false, null, cites, null, null);

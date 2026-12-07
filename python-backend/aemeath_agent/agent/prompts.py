@@ -86,15 +86,35 @@ def _get_time_of_day(hour: int) -> str:
         return "Late Night"
 
 
+def _build_tool_instructions(local_only: bool = False) -> str:
+    if not local_only:
+        return TOOL_INSTRUCTIONS
+    filtered_lines = [
+        line
+        for line in TOOL_INSTRUCTIONS.splitlines()
+        if not line.lstrip().startswith(("- **search_web**:", "- **get_weather**:"))
+    ]
+    return "\n".join(filtered_lines) + "\n"
+
+
 def build_system_prompt(context: dict[str, Any] | None = None) -> str:
     """Build the full system prompt with dynamic context injection.
 
+    V9 Package 1: Omits persistent ``_get_user_block()`` from the privileged system
+    prefix whenever ``is_incognito`` or ``work_mode`` is active (via ``context``,
+    active ``RequestSecurityContext``, or ``Settings``) and omits remote web/weather
+    tool instructions when ``execution_profile == "local_only"``.
+
     Args:
         context: Optional dict with keys like mood, energy, affection,
-                 days_together, activity, pomodoro_status, etc.
+                 days_together, activity, pomodoro_status, is_incognito,
+                 is_work_mode, work_mode, execution_profile, etc.
     """
+    from aemeath_agent.agent.request_context import get_request_context
+
     now = datetime.now()
     ctx = context or {}
+    req_ctx = get_request_context()
 
     mood = ctx.get("mood", 75)
     energy = ctx.get("energy", 75)
@@ -112,21 +132,42 @@ def build_system_prompt(context: dict[str, Any] | None = None) -> str:
 """
 
     persona_block = CHARACTER_PROMPT
+    settings_work_mode = False
+    settings_profile = ""
     try:
         from aemeath_agent.config import get_settings
 
-        synced_persona = (get_settings().persona_prompt or "").strip()
+        settings = get_settings()
+        synced_persona = (settings.persona_prompt or "").strip()
         if synced_persona:
             persona_block = synced_persona
+        settings_work_mode = bool(getattr(settings, "work_mode", False))
+        settings_profile = str(getattr(settings, "execution_profile", "") or "")
     except Exception:
         pass
 
-    parts = [persona_block, state_section, TOOL_INSTRUCTIONS]
+    is_incognito = bool(ctx.get("is_incognito") or req_ctx.is_incognito)
+    is_work_mode = bool(
+        ctx.get("is_work_mode")
+        or ctx.get("work_mode")
+        or req_ctx.is_work_mode
+        or settings_work_mode
+    )
+    raw_profile = str(ctx.get("execution_profile") or settings_profile or "")
+    local_only = raw_profile.strip().lower().replace("-", "_") in {
+        "local",
+        "local_only",
+        "localonly",
+    }
+
+    parts = [persona_block, state_section, _build_tool_instructions(local_only=local_only)]
 
     # Memory: USER BLOCK (MemGPT-style self-maintained user summary)
-    user_block = _get_user_block()
-    if user_block:
-        parts.append(f"\n## What I Know About the User\n{user_block}\n")
+    # V9 Security Closure: NEVER inject persistent personal USER BLOCK in Incognito or Work Mode!
+    if not is_incognito and not is_work_mode and ctx.get("include_user_block", True):
+        user_block = _get_user_block()
+        if user_block:
+            parts.append(f"\n## What I Know About the User\n{user_block}\n")
 
     # Memory: context injected by C# (core memory + episodic retrieval)
     memory_context = ctx.get("memory_context")

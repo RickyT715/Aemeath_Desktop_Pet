@@ -1405,7 +1405,8 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
             Content = text,
             LlmSafeContent = llmSafeUserText,
             ProviderLabel = "",
-            IsIncognito = turnIsIncognito
+            IsIncognito = turnIsIncognito,
+            EvidenceTainted = ContextWindowManager.ContainsUntrustedSourceMarker(text)
         });
         // V8.1.1 B2: NEVER write incognito turns into shared legacy pet chat history!
         if (!turnIsIncognito)
@@ -1482,7 +1483,8 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
                 ProviderLabel = providerLabel,
                 LatencyMs = latencyMs,
                 CitationsJson = JsonSerializer.Serialize(resp.Citations),
-                IsIncognito = replyIsIncognito
+                IsIncognito = replyIsIncognito,
+                EvidenceTainted = resp.ContextWasTainted
             });
 
             // V8.1.1 B2: NEVER persist incognito turns into shared legacy pet chat history!
@@ -2233,7 +2235,8 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
                 Content = userContent,
                 LlmSafeContent = ContextWindowManager.ScrubTextForCloudHistory(userContent, isWorkMode),
                 ProviderLabel = "Voice",
-                IsIncognito = effectiveIncognito
+                IsIncognito = effectiveIncognito,
+                EvidenceTainted = ContextWindowManager.ContainsUntrustedSourceMarker(userContent)
             });
         }
 
@@ -2259,7 +2262,8 @@ public sealed class CommandCenterViewModel : INotifyPropertyChanged, IDisposable
                     : ContextWindowManager.ScrubTextForCloudHistory(result.ReplyText, isWorkMode),
                 ProviderLabel = result.SpokenOutLoud ? "Voice + TTS" : "Voice",
                 CitationsJson = JsonSerializer.Serialize(result.Citations),
-                IsIncognito = effectiveIncognito
+                IsIncognito = effectiveIncognito,
+                EvidenceTainted = result.ContextWasTainted
             });
             StatusNotice = result.SpokenOutLoud
                 ? "Voice turn completed and spoken aloud."

@@ -84,7 +84,7 @@ public class MemoryE2ETests : IDisposable
         Assert.DoesNotContain("Occupation: Developer", systemPrompt);
 
         var userMemoryBlock = ChatPromptBuilder.BuildSpotlightedMemoryUserMessage(context);
-        Assert.Contains("<untrusted_data source=\"recalled_memory\">", userMemoryBlock);
+        Assert.Contains("<untrusted_data source=\"recalled_memory\" nonce=\"", userMemoryBlock);
         Assert.Contains("TestUser", userMemoryBlock);
         Assert.Contains("Occupation: Developer", userMemoryBlock);
         Assert.Contains("Gaming", userMemoryBlock);

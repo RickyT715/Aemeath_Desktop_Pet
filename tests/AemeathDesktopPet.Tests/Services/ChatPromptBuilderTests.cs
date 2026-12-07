@@ -182,7 +182,7 @@ public class ChatPromptBuilderTests
         };
         var userBlock = ChatPromptBuilder.BuildSpotlightedMemoryUserMessage(memory);
 
-        Assert.Contains("<untrusted_data source=\"recalled_memory\">", userBlock);
+        Assert.Contains("<untrusted_data source=\"recalled_memory\" nonce=\"", userBlock);
         Assert.Contains("What You Remember About Ricky", userBlock);
         Assert.Contains("Name: Ricky", userBlock);
         Assert.Contains("</untrusted_data>", userBlock);

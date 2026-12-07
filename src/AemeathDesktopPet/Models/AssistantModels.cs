@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace AemeathDesktopPet.Models;
 
 /// <summary>
@@ -339,7 +341,8 @@ public sealed record VoiceTurnResult(
     IReadOnlyList<string> Citations,
     bool SpokenOutLoud,
     string? ErrorMessage = null,
-    string? LlmSafeReplyText = null);
+    string? LlmSafeReplyText = null,
+    bool ContextWasTainted = false);
 
 // --- Live Sidecar Readiness Model ---
 
@@ -385,6 +388,15 @@ public sealed class ConversationMessageRecord
     /// so messages written while incognito are permanently excluded from sync/export.
     /// </summary>
     public bool IsIncognito { get; set; }
+
+    /// <summary>
+    /// Schema v11 (host-local, never serialized on Sync Wire v2):
+    /// null = pre-v11 legacy row or Wire v2 imported peer message (unknown trust, fail-closed);
+    /// false (0) = locally host-attested clean turn;
+    /// true (1) = tainted turn (external RAG/KB/web/OCR/attachment/MCP evidence entered the turn).
+    /// </summary>
+    [JsonIgnore]
+    public bool? EvidenceTainted { get; set; }
 }
 
 public sealed class McpToolPinRecord

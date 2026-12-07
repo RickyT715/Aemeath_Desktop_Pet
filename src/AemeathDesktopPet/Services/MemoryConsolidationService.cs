@@ -89,7 +89,8 @@ public sealed class MemoryConsolidationService
             }
         }
 
-        // 1. Deduplicate near-identical active memories (Jaccard >= 0.86 for plaintext with matching polarity; ContentHash match for encrypted L2)
+        // 1. Deduplicate near-identical active memories with V9 strict compatibility guards:
+        //    NEVER merge across mismatched sensitivity_tier, scope_tags, category, memory_type, polarity, or double-pinned rows!
         for (var i = 0; i < active.Count; i++)
         {
             var keeper = active[i];
@@ -102,6 +103,12 @@ public sealed class MemoryConsolidationService
                 if (retiredIds.Contains(candidate.Id))
                     continue;
                 if (!string.Equals(keeper.Category, candidate.Category, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (!string.Equals(keeper.MemoryType, candidate.MemoryType, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (!string.Equals(keeper.SensitivityTier, candidate.SensitivityTier, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (!HaveIdenticalCanonicalScopes(keeper.ScopeTagsJson, candidate.ScopeTagsJson))
                     continue;
                 if (keeper.Polarity != candidate.Polarity)
                     continue;
@@ -194,6 +201,10 @@ public sealed class MemoryConsolidationService
                 _db.UpsertMemoryItem(item);
             }
 
+            // V9 Package 2: Hardened 1-hop graph never traverses L2/L3 nodes; only link L0/L1 items
+            if (item.IsEncrypted || MemorySensitivityHelper.Parse(item.SensitivityTier) >= MemorySensitivityTier.L2_SensitivePrivate)
+                continue;
+
             foreach (var entity in entities)
             {
                 if (!entityLookup.TryGetValue(entity, out var list))
@@ -231,9 +242,8 @@ public sealed class MemoryConsolidationService
             linksCreated += pendingLinks.Count;
         }
 
-        // 4. EverMemOS MemScene synthesis: cluster active non-L3 memories into compact thematic profile cards
-        var scenes = BuildMemoryScenes(activeSurviving, now);
-        _db.ReplaceMemoryScenes(scenes);
+        // 4. V9 Package 3: Unified transactional revocable MemScene sync (fixed-clock idempotent -> 0 mutations when unchanged!)
+        var scenesUpdated = _db.SyncMemoryScenesTransactional(now);
 
         // 5. Prune old audit log entries so local SQLite stays bounded over long runs
         _db.PruneAuditLog(keepLatest: 10000);
@@ -248,78 +258,27 @@ public sealed class MemoryConsolidationService
             OpenLoopsDetected: openLoops,
             ExecutedAtUtc: now,
             TtlExpiredArchived: ttlExpired,
-            ScenesUpdated: scenes.Count);
+            ScenesUpdated: scenesUpdated);
         LastReport = report;
 
-        if (mergedDuplicates > 0 || decayedArchived > 0 || ttlExpired > 0 || scenes.Count > 0)
+        if (mergedDuplicates > 0 || decayedArchived > 0 || ttlExpired > 0 || scenesUpdated > 0)
         {
             _db.AppendAudit(
                 "memory_consolidation",
                 "autodream_pass",
                 "completed",
-                $"merged={mergedDuplicates}, links={linksCreated}, decayed={decayedArchived}, ttl={ttlExpired}, scenes={scenes.Count}, open_loops={openLoops}");
+                $"merged={mergedDuplicates}, links={linksCreated}, decayed={decayedArchived}, ttl={ttlExpired}, scenes={scenesUpdated}, open_loops={openLoops}");
         }
 
         return report;
     }
 
-    private static List<MemorySceneRecord> BuildMemoryScenes(List<CanonicalMemoryItem> items, DateTime nowUtc)
+    private static bool HaveIdenticalCanonicalScopes(string? scopesJsonA, string? scopesJsonB)
     {
-        var scenes = new List<MemorySceneRecord>();
-        var grouped = items
-            .Where(m => !string.Equals(m.SensitivityTier, "L3", StringComparison.OrdinalIgnoreCase))
-            .GroupBy(m => string.IsNullOrWhiteSpace(m.SceneKey) ? "general_knowledge" : m.SceneKey, StringComparer.OrdinalIgnoreCase);
-
-        foreach (var group in grouped)
-        {
-            var members = group
-                .OrderByDescending(m => m.Importance)
-                .ThenByDescending(m => m.UpdatedAtUtc)
-                .Take(6)
-                .ToList();
-            if (members.Count == 0)
-                continue;
-
-            var maxTier = members
-                .Select(m => MemorySensitivityHelper.Parse(m.SensitivityTier))
-                .Max();
-            var primaryScope = PrivacySensitivityClassifier.ParseScopeTags(members[0].ScopeTagsJson).FirstOrDefault() ?? "general";
-
-            // Never persist raw L2 plaintext into memory_scenes: use scrubbed SearchSummary for encrypted rows
-            var summaryBullets = members
-                .Select(m => m.IsEncrypted ? (string.IsNullOrWhiteSpace(m.SearchSummary) ? "[Private constraint]" : m.SearchSummary) : m.Content)
-                .Where(s => !string.IsNullOrWhiteSpace(s))
-                .Select(s => s.Length > 90 ? s[..90] + "..." : s)
-                .ToList();
-
-            scenes.Add(new MemorySceneRecord
-            {
-                SceneKey = group.Key,
-                Title = FormatSceneTitle(group.Key),
-                ScopeTag = primaryScope,
-                MaxSensitivityTier = MemorySensitivityHelper.ToCode(maxTier),
-                SummaryMarkdown = string.Join("; ", summaryBullets),
-                SourceMemoryIdsJson = JsonSerializer.Serialize(members.Select(m => m.Id).ToList()),
-                UpdatedAtUtc = nowUtc
-            });
-        }
-
-        return scenes;
+        var setA = new HashSet<string>(PrivacySensitivityClassifier.ParseScopeTags(scopesJsonA), StringComparer.OrdinalIgnoreCase);
+        var setB = new HashSet<string>(PrivacySensitivityClassifier.ParseScopeTags(scopesJsonB), StringComparer.OrdinalIgnoreCase);
+        return setA.SetEquals(setB);
     }
-
-    private static string FormatSceneTitle(string sceneKey) => sceneKey switch
-    {
-        "health_and_diet" => "Health & Dietary Constraints",
-        "dining_preferences" => "Dining & Taste Preferences",
-        "personal_finance" => "Personal Finance & Budget",
-        "work_and_engineering" => "Work & Engineering Context",
-        "daily_rhythm" => "Daily Rhythm & Schedule",
-        "family_and_relationships" => "Family & Relationships",
-        "home_and_location" => "Home & Location",
-        "hobbies_and_interests" => "Hobbies & Interests",
-        "user_profile" => "User Profile",
-        _ => "General Knowledge"
-    };
 
     /// <summary>
     /// Builds a compact Working Brief (Cline Memory Bank / Letta Working Memory style)

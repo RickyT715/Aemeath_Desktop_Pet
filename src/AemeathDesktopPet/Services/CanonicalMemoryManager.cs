@@ -165,9 +165,62 @@ public sealed partial class CanonicalMemoryManager
         return false;
     }
 
+    public const int MmrCandidatePoolLimit = 16;
+    public const int DefaultEvidenceRefCap = 6;
+    public const double MemoryMmrLambda = 0.72;
+
+    private static readonly HashSet<string> StandaloneTrivialGreetings = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "hi", "hello", "hey", "yo", "thanks", "thank you", "thx", "ty",
+        "ok", "okay", "k", "cool", "got it", "sure", "yes", "no", "yep", "nope",
+        "nice", "great", "bye", "goodbye", "gn", "good night", "good morning", "gm",
+        "你好", "您好", "嗨", "哈喽", "谢谢", "感谢", "多谢",
+        "好的", "好", "行", "嗯", "嗯嗯", "哦", "收到",
+        "晚安", "早安", "早上好", "晚上好", "拜拜", "再见"
+    };
+
+    private static readonly char[] TrivialTrailingPunctuation =
+        { '!', '.', '~', ',', '！', '。', '～', '，', '、', ' ', '\t' };
+
+    /// <summary>
+    /// V9 Package 2: Deterministic standalone greeting/acknowledgment detector (&lt;=16 chars,
+    /// zero slash commands, zero explicit recall cues) so pure social turns skip SQL/FTS5/vector/KB work.
+    /// </summary>
+    public static bool IsTrivialGreetingOrAck(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return false;
+
+        var trimmed = text.Trim();
+        if (trimmed.Length == 0 || trimmed.Length > 16 || trimmed.StartsWith('/'))
+            return false;
+        if (trimmed.Contains('?') || trimmed.Contains('？'))
+            return false;
+
+        var normalized = trimmed.TrimEnd(TrivialTrailingPunctuation);
+        if (string.IsNullOrEmpty(normalized))
+            return false;
+        return StandaloneTrivialGreetings.Contains(normalized);
+    }
+
+    internal static bool IsExplicitRecapIntent(string? query)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+            return false;
+        var lower = query.Trim().ToLowerInvariant();
+        return lower.Contains("summarize what you know", StringComparison.Ordinal)
+            || lower.Contains("recap my profile", StringComparison.Ordinal)
+            || lower.Contains("what do you remember about me", StringComparison.Ordinal)
+            || lower.Contains("my profile summary", StringComparison.Ordinal)
+            || lower.Contains("总结一下你记住的", StringComparison.Ordinal)
+            || lower.Contains("回顾我的信息", StringComparison.Ordinal)
+            || lower.Contains("我的个人画像", StringComparison.Ordinal)
+            || lower.Contains("你记得关于我的", StringComparison.Ordinal);
+    }
+
     /// <summary>
     /// Ranked cognitive retrieval using Stanford/FSRS scoring + FTS5 + CRAG Abstention Gate
-    /// + optional 1-hop Zettelkasten associative graph expansion with JIT Top-K L2 decryption.
+    /// + privacy-safe lexical MMR (lambda=0.72) + hardened 1-hop associative graph expansion with JIT Top-K L2 decryption.
     /// </summary>
     public List<CanonicalMemoryItem> RecallForContext(
         string? query,
@@ -175,6 +228,9 @@ public sealed partial class CanonicalMemoryManager
         bool includeAssociativeHops = true,
         bool recordAccess = true)
     {
+        if (IsTrivialGreetingOrAck(query))
+            return new List<CanonicalMemoryItem>();
+
         var now = DateTime.UtcNow;
         var active = LoadActiveRecallableMemories(now, decryptAll: false);
         if (active.Count == 0)
@@ -196,10 +252,16 @@ public sealed partial class CanonicalMemoryManager
         }
 
         var primaryCount = includeAssociativeHops ? Math.Max(1, maxItems - 2) : maxItems;
-        var selected = ranked.Take(primaryCount).Select(r => r.Item).ToList();
+        var pool = ranked
+            .Take(MmrCandidatePoolLimit)
+            .Select(r => (r.Item, r.Score))
+            .ToList();
+        var selected = string.IsNullOrWhiteSpace(query)
+            ? pool.Take(primaryCount).Select(p => p.Item).ToList()
+            : SelectWithLexicalMmr(pool, maxSelect: primaryCount, lambda: MemoryMmrLambda);
 
         if (includeAssociativeHops && selected.Count > 0 && selected.Count < maxItems)
-            ExpandAssociativeHops(selected, active, maxItems);
+            ExpandAssociativeHops(selected, active, maxItems, now);
 
         // V8 JIT Top-K Decryption: decrypt ONLY the final returned Top-K items!
         DecryptAllInPlace(selected);
@@ -211,12 +273,8 @@ public sealed partial class CanonicalMemoryManager
     }
 
     /// <summary>
-    /// V8 4-Way Hybrid RRF Memory Recall with CRAG Abstention Gate &amp; JIT Top-K Decryption:
-    /// Channel 1: Embedded Vector DB (Coverage-gated Qwen3-Embedding-0.6B SQ8 / local-semantic-hash-v1 union)
-    /// Channel 2: SQLite FTS5 BM25 (with CJK bigrams)
-    /// Channel 3: FSRS + Stanford Cognitive Ranking (Stability x Importance x Relevance + citation boost)
-    /// Channel 4: 1-hop Zettelkasten Entity Graph (PPR hub-damped) + SimpleMem 12-Domain Scope Boost
-    /// Optional stage: Qwen3-Reranker cross-encoder refinement.
+    /// V9 4-Way Hybrid RRF Memory Recall with Trivial-Turn Bypass, CRAG Abstention Gate,
+    /// Privacy-Safe Lexical MMR (lambda=0.72 over &lt;=16 grounded candidates), Hardened 1-Hop Graph &amp; JIT Top-K Decryption.
     /// NEVER recalls L3 Vault secrets; abstains cleanly (returns 0) when query has zero grounded signals!
     /// </summary>
     public async Task<(List<CanonicalMemoryItem> Items, MemoryRecallTelemetry Telemetry)> RecallForContextAsync(
@@ -227,7 +285,46 @@ public sealed partial class CanonicalMemoryManager
         CancellationToken ct = default,
         bool decryptSelected = true)
     {
+        var (scored, telemetry) = await RecallScoredCandidatesAsync(
+            query,
+            maxItems: maxItems,
+            includeAssociativeHops: includeAssociativeHops,
+            applyMmr: true,
+            recordAccess: recordAccess,
+            ct: ct,
+            decryptSelected: decryptSelected).ConfigureAwait(false);
+        return (scored.Select(x => x.Item).ToList(), telemetry);
+    }
+
+    private async Task<(List<(CanonicalMemoryItem Item, double Score)> Items, MemoryRecallTelemetry Telemetry)> RecallScoredCandidatesAsync(
+        string? query,
+        int maxItems,
+        bool includeAssociativeHops,
+        bool applyMmr,
+        bool recordAccess,
+        CancellationToken ct,
+        bool decryptSelected)
+    {
         var sw = Stopwatch.StartNew();
+
+        // V9 Package 2: Standalone greeting/acknowledgment retrieval bypass (0 SQL / FTS5 / vector calls!)
+        if (IsTrivialGreetingOrAck(query))
+        {
+            sw.Stop();
+            return (new List<(CanonicalMemoryItem Item, double Score)>(), new MemoryRecallTelemetry(
+                TotalMs: (int)sw.ElapsedMilliseconds,
+                EmbeddingModelUsed: "none",
+                UsedDenseVectors: false,
+                UsedFts5: false,
+                UsedGraphHops: false,
+                UsedReranker: false,
+                InferredScopes: Array.Empty<string>(),
+                CandidateCount: 0,
+                ReturnedCount: 0,
+                PseudonymizedCount: 0,
+                BlockedCount: 0));
+        }
+
         var now = DateTime.UtcNow;
         var inferredScopes = PrivacySensitivityClassifier.InferQueryScopes(query);
         var active = LoadActiveRecallableMemories(now, decryptAll: false);
@@ -235,7 +332,7 @@ public sealed partial class CanonicalMemoryManager
         if (active.Count == 0)
         {
             sw.Stop();
-            return (new List<CanonicalMemoryItem>(), new MemoryRecallTelemetry(
+            return (new List<(CanonicalMemoryItem Item, double Score)>(), new MemoryRecallTelemetry(
                 TotalMs: (int)sw.ElapsedMilliseconds,
                 EmbeddingModelUsed: _vectorIndex?.ActiveModelId ?? "none",
                 UsedDenseVectors: false,
@@ -251,13 +348,17 @@ public sealed partial class CanonicalMemoryManager
 
         if (string.IsNullOrWhiteSpace(query))
         {
-            var top = RankMemories(active, null, now).Take(maxItems).Select(r => r.Item).ToList();
+            var topScored = RankMemories(active, null, now)
+                .Take(maxItems)
+                .Select(r => (r.Item, r.Score))
+                .ToList();
+            var topItems = topScored.Select(x => x.Item).ToList();
             if (decryptSelected)
-                DecryptAllInPlace(top);
-            if (recordAccess && top.Count > 0)
-                _db.RecordMemoryAccess(top.Select(m => m.Id));
+                DecryptAllInPlace(topItems);
+            if (recordAccess && topItems.Count > 0)
+                _db.RecordMemoryAccess(topItems.Select(m => m.Id));
             sw.Stop();
-            return (top, new MemoryRecallTelemetry(
+            return (topScored, new MemoryRecallTelemetry(
                 TotalMs: (int)sw.ElapsedMilliseconds,
                 EmbeddingModelUsed: "none",
                 UsedDenseVectors: false,
@@ -266,7 +367,7 @@ public sealed partial class CanonicalMemoryManager
                 UsedReranker: false,
                 InferredScopes: inferredScopes,
                 CandidateCount: active.Count,
-                ReturnedCount: top.Count,
+                ReturnedCount: topItems.Count,
                 PseudonymizedCount: 0,
                 BlockedCount: 0));
         }
@@ -350,7 +451,7 @@ public sealed partial class CanonicalMemoryManager
         if (groundedIds.Count == 0)
         {
             sw.Stop();
-            return (new List<CanonicalMemoryItem>(), new MemoryRecallTelemetry(
+            return (new List<(CanonicalMemoryItem Item, double Score)>(), new MemoryRecallTelemetry(
                 TotalMs: (int)sw.ElapsedMilliseconds,
                 EmbeddingModelUsed: modelUsed,
                 UsedDenseVectors: usedVectors,
@@ -366,11 +467,14 @@ public sealed partial class CanonicalMemoryManager
 
         AddRrfRankings(tripartite.Where(r => groundedIds.Contains(r.Item.Id)).Take(20).Select(r => r.Item.Id), weight: 0.22);
 
+        // V9 Package 2: Cap directly grounded candidate pool at <=16 items (using SearchSummary for L2, zero bulk decrypt!)
         var orderedCandidates = rrfScores
             .Where(kv => groundedIds.Contains(kv.Key))
             .OrderByDescending(kv => kv.Value)
-            .Select(kv => byId[kv.Key])
-            .Take(Math.Max(maxItems * 2, 16))
+            .ThenByDescending(kv => byId[kv.Key].Importance)
+            .ThenBy(kv => kv.Key, StringComparer.Ordinal)
+            .Take(MmrCandidatePoolLimit)
+            .Select(kv => (Item: byId[kv.Key], Score: kv.Value))
             .ToList();
 
         // Optional Cross-Encoder Rerank (Qwen3-Reranker-0.6B when Ollama reranker is configured)
@@ -379,19 +483,18 @@ public sealed partial class CanonicalMemoryManager
         {
             try
             {
-                // For encrypted L2 items pass scrubbed SearchSummary to reranker to avoid unnecessary PII movement
                 var docs = orderedCandidates
-                    .Select(m => m.IsEncrypted && !string.IsNullOrWhiteSpace(m.SearchSummary) ? m.SearchSummary : m.Content)
+                    .Select(c => GetMmrSafeText(c.Item))
                     .ToList();
-                var reranked = await _reranker.RerankAsync(query, docs, maxItems, ct).ConfigureAwait(false);
+                var reranked = await _reranker.RerankAsync(query, docs, Math.Min(MmrCandidatePoolLimit, Math.Max(maxItems, 8)), ct).ConfigureAwait(false);
                 if (reranked is { Count: > 0 })
                 {
                     usedReranker = true;
-                    var reordered = new List<CanonicalMemoryItem>(reranked.Count);
-                    foreach (var (idx, _) in reranked.OrderByDescending(x => x.Score))
+                    var reordered = new List<(CanonicalMemoryItem Item, double Score)>(reranked.Count);
+                    foreach (var (idx, rScore) in reranked.OrderByDescending(x => x.Score))
                     {
                         if (idx >= 0 && idx < orderedCandidates.Count)
-                            reordered.Add(orderedCandidates[idx]);
+                            reordered.Add((orderedCandidates[idx].Item, rScore));
                     }
                     if (reordered.Count > 0)
                         orderedCandidates = reordered;
@@ -404,19 +507,26 @@ public sealed partial class CanonicalMemoryManager
         }
 
         var primaryCount = includeAssociativeHops ? Math.Max(1, maxItems - 2) : maxItems;
-        var selected = orderedCandidates.Take(primaryCount).ToList();
+        var selectedItems = applyMmr
+            ? SelectWithLexicalMmr(orderedCandidates, maxSelect: primaryCount, lambda: MemoryMmrLambda)
+            : orderedCandidates.Take(primaryCount).Select(c => c.Item).ToList();
 
-        var beforeHops = selected.Count;
-        if (includeAssociativeHops && selected.Count > 0 && selected.Count < maxItems)
-            ExpandAssociativeHops(selected, active, maxItems);
-        var usedGraphHops = selected.Count > beforeHops;
+        var beforeHops = selectedItems.Count;
+        if (includeAssociativeHops && selectedItems.Count > 0 && selectedItems.Count < maxItems)
+            ExpandAssociativeHops(selectedItems, active, maxItems, now);
+        var usedGraphHops = selectedItems.Count > beforeHops;
 
         // V8 JIT Top-K Decryption: decrypt ONLY the final returned Top-K items (or defer to destination gate)!
         if (decryptSelected)
-            DecryptAllInPlace(selected);
+            DecryptAllInPlace(selectedItems);
 
-        if (recordAccess && selected.Count > 0)
-            _db.RecordMemoryAccess(selected.Select(m => m.Id));
+        if (recordAccess && selectedItems.Count > 0)
+            _db.RecordMemoryAccess(selectedItems.Select(m => m.Id));
+
+        var scoreById = orderedCandidates.ToDictionary(c => c.Item.Id, c => c.Score, StringComparer.Ordinal);
+        var finalScored = selectedItems
+            .Select(item => (item, scoreById.TryGetValue(item.Id, out var sc) ? sc : 0.01))
+            .ToList();
 
         sw.Stop();
         var telemetry = new MemoryRecallTelemetry(
@@ -428,63 +538,243 @@ public sealed partial class CanonicalMemoryManager
             UsedReranker: usedReranker,
             InferredScopes: inferredScopes,
             CandidateCount: active.Count,
-            ReturnedCount: selected.Count,
+            ReturnedCount: finalScored.Count,
             PseudonymizedCount: 0,
             BlockedCount: 0);
 
-        return (selected, telemetry);
+        return (finalScored, telemetry);
     }
 
     /// <summary>
-    /// End-to-end Contextual Integrity + Option B prompt builder for a single turn.
-    /// Recalls via 4-way hybrid RRF, evaluates egress rules per destination BEFORE decrypting L2
-    /// or recording access counts, pseudonymizes L2 items for Cloud LLM / Antigravity
-    /// (returning the PseudonymMap for local UI restoration), and strictly blocks L1/L2/L3 for
-    /// Work PC / Feishu / External MCP.
+    /// V9 End-to-End Contextual Integrity + Privacy-Safe Lexical MMR + Live Revocable Scene Member
+    /// Resolution + Single Post-Pseudonymization Evidence Token Budget (&lt;=600 normal / &lt;=384 tight, &lt;=6 refs).
+    /// Suppresses passive access_count writes on incognito or tainted turns.
     /// </summary>
     public async Task<PreparedMemoryPromptBlock> PreparePromptBlockAsync(
         string? query,
         MemoryEgressDestination destination,
         bool isWorkMode = false,
-        int maxItems = 10,
-        CancellationToken ct = default)
+        int maxItems = DefaultEvidenceRefCap,
+        CancellationToken ct = default,
+        bool isIncognito = false,
+        bool isTainted = false,
+        int? maxTokenBudget = null)
     {
+        if (IsTrivialGreetingOrAck(query))
+        {
+            return new PreparedMemoryPromptBlock(
+                PromptMarkdown: "",
+                PseudonymMap: new PseudonymMap(),
+                IncludedMemories: Array.Empty<CanonicalMemoryItem>(),
+                PseudonymizedCount: 0,
+                BlockedCount: 0,
+                Telemetry: new MemoryRecallTelemetry(
+                    TotalMs: 0,
+                    EmbeddingModelUsed: "none",
+                    UsedDenseVectors: false,
+                    UsedFts5: false,
+                    UsedGraphHops: false,
+                    UsedReranker: false,
+                    InferredScopes: Array.Empty<string>(),
+                    CandidateCount: 0,
+                    ReturnedCount: 0,
+                    PseudonymizedCount: 0,
+                    BlockedCount: 0));
+        }
+
+        var now = DateTime.UtcNow;
+        var effectiveMaxRefs = Math.Clamp(maxItems, 1, DefaultEvidenceRefCap);
+        var effectiveTokenBudget = maxTokenBudget.HasValue
+            ? Math.Clamp(maxTokenBudget.Value, 128, ContextualIntegrityGate.DefaultMaxEvidenceTokens)
+            : ContextualIntegrityGate.DefaultMaxEvidenceTokens;
         var queryScopes = PrivacySensitivityClassifier.InferQueryScopes(query);
-        var (recalled, telemetry) = await RecallForContextAsync(
+
+        // 1. Recall <=16 directly grounded candidates BEFORE L2 decryption & BEFORE MMR
+        var (groundedPool, telemetry) = await RecallScoredCandidatesAsync(
             query,
-            maxItems: Math.Max(maxItems * 2, 16),
-            includeAssociativeHops: true,
+            maxItems: MmrCandidatePoolLimit,
+            includeAssociativeHops: false,
+            applyMmr: false,
             recordAccess: false,
             ct: ct,
             decryptSelected: false).ConfigureAwait(false);
 
-        // CRAG Abstention Consistency: when recall returns zero grounded hits, do NOT dump scenes either!
-        var scenes = recalled.Count > 0 ? _db.ListMemoryScenes() : null;
+        // 2. Apply ContextualIntegrityGate BEFORE MMR so blocked rows never steal diversity slots or decrypt L2!
+        var eligibleScored = new List<(CanonicalMemoryItem Item, double Score)>(groundedPool.Count);
+        var preBlockedCount = 0;
+        foreach (var cand in groundedPool)
+        {
+            var dec = ContextualIntegrityGate.Evaluate(cand.Item, destination, queryScopes, isWorkMode);
+            if (dec.Action == EgressDecisionKind.Block)
+                preBlockedCount++;
+            else
+                eligibleScored.Add(cand);
+        }
+
+        // 3. Privacy-safe lexical MMR (lambda=0.72 over <=16 eligible grounded candidates, zero bulk L2 decrypt!)
+        var mmrFull = eligibleScored.Count > 0
+            ? SelectWithLexicalMmr(eligibleScored, maxSelect: effectiveMaxRefs, lambda: MemoryMmrLambda)
+            : new List<CanonicalMemoryItem>();
+        var primaryCap = effectiveMaxRefs > 1 && mmrFull.Count >= effectiveMaxRefs
+            ? effectiveMaxRefs - 1
+            : effectiveMaxRefs;
+        var selected = mmrFull.Take(primaryCap).ToList();
+
+        // 4. Hardened 1-hop associative expansion (strictly related_entity, live active/eligible, never L2!)
+        var usedGraphHops = false;
+        if (selected.Count > 0 && selected.Count < effectiveMaxRefs)
+        {
+            var beforeHops = selected.Count;
+            var activeForHops = LoadActiveRecallableMemories(now, decryptAll: false);
+            ExpandAssociativeHops(
+                selected,
+                activeForHops,
+                effectiveMaxRefs,
+                now,
+                m => ContextualIntegrityGate.Evaluate(m, destination, queryScopes, isWorkMode).Action != EgressDecisionKind.Block);
+            usedGraphHops = selected.Count > beforeHops;
+        }
+
+        // 5. V9 Package 3: Live revocable memory_scenes member resolution!
+        //    Ignore stale cached summary_markdown prose; resolve source_memory_ids_json LIVE from memory_items
+        //    through ContextualIntegrityGate ONLY on explicit recap or exact non-"general" matched scope (<=2 extra members).
+        var isRecap = IsExplicitRecapIntent(query);
+        if ((selected.Count > 0 || isRecap) && selected.Count < effectiveMaxRefs &&
+            destination is not (MemoryEgressDestination.WorkFeishu or MemoryEgressDestination.ExternalMcp))
+        {
+            AppendLiveSceneMembers(
+                selected,
+                queryScopes,
+                destination,
+                isWorkMode,
+                isRecap,
+                now,
+                maxExtraMembers: Math.Min(2, effectiveMaxRefs - selected.Count));
+        }
+
+        // Backfill any unused reserved slot with remaining MMR-selected items up to effectiveMaxRefs
+        if (selected.Count < effectiveMaxRefs && mmrFull.Count > primaryCap)
+        {
+            var seenSelected = new HashSet<string>(selected.Select(m => m.Id), StringComparer.Ordinal);
+            foreach (var extra in mmrFull.Skip(primaryCap))
+            {
+                if (selected.Count >= effectiveMaxRefs)
+                    break;
+                if (seenSelected.Add(extra.Id))
+                    selected.Add(extra);
+            }
+        }
+
+        var adjustedTelemetry = telemetry with { UsedGraphHops = usedGraphHops };
+
+        // 6. Render strictly through ContextualIntegrityGate with ONE measured post-pseudonymization token budget
+        //    (scenes: null because scene members were resolved LIVE above — zero stale cached prose!)
         var block = ContextualIntegrityGate.FormatForDestination(
-            items: recalled.Take(maxItems + 4).ToList(),
+            items: selected,
             destination: destination,
             crypto: _crypto,
             queryScopes: queryScopes,
             isWorkMode: isWorkMode,
-            scenes: scenes,
-            telemetry: telemetry);
+            scenes: null,
+            telemetry: adjustedTelemetry,
+            maxTokenBudget: effectiveTokenBudget,
+            maxRefs: effectiveMaxRefs,
+            preBlockedCount: preBlockedCount);
 
-        if (block.IncludedMemories.Count > maxItems)
-        {
-            block = ContextualIntegrityGate.FormatForDestination(
-                items: block.IncludedMemories.Take(maxItems).ToList(),
-                destination: destination,
-                crypto: _crypto,
-                queryScopes: queryScopes,
-                isWorkMode: isWorkMode,
-                scenes: scenes,
-                telemetry: telemetry);
-        }
-
-        if (block.IncludedMemories.Count > 0)
+        // 7. V9 Package 2: Suppress passive access_count updates on incognito or tainted turns!
+        if (!isIncognito && !isTainted && block.IncludedMemories.Count > 0)
             _db.RecordMemoryAccess(block.IncludedMemories.Select(m => m.Id));
 
         return block;
+    }
+
+    private void AppendLiveSceneMembers(
+        List<CanonicalMemoryItem> selected,
+        IReadOnlyList<string> queryScopes,
+        MemoryEgressDestination destination,
+        bool isWorkMode,
+        bool isRecap,
+        DateTime nowUtc,
+        int maxExtraMembers)
+    {
+        if (maxExtraMembers <= 0)
+            return;
+
+        var specificQueryScopes = queryScopes
+            .Where(s => !string.IsNullOrWhiteSpace(s) && !string.Equals(s, "general", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        // Never match on unsolicited "general" wildcard unless user explicitly requested a recap!
+        if (!isRecap && specificQueryScopes.Count == 0)
+            return;
+
+        var scenes = _db.ListMemoryScenes();
+        if (scenes.Count == 0)
+            return;
+
+        var selectedIds = new HashSet<string>(selected.Select(m => m.Id), StringComparer.Ordinal);
+        var addedExtra = 0;
+
+        foreach (var scene in scenes)
+        {
+            if (addedExtra >= maxExtraMembers)
+                break;
+
+            var maxTier = MemorySensitivityHelper.Parse(scene.MaxSensitivityTier);
+            if (maxTier == MemorySensitivityTier.L3_VaultSecret)
+                continue;
+            if (isWorkMode && maxTier >= MemorySensitivityTier.L1_PersonalPreference &&
+                !string.Equals(scene.ScopeTag, "work", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            bool scopeMatched;
+            if (specificQueryScopes.Count > 0)
+            {
+                scopeMatched = !string.Equals(scene.ScopeTag, "general", StringComparison.OrdinalIgnoreCase)
+                    && specificQueryScopes.Contains(scene.ScopeTag, StringComparer.OrdinalIgnoreCase);
+            }
+            else
+            {
+                // Explicit recap without narrow scope: only non-L2 scenes
+                scopeMatched = isRecap && maxTier < MemorySensitivityTier.L2_SensitivePrivate;
+            }
+
+            if (!scopeMatched)
+                continue;
+
+            List<string>? memberIds;
+            try
+            {
+                memberIds = JsonSerializer.Deserialize<List<string>>(scene.SourceMemoryIdsJson);
+            }
+            catch
+            {
+                continue;
+            }
+            if (memberIds == null || memberIds.Count == 0)
+                continue;
+
+            foreach (var memberId in memberIds)
+            {
+                if (addedExtra >= maxExtraMembers)
+                    break;
+                if (string.IsNullOrWhiteSpace(memberId) || selectedIds.Contains(memberId))
+                    continue;
+
+                // Resolve LIVE from memory_items and enforce live validity + ContextualIntegrityGate!
+                var liveRow = _db.GetMemoryItem(memberId);
+                if (liveRow == null || !AssistantDatabase.IsMemoryEligibleAt(liveRow, nowUtc))
+                    continue;
+                if (ContextualIntegrityGate.Evaluate(liveRow, destination, queryScopes, isWorkMode).Action == EgressDecisionKind.Block)
+                    continue;
+
+                selected.Add(liveRow);
+                selectedIds.Add(liveRow.Id);
+                addedExtra++;
+            }
+        }
     }
 
     public void RecordCitedUsage(IEnumerable<string> memoryIds, DateTime? nowUtcOverride = null)
@@ -594,6 +884,14 @@ public sealed partial class CanonicalMemoryManager
                     secretContent: safeContent);
             }
             _db.AppendAudit("memory", "l3_vault_redirect", "isolated", "L3 secret isolated from memory_items & vector index.");
+            return null;
+        }
+
+        // V9 Package 1 Security Closure: Fail-closed for L2 when encryption service is unavailable —
+        // NEVER persist raw L2 plaintext into memory_items!
+        if (classification.Tier == MemorySensitivityTier.L2_SensitivePrivate && _crypto == null)
+        {
+            _db.AppendAudit("memory", "add_l2_no_crypto", "blocked", $"tier={tierCode} category={category}");
             return null;
         }
 
@@ -1214,6 +1512,14 @@ public sealed partial class CanonicalMemoryManager
         if (classification.Tier == MemorySensitivityTier.L3_VaultSecret)
             return null;
 
+        // V9 Package 1 Security Closure: Fail-closed for L2 proposals when encryption service is unavailable —
+        // NEVER persist raw L2 plaintext into pending_memory_proposals!
+        if (classification.Tier == MemorySensitivityTier.L2_SensitivePrivate && _crypto == null)
+        {
+            _db.AppendAudit("memory", "proposal_l2_no_crypto", "blocked", $"kind={proposalKind} tier=L2");
+            return null;
+        }
+
         var contentHash = MemoryCryptoService.ComputeNormalizedContentHash(safeContent);
 
         // Respect prevent_relearn tombstones before proposing again!
@@ -1620,12 +1926,153 @@ public sealed partial class CanonicalMemoryManager
     private List<CanonicalMemoryItem> LoadActiveRecallableMemories(DateTime nowUtc, bool decryptAll = false)
     {
         var active = _db.ListMemoryItems("active", null)
-            .Where(m => !m.ExpiresAtUtc.HasValue || m.ExpiresAtUtc.Value > nowUtc)
-            .Where(m => !string.Equals(m.SensitivityTier, "L3", StringComparison.OrdinalIgnoreCase))
+            .Where(m => AssistantDatabase.IsMemoryEligibleAt(m, nowUtc))
             .ToList();
         if (decryptAll)
             DecryptAllInPlace(active);
         return active;
+    }
+
+    /// <summary>
+    /// Returns the privacy-safe lexical representation of a memory item for MMR/reranking:
+    /// strictly SearchSummary for encrypted/L2 rows (ZERO bulk L2 decryption!), Content for plaintext L0/L1.
+    /// </summary>
+    internal static string GetMmrSafeText(CanonicalMemoryItem item)
+    {
+        var tier = MemorySensitivityHelper.Parse(item.SensitivityTier);
+        if (item.IsEncrypted || tier >= MemorySensitivityTier.L2_SensitivePrivate ||
+            string.Equals(item.Content, MemoryCryptoService.EncryptedDiskPlaceholder, StringComparison.Ordinal))
+        {
+            return item.SearchSummary ?? "";
+        }
+        return item.Content ?? "";
+    }
+
+    /// <summary>
+    /// V9 Package 2 Privacy-Safe Lexical MMR Diversity Selector:
+    /// Operates over &lt;=16 directly grounded candidates using scrubbed SearchSummary for L2 (zero bulk decryption)
+    /// with lambda=0.72, protecting opposite-polarity and distinct date/number constraints from redundant suppression.
+    /// </summary>
+    internal static List<CanonicalMemoryItem> SelectWithLexicalMmr(
+        IReadOnlyList<(CanonicalMemoryItem Item, double Score)> candidates,
+        int maxSelect = DefaultEvidenceRefCap,
+        double lambda = MemoryMmrLambda)
+    {
+        if (candidates == null || candidates.Count == 0)
+            return new List<CanonicalMemoryItem>();
+
+        var poolCount = Math.Min(candidates.Count, MmrCandidatePoolLimit);
+        var k = Math.Clamp(maxSelect, 1, poolCount);
+        if (poolCount <= 1)
+            return new List<CanonicalMemoryItem> { candidates[0].Item };
+
+        var maxScore = 0.0;
+        for (var i = 0; i < poolCount; i++)
+        {
+            var sc = candidates[i].Score;
+            if (sc > maxScore)
+                maxScore = sc;
+        }
+
+        var features = new (HashSet<string> Tokens, HashSet<string> DatesNums, int Polarity, double NormRel)[poolCount];
+        for (var i = 0; i < poolCount; i++)
+        {
+            var (item, rawScore) = candidates[i];
+            var safeText = GetMmrSafeText(item);
+            var tokens = TokenizeForSimilarity(safeText);
+            var datesNums = ExtractDatesAndNumbers(safeText);
+            var polarity = item.Polarity < 0 || LocalSemanticHashEmbedder.DetectTextPolarity(safeText) < 0 ? -1 : 1;
+            var normRel = maxScore > 1e-9
+                ? Math.Clamp(rawScore / maxScore, 0.0, 1.0)
+                : 1.0 / (1.0 + (0.04 * i));
+            features[i] = (tokens, datesNums, polarity, normRel);
+        }
+
+        var selectedIndices = new List<int>(k);
+        var chosen = new bool[poolCount];
+
+        for (var pick = 0; pick < k; pick++)
+        {
+            var bestIdx = -1;
+            var bestMmr = double.NegativeInfinity;
+
+            for (var i = 0; i < poolCount; i++)
+            {
+                if (chosen[i])
+                    continue;
+
+                double mmr;
+                if (selectedIndices.Count == 0)
+                {
+                    mmr = features[i].NormRel;
+                }
+                else
+                {
+                    var maxSim = 0.0;
+                    foreach (var s in selectedIndices)
+                    {
+                        var sim = ComputeMmrRedundancy(features[i], features[s]);
+                        if (sim > maxSim)
+                            maxSim = sim;
+                    }
+                    mmr = (lambda * features[i].NormRel) - ((1.0 - lambda) * maxSim);
+                }
+
+                if (bestIdx < 0 || mmr > bestMmr + 1e-9)
+                {
+                    bestMmr = mmr;
+                    bestIdx = i;
+                }
+            }
+
+            if (bestIdx < 0)
+                break;
+
+            chosen[bestIdx] = true;
+            selectedIndices.Add(bestIdx);
+        }
+
+        return selectedIndices.Select(idx => candidates[idx].Item).ToList();
+    }
+
+    private static double ComputeMmrRedundancy(
+        (HashSet<string> Tokens, HashSet<string> DatesNums, int Polarity, double NormRel) cand,
+        (HashSet<string> Tokens, HashSet<string> DatesNums, int Polarity, double NormRel) sel)
+    {
+        if (cand.Tokens.Count == 0 || sel.Tokens.Count == 0)
+            return 0.0;
+
+        var inter = 0;
+        foreach (var t in cand.Tokens)
+        {
+            if (sel.Tokens.Contains(t))
+                inter++;
+        }
+        var union = cand.Tokens.Count + sel.Tokens.Count - inter;
+        var sim = union == 0 ? 0.0 : (double)inter / union;
+
+        // Protect opposite-polarity constraints (e.g. likes X vs avoids/allergic to X)
+        if (cand.Polarity != sel.Polarity)
+            sim *= 0.15;
+
+        // Protect distinct dates/numbers/quantities across similar templates
+        if (cand.DatesNums.Count > 0 && cand.DatesNums.Any(n => !sel.DatesNums.Contains(n)))
+            sim *= 0.45;
+
+        return sim;
+    }
+
+    private static HashSet<string> ExtractDatesAndNumbers(string text)
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(text))
+            return set;
+        foreach (Match m in DateOrNumberTokenRegex().Matches(text))
+        {
+            if (!string.IsNullOrWhiteSpace(m.Value))
+                set.Add(m.Value.Trim());
+        }
+        return set;
     }
 
     private void DecryptAllInPlace(List<CanonicalMemoryItem> items)
@@ -1679,28 +2126,43 @@ public sealed partial class CanonicalMemoryManager
         UpdatedAtUtc = disk.UpdatedAtUtc
     };
 
-    private void ExpandAssociativeHops(List<CanonicalMemoryItem> selected, List<CanonicalMemoryItem> active, int maxItems)
+    private void ExpandAssociativeHops(
+        List<CanonicalMemoryItem> selected,
+        List<CanonicalMemoryItem> active,
+        int maxItems,
+        DateTime nowUtc,
+        Func<CanonicalMemoryItem, bool>? eligibilityPredicate = null)
     {
         var byId = active.ToDictionary(m => m.Id, StringComparer.Ordinal);
         var selectedIds = new HashSet<string>(selected.Select(m => m.Id), StringComparer.Ordinal);
         var candidates = new Dictionary<string, double>(StringComparer.Ordinal);
 
+        static bool IsL2OrHigher(CanonicalMemoryItem m)
+            => m.IsEncrypted || MemorySensitivityHelper.Parse(m.SensitivityTier) >= MemorySensitivityTier.L2_SensitivePrivate;
+
         foreach (var seed in selected.Take(4))
         {
+            // V9 Package 2: NEVER traverse associative hops from L2/L3 nodes!
+            if (IsL2OrHigher(seed))
+                continue;
+
             var seedLinks = _db.ListMemoryLinksFor(seed.Id);
             var seedDegreeNorm = Math.Sqrt(Math.Max(1, seedLinks.Count));
 
-            foreach (var link in seedLinks)
+            foreach (var link in seedLinks.Take(16))
             {
-                // V8 Graph Safety: NEVER traverse supersedes / contradicts edges back into recall
-                if (string.Equals(link.RelationType, "supersedes", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(link.RelationType, "contradicts", StringComparison.OrdinalIgnoreCase))
-                {
+                // V9 Hardened 1-Hop Graph: allowlist strictly `related_entity` relation only!
+                if (!string.Equals(link.RelationType, "related_entity", StringComparison.OrdinalIgnoreCase))
                     continue;
-                }
 
                 var neighborId = link.SourceMemoryId == seed.Id ? link.TargetMemoryId : link.SourceMemoryId;
-                if (selectedIds.Contains(neighborId) || !byId.ContainsKey(neighborId))
+                if (selectedIds.Contains(neighborId) || !byId.TryGetValue(neighborId, out var neighbor))
+                    continue;
+
+                // Verify live active/eligible endpoint AND never traverse into L2/L3 nodes!
+                if (IsL2OrHigher(neighbor) || !AssistantDatabase.IsMemoryEligibleAt(neighbor, nowUtc))
+                    continue;
+                if (eligibilityPredicate != null && !eligibilityPredicate(neighbor))
                     continue;
 
                 // Inverse-degree PPR hub damping so high-degree hub nodes don't flood recall
@@ -1710,7 +2172,7 @@ public sealed partial class CanonicalMemoryManager
             }
         }
 
-        foreach (var pair in candidates.OrderByDescending(kv => kv.Value))
+        foreach (var pair in candidates.OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key, StringComparer.Ordinal))
         {
             if (selected.Count >= maxItems)
                 break;
@@ -2051,4 +2513,9 @@ public sealed partial class CanonicalMemoryManager
 
     [GeneratedRegex(@"\s+", RegexOptions.Compiled)]
     private static partial Regex WhitespaceRegex();
+
+    [GeneratedRegex(
+        @"\d{4}[-/年]\d{1,2}(?:[-/月]\d{1,2}日?)?|\d{1,2}月\d{1,2}[日号]|\d{1,2}:\d{2}|(?<![A-Za-z])\d{1,12}(?:\.\d{1,4})?(?:%|元|万|千|k|m|mg|ml|kg|km|天|周|月|年|小时|分钟)?(?![A-Za-z])",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    private static partial Regex DateOrNumberTokenRegex();
 }

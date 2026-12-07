@@ -6,6 +6,7 @@ import os
 from typing import Any
 from urllib.parse import urlsplit
 
+from langchain_core.messages import SystemMessage
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.prebuilt import create_react_agent
@@ -147,28 +148,60 @@ def create_incognito_agent(agent: Any) -> Any:
     return None
 
 
+def _make_dynamic_prompt(settings: Settings) -> Any:
+    """Build a per-turn LangGraph prompt callable honoring live incognito/work_mode/profile.
+
+    Evaluating ``build_system_prompt`` dynamically per turn guarantees persistent
+    ``user_block`` is NEVER baked into a shared compiled graph and leaked across
+    ``/incognito`` or Work Mode requests.
+    """
+
+    def _prompt_for_state(state: dict[str, Any]) -> list[Any]:
+        raw_ctx = state.get("context") if isinstance(state, dict) else None
+        prompt_ctx: dict[str, Any] = dict(raw_ctx) if isinstance(raw_ctx, dict) else {}
+        if "execution_profile" not in prompt_ctx:
+            prompt_ctx["execution_profile"] = getattr(settings, "execution_profile", "hybrid")
+        if getattr(settings, "work_mode", False) and not prompt_ctx.get("is_work_mode"):
+            prompt_ctx["is_work_mode"] = True
+        system_prompt = build_system_prompt(prompt_ctx)
+        messages = list(state.get("messages", [])) if isinstance(state, dict) else []
+        return [SystemMessage(content=system_prompt), *messages]
+
+    return _prompt_for_state
+
+
 async def create_aemeath_agent(settings: Settings) -> Any:
     """Create and return a fully configured LangGraph ReAct agent."""
-    from aemeath_agent.tools import get_all_tools
+    from aemeath_agent.tools import (
+        REMOTE_EGRESS_TOOL_NAMES,
+        get_all_tools,
+        is_local_only_profile,
+    )
 
     _export_provider_env(settings)
     model, effective_provider, llm_base_url = _build_model(settings)
+    local_only = is_local_only_profile(settings)
     logger.info(
-        "Creating agent [provider=%s model=%s base_url=%s]",
+        "Creating agent [provider=%s model=%s base_url=%s local_only=%s]",
         effective_provider,
         model if isinstance(model, str) else type(model).__name__,
         llm_base_url or "<default>",
+        local_only,
     )
 
     checkpointer = await create_checkpointer(settings.agent_db_path)
     store = get_memory_store()
     tools = get_all_tools(settings)
-    system_prompt = build_system_prompt()
+    if local_only:
+        tools = [
+            t for t in tools if getattr(t, "name", "") not in REMOTE_EGRESS_TOOL_NAMES
+        ]
+    dynamic_prompt = _make_dynamic_prompt(settings)
 
     agent = create_react_agent(
         model,
         tools=tools,
-        prompt=system_prompt,
+        prompt=dynamic_prompt,
         checkpointer=checkpointer,
         store=store,
     )
@@ -176,6 +209,7 @@ async def create_aemeath_agent(settings: Settings) -> Any:
         agent._aemeath_provider = effective_provider
         agent._aemeath_llm_base_url = llm_base_url
         agent._aemeath_checkpoint_db_path = settings.agent_db_path
+        agent._aemeath_execution_profile = getattr(settings, "execution_profile", "hybrid")
     except (AttributeError, TypeError):
         pass
 
