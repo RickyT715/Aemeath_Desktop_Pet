@@ -112,7 +112,8 @@ public partial class QuickInputWindow : Window
                 Content = input,
                 LlmSafeContent = ContextWindowManager.ScrubTextForCloudHistory(input, isWorkMode),
                 ProviderLabel = "QuickInput",
-                IsIncognito = turnIsIncognito
+                IsIncognito = turnIsIncognito,
+                EvidenceTainted = ContextWindowManager.ContainsUntrustedSourceMarker(input)
             });
 
             QuickResultText.Text = "";
@@ -149,7 +150,8 @@ public partial class QuickInputWindow : Window
                 ProviderLabel = resp.HandledLocally ? "Local" : "AI",
                 LatencyMs = Math.Max(1, (int)sw.ElapsedMilliseconds),
                 CitationsJson = JsonSerializer.Serialize(resp.Citations),
-                IsIncognito = replyIsIncognito
+                IsIncognito = replyIsIncognito,
+                EvidenceTainted = resp.ContextWasTainted
             });
 
             QuickCommandBox.Clear();

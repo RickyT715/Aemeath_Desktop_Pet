@@ -42,6 +42,12 @@ public sealed record ExpandedChunkResult(
 /// </summary>
 public sealed partial class LocalKnowledgeService : IDisposable
 {
+    public const int MaxExpandLinesPerRead = 24;
+    public const int MaxExpandReturnedChars = 2400;
+    public const long MaxExpandSourceFileBytes = 256 * 1024; // 256 KiB cap for kb.expand_lines
+    public const double KnowledgeMmrLambda = 0.75;
+    public const int KnowledgeMmrPoolLimit = 16;
+
     private const long MaxTextFileSizeBytes = 1024 * 1024; // 1 MB for plain text/code
     private const long MaxBinaryDocSizeBytes = 10 * 1024 * 1024; // 10 MB for PDF/Office docs
     private const int MaxExtractedDocChars = 400_000;
@@ -233,14 +239,14 @@ public sealed partial class LocalKnowledgeService : IDisposable
         // Stage 4: Confidence Early-Exit Gate + Qwen3-Reranker-0.6B (bounded latency & RAM slot)
         var usedReranker = false;
         var earlyExitSkipped = false;
-        List<KnowledgeSearchHit> finalHits;
+        List<KnowledgeSearchHit> preMmrHits;
 
         if (_reranker is { IsConfigured: true } && rrfCandidates.Count > 1)
         {
             if (LocalRagResourceGovernor.ShouldEarlyExitRerank(rrfCandidates, query))
             {
                 earlyExitSkipped = true;
-                finalHits = rrfCandidates.Take(clampedLimit).ToList();
+                preMmrHits = rrfCandidates;
             }
             else
             {
@@ -250,28 +256,30 @@ public sealed partial class LocalKnowledgeService : IDisposable
 
                 List<(int Index, double Score)>? reranked = _governor != null
                     ? await _governor.RunWithSlotAsync(
-                        () => _reranker.RerankAsync(query, docTexts, clampedLimit, ct),
+                        () => _reranker.RerankAsync(query, docTexts, Math.Max(clampedLimit * 2, KnowledgeMmrPoolLimit), ct),
                         ct).ConfigureAwait(false)
-                    : await _reranker.RerankAsync(query, docTexts, clampedLimit, ct).ConfigureAwait(false);
+                    : await _reranker.RerankAsync(query, docTexts, Math.Max(clampedLimit * 2, KnowledgeMmrPoolLimit), ct).ConfigureAwait(false);
 
                 if (reranked is { Count: > 0 })
                 {
                     usedReranker = true;
-                    finalHits = reranked
-                        .Take(clampedLimit)
+                    preMmrHits = reranked
                         .Select(r => rrfCandidates[r.Index] with { Score = r.Score })
                         .ToList();
                 }
                 else
                 {
-                    finalHits = rrfCandidates.Take(clampedLimit).ToList();
+                    preMmrHits = rrfCandidates;
                 }
             }
         }
         else
         {
-            finalHits = rrfCandidates.Take(clampedLimit).ToList();
+            preMmrHits = rrfCandidates;
         }
+
+        // V9 Package 2: Overlapping line-range coalescing on same doc + lexical MMR diversity (lambda=0.75)
+        var finalHits = SelectKnowledgeHitsWithMmr(preMmrHits, clampedLimit, KnowledgeMmrLambda);
 
         sw.Stop();
         LastTelemetry = new RagRetrievalTelemetry(
@@ -284,11 +292,14 @@ public sealed partial class LocalKnowledgeService : IDisposable
             CandidateCount: rrfCandidates.Count,
             ReturnedCount: finalHits.Count);
 
+        // V9 Package 1 Security Closure: Omit raw user query prefixes from audit_log (log hit count, scope, latency only!)
+        var inferredScopes = PrivacySensitivityClassifier.InferQueryScopes(query);
+        var scopeLabel = inferredScopes.Count > 0 ? string.Join(",", inferredScopes) : "general";
         _db.AppendAudit(
             "knowledge",
             "search",
             "completed",
-            $"query='{Truncate(query, 48)}' hits={finalHits.Count} ({LastTelemetry.SummaryLabel})");
+            $"hits={finalHits.Count} scope={scopeLabel} latency_ms={LastTelemetry.TotalMs} ({LastTelemetry.SummaryLabel})");
         return finalHits;
     }
 
@@ -379,8 +390,10 @@ public sealed partial class LocalKnowledgeService : IDisposable
             : $"[Doc: {relativePath} | Lines {startLine}-{endLine} | {sectionBreadcrumb}]\n{content}";
 
     /// <summary>
-    /// RAG v4 ReadAgent-style line expansion (`kb.expand_lines`): safely expands a retrieved
-    /// chunk range by `padLines` above and below inside an indexed allowlisted document.
+    /// V9 Package 4 Hardened ReadAgent-style line expansion (`kb.expand_lines`):
+    /// Enforces &lt;=24 lines per read, &lt;=2,400 returned chars, &lt;=256 KiB source file cap,
+    /// live allowlisted root/ignore/symlink check, `content_hash` staleness check against indexed version,
+    /// and whole-doc secret redaction BEFORE line slicing across LF, CRLF, and lone-CR!
     /// </summary>
     public ExpandedChunkResult? ExpandChunkContext(
         string docId,
@@ -391,11 +404,11 @@ public sealed partial class LocalKnowledgeService : IDisposable
         if (string.IsNullOrWhiteSpace(docId))
             return null;
 
-        var doc = _db.GetKnowledgeDocument(docId);
+        var doc = _db.GetKnowledgeDocumentWithHash(docId);
         if (doc == null)
             return null;
 
-        var (resolvedId, rootId, relPath, fullPath, _) = doc.Value;
+        var (resolvedId, rootId, relPath, fullPath, _, indexedContentHash) = doc.Value;
         var root = _db.ListKnowledgeRoots().FirstOrDefault(r => string.Equals(r.Id, rootId, StringComparison.Ordinal));
         if (root == null)
             return null;
@@ -408,17 +421,26 @@ public sealed partial class LocalKnowledgeService : IDisposable
             if (!canonicalFull.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase))
                 return null;
 
-            // V8.1 P0-09: verify root + every intermediate directory + target file has NO ReparsePoint
-            // and re-apply current `.aemeathignore` rules & IgnoredDirectoryNames!
+            // V8.1 P0-09 + V9 Package 4: verify root + every intermediate directory + target file has NO ReparsePoint,
+            // enforce <=256 KiB source file cap, allowlisted extension, and live `.aemeathignore` rules!
             if (HasAnyReparsePointUnderRoot(canonicalRoot, canonicalFull))
                 return null;
 
             var fi = new FileInfo(canonicalFull);
             if (!fi.Exists || fi.Attributes.HasFlag(FileAttributes.ReparsePoint))
                 return null;
+            if (fi.Length <= 0 || fi.Length > MaxExpandSourceFileBytes)
+            {
+                _db.AppendAudit("knowledge", "expand_lines_oversize_rejected", "blocked", $"doc_id={resolvedId} bytes={fi.Length}");
+                return null;
+            }
 
             var fileName = Path.GetFileName(canonicalFull);
             if (string.Equals(fileName, ".aemeathignore", StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            var ext = Path.GetExtension(canonicalFull);
+            if (!SupportedExtensions.Contains(ext))
                 return null;
 
             var ignoreRules = LoadAemeathIgnoreRules(canonicalRoot);
@@ -426,23 +448,64 @@ public sealed partial class LocalKnowledgeService : IDisposable
             if (IsPathOrAncestorIgnored(normalizedRel, fileName, ignoreRules))
                 return null;
 
-            var ext = Path.GetExtension(canonicalFull);
             var rawText = ExtractDocumentText(canonicalFull, ext);
             if (string.IsNullOrEmpty(rawText))
                 return null;
 
-            // V8.1 P0-09 & V8.1.1 Round 12 NEW-3: ALWAYS redact sensitive values BEFORE splitting lines
-            // (handling LF, CRLF, and lone CR line breaks!) & computing heading breadcrumbs!
+            if (rawText.Length > MaxExtractedDocChars)
+                rawText = rawText[..MaxExtractedDocChars];
+
+            // V9 Package 4: Verify content_hash matches indexed version (fail-closed on stale/modified files!)
+            var liveHash = ComputeSha256(IndexerContentHashVersion + rawText);
+            if (string.IsNullOrWhiteSpace(indexedContentHash) ||
+                !string.Equals(liveHash, indexedContentHash, StringComparison.Ordinal))
+            {
+                _db.AppendAudit("knowledge", "expand_lines_stale_rejected", "blocked", $"doc_id={resolvedId}");
+                return null;
+            }
+
+            // V8.1 P0-09 & V8.1.1 Round 12 NEW-3 & V9 Package 4: ALWAYS redact whole-document secrets
+            // BEFORE splitting lines (handling LF, CRLF, and lone CR!) & computing heading breadcrumbs!
             var (redactedDoc, _) = ContextCaptureService.RedactSensitiveText(rawText);
             var lines = redactedDoc.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').Split('\n');
             if (lines.Length == 0)
                 return null;
 
-            var safePad = Math.Clamp(padLines, 0, 100);
-            var clampedStart = Math.Clamp(Math.Min(startLine, endLine) - safePad, 1, lines.Length);
-            var clampedEnd = Math.Clamp(Math.Max(startLine, endLine) + safePad, clampedStart, lines.Length);
+            // V9 Package 4: Strictly bound slice to <=24 lines and <=2,400 returned chars
+            var safePad = Math.Clamp(padLines, 0, MaxExpandLinesPerRead);
+            var reqStart = Math.Min(startLine, endLine);
+            var reqEnd = Math.Max(startLine, endLine);
+            var clampedStart = Math.Clamp(reqStart - safePad, 1, lines.Length);
+            var clampedEnd = Math.Clamp(reqEnd + safePad, clampedStart, lines.Length);
+
+            if ((clampedEnd - clampedStart + 1) > MaxExpandLinesPerRead)
+            {
+                var coreStart = Math.Clamp(reqStart, 1, lines.Length);
+                var coreEnd = Math.Clamp(reqEnd, coreStart, lines.Length);
+                var coreLen = coreEnd - coreStart + 1;
+                if (coreLen >= MaxExpandLinesPerRead)
+                {
+                    clampedStart = coreStart;
+                    clampedEnd = Math.Min(lines.Length, coreStart + MaxExpandLinesPerRead - 1);
+                }
+                else
+                {
+                    var remainingPad = MaxExpandLinesPerRead - coreLen;
+                    var padBefore = Math.Min(safePad, remainingPad / 2);
+                    clampedStart = Math.Max(1, coreStart - padBefore);
+                    clampedEnd = Math.Min(lines.Length, clampedStart + MaxExpandLinesPerRead - 1);
+                    if (clampedEnd < coreEnd)
+                    {
+                        clampedEnd = coreEnd;
+                        clampedStart = Math.Max(1, clampedEnd - MaxExpandLinesPerRead + 1);
+                    }
+                }
+            }
 
             var clean = string.Join('\n', lines[(clampedStart - 1)..clampedEnd]);
+            if (clean.Length > MaxExpandReturnedChars)
+                clean = ContextWindowManager.HeadTailTruncate(clean, MaxExpandReturnedChars);
+
             var breadcrumbs = ComputeLineBreadcrumbs(lines);
             var breadcrumb = ResolveChunkBreadcrumb(breadcrumbs, clampedStart - 1, clampedEnd);
 
@@ -633,22 +696,197 @@ public sealed partial class LocalKnowledgeService : IDisposable
 
     /// <summary>
     /// Synchronous Hybrid RAG retrieval combining SQLite FTS5 lexical BM25 hits and local semantic
-    /// n-gram/token cosine similarity hits via Reciprocal Rank Fusion (RRF).
+    /// n-gram/token cosine similarity hits via Reciprocal Rank Fusion (RRF), overlapping line-range
+    /// coalescing, and lexical MMR diversity (lambda=0.75).
     /// </summary>
     public List<KnowledgeSearchHit> Search(string query, int limit = 6)
     {
         if (string.IsNullOrWhiteSpace(query))
             return new List<KnowledgeSearchHit>();
 
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         var clampedLimit = Math.Clamp(limit, 1, 20);
-        var lexicalHits = _db.SearchKnowledgeChunks(query, clampedLimit * 2);
+        var poolDepth = Math.Max(clampedLimit * 2, KnowledgeMmrPoolLimit);
+        var lexicalHits = _db.SearchKnowledgeChunks(query, poolDepth);
 
         // Compute hybrid semantic recall when needed (or fuse top lexical + semantic via RRF)
-        var semanticHits = SearchSemanticVectors(query, clampedLimit * 2);
-        var fused = FuseWithRrf(lexicalHits, semanticHits, clampedLimit);
+        var semanticHits = SearchSemanticVectors(query, poolDepth);
+        var fused = FuseWithRrf(lexicalHits, semanticHits, poolDepth);
+        var finalHits = SelectKnowledgeHitsWithMmr(fused, clampedLimit, KnowledgeMmrLambda);
+        sw.Stop();
 
-        _db.AppendAudit("knowledge", "search", "completed", $"query='{Truncate(query, 48)}' hits={fused.Count}");
-        return fused;
+        var inferredScopes = PrivacySensitivityClassifier.InferQueryScopes(query);
+        var scopeLabel = inferredScopes.Count > 0 ? string.Join(",", inferredScopes) : "general";
+        _db.AppendAudit(
+            "knowledge",
+            "search",
+            "completed",
+            $"hits={finalHits.Count} scope={scopeLabel} latency_ms={Math.Max(1, (int)sw.ElapsedMilliseconds)}");
+        return finalHits;
+    }
+
+    /// <summary>
+    /// V9 Package 2: Coalesces overlapping line ranges belonging to the same document version
+    /// so duplicate overlapping chunk windows never consume redundant prompt budget.
+    /// </summary>
+    internal static List<KnowledgeSearchHit> CoalesceOverlappingHits(IReadOnlyList<KnowledgeSearchHit> hits)
+    {
+        if (hits == null || hits.Count <= 1)
+            return hits?.ToList() ?? new List<KnowledgeSearchHit>();
+
+        var result = new List<KnowledgeSearchHit>(hits.Count);
+        foreach (var candidate in hits)
+        {
+            var mergedIdx = -1;
+            for (var i = 0; i < result.Count; i++)
+            {
+                var existing = result[i];
+                if (string.Equals(existing.DocumentId, candidate.DocumentId, StringComparison.Ordinal)
+                    && existing.StartLine <= candidate.EndLine
+                    && candidate.StartLine <= existing.EndLine)
+                {
+                    mergedIdx = i;
+                    break;
+                }
+            }
+
+            if (mergedIdx < 0)
+            {
+                result.Add(candidate);
+                continue;
+            }
+
+            result[mergedIdx] = MergeOverlappingPair(result[mergedIdx], candidate);
+        }
+
+        return result;
+    }
+
+    private static KnowledgeSearchHit MergeOverlappingPair(KnowledgeSearchHit a, KnowledgeSearchHit b)
+    {
+        var first = a.StartLine <= b.StartLine ? a : b;
+        var second = ReferenceEquals(first, a) ? b : a;
+
+        var mergedStart = Math.Min(a.StartLine, b.StartLine);
+        var mergedEnd = Math.Max(a.EndLine, b.EndLine);
+        var mergedScore = Math.Max(a.Score, b.Score);
+
+        string mergedBreadcrumb;
+        if (b.Score > a.Score + 1e-9 && !string.IsNullOrWhiteSpace(b.SectionBreadcrumb))
+            mergedBreadcrumb = b.SectionBreadcrumb;
+        else if (!string.IsNullOrWhiteSpace(a.SectionBreadcrumb))
+            mergedBreadcrumb = a.SectionBreadcrumb;
+        else
+            mergedBreadcrumb = b.SectionBreadcrumb;
+
+        string mergedSnippet;
+        if (first.EndLine >= second.EndLine)
+        {
+            mergedSnippet = first.Snippet;
+        }
+        else
+        {
+            var firstLines = (first.Snippet ?? "").Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+            var secondLines = (second.Snippet ?? "").Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+            var overlapLines = Math.Clamp(first.EndLine - second.StartLine + 1, 0, secondLines.Length);
+            var combined = new List<string>(firstLines.Length + Math.Max(0, secondLines.Length - overlapLines));
+            combined.AddRange(firstLines);
+            for (var i = overlapLines; i < secondLines.Length; i++)
+                combined.Add(secondLines[i]);
+            mergedSnippet = string.Join('\n', combined);
+        }
+
+        if (mergedSnippet.Length > MaxExpandReturnedChars)
+            mergedSnippet = ContextWindowManager.HeadTailTruncate(mergedSnippet, MaxExpandReturnedChars);
+
+        return a with
+        {
+            StartLine = mergedStart,
+            EndLine = mergedEnd,
+            Score = mergedScore,
+            Snippet = mergedSnippet,
+            SectionBreadcrumb = mergedBreadcrumb
+        };
+    }
+
+    /// <summary>
+    /// V9 Package 2: Coalesces overlapping doc line ranges and applies lexical MMR (lambda=0.75)
+    /// across &lt;=16 candidates so one document cannot crowd out distinct sources.
+    /// </summary>
+    internal static List<KnowledgeSearchHit> SelectKnowledgeHitsWithMmr(
+        IReadOnlyList<KnowledgeSearchHit> candidates,
+        int limit,
+        double lambda = KnowledgeMmrLambda)
+    {
+        if (candidates == null || candidates.Count == 0)
+            return new List<KnowledgeSearchHit>();
+
+        var coalesced = CoalesceOverlappingHits(candidates)
+            .OrderByDescending(h => h.Score)
+            .Take(KnowledgeMmrPoolLimit)
+            .ToList();
+
+        var k = Math.Clamp(limit, 1, coalesced.Count);
+        if (coalesced.Count <= 1)
+            return coalesced;
+
+        var maxScore = coalesced.Max(h => h.Score);
+
+        var normRels = new double[coalesced.Count];
+        for (var i = 0; i < coalesced.Count; i++)
+        {
+            normRels[i] = maxScore > 1e-9
+                ? Math.Clamp(coalesced[i].Score / maxScore, 0.0, 1.0)
+                : 1.0 / (1.0 + (0.04 * i));
+        }
+
+        var selectedIndices = new List<int>(k);
+        var chosen = new bool[coalesced.Count];
+
+        for (var pick = 0; pick < k; pick++)
+        {
+            var bestIdx = -1;
+            var bestMmr = double.NegativeInfinity;
+
+            for (var i = 0; i < coalesced.Count; i++)
+            {
+                if (chosen[i])
+                    continue;
+
+                double mmr;
+                if (selectedIndices.Count == 0)
+                {
+                    mmr = normRels[i];
+                }
+                else
+                {
+                    var maxSim = 0.0;
+                    foreach (var s in selectedIndices)
+                    {
+                        var sim = CanonicalMemoryManager.ComputeTokenJaccard(coalesced[i].Snippet, coalesced[s].Snippet);
+                        if (string.Equals(coalesced[i].DocumentId, coalesced[s].DocumentId, StringComparison.Ordinal))
+                            sim = Math.Min(1.0, sim + 0.15);
+                        if (sim > maxSim)
+                            maxSim = sim;
+                    }
+                    mmr = (lambda * normRels[i]) - ((1.0 - lambda) * maxSim);
+                }
+
+                if (bestIdx < 0 || mmr > bestMmr + 1e-9)
+                {
+                    bestMmr = mmr;
+                    bestIdx = i;
+                }
+            }
+
+            if (bestIdx < 0)
+                break;
+
+            chosen[bestIdx] = true;
+            selectedIndices.Add(bestIdx);
+        }
+
+        return selectedIndices.Select(i => coalesced[i]).ToList();
     }
 
     private List<KnowledgeSearchHit> SearchSemanticVectors(string query, int limit)

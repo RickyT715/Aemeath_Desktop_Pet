@@ -5,12 +5,13 @@ import logging
 import os
 import re
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from langchain_core.tools import tool
 
-from aemeath_agent.agent.request_context import get_request_context
+from aemeath_agent.agent.request_context import get_request_context, mark_request_tainted
 
 logger = logging.getLogger(__name__)
 
@@ -18,7 +19,199 @@ _QUERY_SPLIT_RE = re.compile(
     r"[\s,.;:?!\"'()\[\]/\\\-_、，。：；？！（）【】“”《》—]{1,16}"
 )
 _SUMMARY_SCOPE_PREFIX_RE = re.compile(r"^\[([A-Za-z0-9_,-]{1,80})\]")
+_ASCII_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_\-\.]{1,31}")
+_DATE_OR_NUMBER_RE = re.compile(
+    r"\d{4}[-/年]\d{1,2}(?:[-/月]\d{1,2}日?)?|"
+    r"\d{1,2}月\d{1,2}[日号]|"
+    r"\d{1,2}:\d{2}|"
+    r"(?<![a-zA-Z])\d{1,12}(?:\.\d{1,4})?(?:%|元|万|千|k|m|mg|ml|kg|km|天|周|月|年|小时|分钟)?(?![a-zA-Z])",
+    re.IGNORECASE,
+)
+_NEGATION_RE = re.compile(
+    r"(?i)(?:\b(?:no|not|never|don't|dont|doesn't|doesnt|cannot|can't|cant|avoid|dislike|hate|"
+    r"allergic|allergy|without|forbid|stop)\b|不吃|不要|不能|不会|不喜欢|讨厌|忌口|过敏|禁止|避免)"
+)
 _ENCRYPTED_PLACEHOLDER = "[Encrypted Private Memory]"
+_MMR_CANDIDATE_POOL = 16
+_MMR_MAX_SELECTED = 6
+_MMR_LAMBDA = 0.72
+_MMR_STOP_WORDS = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "that",
+        "this",
+        "from",
+        "have",
+        "will",
+        "user",
+        "prefers",
+        "about",
+        "into",
+        "when",
+    }
+)
+_TRUSTED_LOCAL_PROVENANCES = frozenset(
+    {
+        "user",
+        "user_confirmed_proposal",
+        "temporal_supersede",
+        "conversation",
+        "proposal",
+        "python_agent",
+        "manual",
+    }
+)
+_UNTRUSTED_CONTENT_MARKERS = (
+    "[source: web",
+    "[source: mcp",
+    "[source: tool",
+    "[source: attachment",
+    "<untrusted_data",
+)
+
+
+def _extract_mmr_tokens(text: str) -> set[str]:
+    lowered = (text or "").lower()
+    tokens: set[str] = set()
+    for m in _ASCII_TOKEN_RE.finditer(lowered):
+        tok = m.group(0)
+        if len(tok) >= 2 and tok not in _MMR_STOP_WORDS:
+            tokens.add(tok)
+    for bg in _extract_cjk_bigrams(lowered, max_bigrams=64):
+        tokens.add(bg)
+    return tokens
+
+
+def _extract_dates_and_numbers(text: str) -> set[str]:
+    return {m.group(0).lower() for m in _DATE_OR_NUMBER_RE.finditer(text or "")}
+
+
+def _detect_polarity(text: str, db_polarity: int | None = None) -> int:
+    if db_polarity is not None and db_polarity < 0:
+        return -1
+    if _NEGATION_RE.search(text or ""):
+        return -1
+    return 1
+
+
+def _mmr_redundancy(
+    cand_tokens: set[str],
+    cand_nums: set[str],
+    cand_polarity: int,
+    sel_tokens: set[str],
+    sel_nums: set[str],
+    sel_polarity: int,
+) -> float:
+    if not cand_tokens or not sel_tokens:
+        return 0.0
+    inter = len(cand_tokens & sel_tokens)
+    union = len(cand_tokens | sel_tokens)
+    sim = inter / union if union > 0 else 0.0
+    # Preserve opposite-polarity constraints (e.g. likes X vs avoids/allergic to X)
+    if cand_polarity != sel_polarity:
+        sim *= 0.15
+    # Preserve distinct dates/numbers/quantities across similar templates
+    if cand_nums and (cand_nums - sel_nums):
+        sim *= 0.45
+    return sim
+
+
+def _select_with_lexical_mmr(
+    candidates: list[dict[str, Any]],
+    *,
+    max_select: int = _MMR_MAX_SELECTED,
+    lambda_val: float = _MMR_LAMBDA,
+) -> list[dict[str, Any]]:
+    """Bounded lexical MMR diversity over <=16 candidates -> <=6 selected."""
+    if not candidates:
+        return []
+    pool = candidates[:_MMR_CANDIDATE_POOL]
+    k = max(1, min(max_select, _MMR_MAX_SELECTED, len(pool)))
+    if len(pool) <= 1:
+        return pool[:k]
+
+    n = len(pool)
+    feats: list[tuple[set[str], set[str], int, float]] = []
+    for idx, item in enumerate(pool):
+        content = str(item.get("content", ""))
+        raw_pol = item.get("_polarity")
+        pol = _detect_polarity(content, raw_pol if isinstance(raw_pol, int) else None)
+        # Smooth rank-normalized relevance in (0, 1] matching RRF decay
+        rel = 1.0 / (1.0 + 0.04 * idx)
+        feats.append((_extract_mmr_tokens(content), _extract_dates_and_numbers(content), pol, rel))
+
+    selected_indices: list[int] = []
+    remaining = list(range(n))
+
+    while remaining and len(selected_indices) < k:
+        best_idx = remaining[0]
+        best_score = float("-inf")
+        for idx in remaining:
+            c_toks, c_nums, c_pol, rel = feats[idx]
+            if not selected_indices:
+                mmr_score = rel
+            else:
+                max_sim = max(
+                    _mmr_redundancy(
+                        c_toks,
+                        c_nums,
+                        c_pol,
+                        feats[s][0],
+                        feats[s][1],
+                        feats[s][2],
+                    )
+                    for s in selected_indices
+                )
+                mmr_score = lambda_val * rel - (1.0 - lambda_val) * max_sim
+            if mmr_score > best_score:
+                best_score = mmr_score
+                best_idx = idx
+        selected_indices.append(best_idx)
+        remaining.remove(best_idx)
+
+    return [pool[i] for i in selected_indices]
+
+
+def _is_untrusted_memory_item(item: dict[str, Any]) -> bool:
+    """Return True iff recalled memory has untrusted, external, or unknown provenance."""
+    content_lower = str(item.get("content", "")).lower()
+    if any(marker in content_lower for marker in _UNTRUSTED_CONTENT_MARKERS):
+        return True
+
+    source = str(item.get("source", "")).strip().lower()
+    if source not in {"canonical_sqlite_fts", "canonical_sqlite"}:
+        return True
+
+    has_speaker = bool(item.get("_has_speaker_col", False))
+    speaker = str(item.get("_speaker_source", "")).strip().lower()
+    provenance = str(item.get("_provenance", "")).strip().lower()
+
+    if has_speaker:
+        if speaker != "user":
+            return True
+    if provenance not in _TRUSTED_LOCAL_PROVENANCES:
+        return True
+    return False
+
+
+def _is_outside_validity_window(
+    valid_from_utc: str | None,
+    valid_until_utc: str | None,
+    superseded_by_id: str | None,
+    now_utc: datetime,
+) -> bool:
+    if (superseded_by_id or "").strip():
+        return True
+    vf = _parse_iso_utc(valid_from_utc)
+    if vf is not None and vf > now_utc + timedelta(seconds=5):
+        return True
+    vu = _parse_iso_utc(valid_until_utc)
+    if vu is not None and vu <= now_utc:
+        return True
+    return False
 
 
 def _parse_iso_utc(raw: str | None) -> datetime | None:
@@ -165,17 +358,19 @@ def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
 def _search_canonical_db(
     query: str,
     category: str = "all",
-    limit: int = 5,
+    limit: int = _MMR_MAX_SELECTED,
     *,
     is_work_mode: bool | None = None,
     destination: str | None = None,
-) -> list[dict[str, str]]:
+    include_internal_meta: bool = False,
+) -> list[dict[str, Any]]:
     """Search host-authoritative C# SQLite assistant.db safely.
 
-    - Strictly excludes L3 Vault rows, non-active rows, and expired rows (expires_at_utc).
+    - Strictly excludes L3 Vault rows, non-active rows, expired/invalidated/superseded rows.
     - Enforces Work Mode (L0 + work scope only) and L2 scope overlap (no general wildcard).
     - For encrypted L2 rows (is_encrypted=1) or L2 tier, returns only PII-scrubbed search_summary.
     - Prefers memory_fts (BM25) when present, falling back to LIKE over safe content/summary.
+    - Applies bounded lexical MMR diversity (<=16 candidates -> <=6 selected, lambda=0.72).
     """
     data_dir = os.environ.get("AEMEATH_DATA_DIR", "").strip()
     if not data_dir:
@@ -200,6 +395,12 @@ def _search_canonical_db(
         has_v7 = "is_encrypted" in cols and "search_summary" in cols and "sensitivity_tier" in cols
         has_scopes = "scope_tags" in cols
         has_expires = "expires_at_utc" in cols
+        has_provenance = "provenance" in cols
+        has_speaker = "speaker_source" in cols
+        has_polarity = "polarity" in cols
+        has_valid_from = "valid_from_utc" in cols
+        has_valid_until = "valid_until_utc" in cols
+        has_superseded = "superseded_by_id" in cols
         cat_map = {"facts": "fact", "preferences": "preference", "episodes": "episode"}
         mapped_cat = cat_map.get(category, category)
 
@@ -208,24 +409,38 @@ def _search_canonical_db(
         summary_expr = "COALESCE(m.search_summary, '')" if has_v7 else "''"
         scopes_expr = "COALESCE(m.scope_tags, '')" if has_scopes else "''"
         expires_expr = "m.expires_at_utc" if has_expires else "NULL"
+        prov_expr = "COALESCE(m.provenance, '')" if has_provenance else "'user'"
+        speaker_expr = "COALESCE(m.speaker_source, '')" if has_speaker else "'user'"
+        polarity_expr = "COALESCE(m.polarity, 1)" if has_polarity else "1"
+        valid_from_expr = "m.valid_from_utc" if has_valid_from else "NULL"
+        valid_until_expr = "m.valid_until_utc" if has_valid_until else "NULL"
+        superseded_expr = "COALESCE(m.superseded_by_id, '')" if has_superseded else "''"
         safe_expr = (
             "CASE WHEN m.is_encrypted = 1 OR COALESCE(m.sensitivity_tier, 'L0') = 'L2' "
             "THEN COALESCE(m.search_summary, '') ELSE m.content END"
             if has_v7
             else "m.content"
         )
-        fetch_limit = max(limit * 5, 25)
+        effective_limit = max(1, min(limit, _MMR_MAX_SELECTED))
+        fetch_limit = max(_MMR_CANDIDATE_POOL * 2, 32)
 
-        results: list[dict[str, str]] = []
+        candidates: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
 
         def _maybe_append(r: sqlite3.Row, source_name: str) -> None:
-            if len(results) >= limit:
+            if len(candidates) >= _MMR_CANDIDATE_POOL:
                 return
             mem_id = r["id"]
             if mem_id in seen_ids:
                 return
             if _is_expired(r["expires_at_utc"], now_utc):
+                return
+            if _is_outside_validity_window(
+                r["valid_from_utc"],
+                r["valid_until_utc"],
+                r["superseded_by_id"],
+                now_utc,
+            ):
                 return
             text = (r["safe_text"] or "").strip()
             if not text or text == _ENCRYPTED_PLACEHOLDER:
@@ -246,13 +461,17 @@ def _search_canonical_db(
             ):
                 return
             seen_ids.add(mem_id)
-            results.append(
+            candidates.append(
                 {
                     "id": mem_id,
                     "content": text,
                     "type": r["category"],
                     "source": source_name,
                     "created_at": r["updated_at_utc"],
+                    "_provenance": str(r["provenance"] or ""),
+                    "_speaker_source": str(r["speaker_source"] or ""),
+                    "_has_speaker_col": has_speaker,
+                    "_polarity": int(r["polarity"] or 1),
                 }
             )
 
@@ -269,6 +488,12 @@ def _search_canonical_db(
                                {summary_expr} AS search_summary,
                                {scopes_expr} AS scope_tags,
                                {expires_expr} AS expires_at_utc,
+                               {prov_expr} AS provenance,
+                               {speaker_expr} AS speaker_source,
+                               {polarity_expr} AS polarity,
+                               {valid_from_expr} AS valid_from_utc,
+                               {valid_until_expr} AS valid_until_utc,
+                               {superseded_expr} AS superseded_by_id,
                                {safe_expr} AS safe_text
                         FROM memory_fts f
                         INNER JOIN memory_items m ON m.id = f.memory_id
@@ -288,12 +513,18 @@ def _search_canonical_db(
                     pass
 
         # 2. Fallback / supplement with LIKE on safe columns
-        if len(results) < limit:
+        if len(candidates) < _MMR_CANDIDATE_POOL:
             like_tier = "COALESCE(sensitivity_tier, 'L0')" if has_v7 else "'L0'"
             like_enc = "COALESCE(is_encrypted, 0)" if has_v7 else "0"
             like_summary = "COALESCE(search_summary, '')" if has_v7 else "''"
             like_scopes = "COALESCE(scope_tags, '')" if has_scopes else "''"
             like_expires = "expires_at_utc" if has_expires else "NULL"
+            like_prov = "COALESCE(provenance, '')" if has_provenance else "'user'"
+            like_speaker = "COALESCE(speaker_source, '')" if has_speaker else "'user'"
+            like_polarity = "COALESCE(polarity, 1)" if has_polarity else "1"
+            like_valid_from = "valid_from_utc" if has_valid_from else "NULL"
+            like_valid_until = "valid_until_utc" if has_valid_until else "NULL"
+            like_superseded = "COALESCE(superseded_by_id, '')" if has_superseded else "''"
             like_safe = (
                 "CASE WHEN is_encrypted = 1 OR COALESCE(sensitivity_tier, 'L0') = 'L2' "
                 "THEN COALESCE(search_summary, '') ELSE content END"
@@ -308,6 +539,12 @@ def _search_canonical_db(
                            {like_summary} AS search_summary,
                            {like_scopes} AS scope_tags,
                            {like_expires} AS expires_at_utc,
+                           {like_prov} AS provenance,
+                           {like_speaker} AS speaker_source,
+                           {like_polarity} AS polarity,
+                           {like_valid_from} AS valid_from_utc,
+                           {like_valid_until} AS valid_until_utc,
+                           {like_superseded} AS superseded_by_id,
                            {like_safe} AS safe_text
                     FROM memory_items
                     WHERE status = 'active'
@@ -328,6 +565,12 @@ def _search_canonical_db(
                            {like_summary} AS search_summary,
                            {like_scopes} AS scope_tags,
                            {like_expires} AS expires_at_utc,
+                           {like_prov} AS provenance,
+                           {like_speaker} AS speaker_source,
+                           {like_polarity} AS polarity,
+                           {like_valid_from} AS valid_from_utc,
+                           {like_valid_until} AS valid_until_utc,
+                           {like_superseded} AS superseded_by_id,
                            {like_safe} AS safe_text
                     FROM memory_items
                     WHERE status = 'active' AND LOWER(content) LIKE LOWER(?)
@@ -343,7 +586,17 @@ def _search_canonical_db(
             for r in conn.execute(sql, params).fetchall():
                 _maybe_append(r, "canonical_sqlite")
 
-        return results[:limit]
+        selected = _select_with_lexical_mmr(
+            candidates,
+            max_select=effective_limit,
+            lambda_val=_MMR_LAMBDA,
+        )
+        if include_internal_meta:
+            return selected
+        return [
+            {k: v for k, v in item.items() if not k.startswith("_")}
+            for item in selected
+        ]
     except Exception:
         logger.exception("Canonical SQLite memory search failed")
         return []
@@ -363,14 +616,16 @@ def retrieve_memory(query: str, category: str = "all") -> str:
         category: Filter by category — 'facts', 'episodes', 'preferences', or 'all'.
     """
     ctx = get_request_context()
-    results: list[dict[str, str]] = []
+    results: list[dict[str, Any]] = []
 
     # 0. Search host-authoritative C# SQLite memory_items first (single-track primary)
     for hit in _search_canonical_db(
         query,
         category,
+        limit=_MMR_MAX_SELECTED,
         is_work_mode=ctx.is_work_mode,
         destination=ctx.destination,
+        include_internal_meta=True,
     ):
         results.append(hit)
 
@@ -387,7 +642,7 @@ def retrieve_memory(query: str, category: str = "all") -> str:
 
             vs = get_memory_vectorstore()
             if vs is not None:
-                docs_with_scores = vs.similarity_search_with_relevance_scores(query, k=5)
+                docs_with_scores = vs.similarity_search_with_relevance_scores(query, k=6)
                 for doc, score in docs_with_scores:
                     doc_type = doc.metadata.get("type", "memory")
                     if category != "all" and doc_type != category:
@@ -455,5 +710,19 @@ def retrieve_memory(query: str, category: str = "all") -> str:
             }
         )
 
-    results = results[:5]
-    return json.dumps({"status": "success", "results": results})
+    selected = _select_with_lexical_mmr(
+        results,
+        max_select=_MMR_MAX_SELECTED,
+        lambda_val=_MMR_LAMBDA,
+    )
+
+    # V9 Package 1: Call mark_request_tainted ONLY when recalled items carry untrusted,
+    # external, or unknown provenance — keep clean speaker_source='user' facts untainted!
+    if any(_is_untrusted_memory_item(item) for item in selected):
+        mark_request_tainted("retrieve_memory")
+
+    public_results = [
+        {k: v for k, v in item.items() if not k.startswith("_")}
+        for item in selected
+    ]
+    return json.dumps({"status": "success", "results": public_results})

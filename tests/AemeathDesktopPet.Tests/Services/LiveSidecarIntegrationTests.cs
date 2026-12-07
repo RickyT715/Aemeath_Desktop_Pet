@@ -47,7 +47,7 @@ public sealed class LiveSidecarIntegrationTests : IDisposable
     {
         var backendDir = BackendProcessManager.LocatePythonBackendDirectory();
         Assert.NotNull(backendDir);
-        var venvPython = Path.Combine(backendDir!, ".venv", "Scripts", "python.exe");
+        var venvPython = ResolveVenvPython(backendDir!);
         Assert.True(File.Exists(venvPython), $"Expected clean Python venv at {venvPython}");
 
         var port = AllocateFreeLoopbackPort();
@@ -126,6 +126,46 @@ public sealed class LiveSidecarIntegrationTests : IDisposable
             stillRunning = false;
         }
         Assert.False(stillRunning, $"Orphan Python sidecar process PID {pid} remained alive after LocalOnly shutdown!");
+    }
+
+    private static string ResolveVenvPython(string backendDir)
+    {
+        var localVenv = Path.Combine(backendDir, ".venv", "Scripts", "python.exe");
+        if (File.Exists(localVenv))
+            return localVenv;
+
+        // Support git worktrees whose shared .venv lives in the main repository checkout.
+        var repoDir = Directory.GetParent(backendDir)?.FullName;
+        if (!string.IsNullOrEmpty(repoDir))
+        {
+            var dotGitPath = Path.Combine(repoDir, ".git");
+            if (File.Exists(dotGitPath))
+            {
+                var line = File.ReadAllText(dotGitPath).Trim();
+                const string prefix = "gitdir:";
+                if (line.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    var gitDir = line[prefix.Length..].Trim();
+                    if (!Path.IsPathRooted(gitDir))
+                        gitDir = Path.GetFullPath(Path.Combine(repoDir, gitDir));
+                    var dir = new DirectoryInfo(gitDir);
+                    while (dir != null)
+                    {
+                        if (string.Equals(dir.Name, ".git", StringComparison.OrdinalIgnoreCase) && dir.Parent != null)
+                        {
+                            var mainVenv = Path.Combine(dir.Parent.FullName, "python-backend", ".venv", "Scripts", "python.exe");
+                            if (File.Exists(mainVenv))
+                                return mainVenv;
+                            break;
+                        }
+
+                        dir = dir.Parent;
+                    }
+                }
+            }
+        }
+
+        return localVenv;
     }
 
     private static int AllocateFreeLoopbackPort()

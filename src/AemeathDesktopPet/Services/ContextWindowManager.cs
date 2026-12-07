@@ -164,9 +164,12 @@ public sealed class ContextWindowManager
         string? toolCatalogSummary = null,
         string? dynamicMemoryBlock = null,
         bool? isWorkModeOverride = null,
-        MemoryEgressDestination destination = MemoryEgressDestination.CloudLlm)
+        MemoryEgressDestination destination = MemoryEgressDestination.CloudLlm,
+        bool? isIncognitoOverride = null)
     {
         var effectiveWorkMode = isWorkModeOverride ?? IsWorkModeActive();
+        var effectiveIncognito = isIncognitoOverride
+            ?? (!string.IsNullOrWhiteSpace(threadId) && _db.GetConversationThread(threadId)?.IsIncognito == true);
         var (stablePrefix, prefixHash) = BuildStableSystemPrefix(
             toolCatalogSummary: toolCatalogSummary,
             isWorkModeOverride: effectiveWorkMode);
@@ -182,6 +185,22 @@ public sealed class ContextWindowManager
         var existingCompaction = !string.IsNullOrWhiteSpace(threadId)
             ? _db.GetThreadCompaction(threadId)
             : null;
+
+        // V9 Schema v11: Seed sticky taint from persisted conversation_messages.evidence_tainted
+        // (1 = tainted, NULL = pre-v11 legacy or Wire v2 synced peer unknown trust -> fail-closed; 0 = locally attested clean).
+        var normalizedInput = (userInput ?? "").Trim();
+        var persistedPriorRecords = rawRecords;
+        var currentPersistedUserTainted = false;
+        if (persistedPriorRecords.Count > 0 &&
+            !string.IsNullOrEmpty(normalizedInput) &&
+            string.Equals(persistedPriorRecords[^1].Role, "user", StringComparison.OrdinalIgnoreCase) &&
+            string.Equals((persistedPriorRecords[^1].Content ?? "").Trim(), normalizedInput, StringComparison.Ordinal))
+        {
+            currentPersistedUserTainted = persistedPriorRecords[^1].EvidenceTainted == true;
+            persistedPriorRecords = persistedPriorRecords.Take(persistedPriorRecords.Count - 1).ToList();
+        }
+        var hasPersistedUntrustedHistory = currentPersistedUserTainted
+            || persistedPriorRecords.Any(r => r.EvidenceTainted != false);
 
         List<ConversationMessageRecord> activeRecords;
         if (rawRecords.Count > 0)
@@ -208,7 +227,8 @@ public sealed class ContextWindowManager
                     Id = $"mem_{idx}",
                     ThreadId = threadId ?? "ephemeral",
                     Role = m.Role,
-                    Content = m.Content
+                    Content = m.Content,
+                    EvidenceTainted = false
                 })
                 .ToList();
         }
@@ -218,7 +238,6 @@ public sealed class ContextWindowManager
         }
 
         // Prevent duplicate current turn when caller already persisted the active user turn to SQLite
-        var normalizedInput = (userInput ?? "").Trim();
         if (activeRecords.Count > 0 &&
             !string.IsNullOrEmpty(normalizedInput) &&
             string.Equals(activeRecords[^1].Role, "user", StringComparison.OrdinalIgnoreCase) &&
@@ -228,17 +247,24 @@ public sealed class ContextWindowManager
         }
 
         // 2. Build dynamic current-turn tail (includes explicitly pinned-only memories as turn data, never system!)
-        var pinnedTurnBlock = _memory.FormatForPrompt(
-            maxItems: 6,
-            isWorkMode: effectiveWorkMode,
-            pinnedOnly: true);
+        // V9 Package 2: Bypass pinned memory retrieval on standalone greetings/acknowledgments with zero extras.
+        var isTrivialTurn = CanonicalMemoryManager.IsTrivialGreetingOrAck(normalizedInput)
+            && (attachments is not { Count: > 0 })
+            && (ragHits is not { Count: > 0 })
+            && string.IsNullOrWhiteSpace(dynamicMemoryBlock);
+        var pinnedTurnBlock = isTrivialTurn
+            ? ""
+            : _memory.FormatForPrompt(
+                maxItems: 6,
+                isWorkMode: effectiveWorkMode,
+                pinnedOnly: true);
         var combinedMemoryBlock = MergeMemoryBlocks(pinnedTurnBlock, dynamicMemoryBlock);
 
         var offloadedCount = 0;
-        // V8.1.1 Round 12 NEW-2: Also taint turns when recalled/pinned memory or user input carries
-        // untrusted provenance markers (e.g. [Source: Web], [Source: MCP], [Source: Tool]) without
-        // falsely tainting clean normal memories wrapped in <untrusted_data kind="recalled_memory">.
-        var turnContainsUntrusted = (attachments is { Count: > 0 })
+        // V8.1.1 Round 12 NEW-2 + V9 Schema v11 sticky taint: Also taint turns when persisted thread history
+        // carries untrusted/unknown evidence_tainted OR recalled/pinned memory / user input carries untrusted markers.
+        var turnContainsUntrusted = hasPersistedUntrustedHistory
+            || (attachments is { Count: > 0 })
             || (ragHits is { Count: > 0 })
             || ContainsUntrustedSourceMarker(combinedMemoryBlock)
             || ContainsUntrustedSourceMarker(userInput);
@@ -248,6 +274,7 @@ public sealed class ContextWindowManager
             attachments,
             ragHits,
             combinedMemoryBlock,
+            allowDiskOffload: !effectiveIncognito,
             ref offloadedCount);
 
         // 3. Tier-1 Condenser: Option B Turn-2 safe history + Observation Masking + Head/Tail offloading
@@ -256,6 +283,7 @@ public sealed class ContextWindowManager
             activeRecords,
             requireSafeHistory,
             effectiveWorkMode,
+            effectiveIncognito,
             historyPseudonymMap,
             ref offloadedCount);
 
@@ -296,6 +324,7 @@ public sealed class ContextWindowManager
                     tailRecords,
                     requireSafeHistory,
                     effectiveWorkMode,
+                    effectiveIncognito,
                     historyPseudonymMap,
                     ref offloadedCount);
                 totalTokens = prefixTokens
@@ -500,6 +529,7 @@ public sealed class ContextWindowManager
         List<ConversationMessageRecord> records,
         bool requireSafeHistory,
         bool isWorkMode,
+        bool isIncognito,
         PseudonymMap historyPseudonymMap,
         ref int offloadedCount)
     {
@@ -524,9 +554,14 @@ public sealed class ContextWindowManager
             }
 
             // Offload oversized payloads (>6000 chars) with Codex Head+Tail preservation
+            // V9 Security Closure: NEVER write thread_scratch/ files on disk when incognito!
             if (content.Length > LargePayloadOffloadCharThreshold)
             {
-                content = TruncateAndOffload(threadId, $"msg_{rec.Id}", content);
+                content = TruncateAndOffload(
+                    threadId,
+                    $"msg_{rec.Id}",
+                    content,
+                    allowDiskOffload: !(isIncognito || rec.IsIncognito));
                 offloadedCount++;
                 microCompacted++;
             }
@@ -672,6 +707,7 @@ public sealed class ContextWindowManager
         IReadOnlyList<ContextAttachment>? attachments,
         IReadOnlyList<KnowledgeSearchHit>? ragHits,
         string? dynamicMemoryBlock,
+        bool allowDiskOffload,
         ref int offloadedCount)
     {
         var hasMemory = !string.IsNullOrWhiteSpace(dynamicMemoryBlock);
@@ -697,7 +733,7 @@ public sealed class ContextWindowManager
                 var body = att.TextContent ?? "";
                 if (body.Length > LargePayloadOffloadCharThreshold)
                 {
-                    body = TruncateAndOffload(threadId, $"att_{att.Id}", body);
+                    body = TruncateAndOffload(threadId, $"att_{att.Id}", body, allowDiskOffload: allowDiskOffload);
                     offloadedCount++;
                 }
                 attSb.AppendLine($"--- {att.CitationLabel} ---");
@@ -820,8 +856,18 @@ public sealed class ContextWindowManager
             .Replace("<active_skills", "[active_skills", StringComparison.OrdinalIgnoreCase);
     }
 
-    public string TruncateAndOffload(string threadId, string artifactKey, string fullContent, int keepChars = 2400)
+    public string TruncateAndOffload(
+        string threadId,
+        string artifactKey,
+        string fullContent,
+        int keepChars = 2400,
+        bool allowDiskOffload = true)
     {
+        if (!allowDiskOffload)
+        {
+            return $"{HeadTailTruncate(fullContent, keepChars)}\n[Full output ({fullContent.Length} chars) truncated in RAM only (incognito mode — zero disk offload)]";
+        }
+
         var safeThread = SanitizeSegment(threadId);
         var safeKey = SanitizeSegment(artifactKey);
         var dir = Path.Combine(_scratchRoot, safeThread);
@@ -845,10 +891,13 @@ public sealed class ContextWindowManager
     {
         if (string.IsNullOrEmpty(text) || text.Length <= maxChars)
             return text ?? "";
+        if (maxChars <= 64)
+            return text[..Math.Max(0, maxChars)];
         var headLen = (int)(maxChars * 0.45);
-        var tailLen = Math.Max(64, maxChars - headLen - 40);
-        var omitted = text.Length - headLen - tailLen;
-        return $"{text[..headLen]}\n... [{omitted} chars omitted] ...\n{text[^tailLen..]}";
+        var tailLen = Math.Max(16, maxChars - headLen - 44);
+        var omitted = Math.Max(0, text.Length - headLen - tailLen);
+        var truncated = $"{text[..headLen]}\n... [{omitted} chars omitted] ...\n{text[^tailLen..]}";
+        return truncated.Length <= maxChars ? truncated : truncated[..maxChars];
     }
 
     private static AnchoredCompactionState ParseAnchor(string? json)

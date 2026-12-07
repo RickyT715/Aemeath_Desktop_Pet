@@ -42,6 +42,12 @@ class Settings(BaseSettings):
     # AI provider: "claude", "gemini", "proxy", or "ollama"
     ai_provider: str = "claude"
 
+    # Execution profile: "local_only", "hybrid", or "cloud"
+    execution_profile: str = "hybrid"
+
+    # Work mode isolation flag (when true, suppresses persistent personal user_block injection)
+    work_mode: bool = False
+
     # API keys
     anthropic_api_key: str = ""
     google_api_key: str = ""

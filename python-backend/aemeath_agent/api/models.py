@@ -52,6 +52,7 @@ class ConfigSyncRequest(BaseModel):
     """Request to sync configuration from WPF app at runtime."""
 
     ai_provider: str | None = None
+    execution_profile: str | None = None
     anthropic_api_key: str | None = None
     google_api_key: str | None = None
     openai_api_key: str | None = None

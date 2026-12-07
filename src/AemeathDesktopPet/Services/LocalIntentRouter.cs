@@ -12,7 +12,8 @@ public sealed record AssistantTurnResponse(
     AssistantTaskRecord? CreatedApprovalTask = null,
     ReminderItem? CreatedReminder = null,
     ContextBudgetSnapshot? ContextBudget = null,
-    string? LlmSafeReplyText = null);
+    string? LlmSafeReplyText = null,
+    bool ContextWasTainted = false);
 
 /// <summary>
 /// Single pure presentation reducer driving both PetWindow compact status pill
@@ -620,7 +621,7 @@ public sealed partial class AssistantCoordinator
             }
 
             var screenshotBytes = attachments.FirstOrDefault(a => a.ImageBytes is { Length: > 0 })?.ImageBytes;
-            var (reply, safeReply, budget) = await InvokeChatWithContextAsync(
+            var (reply, safeReply, budget, wasTainted) = await InvokeChatWithContextAsync(
                 chatService!,
                 threadId,
                 text,
@@ -640,18 +641,22 @@ public sealed partial class AssistantCoordinator
                 HandledLocally: isLoopbackLocalLlm,
                 Citations: citations,
                 ContextBudget: budget,
-                LlmSafeReplyText: safeReply + citesSuffix);
+                LlmSafeReplyText: safeReply + citesSuffix,
+                ContextWasTainted: wasTainted);
         }
+
+        // V9 Package 2: Standalone greeting/acknowledgment retrieval bypass (zero KB / SQL / vector lookup)
+        var bypassRetrieval = CanonicalMemoryManager.IsTrivialGreetingOrAck(text);
 
         // 6. Enforce LocalOnly profile (ZERO silent fallback to cloud; strictly loopback local LLM permitted!)
         if (!_policy.IsCloudEgressAllowed(profile))
         {
             if (isLoopbackLocalLlm && chatService != null)
             {
-                var kbHitsLocal = _knowledge != null
+                var kbHitsLocal = (!bypassRetrieval && _knowledge != null)
                     ? await _knowledge.SearchAsync(text, limit: 3, ct).ConfigureAwait(false)
                     : new List<KnowledgeSearchHit>();
-                var (localReply, localSafeReply, localBudget) = await InvokeChatWithContextAsync(
+                var (localReply, localSafeReply, localBudget, localTainted) = await InvokeChatWithContextAsync(
                     chatService,
                     threadId,
                     text,
@@ -678,33 +683,37 @@ public sealed partial class AssistantCoordinator
                     HandledLocally: true,
                     Citations: localCites,
                     ContextBudget: localBudget,
-                    LlmSafeReplyText: localSafeReply);
+                    LlmSafeReplyText: localSafeReply,
+                    ContextWasTainted: localTainted);
             }
 
-            if (_knowledge != null)
+            if (!bypassRetrieval && _knowledge != null)
             {
                 var kbHits = _knowledge.Search(text, limit: 3);
                 if (kbHits.Count > 0)
                     return BuildKnowledgeHitResponse(text, kbHits);
             }
 
-            var isWorkModeLocal = IsWorkModeActive();
-            var queryScopesLocal = PrivacySensitivityClassifier.InferQueryScopes(text);
-            var memoryMatches = _memory.Search(text, "active")
-                .Where(m => ContextualIntegrityGate.Evaluate(
-                    m,
-                    MemoryEgressDestination.LocalOllama,
-                    queryScopes: queryScopesLocal,
-                    isWorkMode: isWorkModeLocal).Action != EgressDecisionKind.Block)
-                .Take(3)
-                .ToList();
-            if (memoryMatches.Count > 0)
+            if (!bypassRetrieval)
             {
-                var summary = string.Join("; ", memoryMatches.Select(m => m.Content));
-                return new AssistantTurnResponse(
-                    $"[Local-Only Mode] From your local Memory Center: {summary}",
-                    HandledLocally: true,
-                    Citations: new[] { "[Source: Local Memory Center]" });
+                var isWorkModeLocal = IsWorkModeActive();
+                var queryScopesLocal = PrivacySensitivityClassifier.InferQueryScopes(text);
+                var memoryMatches = _memory.Search(text, "active")
+                    .Where(m => ContextualIntegrityGate.Evaluate(
+                        m,
+                        MemoryEgressDestination.LocalOllama,
+                        queryScopes: queryScopesLocal,
+                        isWorkMode: isWorkModeLocal).Action != EgressDecisionKind.Block)
+                    .Take(3)
+                    .ToList();
+                if (memoryMatches.Count > 0)
+                {
+                    var summary = string.Join("; ", memoryMatches.Select(m => m.Content));
+                    return new AssistantTurnResponse(
+                        $"[Local-Only Mode] From your local Memory Center: {summary}",
+                        HandledLocally: true,
+                        Citations: new[] { "[Source: Local Memory Center]" });
+                }
             }
 
             return new AssistantTurnResponse(
@@ -716,10 +725,10 @@ public sealed partial class AssistantCoordinator
         // 7. Hybrid / Cloud chat path (grounded with KV-cache context window + local RAG v3 hits if available)
         if (chatService != null && chatService.IsAvailable)
         {
-            var kbHits = _knowledge != null
+            var kbHits = (!bypassRetrieval && _knowledge != null)
                 ? await _knowledge.SearchAsync(text, limit: 4, ct).ConfigureAwait(false)
                 : new List<KnowledgeSearchHit>();
-            var (reply, safeReply, budget) = await InvokeChatWithContextAsync(
+            var (reply, safeReply, budget, wasTainted) = await InvokeChatWithContextAsync(
                 chatService,
                 threadId,
                 text,
@@ -740,7 +749,8 @@ public sealed partial class AssistantCoordinator
                     HandledLocally: false,
                     Citations: kbCitations,
                     ContextBudget: budget,
-                    LlmSafeReplyText: safeReply + suffix);
+                    LlmSafeReplyText: safeReply + suffix,
+                    ContextWasTainted: wasTainted);
             }
 
             return new AssistantTurnResponse(
@@ -748,7 +758,8 @@ public sealed partial class AssistantCoordinator
                 HandledLocally: false,
                 Citations: Array.Empty<string>(),
                 ContextBudget: budget,
-                LlmSafeReplyText: safeReply);
+                LlmSafeReplyText: safeReply,
+                ContextWasTainted: wasTainted);
         }
 
         return new AssistantTurnResponse(
@@ -796,7 +807,9 @@ public sealed partial class AssistantCoordinator
                 "Quarantined untrusted desktop snapshot text inside <untrusted_data> before Antigravity dispatch.");
         }
 
-        var kbHits = _knowledge != null
+        var isIncognitoAgy = (forceIncognito == true) || IsThreadIncognito(threadId);
+        var bypassAgyRetrieval = attachments.Count == 0 && CanonicalMemoryManager.IsTrivialGreetingOrAck(text);
+        var kbHits = (!bypassAgyRetrieval && _knowledge != null)
             ? await _knowledge.SearchAsync(text, limit: 4, ct).ConfigureAwait(false)
             : new List<KnowledgeSearchHit>();
 
@@ -805,16 +818,24 @@ public sealed partial class AssistantCoordinator
         string? stablePrefix = null;
         ContextBudgetSnapshot? budget = null;
 
-        // V7 4-way hybrid recall + Contextual Integrity + Option B reversible pseudonymization for Antigravity
+        // V9 4-way hybrid recall + Contextual Integrity + Privacy-Safe MMR + Option B reversible pseudonymization
         var isWorkMode = IsWorkModeActive();
+        var preTaintedAgy = attachments.Count > 0 || kbHits.Count > 0 || ContextWindowManager.ContainsUntrustedSourceMarker(text);
+        var agyEvidenceBudget = (attachments.Count > 0 || kbHits.Count > 0)
+            ? ContextualIntegrityGate.TightMaxEvidenceTokens
+            : ContextualIntegrityGate.DefaultMaxEvidenceTokens;
         var memBlock = await _memory.PreparePromptBlockAsync(
             text,
             MemoryEgressDestination.Antigravity,
             isWorkMode: isWorkMode,
-            maxItems: 8,
-            ct: ct).ConfigureAwait(false);
+            maxItems: CanonicalMemoryManager.DefaultEvidenceRefCap,
+            ct: ct,
+            isIncognito: isIncognitoAgy,
+            isTainted: preTaintedAgy,
+            maxTokenBudget: agyEvidenceBudget).ConfigureAwait(false);
 
         string? preparedTurnPrompt = null;
+        var turnUntrusted = preTaintedAgy || ContextWindowManager.ContainsUntrustedSourceMarker(memBlock.PromptMarkdown);
         if (_contextWindow != null)
         {
             var prepared = _contextWindow.PrepareWindow(
@@ -826,11 +847,13 @@ public sealed partial class AssistantCoordinator
                 kbHits.Count > 0 ? kbHits : null,
                 dynamicMemoryBlock: memBlock.PromptMarkdown,
                 isWorkModeOverride: isWorkMode,
-                destination: MemoryEgressDestination.Antigravity);
+                destination: MemoryEgressDestination.Antigravity,
+                isIncognitoOverride: isIncognitoAgy);
             stablePrefix = prepared.StableSystemPrefix;
             effectiveHistory = prepared.WindowedHistory;
             preparedTurnPrompt = prepared.CurrentTurnPrompt;
             budget = prepared.Budget;
+            turnUntrusted = turnUntrusted || prepared.TurnContainsUntrustedData;
         }
         else
         {
@@ -933,11 +956,13 @@ public sealed partial class AssistantCoordinator
         // and restore placeholders ONLY for local UI display!
         var llmSafeReply = MarkdownSanitizer.StripExternalImages(result.ReplyText);
         var restoredReply = memBlock.PseudonymMap.Restore(llmSafeReply);
-        var citedIds = CanonicalMemoryManager.DetectCitedMemoryIds(memBlock.IncludedMemories, restoredReply, memBlock.PseudonymMap);
-        if (citedIds.Count > 0)
-            _memory.RecordCitedUsage(citedIds);
+        if (!isIncognitoAgy && !turnUntrusted)
+        {
+            var citedIds = CanonicalMemoryManager.DetectCitedMemoryIds(memBlock.IncludedMemories, restoredReply, memBlock.PseudonymMap);
+            if (citedIds.Count > 0)
+                _memory.RecordCitedUsage(citedIds);
+        }
 
-        var turnUntrusted = attachments.Count > 0 || kbHits.Count > 0;
         await TryExtractPreferencesAsync(text, restoredReply, turnUntrusted, threadId, ct, forceIncognito).ConfigureAwait(false);
 
         RecordLlmUsageBestEffort(modelProfile, stablePrefix, effectiveHistory, package.CombinedPrompt, restoredReply, (int)sw.ElapsedMilliseconds);
@@ -946,7 +971,8 @@ public sealed partial class AssistantCoordinator
             HandledLocally: false,
             Citations: citations,
             ContextBudget: budget,
-            LlmSafeReplyText: llmSafeReply);
+            LlmSafeReplyText: llmSafeReply,
+            ContextWasTainted: turnUntrusted);
     }
 
     private MemoryEgressDestination ResolveMemoryEgressDestination(IChatService? chatService)
@@ -1066,7 +1092,7 @@ public sealed partial class AssistantCoordinator
         return ContextWindowManager.ResolveProfile(_config.Config.AiProvider, _config.Config.ProxyModel);
     }
 
-    private async Task<(string Reply, string LlmSafeReply, ContextBudgetSnapshot? Budget)> InvokeChatWithContextAsync(
+    private async Task<(string Reply, string LlmSafeReply, ContextBudgetSnapshot? Budget, bool ContextWasTainted)> InvokeChatWithContextAsync(
         IChatService chatService,
         string? threadId,
         string userQuestion,
@@ -1087,21 +1113,29 @@ public sealed partial class AssistantCoordinator
             ? threadId
             : $"ephemeral-{Guid.NewGuid():N}"[..16];
 
+        var preTurnUntrusted = (attachments is { Count: > 0 })
+            || (ragHits is { Count: > 0 })
+            || (screenshotBytes is { Length: > 0 })
+            || ContextWindowManager.ContainsUntrustedSourceMarker(userQuestion);
+        var evidenceTokenBudget = (modelProfile.EffectiveBudgetTokens <= 16_000 || attachments is { Count: > 0 } || ragHits is { Count: > 0 })
+            ? ContextualIntegrityGate.TightMaxEvidenceTokens
+            : ContextualIntegrityGate.DefaultMaxEvidenceTokens;
+
         var memBlock = await _memory.PreparePromptBlockAsync(
             userQuestion,
             destination,
             isWorkMode: isWorkMode,
-            maxItems: 8,
-            ct: ct).ConfigureAwait(false);
+            maxItems: CanonicalMemoryManager.DefaultEvidenceRefCap,
+            ct: ct,
+            isIncognito: isIncognito,
+            isTainted: preTurnUntrusted,
+            maxTokenBudget: evidenceTokenBudget).ConfigureAwait(false);
 
         IReadOnlyList<ChatMessage> effectiveHistory = history ?? Array.Empty<ChatMessage>();
         string promptToSend;
         string? stablePrefix = null;
         ContextBudgetSnapshot? budget = null;
-        var turnContainsUntrusted = (attachments is { Count: > 0 })
-            || (ragHits is { Count: > 0 })
-            || (screenshotBytes is { Length: > 0 })
-            || ContextWindowManager.ContainsUntrustedSourceMarker(userQuestion)
+        var turnContainsUntrusted = preTurnUntrusted
             || ContextWindowManager.ContainsUntrustedSourceMarker(memBlock.PromptMarkdown);
 
         if (_contextWindow != null)
@@ -1115,7 +1149,8 @@ public sealed partial class AssistantCoordinator
                 ragHits,
                 dynamicMemoryBlock: memBlock.PromptMarkdown,
                 isWorkModeOverride: isWorkMode,
-                destination: destination);
+                destination: destination,
+                isIncognitoOverride: isIncognito);
             effectiveHistory = prepared.WindowedHistory;
             promptToSend = prepared.CurrentTurnPrompt;
             stablePrefix = prepared.StableSystemPrefix;
@@ -1238,14 +1273,18 @@ public sealed partial class AssistantCoordinator
         }
 
         sw.Stop();
-        // V8.1 P1: Record FSRS cited usage ONLY for memories actually referenced in the generated reply!
-        var citedIds = CanonicalMemoryManager.DetectCitedMemoryIds(memBlock.IncludedMemories, finalReply, memBlock.PseudonymMap);
-        if (citedIds.Count > 0)
-            _memory.RecordCitedUsage(citedIds);
+        var finalTurnTainted = turnContainsUntrusted || sidecarTainted;
+        // V8.1 P1 + V9 Package 2: Record FSRS cited usage ONLY for clean, non-incognito turns!
+        if (!isIncognito && !finalTurnTainted)
+        {
+            var citedIds = CanonicalMemoryManager.DetectCitedMemoryIds(memBlock.IncludedMemories, finalReply, memBlock.PseudonymMap);
+            if (citedIds.Count > 0)
+                _memory.RecordCitedUsage(citedIds);
+        }
 
-        await TryExtractPreferencesAsync(userQuestion, finalReply, turnContainsUntrusted || sidecarTainted, threadId, ct, forceIncognito).ConfigureAwait(false);
+        await TryExtractPreferencesAsync(userQuestion, finalReply, finalTurnTainted, threadId, ct, forceIncognito).ConfigureAwait(false);
         RecordLlmUsageBestEffort(modelProfile, stablePrefix, effectiveHistory, promptToSend, finalReply, (int)sw.ElapsedMilliseconds);
-        return (finalReply, llmSafeReply, budget);
+        return (finalReply, llmSafeReply, budget, finalTurnTainted);
     }
 
     private void RecordLlmUsageBestEffort(
@@ -1430,7 +1469,7 @@ public sealed partial class AssistantCoordinator
         if (suspicious)
         {
             _db.AppendAudit("security", "kb_prompt_injection_quarantined", "mitigated",
-                $"Quarantined instruction pattern inside indexed document for query '{TruncateText(query, 40)}'");
+                $"Quarantined instruction pattern inside indexed document (hits={hits.Count})");
         }
 
         var sb = new StringBuilder();
@@ -1448,7 +1487,7 @@ public sealed partial class AssistantCoordinator
             citations.Add(hit.CitationLabel);
         }
 
-        return new AssistantTurnResponse(sb.ToString().TrimEnd(), HandledLocally: true, Citations: citations);
+        return new AssistantTurnResponse(sb.ToString().TrimEnd(), HandledLocally: true, Citations: citations, ContextWasTainted: true);
     }
 
     private static string BuildGroundedKnowledgePrompt(string question, IReadOnlyList<KnowledgeSearchHit> hits)
