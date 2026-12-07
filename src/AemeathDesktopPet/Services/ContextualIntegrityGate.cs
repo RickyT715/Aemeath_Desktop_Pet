@@ -452,6 +452,10 @@ public static class ContextualIntegrityGate
         return new MemoryEgressDecision(EgressDecisionKind.AllowDirect, "L0 general fact allowed.");
     }
 
+    public const int DefaultMaxEvidenceTokens = 600;
+    public const int TightMaxEvidenceTokens = 384;
+    public const int DefaultMaxEvidenceRefs = 6;
+
     public static PreparedMemoryPromptBlock FormatForDestination(
         IReadOnlyList<CanonicalMemoryItem> items,
         MemoryEgressDestination destination,
@@ -459,43 +463,53 @@ public static class ContextualIntegrityGate
         IReadOnlyCollection<string>? queryScopes = null,
         bool isWorkMode = false,
         IReadOnlyList<MemorySceneRecord>? scenes = null,
-        MemoryRecallTelemetry? telemetry = null)
+        MemoryRecallTelemetry? telemetry = null,
+        int maxTokenBudget = DefaultMaxEvidenceTokens,
+        int maxRefs = DefaultMaxEvidenceRefs,
+        int preBlockedCount = 0)
     {
-        var pseudonymMap = new PseudonymMap();
-        var included = new List<CanonicalMemoryItem>();
-        var sb = new StringBuilder();
-        var pseudonymizedCount = 0;
-        var blockedCount = 0;
+        var effectiveTokenBudget = Math.Max(64, maxTokenBudget);
+        var effectiveMaxRefs = Math.Clamp(maxRefs, 1, DefaultMaxEvidenceRefs);
+        var blockedCount = Math.Max(0, preBlockedCount);
 
-        // Include safe MemScene summaries (L0/L1 only; L2 scenes are never dumped unpseudonymized)
+        var specificQueryScopes = queryScopes?
+            .Where(s => !string.IsNullOrWhiteSpace(s) && !string.Equals(s.Trim(), "general", StringComparison.OrdinalIgnoreCase))
+            .Select(s => s.Trim())
+            .ToList();
+
+        // V9 Package 2: Drop unsolicited `s.ScopeTag == "general"` wildcard dump!
+        // Include direct-caller scenes ONLY when non-L2, Work-Mode safe, and either:
+        // (a) unconstrained queryScopes (null/empty), OR (b) exact match on a non-"general" query scope.
+        var eligibleScenes = new List<MemorySceneRecord>();
         if (scenes is { Count: > 0 } && destination is not (MemoryEgressDestination.WorkFeishu or MemoryEgressDestination.ExternalMcp))
         {
-            var matchingScenes = scenes
+            var unconstrained = queryScopes == null || queryScopes.Count == 0;
+            eligibleScenes = scenes
                 .Where(s =>
                 {
+                    if (string.IsNullOrWhiteSpace(s.SummaryMarkdown))
+                        return false;
                     var maxTier = MemorySensitivityHelper.Parse(s.MaxSensitivityTier);
                     if (maxTier >= MemorySensitivityTier.L2_SensitivePrivate)
                         return false;
-                    if (isWorkMode && maxTier >= MemorySensitivityTier.L1_PersonalPreference && s.ScopeTag != "work")
+                    if (isWorkMode && maxTier >= MemorySensitivityTier.L1_PersonalPreference &&
+                        !string.Equals(s.ScopeTag, "work", StringComparison.OrdinalIgnoreCase))
+                    {
                         return false;
-                    return queryScopes == null || queryScopes.Count == 0
-                        || queryScopes.Contains(s.ScopeTag, StringComparer.OrdinalIgnoreCase)
-                        || s.ScopeTag == "general";
+                    }
+                    if (unconstrained)
+                        return true;
+                    if (specificQueryScopes is not { Count: > 0 })
+                        return false;
+                    return !string.Equals(s.ScopeTag, "general", StringComparison.OrdinalIgnoreCase)
+                        && specificQueryScopes.Contains(s.ScopeTag, StringComparer.OrdinalIgnoreCase);
                 })
-                .Take(3)
+                .Take(Math.Min(2, effectiveMaxRefs))
                 .ToList();
-
-            if (matchingScenes.Count > 0)
-            {
-                sb.AppendLine("[User Profile Scenes]:");
-                foreach (var scene in matchingScenes)
-                {
-                    sb.AppendLine($"- ({scene.Title}) {scene.SummaryMarkdown}");
-                }
-            }
         }
 
-        var lines = new List<string>();
+        // First resolve eligible items (decrypting ONLY items that pass ContextualIntegrityGate)
+        var resolvedEligible = new List<(CanonicalMemoryItem Item, EgressDecisionKind Action, string Plaintext)>();
         foreach (var item in items)
         {
             var decision = Evaluate(item, destination, queryScopes, isWorkMode);
@@ -516,46 +530,139 @@ public static class ContextualIntegrityGate
                 continue;
             }
 
-            string outgoingText;
-            if (decision.Action == EgressDecisionKind.Pseudonymize)
-            {
-                outgoingText = ReversiblePseudonymizer.Pseudonymize(plaintext, pseudonymMap);
-                pseudonymizedCount++;
-            }
-            else
-            {
-                outgoingText = plaintext;
-            }
-
-            included.Add(item);
-            var tierTag = string.IsNullOrWhiteSpace(item.SensitivityTier) ? "L0" : item.SensitivityTier;
-            var typeTag = string.IsNullOrWhiteSpace(item.MemoryType) ? "semantic" : item.MemoryType;
-            var pseudoNote = decision.Action == EgressDecisionKind.Pseudonymize ? ", pseudonymized" : "";
-            lines.Add($"- [{tierTag}/{typeTag}/{item.Category}{pseudoNote}] {outgoingText}");
+            resolvedEligible.Add((item, decision.Action, plaintext));
         }
 
-        if (lines.Count > 0)
+        // V9 Package 2: Enforce ONE measured serialized post-pseudonymization token budget
+        // (<=600 normal / <=384 tight, <=6 total memory + scene refs).
+        var fittedScenes = new List<MemorySceneRecord>();
+        var fittedItems = new List<(CanonicalMemoryItem Item, EgressDecisionKind Action, string Plaintext)>();
+
+        string RenderCandidate(
+            IReadOnlyList<MemorySceneRecord> candidateScenes,
+            IReadOnlyList<(CanonicalMemoryItem Item, EgressDecisionKind Action, string Plaintext)> candidateItems,
+            out PseudonymMap outMap,
+            out int outPseudoCount)
         {
-            if (sb.Length > 0)
-                sb.AppendLine();
-            sb.AppendLine("[Recalled Personal Memory]:");
-            if (pseudonymizedCount > 0)
-                sb.AppendLine("(Note: placeholders like [PERSON_1], [ADDRESS_1], [AMOUNT_1] are privacy tokens — preserve them verbatim if referenced.)");
-            foreach (var line in lines)
-                sb.AppendLine(line);
+            outMap = new PseudonymMap();
+            outPseudoCount = 0;
+            var renderSb = new StringBuilder();
+
+            if (candidateScenes.Count > 0)
+            {
+                renderSb.AppendLine("[User Profile Scenes]:");
+                foreach (var scene in candidateScenes)
+                    renderSb.AppendLine($"- ({scene.Title}) {scene.SummaryMarkdown}");
+            }
+
+            if (candidateItems.Count > 0)
+            {
+                var renderedLines = new List<string>(candidateItems.Count);
+                foreach (var (item, action, plaintext) in candidateItems)
+                {
+                    string outgoingText;
+                    if (action == EgressDecisionKind.Pseudonymize)
+                    {
+                        outgoingText = ReversiblePseudonymizer.Pseudonymize(plaintext, outMap);
+                        outPseudoCount++;
+                    }
+                    else
+                    {
+                        outgoingText = plaintext;
+                    }
+
+                    var tierTag = string.IsNullOrWhiteSpace(item.SensitivityTier) ? "L0" : item.SensitivityTier;
+                    var typeTag = string.IsNullOrWhiteSpace(item.MemoryType) ? "semantic" : item.MemoryType;
+                    var pseudoNote = action == EgressDecisionKind.Pseudonymize ? ", pseudonymized" : "";
+                    renderedLines.Add($"- [{tierTag}/{typeTag}/{item.Category}{pseudoNote}] {outgoingText}");
+                }
+
+                if (renderSb.Length > 0)
+                    renderSb.AppendLine();
+                renderSb.AppendLine("[Recalled Personal Memory]:");
+                if (outPseudoCount > 0)
+                    renderSb.AppendLine("(Note: placeholders like [PERSON_1], [ADDRESS_1], [AMOUNT_1] are privacy tokens — preserve them verbatim if referenced.)");
+                foreach (var line in renderedLines)
+                    renderSb.AppendLine(line);
+            }
+
+            return renderSb.ToString().TrimEnd();
         }
+
+        // Pack direct memory items first (highest evidence value), then any direct-caller scenes within remaining budget
+        foreach (var candidate in resolvedEligible)
+        {
+            if (fittedItems.Count >= effectiveMaxRefs)
+                break;
+
+            var trial = new List<(CanonicalMemoryItem Item, EgressDecisionKind Action, string Plaintext)>(fittedItems)
+            {
+                candidate
+            };
+            var rendered = RenderCandidate(fittedScenes, trial, out _, out _);
+            if (ContextWindowManager.EstimateTokens(rendered) <= effectiveTokenBudget)
+            {
+                fittedItems.Add(candidate);
+            }
+            else if (fittedItems.Count == 0)
+            {
+                // Keep the top-1 eligible evidence item bounded to the token budget rather than returning empty
+                var trimmedPlain = TrimTextToFitTokenBudget(candidate.Plaintext, Math.Max(48, effectiveTokenBudget - 40));
+                fittedItems.Add((candidate.Item, candidate.Action, trimmedPlain));
+                break;
+            }
+        }
+
+        foreach (var scene in eligibleScenes)
+        {
+            if (fittedItems.Count + fittedScenes.Count >= effectiveMaxRefs)
+                break;
+            var trialScenes = new List<MemorySceneRecord>(fittedScenes) { scene };
+            var rendered = RenderCandidate(trialScenes, fittedItems, out _, out _);
+            if (ContextWindowManager.EstimateTokens(rendered) <= effectiveTokenBudget)
+                fittedScenes.Add(scene);
+        }
+
+        var finalMarkdown = RenderCandidate(fittedScenes, fittedItems, out var pseudonymMap, out var pseudonymizedCount);
+        var included = fittedItems.Select(x => x.Item).ToList();
 
         var finalTelemetry = telemetry != null
             ? telemetry with { ReturnedCount = included.Count, PseudonymizedCount = pseudonymizedCount, BlockedCount = blockedCount }
             : null;
 
         return new PreparedMemoryPromptBlock(
-            PromptMarkdown: sb.ToString().TrimEnd(),
+            PromptMarkdown: finalMarkdown,
             PseudonymMap: pseudonymMap,
             IncludedMemories: included,
             PseudonymizedCount: pseudonymizedCount,
             BlockedCount: blockedCount,
             Telemetry: finalTelemetry);
+    }
+
+    private static string TrimTextToFitTokenBudget(string text, int maxTokens)
+    {
+        if (string.IsNullOrEmpty(text) || ContextWindowManager.EstimateTokens(text) <= maxTokens)
+            return text;
+
+        var lo = 16;
+        var hi = text.Length;
+        var best = Math.Min(text.Length, 64);
+        while (lo <= hi)
+        {
+            var mid = lo + ((hi - lo) / 2);
+            var candidate = text[..mid] + "...";
+            if (ContextWindowManager.EstimateTokens(candidate) <= maxTokens)
+            {
+                best = mid;
+                lo = mid + 1;
+            }
+            else
+            {
+                hi = mid - 1;
+            }
+        }
+
+        return best >= text.Length ? text : text[..best] + "...";
     }
 
     /// <summary>

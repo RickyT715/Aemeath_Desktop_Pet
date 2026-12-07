@@ -215,6 +215,7 @@ public class BackendProcessManager : IDisposable
         if (appConfig != null)
         {
             psi.EnvironmentVariables["AEMEATH_AI_PROVIDER"] = appConfig.AiProvider;
+            psi.EnvironmentVariables["AEMEATH_EXECUTION_PROFILE"] = appConfig.ExecutionProfile;
             if (!string.IsNullOrEmpty(appConfig.ApiKey))
                 psi.EnvironmentVariables["AEMEATH_ANTHROPIC_API_KEY"] = appConfig.ApiKey;
             if (!string.IsNullOrEmpty(appConfig.GeminiApiKey))
@@ -333,6 +334,7 @@ public class BackendProcessManager : IDisposable
             var payload = new
             {
                 ai_provider = cfg.AiProvider,
+                execution_profile = cfg.ExecutionProfile,
                 anthropic_api_key = cfg.ApiKey,
                 google_api_key = cfg.GeminiApiKey,
                 openai_api_key = cfg.VoiceInput.SttApiKey,

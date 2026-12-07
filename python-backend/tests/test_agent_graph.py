@@ -113,4 +113,8 @@ async def test_create_agent_passes_system_prompt():
         await create_aemeath_agent(_make_settings())
 
         call_kwargs = mock_create.call_args
-        assert call_kwargs.kwargs["prompt"] == "test-prompt"
+        prompt_arg = call_kwargs.kwargs["prompt"]
+        assert callable(prompt_arg)
+        rendered = prompt_arg({"messages": []})
+        assert len(rendered) == 1
+        assert rendered[0].content == "test-prompt"

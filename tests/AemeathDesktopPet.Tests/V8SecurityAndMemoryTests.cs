@@ -641,9 +641,9 @@ public sealed class V8SecurityAndMemoryTests : IDisposable
             cmd.ExecuteNonQuery();
         }
 
-        // Open with V8.1 AssistantDatabase -> executes additive migration through v9
+        // Open with AssistantDatabase -> executes additive migration through v11
         using var db = new AssistantDatabase(dir);
-        Assert.Equal(10, db.GetSchemaVersion());
+        Assert.Equal(11, db.GetSchemaVersion());
 
         var migrated = db.GetMemoryItem("v7_existing");
         Assert.NotNull(migrated);

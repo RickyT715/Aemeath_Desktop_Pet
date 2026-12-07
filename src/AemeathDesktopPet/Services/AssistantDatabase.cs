@@ -583,6 +583,7 @@ public sealed class AssistantDatabase : IDisposable
             }
 
             ApplySchemaV10(conn, tx);
+            ApplySchemaV11(conn, tx);
 
             tx.Commit();
         }
@@ -752,6 +753,27 @@ public sealed class AssistantDatabase : IDisposable
         using var mark = conn.CreateCommand();
         mark.Transaction = tx;
         mark.CommandText = "INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc) VALUES (10, @now);";
+        mark.Parameters.AddWithValue("@now", FormatIso(DateTime.UtcNow));
+        mark.ExecuteNonQuery();
+    }
+
+    /// <summary>
+    /// V9 Schema v11 (strict Occam's Razor: 0 new tables, 1 nullable host-local column, shared byte-for-byte with Rust):
+    /// conversation_messages.evidence_tainted INTEGER NULL CHECK (evidence_tainted IS NULL OR evidence_tainted IN (0, 1)).
+    /// NULL = pre-v11 legacy or Wire v2 imported unknown trust (fail-closed); 0 = locally attested clean; 1 = tainted.
+    /// </summary>
+    private static void ApplySchemaV11(SqliteConnection conn, SqliteTransaction tx)
+    {
+        EnsureColumnExists(
+            conn,
+            tx,
+            "conversation_messages",
+            "evidence_tainted",
+            "INTEGER NULL CHECK (evidence_tainted IS NULL OR evidence_tainted IN (0, 1))");
+
+        using var mark = conn.CreateCommand();
+        mark.Transaction = tx;
+        mark.CommandText = "INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc) VALUES (11, @now);";
         mark.Parameters.AddWithValue("@now", FormatIso(DateTime.UtcNow));
         mark.ExecuteNonQuery();
     }
@@ -1110,6 +1132,7 @@ public sealed class AssistantDatabase : IDisposable
         var prevStatus = "active";
         var prevTier = "L0";
         var prevHash = "";
+        var prevSceneKey = "";
         var prevPreventRelearn = false;
         var prevUpdatedUtc = DateTime.MinValue;
         var semanticChanged = false;
@@ -1117,7 +1140,7 @@ public sealed class AssistantDatabase : IDisposable
         {
             prevCmd.Transaction = tx;
             prevCmd.CommandText = """
-                SELECT content, search_summary, is_encrypted, sensitivity_tier, status, content_hash, revision, updated_at_utc, prevent_relearn
+                SELECT content, search_summary, is_encrypted, sensitivity_tier, status, content_hash, revision, updated_at_utc, prevent_relearn, COALESCE(scene_key, '')
                 FROM memory_items WHERE id = @id LIMIT 1;
                 """;
             prevCmd.Parameters.AddWithValue("@id", item.Id);
@@ -1134,13 +1157,15 @@ public sealed class AssistantDatabase : IDisposable
                 prevRevision = prevReader.IsDBNull(6) ? 0 : prevReader.GetInt64(6);
                 prevUpdatedUtc = prevReader.IsDBNull(7) ? DateTime.MinValue : ParseIso(prevReader.GetString(7));
                 prevPreventRelearn = !prevReader.IsDBNull(8) && prevReader.GetInt32(8) == 1;
+                prevSceneKey = prevReader.IsDBNull(9) ? "" : prevReader.GetString(9);
 
                 if (!string.Equals(prevContent, item.Content ?? "", StringComparison.Ordinal)
                     || !string.Equals(prevSummary, item.SearchSummary ?? "", StringComparison.Ordinal)
                     || prevEnc != item.IsEncrypted
                     || !string.Equals(prevTier, item.SensitivityTier ?? "L0", StringComparison.OrdinalIgnoreCase)
                     || !string.Equals(prevStatus, item.Status ?? "active", StringComparison.OrdinalIgnoreCase)
-                    || !string.Equals(prevHash, item.ContentHash ?? "", StringComparison.OrdinalIgnoreCase))
+                    || !string.Equals(prevHash, item.ContentHash ?? "", StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(prevSceneKey, item.SceneKey ?? "", StringComparison.OrdinalIgnoreCase))
                 {
                     semanticChanged = true;
                 }
@@ -1471,8 +1496,26 @@ public sealed class AssistantDatabase : IDisposable
                     linkCmd.Parameters.AddWithValue("@dst", oldSlotId);
                     linkCmd.Parameters.AddWithValue("@now", nowSlotIso);
                     linkCmd.ExecuteNonQuery();
+
+                    RebuildAffectedMemoryScenesInTx(conn, tx, oldSlotId, "");
                 }
             }
+        }
+
+        // V9 Package 3: Immediately synchronize affected memory_scenes inside the same transaction
+        // whenever an existing memory escalates tier (e.g. L0->L2), changes status, edits content, or moves scenes!
+        if (hasPrev && semanticChanged)
+        {
+            var rebuildKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrWhiteSpace(prevSceneKey))
+                rebuildKeys.Add(prevSceneKey);
+            if (!string.IsNullOrWhiteSpace(item.SceneKey))
+                rebuildKeys.Add(item.SceneKey);
+            if (rebuildKeys.Count == 0)
+                rebuildKeys.Add("general_knowledge");
+
+            foreach (var sk in rebuildKeys)
+                RebuildAffectedMemoryScenesInTx(conn, tx, item.Id, sk);
         }
 
         return nextRev;
@@ -1837,102 +1880,351 @@ public sealed class AssistantDatabase : IDisposable
         return (nextRev, effectiveQueueHash, existingTier, found || insertIfMissing);
     }
 
+    internal const int MaxSceneMembers = 4;
+    internal const int MaxSceneBulletChars = 90;
+
+    internal static string NormalizeSceneKey(string? sceneKey)
+        => string.IsNullOrWhiteSpace(sceneKey) ? "general_knowledge" : sceneKey.Trim().ToLowerInvariant();
+
+    internal static string FormatSceneTitle(string sceneKey) => NormalizeSceneKey(sceneKey) switch
+    {
+        "health_and_diet" => "Health & Dietary Constraints",
+        "dining_preferences" => "Dining & Taste Preferences",
+        "personal_finance" => "Personal Finance & Budget",
+        "work_and_engineering" => "Work & Engineering Context",
+        "daily_rhythm" => "Daily Rhythm & Schedule",
+        "family_and_relationships" => "Family & Relationships",
+        "home_and_location" => "Home & Location",
+        "hobbies_and_interests" => "Hobbies & Interests",
+        "user_profile" => "User Profile",
+        _ => "General Knowledge"
+    };
+
+    /// <summary>
+    /// V9 Package 3 live validity predicate shared by scene building, recall, and live scene member resolution.
+    /// </summary>
+    internal static bool IsMemoryEligibleAt(CanonicalMemoryItem item, DateTime nowUtc)
+    {
+        if (!string.Equals(item.Status, "active", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (string.Equals(item.SensitivityTier, "L3", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (item.ExpiresAtUtc.HasValue && item.ExpiresAtUtc.Value <= nowUtc)
+            return false;
+        if (item.ValidFromUtc > nowUtc.AddSeconds(5))
+            return false;
+        if (item.ValidUntilUtc.HasValue && item.ValidUntilUtc.Value <= nowUtc)
+            return false;
+        if (!string.IsNullOrWhiteSpace(item.SupersededById))
+            return false;
+        return true;
+    }
+
+    /// <summary>
+    /// V9 Package 3 Unified Deterministic Scene Builder (used by BOTH scheduled consolidation AND
+    /// forget/edit/supersede transactional rebuilds):
+    /// - Re-validates live active, expiry, validity window, and supersession
+    /// - Selects at most 4 deduplicated member IDs ordered deterministically by pin -> importance -> recency -> id
+    /// - Emits compact scrubbed local preview (&lt;=4 bullets x &lt;=90 chars; L2 uses search_summary only, never L3)
+    /// </summary>
+    internal static MemorySceneRecord? BuildDeterministicMemoryScene(
+        string sceneKey,
+        IEnumerable<CanonicalMemoryItem> candidates,
+        DateTime nowUtc)
+    {
+        var normalizedKey = NormalizeSceneKey(sceneKey);
+        var dedupById = new Dictionary<string, CanonicalMemoryItem>(StringComparer.Ordinal);
+        foreach (var item in candidates)
+        {
+            if (string.IsNullOrWhiteSpace(item.Id))
+                continue;
+            if (!IsMemoryEligibleAt(item, nowUtc))
+                continue;
+            if (!string.Equals(NormalizeSceneKey(item.SceneKey), normalizedKey, StringComparison.OrdinalIgnoreCase))
+                continue;
+            dedupById[item.Id] = item;
+        }
+
+        if (dedupById.Count == 0)
+            return null;
+
+        var members = dedupById.Values
+            .OrderByDescending(m => m.IsPinned)
+            .ThenByDescending(m => m.Importance)
+            .ThenByDescending(m => m.UpdatedAtUtc)
+            .ThenBy(m => m.Id, StringComparer.Ordinal)
+            .Take(MaxSceneMembers)
+            .ToList();
+
+        var maxTier = members
+            .Select(m => MemorySensitivityHelper.Parse(m.SensitivityTier))
+            .Max();
+
+        var parsedTopScopes = PrivacySensitivityClassifier.ParseScopeTags(members[0].ScopeTagsJson);
+        var primaryScope = parsedTopScopes.FirstOrDefault(s => !string.Equals(s, "general", StringComparison.OrdinalIgnoreCase))
+            ?? parsedTopScopes.FirstOrDefault()
+            ?? "general";
+
+        var bullets = new List<string>(members.Count);
+        foreach (var m in members)
+        {
+            var tier = MemorySensitivityHelper.Parse(m.SensitivityTier);
+            var rawBullet = (m.IsEncrypted || tier >= MemorySensitivityTier.L2_SensitivePrivate)
+                ? (string.IsNullOrWhiteSpace(m.SearchSummary) ? "[Private constraint]" : m.SearchSummary.Trim())
+                : (m.Content ?? "").Trim();
+            if (string.IsNullOrWhiteSpace(rawBullet))
+                continue;
+            bullets.Add(rawBullet.Length > MaxSceneBulletChars ? rawBullet[..MaxSceneBulletChars] + "..." : rawBullet);
+        }
+
+        return new MemorySceneRecord
+        {
+            SceneKey = normalizedKey,
+            Title = FormatSceneTitle(normalizedKey),
+            ScopeTag = primaryScope,
+            MaxSensitivityTier = MemorySensitivityHelper.ToCode(maxTier),
+            SummaryMarkdown = string.Join("; ", bullets),
+            SourceMemoryIdsJson = JsonSerializer.Serialize(members.Select(m => m.Id).ToList()),
+            UpdatedAtUtc = nowUtc
+        };
+    }
+
+    internal static List<MemorySceneRecord> BuildDeterministicMemoryScenes(
+        IEnumerable<CanonicalMemoryItem> candidates,
+        DateTime nowUtc)
+    {
+        var grouped = candidates
+            .Where(m => IsMemoryEligibleAt(m, nowUtc))
+            .GroupBy(m => NormalizeSceneKey(m.SceneKey), StringComparer.OrdinalIgnoreCase)
+            .OrderBy(g => g.Key, StringComparer.Ordinal);
+
+        var scenes = new List<MemorySceneRecord>();
+        foreach (var group in grouped)
+        {
+            var built = BuildDeterministicMemoryScene(group.Key, group, nowUtc);
+            if (built != null)
+                scenes.Add(built);
+        }
+        return scenes;
+    }
+
+    private static bool AreMemoryScenesSemanticallyEqual(MemorySceneRecord a, MemorySceneRecord b)
+        => string.Equals(a.SceneKey, b.SceneKey, StringComparison.Ordinal)
+           && string.Equals(a.Title, b.Title, StringComparison.Ordinal)
+           && string.Equals(a.ScopeTag, b.ScopeTag, StringComparison.Ordinal)
+           && string.Equals(a.MaxSensitivityTier, b.MaxSensitivityTier, StringComparison.Ordinal)
+           && string.Equals(a.SummaryMarkdown, b.SummaryMarkdown, StringComparison.Ordinal)
+           && string.Equals(a.SourceMemoryIdsJson, b.SourceMemoryIdsJson, StringComparison.Ordinal);
+
+    private static Dictionary<string, MemorySceneRecord> ReadAllMemoryScenesInTx(SqliteConnection conn, SqliteTransaction tx)
+    {
+        var map = new Dictionary<string, MemorySceneRecord>(StringComparer.OrdinalIgnoreCase);
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            SELECT scene_key, title, scope_tag, max_sensitivity_tier, summary_markdown, source_memory_ids_json, updated_at_utc
+            FROM memory_scenes;
+            """;
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            var rec = new MemorySceneRecord
+            {
+                SceneKey = reader.GetString(0),
+                Title = reader.GetString(1),
+                ScopeTag = reader.GetString(2),
+                MaxSensitivityTier = reader.GetString(3),
+                SummaryMarkdown = reader.GetString(4),
+                SourceMemoryIdsJson = reader.GetString(5),
+                UpdatedAtUtc = ParseIso(reader.GetString(6))
+            };
+            map[rec.SceneKey] = rec;
+        }
+        return map;
+    }
+
+    private static List<CanonicalMemoryItem> ReadActiveMemoryItemsInTx(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        string? sceneKeyFilter = null)
+    {
+        var list = new List<CanonicalMemoryItem>();
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        if (string.IsNullOrWhiteSpace(sceneKeyFilter))
+        {
+            cmd.CommandText = $"""
+                SELECT {MemorySelectColumns}
+                FROM memory_items
+                WHERE status = 'active'
+                  AND COALESCE(sensitivity_tier, 'L0') != 'L3';
+                """;
+        }
+        else
+        {
+            cmd.CommandText = $"""
+                SELECT {MemorySelectColumns}
+                FROM memory_items
+                WHERE status = 'active'
+                  AND COALESCE(sensitivity_tier, 'L0') != 'L3'
+                  AND LOWER(COALESCE(NULLIF(TRIM(scene_key), ''), 'general_knowledge')) = LOWER(@sk);
+                """;
+            cmd.Parameters.AddWithValue("@sk", NormalizeSceneKey(sceneKeyFilter));
+        }
+
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            list.Add(ReadMemoryItem(reader));
+        return list;
+    }
+
     private static void RebuildAffectedMemoryScenesInTx(
         SqliteConnection conn,
         SqliteTransaction tx,
-        string forgottenId,
-        string affectedSceneKey)
+        string changedMemoryId,
+        string affectedSceneKey,
+        DateTime? nowUtcOverride = null)
     {
         var sceneKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (!string.IsNullOrWhiteSpace(affectedSceneKey))
-            sceneKeys.Add(affectedSceneKey);
+            sceneKeys.Add(NormalizeSceneKey(affectedSceneKey));
 
-        // Also catch any scene whose source_memory_ids_json references the forgotten ID
-        using (var findScenes = conn.CreateCommand())
+        // Also catch any existing scene whose source_memory_ids_json references the changed/forgotten ID
+        if (!string.IsNullOrWhiteSpace(changedMemoryId))
         {
+            using var findScenes = conn.CreateCommand();
             findScenes.Transaction = tx;
             findScenes.CommandText = "SELECT scene_key FROM memory_scenes WHERE source_memory_ids_json LIKE @idLike;";
-            findScenes.Parameters.AddWithValue("@idLike", $"%{forgottenId}%");
+            findScenes.Parameters.AddWithValue("@idLike", $"%{changedMemoryId}%");
             using var reader = findScenes.ExecuteReader();
             while (reader.Read())
             {
                 var k = reader.GetString(0);
                 if (!string.IsNullOrWhiteSpace(k))
-                    sceneKeys.Add(k);
+                    sceneKeys.Add(NormalizeSceneKey(k));
             }
         }
 
         if (sceneKeys.Count == 0)
             return;
 
-        var nowIso = FormatIso(DateTime.UtcNow);
+        var nowUtc = nowUtcOverride ?? DateTime.UtcNow;
+        var existingScenes = ReadAllMemoryScenesInTx(conn, tx);
+
         foreach (var sceneKey in sceneKeys)
         {
-            var surviving = new List<(string Id, string Content, string SearchSummary, bool IsEncrypted, string Tier, string ScopeTags)>();
-            using (var sel = conn.CreateCommand())
-            {
-                sel.Transaction = tx;
-                sel.CommandText = """
-                    SELECT id, content, search_summary, is_encrypted, sensitivity_tier, scope_tags
-                    FROM memory_items
-                    WHERE status = 'active'
-                      AND sensitivity_tier != 'L3'
-                      AND COALESCE(NULLIF(scene_key, ''), 'general_knowledge') = @sk
-                    ORDER BY importance DESC, updated_at_utc DESC
-                    LIMIT 6;
-                    """;
-                sel.Parameters.AddWithValue("@sk", sceneKey);
-                using var reader = sel.ExecuteReader();
-                while (reader.Read())
-                {
-                    surviving.Add((
-                        reader.GetString(0),
-                        reader.GetString(1),
-                        reader.GetString(2),
-                        reader.GetInt32(3) == 1,
-                        reader.GetString(4),
-                        reader.GetString(5)));
-                }
-            }
+            // Only rebuild scenes that already exist (or would be updated/deleted), keeping writes minimal and idempotent
+            var hasExisting = existingScenes.TryGetValue(sceneKey, out var existingScene);
+            if (!hasExisting)
+                continue;
 
-            if (surviving.Count == 0)
+            var liveCandidates = ReadActiveMemoryItemsInTx(conn, tx, sceneKey);
+            var rebuilt = BuildDeterministicMemoryScene(sceneKey, liveCandidates, nowUtc);
+            if (rebuilt == null)
             {
                 using var delScene = conn.CreateCommand();
                 delScene.Transaction = tx;
-                delScene.CommandText = "DELETE FROM memory_scenes WHERE scene_key = @sk;";
+                delScene.CommandText = "DELETE FROM memory_scenes WHERE LOWER(scene_key) = LOWER(@sk);";
                 delScene.Parameters.AddWithValue("@sk", sceneKey);
                 delScene.ExecuteNonQuery();
                 continue;
             }
 
-            var maxTier = surviving
-                .Select(m => MemorySensitivityHelper.Parse(m.Tier))
-                .Max();
-            var primaryScope = PrivacySensitivityClassifier.ParseScopeTags(surviving[0].ScopeTags).FirstOrDefault() ?? "general";
-            var bullets = surviving
-                .Select(m => m.IsEncrypted ? (string.IsNullOrWhiteSpace(m.SearchSummary) ? "[Private constraint]" : m.SearchSummary) : m.Content)
-                .Where(s => !string.IsNullOrWhiteSpace(s))
-                .Select(s => s.Length > 90 ? s[..90] + "..." : s)
-                .ToList();
+            if (existingScene != null && AreMemoryScenesSemanticallyEqual(existingScene, rebuilt))
+                continue;
 
             using var upd = conn.CreateCommand();
             upd.Transaction = tx;
             upd.CommandText = """
                 UPDATE memory_scenes
-                SET scope_tag = @scope,
+                SET title = @title,
+                    scope_tag = @scope,
                     max_sensitivity_tier = @tier,
                     summary_markdown = @summary,
                     source_memory_ids_json = @ids,
                     updated_at_utc = @now
-                WHERE scene_key = @sk;
+                WHERE LOWER(scene_key) = LOWER(@sk);
                 """;
-            upd.Parameters.AddWithValue("@scope", primaryScope);
-            upd.Parameters.AddWithValue("@tier", MemorySensitivityHelper.ToCode(maxTier));
-            upd.Parameters.AddWithValue("@summary", string.Join("; ", bullets));
-            upd.Parameters.AddWithValue("@ids", JsonSerializer.Serialize(surviving.Select(m => m.Id).ToList()));
-            upd.Parameters.AddWithValue("@now", nowIso);
+            upd.Parameters.AddWithValue("@title", rebuilt.Title);
+            upd.Parameters.AddWithValue("@scope", rebuilt.ScopeTag);
+            upd.Parameters.AddWithValue("@tier", rebuilt.MaxSensitivityTier);
+            upd.Parameters.AddWithValue("@summary", rebuilt.SummaryMarkdown);
+            upd.Parameters.AddWithValue("@ids", rebuilt.SourceMemoryIdsJson);
+            upd.Parameters.AddWithValue("@now", FormatIso(rebuilt.UpdatedAtUtc));
             upd.Parameters.AddWithValue("@sk", sceneKey);
             upd.ExecuteNonQuery();
+        }
+    }
+
+    /// <summary>
+    /// V9 Package 3: Unified transactional scene synchronization for AutoDream consolidation.
+    /// Reads live active/valid memory_items inside ONE transaction, computes deterministic bounded scenes,
+    /// deletes disappeared/empty scenes, and SKIPS identical writes (fixed-clock idempotent -> 0 mutations on re-run!).
+    /// Returns the exact count of scenes created, modified, or deleted.
+    /// </summary>
+    public int SyncMemoryScenesTransactional(DateTime? nowUtcOverride = null)
+    {
+        var nowUtc = nowUtcOverride ?? DateTime.UtcNow;
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+
+            var liveItems = ReadActiveMemoryItemsInTx(conn, tx);
+            var desiredScenes = BuildDeterministicMemoryScenes(liveItems, nowUtc);
+            var desiredByKey = desiredScenes.ToDictionary(s => s.SceneKey, StringComparer.OrdinalIgnoreCase);
+            var existingByKey = ReadAllMemoryScenesInTx(conn, tx);
+
+            var mutations = 0;
+
+            // Delete disappeared / empty scenes
+            foreach (var existingKey in existingByKey.Keys)
+            {
+                if (!desiredByKey.ContainsKey(existingKey))
+                {
+                    using var del = conn.CreateCommand();
+                    del.Transaction = tx;
+                    del.CommandText = "DELETE FROM memory_scenes WHERE scene_key = @sk;";
+                    del.Parameters.AddWithValue("@sk", existingKey);
+                    mutations += del.ExecuteNonQuery();
+                }
+            }
+
+            // Upsert only scenes that are new or semantically changed (skip identical writes!)
+            foreach (var desired in desiredScenes)
+            {
+                if (existingByKey.TryGetValue(desired.SceneKey, out var existing)
+                    && AreMemoryScenesSemanticallyEqual(existing, desired))
+                {
+                    continue;
+                }
+
+                using var upsert = conn.CreateCommand();
+                upsert.Transaction = tx;
+                upsert.CommandText = """
+                    INSERT INTO memory_scenes(scene_key, title, scope_tag, max_sensitivity_tier, summary_markdown, source_memory_ids_json, updated_at_utc)
+                    VALUES(@key, @title, @scope, @tier, @summary, @ids, @updated)
+                    ON CONFLICT(scene_key) DO UPDATE SET
+                        title = excluded.title,
+                        scope_tag = excluded.scope_tag,
+                        max_sensitivity_tier = excluded.max_sensitivity_tier,
+                        summary_markdown = excluded.summary_markdown,
+                        source_memory_ids_json = excluded.source_memory_ids_json,
+                        updated_at_utc = excluded.updated_at_utc;
+                    """;
+                upsert.Parameters.AddWithValue("@key", desired.SceneKey);
+                upsert.Parameters.AddWithValue("@title", desired.Title);
+                upsert.Parameters.AddWithValue("@scope", desired.ScopeTag);
+                upsert.Parameters.AddWithValue("@tier", desired.MaxSensitivityTier);
+                upsert.Parameters.AddWithValue("@summary", desired.SummaryMarkdown);
+                upsert.Parameters.AddWithValue("@ids", desired.SourceMemoryIdsJson);
+                upsert.Parameters.AddWithValue("@updated", FormatIso(desired.UpdatedAtUtc));
+                upsert.ExecuteNonQuery();
+                mutations++;
+            }
+
+            tx.Commit();
+            return mutations;
         }
     }
 
@@ -2695,14 +2987,22 @@ public sealed class AssistantDatabase : IDisposable
 
     public (string DocId, string RootId, string RelativePath, string FullPath, int LineCount)? GetKnowledgeDocument(string docId)
     {
+        var doc = GetKnowledgeDocumentWithHash(docId);
+        return doc == null
+            ? null
+            : (doc.Value.DocId, doc.Value.RootId, doc.Value.RelativePath, doc.Value.FullPath, doc.Value.LineCount);
+    }
+
+    public (string DocId, string RootId, string RelativePath, string FullPath, int LineCount, string ContentHash)? GetKnowledgeDocumentWithHash(string docId)
+    {
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT id, root_id, relative_path, full_path, line_count FROM knowledge_documents WHERE id = @id LIMIT 1;";
+        cmd.CommandText = "SELECT id, root_id, relative_path, full_path, line_count, COALESCE(content_hash, '') FROM knowledge_documents WHERE id = @id LIMIT 1;";
         cmd.Parameters.AddWithValue("@id", docId);
         using var reader = cmd.ExecuteReader();
         if (!reader.Read())
             return null;
-        return (reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.GetInt32(4));
+        return (reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.GetInt32(4), reader.GetString(5));
     }
 
     internal static string BuildFtsIndexableText(string relativePath, string content)
@@ -3397,6 +3697,9 @@ public sealed class AssistantDatabase : IDisposable
                     del.Parameters.AddWithValue("@oldId", retiredId);
                     del.ExecuteNonQuery();
                 }
+
+                // V9 Package 3: Synchronously rebuild affected memory_scenes inside supersede tx!
+                RebuildAffectedMemoryScenesInTx(conn, tx, retiredId, newDiskItem.SceneKey ?? "");
             }
 
             // 5. Record supersedes relation for every retired row + optional entity links
@@ -3607,9 +3910,10 @@ public sealed class AssistantDatabase : IDisposable
             using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText = """
-                INSERT INTO conversation_messages(id, thread_id, role, content, llm_safe_content, provider_label, latency_ms, citations_json, created_at_utc, is_incognito)
+                INSERT INTO conversation_messages(id, thread_id, role, content, llm_safe_content, provider_label, latency_ms, citations_json, created_at_utc, is_incognito, evidence_tainted)
                 VALUES(@id, @tid, @role, @content, @safeContent, @prov, @lat, @cit, @created,
-                    CASE WHEN @incog = 1 OR COALESCE((SELECT is_incognito FROM conversation_threads WHERE id = @tid), 0) = 1 THEN 1 ELSE 0 END);
+                    CASE WHEN @incog = 1 OR COALESCE((SELECT is_incognito FROM conversation_threads WHERE id = @tid), 0) = 1 THEN 1 ELSE 0 END,
+                    @tainted);
                 """;
             cmd.Parameters.AddWithValue("@id", msg.Id);
             cmd.Parameters.AddWithValue("@tid", msg.ThreadId);
@@ -3621,6 +3925,7 @@ public sealed class AssistantDatabase : IDisposable
             cmd.Parameters.AddWithValue("@cit", msg.CitationsJson);
             cmd.Parameters.AddWithValue("@created", FormatIso(msg.CreatedAtUtc));
             cmd.Parameters.AddWithValue("@incog", msg.IsIncognito ? 1 : 0);
+            cmd.Parameters.AddWithValue("@tainted", msg.EvidenceTainted.HasValue ? (msg.EvidenceTainted.Value ? 1 : 0) : DBNull.Value);
             cmd.ExecuteNonQuery();
 
             using var touch = conn.CreateCommand();
@@ -3633,18 +3938,23 @@ public sealed class AssistantDatabase : IDisposable
         }
     }
 
-    public List<ConversationMessageRecord> ListConversationMessages(string threadId, int limit = 200, bool excludeIncognito = false)
+    public List<ConversationMessageRecord> ListConversationMessages(
+        string threadId,
+        int limit = 200,
+        bool excludeIncognito = false,
+        bool excludeTainted = false)
     {
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
         var incogFilter = excludeIncognito ? " AND COALESCE(is_incognito, 0) = 0" : "";
+        var taintFilter = excludeTainted ? " AND COALESCE(evidence_tainted, 0) != 1" : "";
         // Select the LATEST @lim messages, then return them in chronological ASC order
         cmd.CommandText = $"""
-            SELECT id, thread_id, role, content, COALESCE(llm_safe_content, ''), provider_label, latency_ms, citations_json, created_at_utc, is_incognito
+            SELECT id, thread_id, role, content, COALESCE(llm_safe_content, ''), provider_label, latency_ms, citations_json, created_at_utc, is_incognito, evidence_tainted
             FROM (
-                SELECT id, thread_id, role, content, COALESCE(llm_safe_content, '') AS llm_safe_content, provider_label, latency_ms, citations_json, created_at_utc, COALESCE(is_incognito, 0) AS is_incognito, rowid
+                SELECT id, thread_id, role, content, COALESCE(llm_safe_content, '') AS llm_safe_content, provider_label, latency_ms, citations_json, created_at_utc, COALESCE(is_incognito, 0) AS is_incognito, evidence_tainted, rowid
                 FROM conversation_messages
-                WHERE thread_id = @tid{incogFilter}
+                WHERE thread_id = @tid{incogFilter}{taintFilter}
                 ORDER BY created_at_utc DESC, rowid DESC
                 LIMIT @lim
             )
@@ -3667,7 +3977,8 @@ public sealed class AssistantDatabase : IDisposable
                 LatencyMs = reader.GetInt32(6),
                 CitationsJson = reader.GetString(7),
                 CreatedAtUtc = ParseIso(reader.GetString(8)),
-                IsIncognito = reader.GetInt32(9) != 0
+                IsIncognito = reader.GetInt32(9) != 0,
+                EvidenceTainted = reader.IsDBNull(10) ? null : reader.GetInt32(10) != 0
             });
         }
         return list;
@@ -4330,11 +4641,13 @@ public sealed class AssistantDatabase : IDisposable
         {
             using var conn = OpenConnection();
             using var cmd = conn.CreateCommand();
+            // V9 Schema v11: Sync-imported messages ALWAYS receive evidence_tainted = NULL (unknown/fail-closed).
             cmd.CommandText = """
                 INSERT OR IGNORE INTO conversation_messages(
-                    id, thread_id, role, content, llm_safe_content, provider_label, latency_ms, citations_json, created_at_utc, is_incognito)
+                    id, thread_id, role, content, llm_safe_content, provider_label, latency_ms, citations_json, created_at_utc, is_incognito, evidence_tainted)
                 VALUES(@id, @tid, @role, @content, @safeContent, @prov, @lat, @cites, @created,
-                    CASE WHEN @incog = 1 OR COALESCE((SELECT is_incognito FROM conversation_threads WHERE id = @tid), 0) = 1 THEN 1 ELSE 0 END);
+                    CASE WHEN @incog = 1 OR COALESCE((SELECT is_incognito FROM conversation_threads WHERE id = @tid), 0) = 1 THEN 1 ELSE 0 END,
+                    NULL);
                 """;
             cmd.Parameters.AddWithValue("@id", msg.Id);
             cmd.Parameters.AddWithValue("@tid", msg.ThreadId);
@@ -5526,11 +5839,12 @@ public sealed class AssistantDatabase : IDisposable
                     continue;
                 using var cmd = conn.CreateCommand();
                 cmd.Transaction = tx;
-                // V8.1.1 P0-06: Guard in-tx against inserting synced messages into any local incognito thread!
+                // V8.1.1 P0-06 & V9 Schema v11: Guard in-tx against inserting synced messages into any local incognito thread,
+                // and ALWAYS stamp imported peer messages evidence_tainted = NULL (unknown trust, fail-closed)!
                 cmd.CommandText = """
                     INSERT OR IGNORE INTO conversation_messages(
-                        id, thread_id, role, content, llm_safe_content, provider_label, latency_ms, citations_json, created_at_utc, is_incognito)
-                    SELECT @id, @tid, @role, @content, @safeContent, @prov, @lat, @cites, @created, 0
+                        id, thread_id, role, content, llm_safe_content, provider_label, latency_ms, citations_json, created_at_utc, is_incognito, evidence_tainted)
+                    SELECT @id, @tid, @role, @content, @safeContent, @prov, @lat, @cites, @created, 0, NULL
                     WHERE NOT EXISTS (
                         SELECT 1 FROM conversation_threads WHERE id = @tid AND COALESCE(is_incognito, 0) = 1
                     );

@@ -352,9 +352,9 @@ public sealed class CrossDeviceSyncService
                 .ToList();
         }
 
-        // V8.1.1 P0-06 & A1/A2: NEVER export threads/messages in unencrypted plain sync,
-        // and PERMANENTLY exclude is_incognito == 1 threads AND is_incognito == 1 messages
-        // (even if the thread later toggled incognito off)!
+        // V8.1.1 P0-06 & A1/A2 & V9 Schema v11: NEVER export threads/messages in unencrypted plain sync,
+        // PERMANENTLY exclude is_incognito == 1 threads AND is_incognito == 1 messages,
+        // AND exclude locally tainted messages (evidence_tainted == 1) so older V8.1.1 peers never lose trust labels!
         if (sc.SyncThreads && sc.EncryptPayload)
         {
             var nonIncognitoThreads = _db.ListConversationThreads(limit: 100)
@@ -364,8 +364,8 @@ public sealed class CrossDeviceSyncService
             foreach (var t in nonIncognitoThreads)
             {
                 payload.Messages.AddRange(
-                    _db.ListConversationMessages(t.Id, limit: 200, excludeIncognito: true)
-                       .Where(m => !m.IsIncognito));
+                    _db.ListConversationMessages(t.Id, limit: 200, excludeIncognito: true, excludeTainted: true)
+                       .Where(m => !m.IsIncognito && m.EvidenceTainted != true));
             }
         }
         if (sc.SyncNotes)
@@ -773,6 +773,8 @@ public sealed class CrossDeviceSyncService
                 if (msg.IsIncognito || incognitoIds.Contains(msg.ThreadId))
                     continue;
                 msg.CreatedAtUtc = NormalizeUtc(msg.CreatedAtUtc);
+                // V9 Schema v11: ALWAYS stamp imported peer messages unknown trust (NULL, fail-closed)!
+                msg.EvidenceTainted = null;
                 msgOps.Add(msg);
             }
         }

@@ -807,7 +807,7 @@ public sealed class V811ClosureTests : IDisposable
         // Create DB and simulate pre-v10 state (schema version 9, stale L2 entities_json, legacy plaintext audit_log, unbackfilled incognito msg)
         using (var initial = new AssistantDatabase(dir))
         {
-            Assert.Equal(10, initial.GetSchemaVersion());
+            Assert.Equal(11, initial.GetSchemaVersion());
         }
 
         using (var conn = new SqliteConnection($"Data Source={dbPath}"))
@@ -843,9 +843,9 @@ public sealed class V811ClosureTests : IDisposable
             cmd.ExecuteNonQuery();
         }
 
-        // Re-open AssistantDatabase -> runs v9 -> v10 migration!
+        // Re-open AssistantDatabase -> runs v9 -> v10 -> v11 migration!
         using var upgraded = new AssistantDatabase(dir);
-        Assert.Equal(10, upgraded.GetSchemaVersion());
+        Assert.Equal(11, upgraded.GetSchemaVersion());
 
         // (a) Incognito message backfilled to is_incognito=1
         var msgs = upgraded.ListConversationMessages("thr-v9-incog");
@@ -992,7 +992,7 @@ public sealed class V811ClosureTests : IDisposable
         var userMsg = messages[messages.GetArrayLength() - 1];
         Assert.Equal("user", userMsg.GetProperty("role").GetString());
         var userContent = userMsg.GetProperty("content").GetString() ?? "";
-        Assert.Contains("<untrusted_data source=\"recalled_memory\">", userContent);
+        Assert.Contains("<untrusted_data source=\"recalled_memory\" nonce=\"", userContent);
         Assert.Contains("Works on Rust and WPF", userContent);
         Assert.Contains("Release review tomorrow", userContent);
         Assert.Contains("Hello Aemeath!", userContent);
@@ -1446,7 +1446,7 @@ public sealed class V811ClosureTests : IDisposable
         }
 
         using var migratedDb = new AssistantDatabase(dir);
-        Assert.Equal(10, migratedDb.GetSchemaVersion());
+        Assert.Equal(11, migratedDb.GetSchemaVersion());
         var afterMig = migratedDb.ListDueVectorIndexQueue();
         var stamped = Assert.Single(afterMig);
         Assert.Equal("q-legacy-active", stamped.Id);
@@ -1746,7 +1746,7 @@ public sealed class V811ClosureTests : IDisposable
         // 1. Schema v10 migration re-scrubs legacy encrypted search_summary AND updates memory_fts
         using (var initial = new AssistantDatabase(dir))
         {
-            Assert.Equal(10, initial.GetSchemaVersion());
+            Assert.Equal(11, initial.GetSchemaVersion());
         }
         using (var conn = new SqliteConnection($"Data Source={dbPath}"))
         {
@@ -1890,7 +1890,7 @@ public sealed class V811ClosureTests : IDisposable
         var dbPath = Path.Combine(dir, "assistant.db");
         using (var init = new AssistantDatabase(dir))
         {
-            Assert.Equal(10, init.GetSchemaVersion());
+            Assert.Equal(11, init.GetSchemaVersion());
         }
         using (var conn = new SqliteConnection($"Data Source={dbPath}"))
         {
@@ -4768,7 +4768,7 @@ public sealed class V811ClosureTests : IDisposable
         var v10DbPath = Path.Combine(v10Dir, "assistant.db");
         using (var initDb = new AssistantDatabase(v10Dir))
         {
-            Assert.Equal(10, initDb.GetSchemaVersion());
+            Assert.Equal(11, initDb.GetSchemaVersion());
         }
         using (var conn = new SqliteConnection($"Data Source={v10DbPath}"))
         {
