@@ -10,8 +10,9 @@ pub use context::{
 };
 pub use persona::{PersonaService, SkillDescriptor, SkillEngineService};
 pub use rag::{
-    compute_markdown_breadcrumbs, redact_secrets, ExpandedChunkContext, IndexReport,
-    KnowledgeSearchHit, LocalKnowledgeService,
+    coalesce_and_select_kb_mmr, compute_markdown_breadcrumbs, redact_secrets, ExpandedChunkContext,
+    IndexReport, KnowledgeSearchHit, LocalKnowledgeService, KB_MMR_LAMBDA, MAX_EXPAND_CHARS,
+    MAX_EXPAND_LINES, MAX_EXPAND_SOURCE_BYTES,
 };
 
 #[cfg(test)]
@@ -86,6 +87,7 @@ mod tests {
                 content: format!("Turn {i}: working on Rust performance benchmarks"),
                 llm_safe_content: format!("Turn {i}: working on Rust performance benchmarks"),
                 is_incognito: false,
+                evidence_tainted: Some(false),
                 provider_label: "Local".into(),
                 latency_ms: 12,
                 citations_json: "[]".into(),
@@ -355,13 +357,23 @@ mod tests {
             "Stale newly-ignored doc MUST be purged during re-scan!"
         );
 
-        // File shrinks dramatically on disk after indexing -> expand_chunk_context clamps cleanly without panic!
+        // V9 Staleness + Shrunk-file clamping:
+        // 1. Overwriting on disk without re-indexing MUST be rejected due to content_hash mismatch!
         let ops_doc_id = rag.search_sync("operations runbook", 5).unwrap()[0]
             .doc_id
             .clone();
         std::fs::write(&doc_path, "# Short\nOnly two lines now.\n").unwrap();
+        assert!(
+            rag.expand_chunk_context(&ops_doc_id, 30, 35, 3).is_err(),
+            "V9 kb.expand_lines MUST reject stale doc whose content_hash changed on disk!"
+        );
+        // 2. After re-indexing the shrunk 2-line file, out-of-bounds line requests clamp cleanly without panic!
+        rag.index_folder(dir.path(), Some("OpsDocs")).unwrap();
+        let reindexed_id = rag.search_sync("Only two lines now", 5).unwrap()[0]
+            .doc_id
+            .clone();
         let expanded = rag
-            .expand_chunk_context(&ops_doc_id, 30, 35, 3)
+            .expand_chunk_context(&reindexed_id, 30, 35, 3)
             .unwrap()
             .expect("Expected clamped context instead of panic");
         assert!(expanded.start_line >= 1 && expanded.end_line <= 2);
@@ -379,6 +391,7 @@ mod tests {
             content: "提醒林晓明避开花生，朝阳区建国路88号附近餐厅，预算35000元".into(),
             llm_safe_content: String::new(),
             is_incognito: false,
+            evidence_tainted: None,
             provider_label: "Cloud".into(),
             latency_ms: 10,
             citations_json: "[]".into(),
@@ -392,6 +405,7 @@ mod tests {
             content: "今天工作任务是什么？".into(),
             llm_safe_content: "今天工作任务是什么？".into(),
             is_incognito: false,
+            evidence_tainted: Some(false),
             provider_label: "User".into(),
             latency_ms: 0,
             citations_json: "[]".into(),
@@ -436,6 +450,7 @@ mod tests {
             content: "初始对话".into(),
             llm_safe_content: "初始对话".into(),
             is_incognito: false,
+            evidence_tainted: Some(false),
             provider_label: "User".into(),
             latency_ms: 0,
             citations_json: "[]".into(),
@@ -460,6 +475,7 @@ mod tests {
             content: "工作压力导致血压150/90，建议去协和医院复查".into(),
             llm_safe_content: "工作压力导致血压150/90，建议去[ORG_1]复查".into(),
             is_incognito: false,
+            evidence_tainted: Some(false),
             provider_label: "Cloud".into(),
             latency_ms: 10,
             citations_json: "[]".into(),
@@ -473,6 +489,7 @@ mod tests {
             content: "已记下邮箱 alice@example.com".into(),
             llm_safe_content: "已记下邮箱 [CONTACT_1]".into(),
             is_incognito: false,
+            evidence_tainted: Some(false),
             provider_label: "Cloud".into(),
             latency_ms: 10,
             citations_json: "[]".into(),
@@ -486,6 +503,7 @@ mod tests {
             content: "查看今天的项目代码评审".into(),
             llm_safe_content: "查看今天的项目代码评审".into(),
             is_incognito: false,
+            evidence_tainted: Some(false),
             provider_label: "User".into(),
             latency_ms: 0,
             citations_json: "[]".into(),
@@ -867,6 +885,7 @@ mod tests {
             content: "我有哮喘".into(),
             llm_safe_content: "我有哮喘".into(),
             is_incognito: false,
+            evidence_tainted: Some(false),
             provider_label: "User".into(),
             latency_ms: 0,
             citations_json: "[]".into(),
@@ -881,6 +900,7 @@ mod tests {
             content: "请帮我总结这个 Rust 模块的架构".into(),
             llm_safe_content: "请帮我总结这个 Rust 模块的架构".into(),
             is_incognito: false,
+            evidence_tainted: Some(false),
             provider_label: "User".into(),
             latency_ms: 0,
             citations_json: "[]".into(),
@@ -945,5 +965,292 @@ mod tests {
             .list_connector_items(Some("calendar_event"), 10)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn v9_incognito_context_window_ram_only_offload_writes_zero_scratch_files() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(AssistantDatabase::open(dir.path()).unwrap());
+        db.set_thread_incognito("t-incog-big", true).unwrap();
+
+        let huge_secret = format!(
+            "PRIVATE_INCOG_MARKER_START {} PRIVATE_INCOG_MARKER_END",
+            "x".repeat(7500)
+        );
+        db.append_message(&ConversationMessage {
+            id: "big-incog-msg".into(),
+            thread_id: "t-incog-big".into(),
+            role: "user".into(),
+            content: huge_secret.clone(),
+            llm_safe_content: huge_secret.clone(),
+            is_incognito: true,
+            evidence_tainted: Some(false),
+            provider_label: "User".into(),
+            latency_ms: 0,
+            citations_json: "[]".into(),
+            created_at_utc: Utc::now().to_rfc3339(),
+        })
+        .unwrap();
+
+        let ctx = ContextWindowManager::new(db.clone(), 8000);
+        let win = ctx
+            .build_window_with_options(
+                "t-incog-big",
+                "Stable prefix",
+                Some(dir.path()),
+                aemeath_core::MemoryEgressDestination::LocalOllama,
+                false,
+                true,
+            )
+            .unwrap();
+        assert_eq!(win.messages.len(), 1);
+        assert!(win.messages[0].1.contains("truncated"));
+        assert!(win.messages[0].1.contains("in RAM"));
+        assert!(
+            !dir.path().join("thread_scratch").exists(),
+            "Incognito offload MUST create ZERO files/directories under thread_scratch/!"
+        );
+
+        // Even via build_window (without explicit flag), DB-flagged incognito thread writes ZERO scratch files!
+        let _ = ctx
+            .build_window("t-incog-big", "Stable prefix", Some(dir.path()))
+            .unwrap();
+        assert!(
+            !dir.path().join("thread_scratch").exists(),
+            "build_window on DB-flagged incognito thread MUST create ZERO files under thread_scratch/!"
+        );
+    }
+
+    #[test]
+    fn v9_kb_expand_lines_hardening_caps_hash_staleness_and_256kib_limit() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(AssistantDatabase::open(dir.path()).unwrap());
+        let rag = LocalKnowledgeService::new(db, None, None);
+
+        // 1. Doc with 60 lines (each 180 chars) -> tests BOTH <=24 lines cap AND <=2,400 chars cap
+        let long_doc: String = (1..=60)
+            .map(|i| format!("Line {i:02}: {}", "A".repeat(170)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(dir.path().join("long.md"), &long_doc).unwrap();
+
+        // 2. Oversized 300 KiB doc (>256 KiB expand cap, <1 MiB index cap)
+        let huge_doc = format!(
+            "# Huge File\n{}\n",
+            "Oversized line payload for 256KiB cap verification.\n".repeat(6000)
+        );
+        assert!(huge_doc.len() as u64 > MAX_EXPAND_SOURCE_BYTES);
+        std::fs::write(dir.path().join("huge.md"), &huge_doc).unwrap();
+
+        let rep = rag.index_folder(dir.path(), Some("CapsKB")).unwrap();
+        assert_eq!(rep.files_indexed, 2);
+
+        let long_hits = rag.search_sync("Line 05 AAAA", 5).unwrap();
+        assert!(!long_hits.is_empty());
+        let long_doc_id = &long_hits[0].doc_id;
+
+        // Request 60 lines -> strictly capped at <=24 lines AND <=2,400 chars!
+        let exp = rag
+            .expand_chunk_context(long_doc_id, 1, 60, 10)
+            .unwrap()
+            .expect("Expected bounded expansion");
+        assert!(
+            (exp.end_line - exp.start_line + 1) as usize <= MAX_EXPAND_LINES,
+            "kb.expand_lines must return <=24 lines, got L{}-L{}",
+            exp.start_line,
+            exp.end_line
+        );
+        assert!(
+            exp.content.chars().count() <= MAX_EXPAND_CHARS,
+            "kb.expand_lines must return <=2400 chars, got {}",
+            exp.content.chars().count()
+        );
+        assert!(exp.content.lines().count() <= MAX_EXPAND_LINES);
+
+        // Huge >256 KiB source file MUST be rejected!
+        let huge_hits = rag
+            .search_sync("Huge File 256KiB cap verification", 5)
+            .unwrap();
+        assert!(!huge_hits.is_empty());
+        let huge_err = rag
+            .expand_chunk_context(&huge_hits[0].doc_id, 1, 5, 0)
+            .unwrap_err();
+        assert!(
+            huge_err.to_string().contains("256 KiB"),
+            "Expected 256 KiB rejection, got: {huge_err}"
+        );
+
+        // Mutating file on disk without re-indexing MUST be rejected (content_hash staleness check)!
+        std::fs::write(dir.path().join("long.md"), "# Tampered on disk\n").unwrap();
+        let stale_err = rag.expand_chunk_context(long_doc_id, 1, 5, 0).unwrap_err();
+        assert!(
+            stale_err.to_string().contains("content_hash"),
+            "Expected content_hash staleness error, got: {stale_err}"
+        );
+    }
+
+    #[test]
+    fn v9_kb_paired_eval_range_coalescing_and_lexical_mmr_diversity_preserves_recall_and_mrr() {
+        // Part A: Coalescing overlapping line ranges on same doc version + paired diversity eval
+        let mk_hit = |id: &str, doc: &str, start: i32, end: i32, score: f64, text: &str| {
+            KnowledgeSearchHit {
+                chunk_id: id.into(),
+                doc_id: doc.into(),
+                relative_path: format!("{doc}.md"),
+                full_path: format!("/kb/{doc}.md"),
+                start_line: start,
+                end_line: end,
+                content: text.into(),
+                section_breadcrumb: format!("# {doc}"),
+                score,
+                citation: format!("{doc}.md:L{start}-L{end}"),
+            }
+        };
+
+        let raw_pool = vec![
+            mk_hit(
+                "c1",
+                "doc_rust",
+                1,
+                24,
+                0.99,
+                "Rust Cargo workspace uses SQLite WAL mode and zero clippy warnings",
+            ),
+            mk_hit(
+                "c2",
+                "doc_rust",
+                21,
+                44,
+                0.96,
+                "Rust Cargo workspace uses SQLite WAL mode and strict formatting rules",
+            ),
+            mk_hit(
+                "c3",
+                "doc_rust_dup1",
+                1,
+                20,
+                0.94,
+                "Rust Cargo workspace uses SQLite WAL mode and zero clippy warnings",
+            ),
+            mk_hit(
+                "c4",
+                "doc_rust_dup2",
+                1,
+                20,
+                0.92,
+                "Rust Cargo workspace uses SQLite WAL mode and zero clippy warnings",
+            ),
+            mk_hit(
+                "c5",
+                "doc_rust_dup3",
+                1,
+                20,
+                0.90,
+                "Rust Cargo workspace uses SQLite WAL mode and zero clippy warnings",
+            ),
+            mk_hit(
+                "c6",
+                "doc_security",
+                1,
+                20,
+                0.82,
+                "CaMeL taint guard persists evidence_tainted tri-state in SQLite Schema v11",
+            ),
+            mk_hit(
+                "c7",
+                "doc_sync",
+                1,
+                20,
+                0.79,
+                "Wire v2 cross-device sync uses PBKDF2 AES-256-GCM with header AAD",
+            ),
+            mk_hit(
+                "c8",
+                "doc_privacy",
+                1,
+                20,
+                0.76,
+                "Option B reversible pseudonymizer masks Chinese names phones and salaries",
+            ),
+        ];
+
+        // Baseline top-5 (without coalescing or MMR): picks c1,c2,c3,c4,c5 -> only 1 distinct topic ("rust")!
+        let topic_of = |h: &KnowledgeSearchHit| -> &'static str {
+            if h.doc_id.starts_with("doc_rust") {
+                "rust"
+            } else if h.doc_id == "doc_security" {
+                "security"
+            } else if h.doc_id == "doc_sync" {
+                "sync"
+            } else {
+                "privacy"
+            }
+        };
+        let baseline_topics: std::collections::HashSet<&str> =
+            raw_pool.iter().take(5).map(topic_of).collect();
+        let v9_hits = coalesce_and_select_kb_mmr(raw_pool, 5, KB_MMR_LAMBDA);
+        let v9_topics: std::collections::HashSet<&str> = v9_hits.iter().map(topic_of).collect();
+
+        // Overlapping c1 (L1-24) & c2 (L21-44) on doc_rust were coalesced into L1-44
+        let coalesced_rust = v9_hits
+            .iter()
+            .find(|h| h.doc_id == "doc_rust")
+            .expect("Expected coalesced doc_rust hit");
+        assert_eq!(coalesced_rust.start_line, 1);
+        assert_eq!(coalesced_rust.end_line, 44);
+
+        // Coverage over 4 distinct topics jumps by >= +10 pp (actually +75 pp: 25% -> 100%!)
+        let base_cov = baseline_topics.len() as f64 / 4.0_f64;
+        let v9_cov = v9_topics.len() as f64 / 4.0_f64;
+        assert!(
+            v9_cov - base_cov >= 0.10_f64,
+            "Expected >=+10pp KB diversity gain, got baseline={base_cov:.2}, v9={v9_cov:.2}"
+        );
+
+        // Part B: End-to-end KB retrieval recall@3 >= 0.90 & MRR >= 0.85 across 5 distinct indexed docs
+        let dir = tempdir().unwrap();
+        let corpus = [
+            ("wal_arch.md", "# SQLite WAL\nAemeath uses WAL mode with secure_delete ON and 4-reader pool.\n"),
+            ("camel_taint.md", "# CaMeL Taint\nSticky evidence_tainted tri-state blocks autonomous writes after RAG.\n"),
+            ("sync_wire.md", "# Wire v2 Sync\nAES-256-GCM envelope uses PBKDF2 100000 iterations and header AAD.\n"),
+            ("option_b.md", "# Option B Privacy\nReversible pseudonymizer replaces names and addresses before cloud LLM.\n"),
+            ("react_loop.md", "# Bounded ReAct\nTool observations capped at 3200 chars with duplicate loop breaker.\n"),
+        ];
+        for (name, body) in &corpus {
+            std::fs::write(dir.path().join(name), body).unwrap();
+        }
+        let db = Arc::new(AssistantDatabase::open_in_memory().unwrap());
+        let rag = LocalKnowledgeService::new(db, None, None);
+        rag.index_folder(dir.path(), Some("EvalKB")).unwrap();
+
+        let eval_queries = [
+            ("SQLite WAL secure_delete reader pool", "wal_arch.md"),
+            (
+                "CaMeL sticky evidence_tainted blocks writes",
+                "camel_taint.md",
+            ),
+            ("Wire v2 PBKDF2 AES-256-GCM header AAD", "sync_wire.md"),
+            ("Option B reversible pseudonymizer cloud LLM", "option_b.md"),
+            (
+                "Bounded ReAct 3200 chars duplicate loop breaker",
+                "react_loop.md",
+            ),
+        ];
+        let mut hits_at_3 = 0usize;
+        let mut rr_sum = 0.0_f64;
+        for (q, expected_file) in &eval_queries {
+            let res = rag.search_sync(q, 3).unwrap();
+            if let Some(pos) = res.iter().position(|h| h.relative_path == *expected_file) {
+                hits_at_3 += 1;
+                rr_sum += 1.0_f64 / ((pos + 1) as f64);
+            }
+        }
+        let recall_at_3 = hits_at_3 as f64 / eval_queries.len() as f64;
+        let mrr = rr_sum / eval_queries.len() as f64;
+        assert!(
+            recall_at_3 >= 0.90_f64,
+            "KB recall@3 must stay >=0.90, got {recall_at_3:.3}"
+        );
+        assert!(mrr >= 0.85_f64, "KB MRR must stay >=0.85, got {mrr:.3}");
     }
 }

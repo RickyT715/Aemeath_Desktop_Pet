@@ -6,17 +6,29 @@ use aemeath_core::{
 };
 use aemeath_knowledge::{wrap_untrusted_data, ContextWindowManager, LocalKnowledgeService};
 use aemeath_memory::{
-    derive_safe_thread_title, strip_external_markdown_images, tokenize_bilingual,
-    CanonicalMemoryManager, ContextualIntegrityGate, PreferenceExtractionService,
-    PrivacySensitivityClassifier, PseudonymMap, ReversiblePseudonymizer,
+    derive_safe_thread_title, is_standalone_trivial_turn, strip_external_markdown_images,
+    tokenize_bilingual, CanonicalMemoryManager, ContextualIntegrityGate,
+    PreferenceExtractionService, PreparedMemoryPromptBlock, PrivacySensitivityClassifier,
+    PseudonymMap, ReversiblePseudonymizer, DEFAULT_EVIDENCE_TOKEN_BUDGET,
+    DEFAULT_MAX_EVIDENCE_REFS, TIGHT_EVIDENCE_TOKEN_BUDGET,
 };
 use aemeath_runtime::LocalIntentRouter;
 use anyhow::Result;
 use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 use sysinfo::{Disks, System};
+
+/// Maximum ReAct reasoning rounds per user turn.
+pub const MAX_REACT_ROUNDS: usize = 6;
+/// Maximum serialized characters allowed per tool observation appended to the ReAct prompt.
+pub const MAX_TOOL_OBSERVATION_CHARS: usize = 3_200;
+/// Maximum total accepted tool calls across all ReAct rounds in a single turn.
+pub const MAX_TOTAL_TOOL_CALLS: usize = 12;
+/// Number of most recent tool observations kept unmasked in-loop; older observations are masked to 1-line traces.
+pub const RECENT_UNMASKED_OBSERVATIONS: usize = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentInvokeRequest {
@@ -160,16 +172,43 @@ impl NativeReactAgent {
             req.thread_id.trim()
         };
 
-        // P0-06: Capture turn-start incognito state BEFORE persisting the user message and BEFORE
-        // any awaited LLM call so toggling incognito off mid-turn can never downgrade this turn's
-        // user or assistant messages to `is_incognito = 0` or allow memory extraction.
-        let turn_started_incognito = self
-            .db
-            .get_thread(thread_id)?
-            .map(|t| t.is_incognito)
+        // V9 / P0-06: Latch turn-start incognito state BEFORE any passive memory touch, citation
+        // recording, or non-incognito title/transcript mutation so toggling incognito off mid-turn
+        // can never downgrade this turn's messages or allow memory writes.
+        let context_incognito = req
+            .context
+            .get("incognito")
+            .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let trimmed_msg = req.message.trim();
+        let lower_msg = trimmed_msg.to_lowercase();
+        let is_incognito_enable_cmd = lower_msg == "/incognito on";
+        let turn_started_incognito = context_incognito
+            || is_incognito_enable_cmd
+            || self
+                .db
+                .get_thread(thread_id)?
+                .map(|t| t.is_incognito)
+                .unwrap_or(false);
 
-        // Persist user turn with both local `content` and scrubbed `llm_safe_content` (P0-02).
+        // V9 Sticky CaMeL Taint: seed `turn_had_untrusted` from persisted `conversation_messages.evidence_tainted`
+        // (tri-state fail-closed: `Some(true)` = tainted, `None` = legacy/synced unknown trust; ONLY `Some(false)`
+        // is locally host-attested clean!) PLUS `<untrusted_data` delimiter defense-in-depth BEFORE appending
+        // the current user turn.
+        let prior_msgs = self.db.list_messages(thread_id)?;
+        let prior_history_tainted = prior_msgs.iter().any(|m| {
+            m.evidence_tainted != Some(false)
+                || m.content.contains("<untrusted_data")
+                || m.content.contains("</untrusted_data")
+                || m.llm_safe_content.contains("<untrusted_data")
+                || m.llm_safe_content.contains("</untrusted_data")
+        });
+        let input_tainted = req.screenshot.is_some()
+            || req.message.contains("<untrusted_data")
+            || req.message.contains("</untrusted_data");
+        let mut turn_had_untrusted = prior_history_tainted || input_tainted;
+
+        // Persist user turn with both local `content`, scrubbed `llm_safe_content`, and host-local `evidence_tainted`.
         // `append_message` atomically ORs `m.is_incognito` with the live thread state.
         let now_iso = Utc::now().to_rfc3339();
         let mut user_safe_map = PseudonymMap::default();
@@ -181,19 +220,21 @@ impl NativeReactAgent {
             content: req.message.clone(),
             llm_safe_content: user_llm_safe,
             is_incognito: turn_started_incognito,
+            evidence_tainted: Some(input_tainted),
             provider_label: "User".into(),
             latency_ms: 0,
             citations_json: "[]".into(),
             created_at_utc: now_iso.clone(),
         });
 
-        // P0-02 parity: auto-derive thread titles strictly from scrubbed text only (never raw PII/L2/L3).
-        if !req.message.trim().starts_with('/') {
+        // P0-02 parity: auto-derive thread titles strictly from scrubbed text only (never raw PII/L2/L3,
+        // and NEVER mutate thread title on an incognito turn!).
+        if !trimmed_msg.starts_with('/') && !turn_started_incognito {
             if let Ok(Some(mut thread)) = self.db.get_thread(thread_id) {
                 let is_default_title = thread.title.trim().is_empty()
                     || thread.title == "Conversation"
                     || thread.title == "New Conversation";
-                if is_default_title && !turn_started_incognito && !thread.is_incognito {
+                if is_default_title && !thread.is_incognito {
                     thread.title = derive_safe_thread_title(&req.message);
                     thread.updated_at_utc = now_iso;
                     let _ = self.db.upsert_thread(&thread);
@@ -208,6 +249,13 @@ impl NativeReactAgent {
             let mut local_map = PseudonymMap::default();
             let llm_safe_local =
                 ReversiblePseudonymizer::pseudonymize(&safe_local_reply, &mut local_map);
+            let local_incognito = turn_started_incognito
+                || self
+                    .db
+                    .get_thread(thread_id)?
+                    .map(|t| t.is_incognito)
+                    .unwrap_or(false);
+            let local_tainted = turn_had_untrusted || local.action_tag == "rag_search";
             self.record_assistant_turn(
                 thread_id,
                 &safe_local_reply,
@@ -215,7 +263,8 @@ impl NativeReactAgent {
                 "Local",
                 start.elapsed().as_millis() as i64,
                 &[],
-                turn_started_incognito,
+                local_incognito,
+                Some(local_tainted),
             );
             return Ok(AgentInvokeResponse {
                 reply: safe_local_reply,
@@ -234,22 +283,56 @@ impl NativeReactAgent {
                 .map(|t| t.is_incognito)
                 .unwrap_or(false);
 
-        // 2. P0-08 Real Network Boundary + Coverage-Gated V8.1 Recall + Nissenbaum Contextual Integrity Gate
+        // 2. Byte-stable KV-cache prefix + destination/WorkMode/Incognito-safe history window (P0-02 + V9 RAM-only incognito)
         let destination = resolve_egress_destination(config);
-        let (mut mem_block, _) = self
-            .memory
-            .recall_for_destination_async(&req.message, 6, destination, config.work_mode)
-            .await?;
-
-        // 3. Byte-stable KV-cache prefix + destination/WorkMode-safe history window (P0-02)
         let system_prompt = Self::build_stable_system_prompt(config);
-        let window = self.context.build_window_for_destination(
+        let window = self.context.build_window_with_options(
             thread_id,
             &system_prompt,
             None,
             destination,
             config.work_mode,
+            is_incognito,
         )?;
+        let remaining_tokens = window
+            .budget
+            .budget_tokens
+            .saturating_sub(window.budget.total_tokens);
+        let evidence_token_budget =
+            if window.budget.utilization_ratio >= 0.65_f64 || remaining_tokens < 2048 {
+                TIGHT_EVIDENCE_TOKEN_BUDGET
+            } else {
+                DEFAULT_EVIDENCE_TOKEN_BUDGET
+            };
+
+        // 3. V9 Standalone Greeting Bypass + Coverage-Gated Recall + Nissenbaum Contextual Integrity Gate
+        //    (Deferred passive access touch: `suppress_touch = true` here; touched strictly AFTER the ReAct
+        //    loop ONLY if the turn remains clean and non-incognito!)
+        let has_attachments = req.screenshot.is_some()
+            || req
+                .context
+                .get("attachments")
+                .and_then(|v| v.as_array())
+                .map(|a| !a.is_empty())
+                .unwrap_or(false);
+        let mut mem_block = if !has_attachments && is_standalone_trivial_turn(&req.message) {
+            PreparedMemoryPromptBlock::default()
+        } else {
+            let (block, _) = self
+                .memory
+                .recall_for_destination_async_with_options(
+                    &req.message,
+                    DEFAULT_MAX_EVIDENCE_REFS,
+                    destination,
+                    config.work_mode,
+                    evidence_token_budget,
+                    DEFAULT_MAX_EVIDENCE_REFS,
+                    true,
+                )
+                .await?;
+            block
+        };
+
         let mut turns: Vec<ChatTurn> = window
             .messages
             .into_iter()
@@ -283,14 +366,19 @@ impl NativeReactAgent {
             },
         );
 
-        // 4. Multi-step ReAct loop (up to 6 steps) with mid-loop CaMeL taint enforcement
+        // 4. V9 Bounded ReAct loop (<=6 rounds, <=12 accepted tool calls, <=3,200-char tool observations,
+        //    mid-loop masking keeping only the 2 most recent raw observations, and duplicate-call breaker)
         let mut executed_calls = Vec::new();
-        let mut turn_had_untrusted =
-            req.message.contains("<untrusted_data") || req.message.contains("</untrusted_data");
+        let mut seen_calls: HashSet<String> = HashSet::new();
+        let mut accepted_tool_calls: usize = 0;
+        let mut tool_observations: Vec<ToolObservationMeta> = Vec::new();
+        let mut consecutive_duplicate_only_rounds: usize = 0;
+        let mut budget_exhausted = false;
         let mut final_reply = String::new();
         let mut final_provider = config.ai_provider.clone();
 
-        for _step in 0..6 {
+        for _step in 0..MAX_REACT_ROUNDS {
+            mask_older_tool_observations(&mut turns, &mut tool_observations);
             let resp = self.llm.complete(config, &system_prompt, &turns).await?;
             final_provider = resp.provider.clone();
             let _ = self.db.record_llm_usage(
@@ -301,7 +389,7 @@ impl NativeReactAgent {
                 resp.completion_tokens,
                 0,
                 resp.latency_ms,
-                0.0,
+                0.0_f64,
             );
 
             if resp.tool_calls.is_empty() {
@@ -314,7 +402,40 @@ impl NativeReactAgent {
                 content: resp.reply.clone(),
             });
 
+            let mut round_accepted = 0usize;
             for call in resp.tool_calls {
+                let call_sig = format!("{}|{}", call.name, canonicalize_json_value(&call.args));
+                if !seen_calls.insert(call_sig) {
+                    let dup_json = json!({
+                        "status": "duplicate_skipped",
+                        "tool": call.name,
+                        "message": "Duplicate tool call with identical arguments already executed in this turn; synthesize your answer from prior observations or adjust parameters."
+                    })
+                    .to_string();
+                    let formatted = format_bounded_tool_turn(&call.name, &dup_json, false);
+                    let turn_idx = turns.len();
+                    turns.push(ChatTurn {
+                        role: "user".into(),
+                        content: formatted,
+                    });
+                    tool_observations.push(ToolObservationMeta {
+                        turn_idx,
+                        tool_name: call.name,
+                        status: "duplicate_skipped".to_string(),
+                        orig_chars: dup_json.chars().count(),
+                        masked: false,
+                    });
+                    mask_older_tool_observations(&mut turns, &mut tool_observations);
+                    continue;
+                }
+
+                if accepted_tool_calls >= MAX_TOTAL_TOOL_CALLS {
+                    budget_exhausted = true;
+                    break;
+                }
+                accepted_tool_calls += 1;
+                round_accepted += 1;
+
                 let call_is_untrusted_source = matches!(
                     call.name.as_str(),
                     "search_web" | "rag_retrieve" | "kb.expand_lines" | "read_screen"
@@ -335,16 +456,64 @@ impl NativeReactAgent {
                     turn_had_untrusted = true;
                 }
                 executed_calls.push(call.clone());
-                let safe_result = if call_is_untrusted_source || turn_had_untrusted {
-                    wrap_untrusted_data(&call.name, &result_json)
-                } else {
-                    result_json
-                };
+
+                let status = extract_tool_status(&result_json);
+                let orig_chars = result_json.chars().count();
+                let formatted = format_bounded_tool_turn(
+                    &call.name,
+                    &result_json,
+                    call_is_untrusted_source || turn_had_untrusted,
+                );
+                let turn_idx = turns.len();
                 turns.push(ChatTurn {
                     role: "user".into(),
-                    content: format!("Tool `{}` result:\n{}", call.name, safe_result),
+                    content: formatted,
                 });
+                tool_observations.push(ToolObservationMeta {
+                    turn_idx,
+                    tool_name: call.name,
+                    status,
+                    orig_chars,
+                    masked: false,
+                });
+                mask_older_tool_observations(&mut turns, &mut tool_observations);
             }
+
+            if budget_exhausted {
+                break;
+            }
+            if round_accepted == 0 {
+                consecutive_duplicate_only_rounds += 1;
+                if consecutive_duplicate_only_rounds >= 2 {
+                    budget_exhausted = true;
+                    break;
+                }
+            } else {
+                consecutive_duplicate_only_rounds = 0;
+            }
+        }
+
+        if final_reply.trim().is_empty() {
+            let tool_list = if executed_calls.is_empty() {
+                "none".to_string()
+            } else {
+                executed_calls
+                    .iter()
+                    .map(|c| c.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let reason = if budget_exhausted {
+                "tool call budget or duplicate-call loop breaker"
+            } else {
+                "maximum reasoning rounds"
+            };
+            final_reply = format!(
+                "Reached the per-turn {reason} ({} accepted tool call(s) across up to {} rounds: {}). Please refine or narrow your request if you need additional steps.",
+                executed_calls.len(),
+                MAX_REACT_ROUNDS,
+                tool_list
+            );
         }
 
         // 5. Strip external Markdown image exfiltration URLs BEFORE Option B pseudonym restoration
@@ -356,10 +525,9 @@ impl NativeReactAgent {
             ReversiblePseudonymizer::pseudonymize(&stripped_reply, &mut reply_scrub_map);
         let restored_reply = mem_block.pseudonym_map.restore(&stripped_reply);
 
-        // Record actual FSRS citations for recalled memories grounded in the generated reply
-        let cited_ids = self.record_grounded_citations(&mem_block.included_ids, &restored_reply);
-
-        // 6. Option A: automatic preference extraction (suppressed in /incognito threads and tainted turns!)
+        // 6. Post-loop incognito/taint enforcement:
+        //    Suppress passive `access_count` touches, FSRS citations, AND Option A extraction whenever
+        //    the turn was incognito OR tainted!
         let final_incognito = is_incognito
             || self
                 .db
@@ -368,13 +536,21 @@ impl NativeReactAgent {
                 .flatten()
                 .map(|t| t.is_incognito)
                 .unwrap_or(false);
-        if !final_incognito {
+        let cited_ids = if !final_incognito && !turn_had_untrusted {
+            self.memory
+                .touch_recalled_memory_ids(&mem_block.included_ids);
+            self.record_grounded_citations(&mem_block.included_ids, &restored_reply)
+        } else {
+            Vec::new()
+        };
+        if !final_incognito && !turn_had_untrusted {
             let _ = self
                 .extractor
                 .process_user_turn(&req.message, turn_had_untrusted);
         }
 
-        // Update stats & persist assistant turn (BOTH local restored `content` AND `llm_safe_content`)
+        // Update stats & persist assistant turn (BOTH local restored `content`, `llm_safe_content`,
+        // AND persisted Schema v11 `evidence_tainted = Some(turn_had_untrusted)`).
         {
             let mut st = self.stats.lock().unwrap();
             st.record_chat();
@@ -388,6 +564,7 @@ impl NativeReactAgent {
             latency_ms,
             &cited_ids,
             final_incognito,
+            Some(turn_had_untrusted),
         );
 
         Ok(AgentInvokeResponse {
@@ -549,9 +726,13 @@ impl NativeReactAgent {
             }
             "manage_todo" => self.tool_manage_todo(args),
             "save_memory" => self.tool_save_memory(args),
-            "retrieve_memory" => {
-                self.tool_retrieve_memory(args, destination, is_work_mode, pseudonym_map)
-            }
+            "retrieve_memory" => self.tool_retrieve_memory(
+                args,
+                destination,
+                is_work_mode,
+                is_incognito || turn_tainted,
+                pseudonym_map,
+            ),
             "update_user_block" => self.tool_update_user_block(args),
             "rag_retrieve" => self.tool_rag_retrieve(args),
             "kb.expand_lines" => self.tool_expand_kb_lines(args),
@@ -745,6 +926,7 @@ impl NativeReactAgent {
         args: &Value,
         destination: MemoryEgressDestination,
         is_work_mode: bool,
+        suppress_touch: bool,
         pseudonym_map: Option<&mut PseudonymMap>,
     ) -> String {
         let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
@@ -755,6 +937,7 @@ impl NativeReactAgent {
         match self.memory.recall_sync(query, 5) {
             Ok(res) => {
                 let mut items = Vec::new();
+                let mut allowed_ids = Vec::new();
                 let mut blocked_count = 0usize;
                 for m in &res.items {
                     let decision = ContextualIntegrityGate::evaluate(
@@ -770,6 +953,7 @@ impl NativeReactAgent {
                         EgressDecisionKind::AllowDirect | EgressDecisionKind::AllowScoped => {
                             let safe = self.memory.crypto().resolve_plaintext_content(m);
                             if !safe.trim().is_empty() {
+                                allowed_ids.push(m.id.clone());
                                 items.push(json!({
                                     "id": m.id,
                                     "content": safe,
@@ -783,6 +967,7 @@ impl NativeReactAgent {
                             let plain = self.memory.crypto().resolve_plaintext_content(m);
                             let masked = ReversiblePseudonymizer::pseudonymize(&plain, active_map);
                             if !masked.trim().is_empty() {
+                                allowed_ids.push(m.id.clone());
                                 items.push(json!({
                                     "id": m.id,
                                     "content": masked,
@@ -793,6 +978,9 @@ impl NativeReactAgent {
                             }
                         }
                     }
+                }
+                if !suppress_touch && !allowed_ids.is_empty() {
+                    self.memory.touch_recalled_memory_ids(&allowed_ids);
                 }
                 json!({
                     "status": "success",
@@ -1023,6 +1211,7 @@ impl NativeReactAgent {
         latency_ms: i64,
         cited_ids: &[String],
         is_incognito: bool,
+        evidence_tainted: Option<bool>,
     ) {
         let citations_json = serde_json::to_string(cited_ids).unwrap_or_else(|_| "[]".into());
         let _ = self.db.append_message(&ConversationMessage {
@@ -1032,10 +1221,120 @@ impl NativeReactAgent {
             content: reply.to_string(),
             llm_safe_content: llm_safe_reply.to_string(),
             is_incognito,
+            evidence_tainted,
             provider_label: provider.to_string(),
             latency_ms,
             citations_json,
             created_at_utc: Utc::now().to_rfc3339(),
         });
+    }
+}
+
+struct ToolObservationMeta {
+    turn_idx: usize,
+    tool_name: String,
+    status: String,
+    orig_chars: usize,
+    masked: bool,
+}
+
+fn mask_older_tool_observations(turns: &mut [ChatTurn], observations: &mut [ToolObservationMeta]) {
+    let keep_from = observations
+        .len()
+        .saturating_sub(RECENT_UNMASKED_OBSERVATIONS);
+    for meta in observations.iter_mut().take(keep_from) {
+        if !meta.masked {
+            if let Some(turn) = turns.get_mut(meta.turn_idx) {
+                turn.content = format!(
+                    "[Prior tool step masked: {} -> {} ({} chars)]",
+                    meta.tool_name, meta.status, meta.orig_chars
+                );
+            }
+            meta.masked = true;
+        }
+    }
+}
+
+/// Canonicalizes a JSON value by recursively sorting object keys so duplicate tool-call
+/// detection is invariant to key ordering.
+pub fn canonicalize_json_value(val: &Value) -> String {
+    match val {
+        Value::Object(map) => {
+            let sorted: BTreeMap<&String, Value> = map
+                .iter()
+                .map(|(k, v)| {
+                    let norm = serde_json::from_str(&canonicalize_json_value(v))
+                        .unwrap_or_else(|_| v.clone());
+                    (k, norm)
+                })
+                .collect();
+            serde_json::to_string(&sorted).unwrap_or_else(|_| "{}".to_string())
+        }
+        Value::Array(arr) => {
+            let items: Vec<String> = arr.iter().map(canonicalize_json_value).collect();
+            format!("[{}]", items.join(","))
+        }
+        _ => serde_json::to_string(val).unwrap_or_default(),
+    }
+}
+
+fn extract_tool_status(result_json: &str) -> String {
+    let raw = serde_json::from_str::<Value>(result_json)
+        .ok()
+        .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(str::to_string))
+        .unwrap_or_else(|| "ok".to_string());
+    let safe: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(32)
+        .collect();
+    if safe.is_empty() {
+        "ok".to_string()
+    } else {
+        safe
+    }
+}
+
+fn truncate_to_char_limit(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let suffix = " ...[truncated]";
+    if max_chars <= suffix.chars().count() {
+        return text.chars().take(max_chars).collect();
+    }
+    let keep = max_chars - suffix.chars().count();
+    let head: String = text.chars().take(keep).collect();
+    format!("{}{}", head.trim_end(), suffix)
+}
+
+/// Bounds a tool observation strictly to `<= MAX_TOOL_OBSERVATION_CHARS` (3,200 chars) BEFORE
+/// appending to the ReAct prompt. When Spotlighting wrapping is enabled, budgets the wrapper
+/// overhead first so the closing `</untrusted_data nonce="...">` tag is NEVER truncated.
+fn format_bounded_tool_turn(tool_name: &str, raw_result: &str, wrap_untrusted: bool) -> String {
+    let header = format!("Tool `{tool_name}` result:\n");
+    let header_chars = header.chars().count();
+    if wrap_untrusted {
+        let safe_source_len = tool_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            .count();
+        // Exact Spotlighting tag length:
+        // `<untrusted_data source="{src}" nonce="{16}">\n` (52 + src)
+        // + `\n</untrusted_data nonce="{16}">` (44) = 96 + src chars
+        let wrapper_overhead = 96 + safe_source_len;
+        let inner_budget = MAX_TOOL_OBSERVATION_CHARS
+            .saturating_sub(header_chars + wrapper_overhead)
+            .max(64);
+        let sanitized = aemeath_knowledge::sanitize_untrusted_delimiters(raw_result);
+        let bounded_inner = truncate_to_char_limit(&sanitized, inner_budget);
+        let wrapped = wrap_untrusted_data(tool_name, &bounded_inner);
+        format!("{header}{wrapped}")
+    } else {
+        let inner_budget = MAX_TOOL_OBSERVATION_CHARS
+            .saturating_sub(header_chars)
+            .max(64);
+        let bounded = truncate_to_char_limit(raw_result, inner_budget);
+        format!("{header}{bounded}")
     }
 }

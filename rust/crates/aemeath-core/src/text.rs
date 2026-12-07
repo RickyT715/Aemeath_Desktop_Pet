@@ -8,6 +8,19 @@ use regex::Regex;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
+/// CJK-aware token estimator (`0.72` per CJK char/punct, `0.26` per other char).
+pub fn estimate_tokens(text: &str) -> usize {
+    let mut score = 0.0_f64;
+    for ch in text.chars() {
+        if ('\u{4E00}'..='\u{9FFF}').contains(&ch) || ('\u{3000}'..='\u{30FF}').contains(&ch) {
+            score += 0.72_f64;
+        } else {
+            score += 0.26_f64;
+        }
+    }
+    score.ceil() as usize
+}
+
 /// Bilingual tokenizer: CJK unigrams + bigrams and ASCII/alphanumeric words (len >= 2).
 pub fn tokenize_bilingual(text: &str) -> HashSet<String> {
     let mut set = HashSet::new();

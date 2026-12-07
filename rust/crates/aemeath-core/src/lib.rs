@@ -9,8 +9,8 @@ pub mod vault;
 pub use backup::{BackupManifest, DataBackupService};
 pub use config::{AppConfig, DeviceProfile, ExecutionProfile};
 pub use db::{
-    build_fts5_or_query, expand_cjk_for_fts, is_memory_expired, AssistantDatabase,
-    SyncImportCommitResult,
+    build_fts5_or_query, expand_cjk_for_fts, is_memory_currently_valid, is_memory_expired,
+    AssistantDatabase, SceneRebuildReport, SyncImportCommitResult,
 };
 pub use models::*;
 pub use paths::{
@@ -18,11 +18,12 @@ pub use paths::{
     resolve_sprites_directory, single_instance_mutex_name,
 };
 pub use text::{
-    collapse_horizontal_whitespace, extract_entities, filter_canonical_scope_tags_json,
-    filter_canonical_scopes, is_non_finance_context_number, merge_canonical_scopes,
-    parse_canonical_scope_tags, scrub_memory_audit_details, scrub_search_summary_for_v10,
-    scrub_search_summary_for_v10_with_scopes, split_paragraphs_with_separators,
-    summary_infers_finance_scope, tokenize_bilingual, CANONICAL_SCOPE_TAGS,
+    collapse_horizontal_whitespace, estimate_tokens, extract_entities,
+    filter_canonical_scope_tags_json, filter_canonical_scopes, is_non_finance_context_number,
+    merge_canonical_scopes, parse_canonical_scope_tags, scrub_memory_audit_details,
+    scrub_search_summary_for_v10, scrub_search_summary_for_v10_with_scopes,
+    split_paragraphs_with_separators, summary_infers_finance_scope, tokenize_bilingual,
+    CANONICAL_SCOPE_TAGS,
 };
 pub use vault::{
     secret_keys, DpapiSecretStore, InMemorySecretStore, SecretStore, VaultHealthStatus,
@@ -37,7 +38,7 @@ mod tests {
     fn schema_v8_initializes_all_tables_and_fts5() {
         let dir = tempdir().unwrap();
         let db = AssistantDatabase::open(dir.path()).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
         assert_eq!(db.read_pool_size(), 4);
 
         let table_count: i64 = db
@@ -150,7 +151,7 @@ mod tests {
             DataBackupService::verify_and_restore(backup_dir.path(), restore_dir.path()).unwrap();
         assert!(restored >= 2);
         let restored_db = AssistantDatabase::open(restore_dir.path()).unwrap();
-        assert_eq!(restored_db.schema_version().unwrap(), 10);
+        assert_eq!(restored_db.schema_version().unwrap(), 11);
     }
 
     #[test]
@@ -186,9 +187,9 @@ mod tests {
             .unwrap();
         }
 
-        // Open with V10 AssistantDatabase -> triggers idempotent additive Schema v7 -> v10 migration
+        // Open with V11 AssistantDatabase -> triggers idempotent additive Schema v7 -> v11 migration
         let db = AssistantDatabase::open(dir.path()).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
 
         let migrated = db.get_memory_by_id("v7-row-1").unwrap().unwrap();
         assert_eq!(migrated.content, "Legacy V7 Rust row");
@@ -369,7 +370,7 @@ mod tests {
         }
 
         let db = AssistantDatabase::open(dir.path()).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
 
         // PRAGMA secure_delete = ON on writer + all 4 WAL readers + :memory:
         let writer_sd: i32 = db
@@ -555,7 +556,7 @@ mod tests {
         }
 
         let db = AssistantDatabase::open(dir.path()).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
 
         // (a) Encrypted rows' search_summary re-scrubbed, entities_json recomputed from scrubbed summary, and memory_fts refreshed!
         let enc1 = db.get_memory_by_id("enc-1").unwrap().unwrap();
@@ -622,6 +623,7 @@ mod tests {
             content: "Normal after toggle off".into(),
             llm_safe_content: "Normal after toggle off".into(),
             is_incognito: false,
+            evidence_tainted: None,
             provider_label: "User".into(),
             latency_ms: 0,
             citations_json: "[]".into(),
@@ -795,7 +797,7 @@ mod tests {
         }
 
         let db = AssistantDatabase::open(dir.path()).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
 
         let cn = db.get_memory_by_id("legacy-cn-range").unwrap().unwrap();
         assert!(
@@ -1368,7 +1370,7 @@ mod tests {
         }
 
         let db = AssistantDatabase::open(dir.path()).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
 
         // 1. P0-09: legacy free-text scope "orchidmarker" and dual amounts stripped from scope_tags, summary, entities, and FTS
         let row = db.get_memory_by_id("legacy-free-scope").unwrap().unwrap();
@@ -1748,5 +1750,282 @@ mod tests {
         let reloaded = AppConfig::load_or_default(dir.path());
         assert_eq!(reloaded.theme, "light");
         assert!(reloaded.reduce_motion);
+    }
+
+    #[test]
+    fn v9_schema_v11_migration_from_v10_preserves_null_and_enforces_tristate_check() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("assistant.db");
+
+        // Build a realistic Schema v10 DB lacking `conversation_messages.evidence_tainted`
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_utc TEXT NOT NULL);
+                INSERT INTO schema_migrations VALUES (10, '2026-07-01T00:00:00Z');
+                CREATE TABLE conversation_threads (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    is_pinned INTEGER NOT NULL DEFAULT 0,
+                    is_incognito INTEGER NOT NULL DEFAULT 0,
+                    created_at_utc TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL
+                );
+                INSERT INTO conversation_threads VALUES
+                  ('t-v10', 'Legacy V10 Thread', 0, 0, '2026-07-01T00:00:00Z', '2026-07-01T00:00:00Z');
+                CREATE TABLE conversation_messages (
+                    id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    llm_safe_content TEXT NOT NULL DEFAULT '',
+                    is_incognito INTEGER NOT NULL DEFAULT 0,
+                    provider_label TEXT NOT NULL DEFAULT 'Local',
+                    latency_ms INTEGER NOT NULL DEFAULT 0,
+                    citations_json TEXT NOT NULL DEFAULT '[]',
+                    created_at_utc TEXT NOT NULL
+                );
+                INSERT INTO conversation_messages VALUES
+                  ('msg-v10-legacy', 't-v10', 'assistant', 'Legacy v10 reply', 'Legacy v10 reply', 0, 'Local', 10, '[]', '2026-07-01T00:00:01Z');
+                "#,
+            )
+            .unwrap();
+        }
+
+        // Open -> triggers idempotent v10 -> v11 migration
+        {
+            let db = AssistantDatabase::open(dir.path()).unwrap();
+            assert_eq!(db.schema_version().unwrap(), 11);
+
+            // Legacy v10 row MUST remain NULL (unknown trust, fail-closed)
+            let legacy_msgs = db.list_messages("t-v10").unwrap();
+            assert_eq!(legacy_msgs.len(), 1);
+            assert_eq!(legacy_msgs[0].evidence_tainted, None);
+
+            // Persist clean (0), tainted (1), and unknown (NULL) rows
+            db.append_message(&ConversationMessage {
+                id: "msg-v11-clean".into(),
+                thread_id: "t-v10".into(),
+                role: "assistant".into(),
+                content: "Clean reply".into(),
+                llm_safe_content: "Clean reply".into(),
+                is_incognito: false,
+                evidence_tainted: Some(false),
+                provider_label: "Local".into(),
+                latency_ms: 5,
+                citations_json: "[]".into(),
+                created_at_utc: "2026-07-01T00:00:02Z".into(),
+            })
+            .unwrap();
+            db.append_message(&ConversationMessage {
+                id: "msg-v11-tainted".into(),
+                thread_id: "t-v10".into(),
+                role: "assistant".into(),
+                content: "RAG-backed reply".into(),
+                llm_safe_content: "RAG-backed reply".into(),
+                is_incognito: false,
+                evidence_tainted: Some(true),
+                provider_label: "Local".into(),
+                latency_ms: 15,
+                citations_json: "[]".into(),
+                created_at_utc: "2026-07-01T00:00:03Z".into(),
+            })
+            .unwrap();
+
+            // CHECK constraint MUST reject invalid values outside {NULL, 0, 1}
+            let invalid = db.with_write_conn(|c| {
+                c.execute(
+                    "INSERT INTO conversation_messages(id, thread_id, role, content, evidence_tainted, created_at_utc)
+                     VALUES ('bad-taint', 't-v10', 'assistant', 'bad', 2, '2026-07-01T00:00:04Z')",
+                    [],
+                )
+                .map_err(Into::into)
+            });
+            assert!(
+                invalid.is_err(),
+                "CHECK(evidence_tainted IS NULL OR evidence_tainted IN (0, 1)) must reject value 2"
+            );
+        }
+
+        // Re-open DB (idempotent v11 boot) and verify all tri-state values persisted cleanly
+        let reopened = AssistantDatabase::open(dir.path()).unwrap();
+        assert_eq!(reopened.schema_version().unwrap(), 11);
+        let msgs = reopened.list_messages("t-v10").unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0].evidence_tainted, None);
+        assert_eq!(msgs[1].evidence_tainted, Some(false));
+        assert_eq!(msgs[2].evidence_tainted, Some(true));
+    }
+
+    #[test]
+    fn v9_unified_scene_builder_idempotency_revocation_tier_escalation_and_zombie_deletion() {
+        let db = AssistantDatabase::open_in_memory().unwrap();
+        let fixed_now = chrono::DateTime::parse_from_rfc3339("2026-12-07T08:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let past_ts = (fixed_now - chrono::Duration::hours(2)).to_rfc3339();
+        let newer_ts = (fixed_now - chrono::Duration::hours(1)).to_rfc3339();
+        let future_ts = (fixed_now + chrono::Duration::days(2)).to_rfc3339();
+
+        // Insert 6 active rows in `work_and_engineering`: pinned, high-imp, long text (>120 chars),
+        // noisy high-cited low-importance row (must NOT outrank pin/importance!), future-valid row, and L3 row.
+        let rows = vec![
+            CanonicalMemoryItem {
+                id: "m-pin".into(),
+                category: "work".into(),
+                content: format!("Pinned rule: {}", "A".repeat(120)),
+                importance: 0.50,
+                is_pinned: true,
+                scene_key: "work_and_engineering".into(),
+                scope_tags: r#"["work"]"#.into(),
+                created_at_utc: past_ts.clone(),
+                updated_at_utc: past_ts.clone(),
+                valid_from_utc: past_ts.clone(),
+                ..Default::default()
+            },
+            CanonicalMemoryItem {
+                id: "m-high1".into(),
+                category: "work".into(),
+                content: "High priority Rust WAL constraint".into(),
+                importance: 0.95,
+                scene_key: "work_and_engineering".into(),
+                scope_tags: r#"["work"]"#.into(),
+                created_at_utc: past_ts.clone(),
+                updated_at_utc: newer_ts.clone(),
+                valid_from_utc: past_ts.clone(),
+                ..Default::default()
+            },
+            CanonicalMemoryItem {
+                id: "m-high2".into(),
+                category: "work".into(),
+                content: "Second priority Clippy -D warnings constraint".into(),
+                importance: 0.90,
+                scene_key: "work_and_engineering".into(),
+                scope_tags: r#"["work"]"#.into(),
+                created_at_utc: past_ts.clone(),
+                updated_at_utc: newer_ts.clone(),
+                valid_from_utc: past_ts.clone(),
+                ..Default::default()
+            },
+            CanonicalMemoryItem {
+                id: "m-high3".into(),
+                category: "work".into(),
+                content: "Third priority Schema v11 parity constraint".into(),
+                importance: 0.85,
+                scene_key: "work_and_engineering".into(),
+                scope_tags: r#"["work"]"#.into(),
+                created_at_utc: past_ts.clone(),
+                updated_at_utc: newer_ts.clone(),
+                valid_from_utc: past_ts.clone(),
+                ..Default::default()
+            },
+            CanonicalMemoryItem {
+                id: "m-noisy-cited".into(),
+                category: "work".into(),
+                content: "Low importance heavily cited row must not displace top-4".into(),
+                importance: 0.30,
+                cited_used_count: 99,
+                scene_key: "work_and_engineering".into(),
+                scope_tags: r#"["work"]"#.into(),
+                created_at_utc: past_ts.clone(),
+                updated_at_utc: newer_ts.clone(),
+                valid_from_utc: past_ts.clone(),
+                ..Default::default()
+            },
+            CanonicalMemoryItem {
+                id: "m-future".into(),
+                category: "work".into(),
+                content: "Future scheduled constraint not yet valid".into(),
+                importance: 0.99,
+                is_pinned: true,
+                scene_key: "work_and_engineering".into(),
+                scope_tags: r#"["work"]"#.into(),
+                created_at_utc: past_ts.clone(),
+                updated_at_utc: newer_ts.clone(),
+                valid_from_utc: future_ts,
+                ..Default::default()
+            },
+            CanonicalMemoryItem {
+                id: "m-l3".into(),
+                category: "secret".into(),
+                content: "L3 vault secret must never enter scene".into(),
+                sensitivity_tier: "L3".into(),
+                importance: 1.0,
+                is_pinned: true,
+                scene_key: "work_and_engineering".into(),
+                scope_tags: r#"["work"]"#.into(),
+                created_at_utc: past_ts.clone(),
+                updated_at_utc: newer_ts.clone(),
+                valid_from_utc: past_ts.clone(),
+                ..Default::default()
+            },
+        ];
+        for r in &rows {
+            db.upsert_memory_item(r).unwrap();
+        }
+        // Seed a zombie scene with no live active members
+        db.upsert_memory_scene(&MemorySceneRecord {
+            scene_key: "zombie_empty_scene".into(),
+            title: "zombie empty scene".into(),
+            scope_tag: "general".into(),
+            max_sensitivity_tier: "L0".into(),
+            summary_markdown: "- stale zombie line".into(),
+            source_memory_ids_json: r#"["nonexistent"]"#.into(),
+            updated_at_utc: past_ts,
+        })
+        .unwrap();
+
+        let rep1 = db
+            .rebuild_all_memory_scenes_transactional(fixed_now)
+            .unwrap();
+        assert_eq!(rep1.scenes_updated, 1);
+        assert_eq!(rep1.scenes_deleted, 1, "Zombie empty scene MUST be deleted");
+
+        let scenes = db.list_memory_scenes().unwrap();
+        assert_eq!(scenes.len(), 1);
+        let sc = &scenes[0];
+        assert_eq!(sc.scene_key, "work_and_engineering");
+        assert_eq!(sc.max_sensitivity_tier, "L0");
+        let ids: Vec<String> = serde_json::from_str(&sc.source_memory_ids_json).unwrap();
+        assert_eq!(
+            ids,
+            vec!["m-pin", "m-high1", "m-high2", "m-high3"],
+            "Scene must select <=4 deterministic members by pin->importance->recency->id, excluding future/L3/noisy"
+        );
+        let bullets: Vec<&str> = sc.summary_markdown.lines().collect();
+        assert_eq!(bullets.len(), 4);
+        for b in &bullets {
+            assert!(
+                b.chars().count() <= 90,
+                "Every scene preview bullet must be <=90 chars, got {} chars: {b}",
+                b.chars().count()
+            );
+        }
+
+        // Fixed-clock double rebuild MUST produce ZERO scene mutations!
+        let rep2 = db
+            .rebuild_all_memory_scenes_transactional(fixed_now)
+            .unwrap();
+        assert_eq!(rep2.scenes_updated, 0);
+        assert_eq!(rep2.scenes_deleted, 0);
+        assert_eq!(rep2.scenes_unchanged, 1);
+
+        // Immediate L0 -> L2 tier escalation via upsert_memory_item MUST synchronously escalate scene!
+        let mut escalated = db.get_memory_by_id("m-high1").unwrap().unwrap();
+        escalated.sensitivity_tier = "L2".into();
+        escalated.is_encrypted = true;
+        escalated.content = "[Encrypted Private Memory]".into();
+        escalated.search_summary = "[work] private budget constraint".into();
+        db.upsert_memory_item(&escalated).unwrap();
+
+        let after_esc = db.list_memory_scenes().unwrap();
+        assert_eq!(after_esc[0].max_sensitivity_tier, "L2");
+        assert!(!after_esc[0]
+            .summary_markdown
+            .contains("[Encrypted Private Memory]"));
+        assert!(after_esc[0]
+            .summary_markdown
+            .contains("private budget constraint"));
     }
 }

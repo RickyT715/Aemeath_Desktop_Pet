@@ -1,12 +1,13 @@
 use crate::crypto::MemoryCryptoService;
 use crate::privacy::{
     ContextualIntegrityGate, PreparedMemoryPromptBlock, PrivacySensitivityClassifier,
-    ReversiblePseudonymizer,
+    ReversiblePseudonymizer, DEFAULT_EVIDENCE_TOKEN_BUDGET, DEFAULT_MAX_EVIDENCE_REFS,
 };
 use crate::vector::{detect_text_polarity, MemoryVectorIndexService};
 use aemeath_core::{
-    compute_normalized_content_hash, AssistantDatabase, CanonicalMemoryItem,
-    MemoryEgressDestination, MemorySensitivityTier, PendingMemoryProposal,
+    compute_normalized_content_hash, is_memory_currently_valid, AssistantDatabase,
+    CanonicalMemoryItem, EgressDecisionKind, MemoryEgressDestination, MemorySensitivityTier,
+    PendingMemoryProposal,
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -14,6 +15,13 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
+
+/// Default V9 lexical MMR trade-off parameter for memory recall (`λ = 0.72`).
+pub const MEMORY_MMR_LAMBDA: f64 = 0.72_f64;
+/// Maximum directly grounded eligible candidate pool fed into lexical MMR (`<= 16`).
+pub const MEMORY_MMR_POOL_LIMIT: usize = 16;
+/// Maximum live scene member additions resolved from `source_memory_ids_json` on recap/matched scope.
+pub const MAX_LIVE_SCENE_EXTRA_MEMBERS: usize = 2;
 
 static ZH_ALLERGY_TARGET_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"对([^，,。；;！!？?\s]{1,16}?)(?:严重|非常|轻微|有点|高度)?过敏").unwrap()
@@ -542,22 +550,32 @@ impl CanonicalMemoryManager {
         Ok(Some(item))
     }
 
-    /// 4-Way RRF Hybrid Recall with Memory Recall CRAG Abstention Gate + Inverse-Degree Hub-Damped
-    /// 1-hop entity graph expansion (excluding `supersedes`/`contradicts`).
+    /// 4-Way RRF Hybrid Recall with standalone greeting bypass, Memory Recall CRAG Abstention Gate,
+    /// hardened 1-hop associative expansion (`related_entity`, non-L2), and privacy-safe lexical MMR (`λ=0.72`).
+    /// Strictly read-only (does NOT touch `access_count` before `ContextualIntegrityGate`).
     pub fn recall_sync(&self, query: &str, top_k: usize) -> Result<RecallResult> {
         let start = std::time::Instant::now();
         let trimmed_query = query.trim();
-        let vec_hits = self.vectors.search_sync(trimmed_query, 20, 0.15)?;
-        self.finish_recall_with_vec_hits(
+        if is_standalone_trivial_turn(trimmed_query) {
+            return Ok(empty_recall_result(
+                self.vectors.active_model_id().to_string(),
+                start,
+            ));
+        }
+        let vec_hits = self.vectors.search_sync(trimmed_query, 20, 0.15_f32)?;
+        let (res, _) = self.finish_recall_with_vec_hits(
             trimmed_query,
             top_k,
             vec_hits,
             self.vectors.active_model_id().to_string(),
+            None,
             start,
-        )
+        )?;
+        Ok(res)
     }
 
     /// Coverage-gated async recall using neural vectors (>=90% coverage) or score-space union fallback.
+    /// Strictly read-only (does NOT touch `access_count` before `ContextualIntegrityGate`).
     pub async fn recall_with_coverage_gate(
         &self,
         query: &str,
@@ -565,31 +583,41 @@ impl CanonicalMemoryManager {
     ) -> Result<RecallResult> {
         let start = std::time::Instant::now();
         let trimmed_query = query.trim();
+        if is_standalone_trivial_turn(trimmed_query) {
+            return Ok(empty_recall_result(
+                self.vectors.active_model_id().to_string(),
+                start,
+            ));
+        }
         let (vec_hits, model_label) = self.vectors.search_async(trimmed_query, 20).await?;
-        self.finish_recall_with_vec_hits(trimmed_query, top_k, vec_hits, model_label, start)
+        let (res, _) = self.finish_recall_with_vec_hits(
+            trimmed_query,
+            top_k,
+            vec_hits,
+            model_label,
+            None,
+            start,
+        )?;
+        Ok(res)
     }
 
+    #[allow(clippy::type_complexity)]
     fn finish_recall_with_vec_hits(
         &self,
         trimmed_query: &str,
         top_k: usize,
         vec_hits: Vec<(String, f32)>,
         embedding_model: String,
+        dest_filter: Option<(MemoryEgressDestination, Option<&[String]>, bool)>,
         start: std::time::Instant,
-    ) -> Result<RecallResult> {
+    ) -> Result<(RecallResult, usize)> {
+        if is_standalone_trivial_turn(trimmed_query) || top_k == 0 {
+            return Ok((empty_recall_result(embedding_model, start), 0));
+        }
+
         let active = self.load_active_memories_cached()?;
         if active.is_empty() {
-            return Ok(RecallResult {
-                items: Vec::new(),
-                telemetry: MemoryRecallTelemetry {
-                    vector_hits: 0,
-                    fts_hits: 0,
-                    tripartite_hits: 0,
-                    graph_expansions: 0,
-                    embedding_model,
-                    latency_us: start.elapsed().as_micros() as u64,
-                },
-            });
+            return Ok((empty_recall_result(embedding_model, start), 0));
         }
 
         let now = Utc::now();
@@ -598,7 +626,7 @@ impl CanonicalMemoryManager {
             .filter(|m| {
                 MemorySensitivityTier::parse(&m.sensitivity_tier)
                     != MemorySensitivityTier::L3VaultSecret
-                    && !aemeath_core::is_memory_expired(m, now)
+                    && is_memory_currently_valid(m, now)
             })
             .map(|m| (m.id.as_str(), m))
             .collect();
@@ -654,7 +682,7 @@ impl CanonicalMemoryManager {
                     &item.content
                 };
                 let rel = fast_jaccard_with_query_tokens(&query_tokens, haystack);
-                if rel >= 0.10 {
+                if rel >= 0.10_f64 {
                     relevance_cache.insert(id, rel);
                     grounded_ids.insert(id);
                 }
@@ -662,17 +690,7 @@ impl CanonicalMemoryManager {
 
             // Abstain cleanly when ZERO memories have any content-grounded relevance signal
             if grounded_ids.is_empty() {
-                return Ok(RecallResult {
-                    items: Vec::new(),
-                    telemetry: MemoryRecallTelemetry {
-                        vector_hits: 0,
-                        fts_hits: 0,
-                        tripartite_hits: 0,
-                        graph_expansions: 0,
-                        embedding_model,
-                        latency_us: start.elapsed().as_micros() as u64,
-                    },
-                });
+                return Ok((empty_recall_result(embedding_model, start), 0));
             }
         }
 
@@ -700,88 +718,156 @@ impl CanonicalMemoryManager {
         tri_scored.sort_by(|a, b| b.1.total_cmp(&a.1));
         tri_scored.truncate(20);
 
-        const K: f64 = 60.0;
+        const K: f64 = 60.0_f64;
         let mut rrf_scores: HashMap<&str, f64> = HashMap::new();
 
         for (rank, (id, _)) in vec_hits.iter().enumerate() {
             if let Some(&item) = by_id.get(id.as_str()) {
-                *rrf_scores.entry(item.id.as_str()).or_insert(0.0) +=
-                    0.42 / (K + (rank + 1) as f64);
+                *rrf_scores.entry(item.id.as_str()).or_insert(0.0_f64) +=
+                    0.42_f64 / (K + (rank + 1) as f64);
             }
         }
         for (rank, (id, _)) in fts_hits.iter().enumerate() {
             if let Some(&item) = by_id.get(id.as_str()) {
-                *rrf_scores.entry(item.id.as_str()).or_insert(0.0) +=
-                    0.28 / (K + (rank + 1) as f64);
+                *rrf_scores.entry(item.id.as_str()).or_insert(0.0_f64) +=
+                    0.28_f64 / (K + (rank + 1) as f64);
             }
         }
         for (rank, (id, _)) in tri_scored.iter().enumerate() {
-            *rrf_scores.entry(id).or_insert(0.0) += 0.22 / (K + (rank + 1) as f64);
+            *rrf_scores.entry(id).or_insert(0.0_f64) += 0.22_f64 / (K + (rank + 1) as f64);
         }
 
         // Channel 4: Strict Non-General Scope Alignment bonus (+0.08 / (60 + 5)) for GROUNDED items ONLY
         for &id in &scope_matched_ids {
             if trimmed_query.is_empty() || grounded_ids.contains(id) {
-                *rrf_scores.entry(id).or_insert(0.0) += 0.08 / (K + 5.0);
+                *rrf_scores.entry(id).or_insert(0.0_f64) += 0.08_f64 / (K + 5.0_f64);
             }
         }
 
         let mut ranked: Vec<(&str, f64)> = rrf_scores.into_iter().collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
 
-        let primary_limit = if top_k > 3 { top_k - 2 } else { top_k };
-        let mut selected_ids: Vec<String> = Vec::with_capacity(top_k);
-        let mut seen: HashSet<String> = HashSet::new();
+        // Destination pre-filter before lexical MMR (zero bulk L2 decryption; tracks blocked count!)
+        let mut pre_gate_blocked = 0usize;
+        let mut eligible_pool: Vec<(&CanonicalMemoryItem, f64)> =
+            Vec::with_capacity(MEMORY_MMR_POOL_LIMIT);
+        let mut pool_seen: HashSet<&str> = HashSet::new();
 
-        for (id, _) in ranked.iter().take(primary_limit) {
-            if seen.insert((*id).to_string()) {
-                selected_ids.push((*id).to_string());
+        for (id, score) in ranked {
+            let Some(&item) = by_id.get(id) else {
+                continue;
+            };
+            if let Some((dest, qscopes, work_mode)) = dest_filter {
+                let decision = ContextualIntegrityGate::evaluate(item, dest, qscopes, work_mode);
+                if decision.kind == EgressDecisionKind::Block {
+                    pre_gate_blocked += 1;
+                    continue;
+                }
+            }
+            if eligible_pool.len() < MEMORY_MMR_POOL_LIMIT && pool_seen.insert(item.id.as_str()) {
+                eligible_pool.push((item, score));
             }
         }
 
-        // 1-hop entity graph expansion with inverse-degree hub damping (excl. supersedes/contradicts)
+        // Hardened 1-hop associative expansion: explicit `related_entity` + live active L0/L1 endpoints only
+        // (NEVER traverse from or to L2/L3 nodes!).
         let mut graph_expansions = 0usize;
-        if !selected_ids.is_empty() && selected_ids.len() < top_k {
-            let seeds: Vec<String> = selected_ids.iter().take(3).cloned().collect();
-            let mut damped_candidates: HashMap<String, f64> = HashMap::new();
+        if !eligible_pool.is_empty() && eligible_pool.len() < MEMORY_MMR_POOL_LIMIT {
+            let seeds: Vec<&CanonicalMemoryItem> = eligible_pool
+                .iter()
+                .take(3)
+                .map(|(m, _)| *m)
+                .filter(|m| {
+                    !m.is_encrypted
+                        && MemorySensitivityTier::parse(&m.sensitivity_tier)
+                            < MemorySensitivityTier::L2SensitivePrivate
+                })
+                .collect();
+            let base_floor = eligible_pool
+                .last()
+                .map(|(_, s)| *s)
+                .unwrap_or(0.01_f64)
+                .max(0.001_f64);
+            let mut damped_candidates: HashMap<&str, f64> = HashMap::new();
             for seed in seeds {
-                if let Ok(links) = self.db.list_semantic_links_with_degree(&seed) {
+                if let Ok(links) = self.db.list_semantic_links_with_degree(&seed.id) {
                     for (other_id, weight, degree) in links {
-                        if by_id.contains_key(other_id.as_str()) && !seen.contains(&other_id) {
-                            let damped = weight / (degree.max(1) as f64).sqrt();
-                            damped_candidates
-                                .entry(other_id)
-                                .and_modify(|s| *s = s.max(damped))
-                                .or_insert(damped);
+                        let Some(&neighbor) = by_id.get(other_id.as_str()) else {
+                            continue;
+                        };
+                        if neighbor.is_encrypted
+                            || MemorySensitivityTier::parse(&neighbor.sensitivity_tier)
+                                >= MemorySensitivityTier::L2SensitivePrivate
+                            || pool_seen.contains(neighbor.id.as_str())
+                        {
+                            continue;
                         }
+                        if let Some((dest, qscopes, work_mode)) = dest_filter {
+                            let dec = ContextualIntegrityGate::evaluate(
+                                neighbor, dest, qscopes, work_mode,
+                            );
+                            if dec.kind == EgressDecisionKind::Block {
+                                continue;
+                            }
+                        }
+                        let damped = weight / (degree.max(1) as f64).sqrt();
+                        damped_candidates
+                            .entry(neighbor.id.as_str())
+                            .and_modify(|s| *s = s.max(damped))
+                            .or_insert(damped);
                     }
                 }
             }
-            let mut sorted_neighbors: Vec<(String, f64)> = damped_candidates.into_iter().collect();
-            sorted_neighbors.sort_by(|a, b| b.1.total_cmp(&a.1));
-            for (other_id, _) in sorted_neighbors.into_iter().take(2) {
-                if selected_ids.len() >= top_k {
+            let mut sorted_neighbors: Vec<(&str, f64)> = damped_candidates.into_iter().collect();
+            sorted_neighbors.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            for (other_id, damped) in sorted_neighbors.into_iter().take(2) {
+                if eligible_pool.len() >= MEMORY_MMR_POOL_LIMIT {
                     break;
                 }
-                if seen.insert(other_id.clone()) {
-                    selected_ids.push(other_id);
-                    graph_expansions += 1;
+                if let Some(&neighbor) = by_id.get(other_id) {
+                    if pool_seen.insert(neighbor.id.as_str()) {
+                        let neighbor_score =
+                            base_floor * (0.75_f64 + 0.20_f64 * damped.min(1.0_f64));
+                        eligible_pool.push((neighbor, neighbor_score));
+                        graph_expansions += 1;
+                    }
                 }
             }
         }
 
-        // Fill remaining slots from ranked list
-        for (id, _) in ranked {
-            if selected_ids.len() >= top_k {
-                break;
-            }
-            if seen.insert(id.to_string()) {
-                selected_ids.push(id.to_string());
-            }
-        }
+        // Privacy-safe lexical MMR (`λ = 0.72`) over `<= 16` eligible candidates (zero bulk L2 decryption!)
+        let mmr_selected = select_memories_mmr(&eligible_pool, top_k, MEMORY_MMR_LAMBDA);
+        let items: Vec<CanonicalMemoryItem> = mmr_selected.into_iter().cloned().collect();
 
-        // Debounce passive access touches within 30s to avoid unnecessary WAL write lock & cache churn
-        let to_touch: Vec<String> = selected_ids
+        Ok((
+            RecallResult {
+                items,
+                telemetry: MemoryRecallTelemetry {
+                    vector_hits: vec_hits.len(),
+                    fts_hits: fts_hits.len(),
+                    tripartite_hits: tri_scored.len(),
+                    graph_expansions,
+                    embedding_model,
+                    latency_us: start.elapsed().as_micros() as u64,
+                },
+            },
+            pre_gate_blocked,
+        ))
+    }
+
+    /// Debounced (30s) passive `access_count` touch executed strictly AFTER `ContextualIntegrityGate`
+    /// filtering (and skipped completely on incognito or tainted turns).
+    pub fn touch_recalled_memory_ids(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        let now = Utc::now();
+        let Ok(active) = self.load_active_memories_cached() else {
+            return;
+        };
+        let by_id: HashMap<&str, &CanonicalMemoryItem> =
+            active.iter().map(|m| (m.id.as_str(), m)).collect();
+        let to_touch: Vec<String> = ids
             .iter()
             .filter(|id| {
                 by_id
@@ -799,22 +885,6 @@ impl CanonicalMemoryManager {
             .cloned()
             .collect();
         let _ = self.db.touch_memory_access(&to_touch);
-        let items: Vec<CanonicalMemoryItem> = selected_ids
-            .iter()
-            .filter_map(|id| by_id.get(id.as_str()).map(|m| (*m).clone()))
-            .collect();
-
-        Ok(RecallResult {
-            items,
-            telemetry: MemoryRecallTelemetry {
-                vector_hits: vec_hits.len(),
-                fts_hits: fts_hits.len(),
-                tripartite_hits: tri_scored.len(),
-                graph_expansions,
-                embedding_model,
-                latency_us: start.elapsed().as_micros() as u64,
-            },
-        })
     }
 
     /// P0-10 Safe Forget target resolver:
@@ -916,7 +986,9 @@ impl CanonicalMemoryManager {
         }
     }
 
-    /// Recalls and runs Nissenbaum Contextual Integrity Gate + Option B Pseudonymizer for a target destination.
+    /// Recalls and runs Nissenbaum Contextual Integrity Gate + Option B Pseudonymizer + live revocable
+    /// scene member resolution under a single measured post-pseudonymization evidence budget.
+    /// Passive `access_count` touches occur strictly AFTER `ContextualIntegrityGate`.
     pub fn recall_for_destination(
         &self,
         query: &str,
@@ -924,25 +996,61 @@ impl CanonicalMemoryManager {
         destination: MemoryEgressDestination,
         is_work_mode: bool,
     ) -> Result<(PreparedMemoryPromptBlock, MemoryRecallTelemetry)> {
-        let recall = self.recall_sync(query, top_k)?;
-        let query_scopes = PrivacySensitivityClassifier::infer_scopes(&query.to_lowercase(), "");
-        let scenes = if !query.trim().is_empty() && recall.items.is_empty() {
-            Vec::new()
-        } else {
-            self.db.list_memory_scenes().unwrap_or_default()
-        };
-        let block = ContextualIntegrityGate::format_for_destination(
-            &recall.items,
+        self.recall_for_destination_with_options(
+            query,
+            top_k,
             destination,
-            Some(&self.crypto),
-            Some(&query_scopes),
             is_work_mode,
-            &scenes,
-        );
-        Ok((block, recall.telemetry))
+            DEFAULT_EVIDENCE_TOKEN_BUDGET,
+            DEFAULT_MAX_EVIDENCE_REFS,
+            false,
+        )
     }
 
-    /// Async coverage-gated recall + Contextual Integrity Gate + Option B Pseudonymizer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recall_for_destination_with_options(
+        &self,
+        query: &str,
+        top_k: usize,
+        destination: MemoryEgressDestination,
+        is_work_mode: bool,
+        max_tokens: usize,
+        max_refs: usize,
+        suppress_touch: bool,
+    ) -> Result<(PreparedMemoryPromptBlock, MemoryRecallTelemetry)> {
+        let start = std::time::Instant::now();
+        let trimmed = query.trim();
+        if is_standalone_trivial_turn(trimmed) {
+            return Ok((
+                PreparedMemoryPromptBlock::default(),
+                empty_recall_result(self.vectors.active_model_id().to_string(), start).telemetry,
+            ));
+        }
+        let query_scopes = PrivacySensitivityClassifier::infer_scopes(&trimmed.to_lowercase(), "");
+        let vec_hits = self.vectors.search_sync(trimmed, 20, 0.15_f32)?;
+        let (recall, pre_blocked) = self.finish_recall_with_vec_hits(
+            trimmed,
+            top_k,
+            vec_hits,
+            self.vectors.active_model_id().to_string(),
+            Some((destination, Some(&query_scopes), is_work_mode)),
+            start,
+        )?;
+        self.finalize_destination_prompt(
+            trimmed,
+            recall,
+            pre_blocked,
+            &query_scopes,
+            destination,
+            is_work_mode,
+            max_tokens,
+            max_refs,
+            suppress_touch,
+        )
+    }
+
+    /// Async coverage-gated recall + Contextual Integrity Gate + Option B Pseudonymizer + live revocable
+    /// scene resolution under a single measured post-pseudonymization evidence budget.
     pub async fn recall_for_destination_async(
         &self,
         query: &str,
@@ -950,22 +1058,197 @@ impl CanonicalMemoryManager {
         destination: MemoryEgressDestination,
         is_work_mode: bool,
     ) -> Result<(PreparedMemoryPromptBlock, MemoryRecallTelemetry)> {
-        let recall = self.recall_with_coverage_gate(query, top_k).await?;
-        let query_scopes = PrivacySensitivityClassifier::infer_scopes(&query.to_lowercase(), "");
-        let scenes = if !query.trim().is_empty() && recall.items.is_empty() {
-            Vec::new()
-        } else {
-            self.db.list_memory_scenes().unwrap_or_default()
-        };
-        let block = ContextualIntegrityGate::format_for_destination(
-            &recall.items,
+        self.recall_for_destination_async_with_options(
+            query,
+            top_k,
+            destination,
+            is_work_mode,
+            DEFAULT_EVIDENCE_TOKEN_BUDGET,
+            DEFAULT_MAX_EVIDENCE_REFS,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn recall_for_destination_async_with_options(
+        &self,
+        query: &str,
+        top_k: usize,
+        destination: MemoryEgressDestination,
+        is_work_mode: bool,
+        max_tokens: usize,
+        max_refs: usize,
+        suppress_touch: bool,
+    ) -> Result<(PreparedMemoryPromptBlock, MemoryRecallTelemetry)> {
+        let start = std::time::Instant::now();
+        let trimmed = query.trim();
+        if is_standalone_trivial_turn(trimmed) {
+            return Ok((
+                PreparedMemoryPromptBlock::default(),
+                empty_recall_result(self.vectors.active_model_id().to_string(), start).telemetry,
+            ));
+        }
+        let query_scopes = PrivacySensitivityClassifier::infer_scopes(&trimmed.to_lowercase(), "");
+        let (vec_hits, model_label) = self.vectors.search_async(trimmed, 20).await?;
+        let (recall, pre_blocked) = self.finish_recall_with_vec_hits(
+            trimmed,
+            top_k,
+            vec_hits,
+            model_label,
+            Some((destination, Some(&query_scopes), is_work_mode)),
+            start,
+        )?;
+        self.finalize_destination_prompt(
+            trimmed,
+            recall,
+            pre_blocked,
+            &query_scopes,
+            destination,
+            is_work_mode,
+            max_tokens,
+            max_refs,
+            suppress_touch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_destination_prompt(
+        &self,
+        trimmed_query: &str,
+        recall: RecallResult,
+        pre_blocked: usize,
+        query_scopes: &[String],
+        destination: MemoryEgressDestination,
+        is_work_mode: bool,
+        max_tokens: usize,
+        max_refs: usize,
+        suppress_touch: bool,
+    ) -> Result<(PreparedMemoryPromptBlock, MemoryRecallTelemetry)> {
+        let mut combined = recall.items;
+        let existing_ids: HashSet<String> = combined.iter().map(|m| m.id.clone()).collect();
+
+        // V9 Live Revocable Scene Resolution: ignore stale cached `summary_markdown` prose!
+        // Resolve `source_memory_ids_json` LIVE from active `memory_items` through ContextualIntegrityGate
+        // ONLY on explicit recap intent or exact matched non-general scope (`<= 2` extra members).
+        let explicit_recap = is_explicit_recap_query(trimmed_query);
+        let specific_scopes: Vec<&str> = query_scopes
+            .iter()
+            .map(String::as_str)
+            .filter(|&s| s != "general")
+            .collect();
+        let should_resolve_scenes = (explicit_recap || !specific_scopes.is_empty())
+            && (!combined.is_empty() || explicit_recap || trimmed_query.is_empty());
+
+        let mut scene_blocked = 0usize;
+        if should_resolve_scenes {
+            let (extra_members, blocked) = self.resolve_live_scene_members(
+                &existing_ids,
+                &specific_scopes,
+                query_scopes,
+                explicit_recap,
+                destination,
+                is_work_mode,
+            )?;
+            scene_blocked = blocked;
+            combined.extend(extra_members);
+        }
+
+        // Production prompts NEVER dump stale cached scene prose (`scenes = &[]`)!
+        let mut block = ContextualIntegrityGate::format_for_destination_with_budget(
+            &combined,
             destination,
             Some(&self.crypto),
-            Some(&query_scopes),
+            Some(query_scopes),
             is_work_mode,
-            &scenes,
+            &[],
+            max_tokens,
+            max_refs,
         );
+        block.blocked_count += pre_blocked + scene_blocked;
+
+        // V9 Post-Gate Passive Access Touch: strictly AFTER ContextualIntegrityGate and never when suppressed!
+        if !suppress_touch && !block.included_ids.is_empty() {
+            self.touch_recalled_memory_ids(&block.included_ids);
+        }
+
         Ok((block, recall.telemetry))
+    }
+
+    fn resolve_live_scene_members(
+        &self,
+        already_selected: &HashSet<String>,
+        specific_scopes: &[&str],
+        query_scopes: &[String],
+        explicit_recap: bool,
+        destination: MemoryEgressDestination,
+        is_work_mode: bool,
+    ) -> Result<(Vec<CanonicalMemoryItem>, usize)> {
+        let scenes = self.db.list_memory_scenes().unwrap_or_default();
+        if scenes.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let now = Utc::now();
+        let active = self.load_active_memories_cached()?;
+        let live_by_id: HashMap<&str, &CanonicalMemoryItem> = active
+            .iter()
+            .filter(|m| {
+                MemorySensitivityTier::parse(&m.sensitivity_tier)
+                    != MemorySensitivityTier::L3VaultSecret
+                    && is_memory_currently_valid(m, now)
+            })
+            .map(|m| (m.id.as_str(), m))
+            .collect();
+
+        let mut extras = Vec::with_capacity(MAX_LIVE_SCENE_EXTRA_MEMBERS);
+        let mut seen = already_selected.clone();
+        let mut blocked_count = 0usize;
+
+        for sc in &scenes {
+            if extras.len() >= MAX_LIVE_SCENE_EXTRA_MEMBERS {
+                break;
+            }
+            let scene_scope = sc.scope_tag.trim().to_lowercase();
+            // Never dump unsolicited `general` scene wildcards
+            let scope_matches = if explicit_recap {
+                scene_scope != "general" || !is_work_mode
+            } else {
+                scene_scope != "general" && specific_scopes.contains(&scene_scope.as_str())
+            };
+            if !scope_matches {
+                continue;
+            }
+            let Ok(member_ids) = serde_json::from_str::<Vec<String>>(&sc.source_memory_ids_json)
+            else {
+                continue;
+            };
+            for mid in member_ids {
+                if extras.len() >= MAX_LIVE_SCENE_EXTRA_MEMBERS {
+                    break;
+                }
+                if seen.contains(&mid) {
+                    continue;
+                }
+                let Some(&live_item) = live_by_id.get(mid.as_str()) else {
+                    continue; // Forgotten, superseded, expired, or L3 -> immediately revoked!
+                };
+                let decision = ContextualIntegrityGate::evaluate(
+                    live_item,
+                    destination,
+                    Some(query_scopes),
+                    is_work_mode,
+                );
+                if decision.kind == EgressDecisionKind::Block {
+                    blocked_count += 1;
+                    continue;
+                }
+                if seen.insert(live_item.id.clone()) {
+                    extras.push(live_item.clone());
+                }
+            }
+        }
+
+        Ok((extras, blocked_count))
     }
 
     /// Exports active memories to portable `MEMORY.md` (with masked L2 summaries unless explicitly revealed).
@@ -1092,4 +1375,299 @@ fn normalize_exact_content(text: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
+}
+
+fn empty_recall_result(embedding_model: String, start: std::time::Instant) -> RecallResult {
+    RecallResult {
+        items: Vec::new(),
+        telemetry: MemoryRecallTelemetry {
+            vector_hits: 0,
+            fts_hits: 0,
+            tripartite_hits: 0,
+            graph_expansions: 0,
+            embedding_model,
+            latency_us: start.elapsed().as_micros() as u64,
+        },
+    }
+}
+
+/// Returns `true` for short (`<= 16` chars) standalone greetings/acknowledgments without slash commands,
+/// question marks, or recall cues so SQL/FTS5/vector/KB retrieval can be bypassed with zero DB/vector work.
+pub fn is_standalone_trivial_turn(message: &str) -> bool {
+    let trimmed = message.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.chars().count() > 16
+        || trimmed.contains('?')
+        || trimmed.contains('？')
+    {
+        return false;
+    }
+    let normalized = trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let cleaned = normalized
+        .trim_end_matches(['!', '！', '.', '。', '~', '～', ',', '，', '、'])
+        .trim();
+    if cleaned.is_empty() {
+        return false;
+    }
+    matches!(
+        cleaned,
+        "hi" | "hello"
+            | "hey"
+            | "yo"
+            | "thanks"
+            | "thank you"
+            | "thx"
+            | "ty"
+            | "ok"
+            | "okay"
+            | "k"
+            | "kk"
+            | "bye"
+            | "goodbye"
+            | "gm"
+            | "gn"
+            | "good morning"
+            | "good night"
+            | "got it"
+            | "sure"
+            | "nice"
+            | "cool"
+            | "great"
+            | "yep"
+            | "yes"
+            | "nope"
+            | "no"
+            | "你好"
+            | "您好"
+            | "嗨"
+            | "哈喽"
+            | "哈咯"
+            | "谢谢"
+            | "感谢"
+            | "多谢"
+            | "好的"
+            | "好"
+            | "好呀"
+            | "好哒"
+            | "行"
+            | "可以"
+            | "收到"
+            | "嗯"
+            | "嗯嗯"
+            | "哦"
+            | "哦哦"
+            | "晚安"
+            | "早安"
+            | "早上好"
+            | "下午好"
+            | "晚上好"
+            | "拜拜"
+            | "再见"
+            | "没问题"
+            | "知道了"
+            | "明白"
+    )
+}
+
+/// Returns `true` when the user explicitly requests a profile/memory recap or summary.
+pub fn is_explicit_recap_query(query: &str) -> bool {
+    let lower = query.trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const CUES: &[&str] = &[
+        "总结",
+        "回顾",
+        "汇总",
+        "概括",
+        "整理一下",
+        "关于我",
+        "你记得我",
+        "我有哪些",
+        "我的偏好",
+        "recap",
+        "summary",
+        "summarize",
+        "overview",
+        "what do you know about me",
+        "remember about me",
+        "my profile",
+        "my preferences",
+    ];
+    CUES.iter().any(|c| lower.contains(c))
+}
+
+fn extract_distinctive_numeric_markers(text: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut cur = String::new();
+    let mut has_digit = false;
+    for ch in text.chars() {
+        let is_digit = ch.is_ascii_digit() || ('\u{FF10}'..='\u{FF19}').contains(&ch);
+        if is_digit {
+            let norm = if ('\u{FF10}'..='\u{FF19}').contains(&ch) {
+                (b'0' + (ch as u32 - 0xFF10) as u8) as char
+            } else {
+                ch
+            };
+            cur.push(norm);
+            has_digit = true;
+        } else if has_digit && matches!(ch, '-' | ':' | '.' | '/' | '%') {
+            cur.push(ch);
+        } else {
+            if has_digit {
+                let cleaned = cur.trim_end_matches(['-', ':', '.', '/']);
+                if !cleaned.is_empty() {
+                    out.insert(cleaned.to_string());
+                }
+            }
+            cur.clear();
+            has_digit = false;
+        }
+    }
+    if has_digit {
+        let cleaned = cur.trim_end_matches(['-', ':', '.', '/']);
+        if !cleaned.is_empty() {
+            out.insert(cleaned.to_string());
+        }
+    }
+    out
+}
+
+/// Privacy-safe lexical Maximal Marginal Relevance (`λ = 0.72` default) over `<= 16` directly grounded
+/// eligible memory candidates:
+/// - Uses scrubbed `search_summary` for encrypted/L2 items (ZERO bulk L2 decryption!)
+/// - Preserves opposite-polarity constraints (`polarity_i * polarity_j < 0 -> sim = 0.0`)
+/// - Protects distinct dates/numbers/quantities from redundant paraphrase suppression (`sim *= 0.35`)
+pub fn select_memories_mmr<'a>(
+    candidates: &[(&'a CanonicalMemoryItem, f64)],
+    top_k: usize,
+    lambda: f64,
+) -> Vec<&'a CanonicalMemoryItem> {
+    let n = candidates.len().min(MEMORY_MMR_POOL_LIMIT);
+    if n == 0 || top_k == 0 {
+        return Vec::new();
+    }
+    let k = top_k.min(n);
+    if k == 1 {
+        return vec![candidates[0].0];
+    }
+
+    let lambda = lambda.clamp(0.0_f64, 1.0_f64);
+    let max_rel = candidates[..n]
+        .iter()
+        .map(|(_, s)| *s)
+        .fold(0.0_f64, f64::max)
+        .max(1e-9_f64);
+
+    let lexical_texts: Vec<&str> = candidates[..n]
+        .iter()
+        .map(|(m, _)| {
+            if m.is_encrypted
+                || MemorySensitivityTier::parse(&m.sensitivity_tier)
+                    >= MemorySensitivityTier::L2SensitivePrivate
+            {
+                m.search_summary.as_str()
+            } else {
+                m.content.as_str()
+            }
+        })
+        .collect();
+    let token_sets: Vec<HashSet<String>> = lexical_texts
+        .iter()
+        .map(|t| tokenize_bilingual(t))
+        .collect();
+    let numeric_sets: Vec<HashSet<String>> = lexical_texts
+        .iter()
+        .map(|t| extract_distinctive_numeric_markers(t))
+        .collect();
+    let norm_rels: Vec<f64> = candidates[..n]
+        .iter()
+        .map(|(_, s)| (*s / max_rel).clamp(0.0_f64, 1.0_f64))
+        .collect();
+
+    let pair_sim = |i: usize, j: usize| -> f64 {
+        let mi = candidates[i].0;
+        let mj = candidates[j].0;
+        // Opposite-polarity constraints are NEVER redundant with each other
+        if mi.polarity * mj.polarity < 0 {
+            return 0.0_f64;
+        }
+        let ti = &token_sets[i];
+        let tj = &token_sets[j];
+        if ti.is_empty() || tj.is_empty() {
+            return 0.0_f64;
+        }
+        let inter = ti.intersection(tj).count() as f64;
+        let union = (ti.len() + tj.len()) as f64 - inter;
+        let mut sim = if union <= 0.0_f64 {
+            0.0_f64
+        } else {
+            inter / union
+        };
+        // Protect distinct dates/numbers/quantities from paraphrase suppression
+        if !numeric_sets[i].is_empty()
+            && !numeric_sets[j].is_empty()
+            && numeric_sets[i] != numeric_sets[j]
+        {
+            sim *= 0.15_f64;
+        }
+        sim
+    };
+
+    let mut chosen: Vec<usize> = Vec::with_capacity(k);
+    let mut used = vec![false; n];
+
+    // Pick highest-relevance item first (candidates are already sorted, verify deterministically)
+    let first_idx = (0..n)
+        .max_by(|&a, &b| {
+            norm_rels[a]
+                .total_cmp(&norm_rels[b])
+                .then_with(|| candidates[b].0.id.cmp(&candidates[a].0.id))
+        })
+        .unwrap_or(0);
+    chosen.push(first_idx);
+    used[first_idx] = true;
+
+    while chosen.len() < k {
+        let mut best_idx: Option<usize> = None;
+        let mut best_mmr = f64::NEG_INFINITY;
+
+        for i in 0..n {
+            if used[i] {
+                continue;
+            }
+            let max_sim = chosen
+                .iter()
+                .map(|&s| pair_sim(i, s))
+                .fold(0.0_f64, f64::max);
+            let score = lambda * norm_rels[i] - (1.0_f64 - lambda) * max_sim;
+            let is_better = match best_idx {
+                None => true,
+                Some(bi) => {
+                    score > best_mmr + 1e-12_f64
+                        || ((score - best_mmr).abs() <= 1e-12_f64
+                            && (norm_rels[i] > norm_rels[bi] + 1e-12_f64
+                                || ((norm_rels[i] - norm_rels[bi]).abs() <= 1e-12_f64
+                                    && candidates[i].0.id < candidates[bi].0.id)))
+                }
+            };
+            if is_better {
+                best_mmr = score;
+                best_idx = Some(i);
+            }
+        }
+
+        let Some(next) = best_idx else {
+            break;
+        };
+        used[next] = true;
+        chosen.push(next);
+    }
+
+    chosen.into_iter().map(|idx| candidates[idx].0).collect()
 }

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 const READ_POOL_SIZE: usize = 4;
 
-/// Canonical host-authoritative SQLite store (`assistant.db`) in WAL mode (Schema v10).
+/// Canonical host-authoritative SQLite store (`assistant.db`) in WAL mode (Schema v11).
 /// Uses a serialized Writer connection + 4-connection WAL ReadPool (on disk) with `PRAGMA mmap_size=0`,
 /// `PRAGMA secure_delete=ON` on every connection, and `PRAGMA data_version` cache freshness.
 /// Byte-for-byte schema-compatible with C# `AssistantDatabase.cs` and Python `aemeath_agent`.
@@ -391,6 +391,7 @@ impl AssistantDatabase {
                 content TEXT NOT NULL,
                 llm_safe_content TEXT NOT NULL DEFAULT '',
                 is_incognito INTEGER NOT NULL DEFAULT 0,
+                evidence_tainted INTEGER NULL CHECK (evidence_tainted IS NULL OR evidence_tainted IN (0, 1)),
                 provider_label TEXT NOT NULL DEFAULT 'Local',
                 latency_ms INTEGER NOT NULL DEFAULT 0,
                 citations_json TEXT NOT NULL DEFAULT '[]',
@@ -804,6 +805,20 @@ impl AssistantDatabase {
             )?;
         }
 
+        // Additive Schema v11 migration (v10 -> v11):
+        // - Host-local tri-state `conversation_messages.evidence_tainted` (NULL=unknown/legacy/synced,
+        //   0=locally attested clean, 1=tainted by untrusted evidence). Zero new tables, zero Wire v2 changes.
+        if current_ver < 11 {
+            ensure_table_columns_exist(
+                &tx,
+                "conversation_messages",
+                &[(
+                    "evidence_tainted",
+                    "INTEGER NULL CHECK (evidence_tainted IS NULL OR evidence_tainted IN (0, 1))",
+                )],
+            )?;
+        }
+
         tx.execute_batch(
             r#"
             CREATE INDEX IF NOT EXISTS idx_kb_vec_model ON knowledge_chunk_vectors(model);
@@ -820,7 +835,7 @@ impl AssistantDatabase {
             "#,
         )?;
 
-        for v in 1..=10 {
+        for v in 1..=11 {
             tx.execute(
                 "INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc) VALUES (?1, ?2)",
                 params![v, now],
@@ -1056,6 +1071,31 @@ impl AssistantDatabase {
                 )?;
             }
 
+            if !retired_ids.is_empty() {
+                let mut scenes_to_refresh: HashSet<String> = HashSet::new();
+                {
+                    let mut sc_stmt =
+                        tx.prepare("SELECT scene_key, source_memory_ids_json FROM memory_scenes")?;
+                    let sc_rows = sc_stmt
+                        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                    for (sc_key, ids_json) in sc_rows.flatten() {
+                        let parsed = serde_json::from_str::<Vec<String>>(&ids_json).ok();
+                        let references_retired = retired_ids.iter().any(|rid| {
+                            parsed
+                                .as_ref()
+                                .map(|ids| ids.iter().any(|id| id == rid))
+                                .unwrap_or_else(|| ids_json.contains(rid.as_str()))
+                        });
+                        if references_retired {
+                            scenes_to_refresh.insert(sc_key);
+                        }
+                    }
+                }
+                for sc_key in scenes_to_refresh {
+                    let _ = rebuild_scene_in_tx(&tx, &sc_key, &now)?;
+                }
+            }
+
             if enqueue_vector_job
                 && new_item.status == "active"
                 && MemorySensitivityTier::parse(&new_item.sensitivity_tier)
@@ -1090,8 +1130,8 @@ impl AssistantDatabase {
         })
     }
 
-    /// Lists memories. When `active_only == true`, returns ONLY active, non-expired memories
-    /// (filtering out items whose `expires_at_utc` or non-pinned `ttl_days` has elapsed).
+    /// Lists memories. When `active_only == true`, returns ONLY active, non-superseded,
+    /// non-expired memories within their validity window (`valid_from_utc` / `valid_until_utc`).
     pub fn list_memories(&self, active_only: bool) -> Result<Vec<CanonicalMemoryItem>> {
         let now = Utc::now();
         self.with_read_conn(|guard| {
@@ -1106,7 +1146,7 @@ impl AssistantDatabase {
             if active_only {
                 Ok(items
                     .into_iter()
-                    .filter(|m| !is_memory_expired(m, now))
+                    .filter(|m| is_memory_currently_valid(m, now))
                     .collect())
             } else {
                 Ok(items)
@@ -1199,26 +1239,44 @@ impl AssistantDatabase {
         let now = Utc::now();
         self.with_read_conn(|guard| {
             let mut stmt = guard.prepare(
-                "SELECT f.memory_id, bm25(memory_fts) AS rank, m.expires_at_utc, m.ttl_days, m.created_at_utc, m.is_pinned
+                "SELECT f.memory_id, bm25(memory_fts) AS rank, m.expires_at_utc, m.ttl_days,
+                        m.created_at_utc, m.is_pinned, m.valid_from_utc, m.valid_until_utc,
+                        m.superseded_by_id
                  FROM memory_fts f
                  JOIN memory_items m ON m.id = f.memory_id
                  WHERE memory_fts MATCH ?1 AND m.status = 'active' AND m.sensitivity_tier != 'L3'
+                   AND TRIM(m.superseded_by_id) = ''
                  ORDER BY rank ASC
                  LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![fts_query, (limit.saturating_mul(2).max(limit)) as i64], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, f64>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, Option<i32>>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, i32>(5)? != 0,
-                ))
-            })?;
+            let rows = stmt.query_map(
+                params![fts_query, (limit.saturating_mul(2).max(limit)) as i64],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, f64>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<i32>>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i32>(5)? != 0,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, String>(8)?,
+                    ))
+                },
+            )?;
             let mut out = Vec::new();
             for row in rows.flatten() {
-                if !is_raw_memory_expired(row.2.as_deref(), row.3, &row.4, row.5, now) {
+                if is_raw_memory_currently_valid(
+                    row.2.as_deref(),
+                    row.3,
+                    &row.4,
+                    row.5,
+                    &row.6,
+                    row.7.as_deref(),
+                    &row.8,
+                    now,
+                ) {
                     out.push((row.0, row.1));
                     if out.len() >= limit {
                         break;
@@ -1474,10 +1532,12 @@ impl AssistantDatabase {
         self.with_read_conn(|guard| {
             let mut stmt = guard.prepare(
                 "SELECT v.memory_id, v.model, v.dimensions, v.vector_blob, v.quantization, v.scale,
-                        m.expires_at_utc, m.ttl_days, m.created_at_utc, m.is_pinned
+                        m.expires_at_utc, m.ttl_days, m.created_at_utc, m.is_pinned,
+                        m.valid_from_utc, m.valid_until_utc, m.superseded_by_id
                  FROM memory_vectors v
                  JOIN memory_items m ON m.id = v.memory_id
-                 WHERE v.model = ?1 AND m.status = 'active' AND m.sensitivity_tier != 'L3'",
+                 WHERE v.model = ?1 AND m.status = 'active' AND m.sensitivity_tier != 'L3'
+                   AND TRIM(m.superseded_by_id) = ''",
             )?;
             let rows = stmt.query_map(params![model], |r| {
                 Ok((
@@ -1493,14 +1553,28 @@ impl AssistantDatabase {
                     r.get::<_, Option<i32>>(7)?,
                     r.get::<_, String>(8)?,
                     r.get::<_, i32>(9)? != 0,
+                    r.get::<_, String>(10)?,
+                    r.get::<_, Option<String>>(11)?,
+                    r.get::<_, String>(12)?,
                 ))
             })?;
             Ok(rows
                 .flatten()
-                .filter(|(_, exp, ttl, created, pinned)| {
-                    !is_raw_memory_expired(exp.as_deref(), *ttl, created, *pinned, now)
-                })
-                .map(|(rec, _, _, _, _)| rec)
+                .filter(
+                    |(_, exp, ttl, created, pinned, valid_from, valid_until, sup)| {
+                        is_raw_memory_currently_valid(
+                            exp.as_deref(),
+                            *ttl,
+                            created,
+                            *pinned,
+                            valid_from,
+                            valid_until.as_deref(),
+                            sup,
+                            now,
+                        )
+                    },
+                )
+                .map(|(rec, _, _, _, _, _, _, _)| rec)
                 .collect())
         })
     }
@@ -1724,6 +1798,57 @@ impl AssistantDatabase {
         })
     }
 
+    /// Unified V9 transactional `memory_scenes` rebuild (shared with `forget_memory_item`):
+    /// - Re-validates live `status='active'`, expiry, validity window, supersession, and non-L3 INSIDE
+    ///   one `BEGIN IMMEDIATE` SQLite transaction
+    /// - Builds `<=4` deduplicated deterministic members (`is_pinned -> importance -> recency -> id`)
+    ///   with compact scrubbed preview (`<=4` bullets × `<=90` chars; L2 uses `search_summary` only)
+    /// - Deletes disappeared/empty scenes (zero zombie scenes)
+    /// - Skips identical writes (100% fixed-clock idempotent)
+    pub fn rebuild_all_memory_scenes_transactional(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<SceneRebuildReport> {
+        let now_iso = now.to_rfc3339();
+        self.with_write_conn(|guard| {
+            let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut scene_keys: HashSet<String> = HashSet::new();
+            {
+                let mut stmt = tx.prepare("SELECT scene_key FROM memory_scenes")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                for key in rows.flatten() {
+                    if !key.trim().is_empty() {
+                        scene_keys.insert(key);
+                    }
+                }
+            }
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT DISTINCT CASE WHEN TRIM(scene_key) = '' THEN 'general_profile' ELSE TRIM(scene_key) END
+                     FROM memory_items
+                     WHERE status = 'active' AND sensitivity_tier != 'L3' AND TRIM(superseded_by_id) = ''",
+                )?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                for key in rows.flatten() {
+                    scene_keys.insert(key);
+                }
+            }
+            let mut sorted_keys: Vec<String> = scene_keys.into_iter().collect();
+            sorted_keys.sort();
+
+            let mut report = SceneRebuildReport::default();
+            for key in sorted_keys {
+                match rebuild_scene_in_tx(&tx, &key, &now_iso)? {
+                    SceneWriteOutcome::Updated => report.scenes_updated += 1,
+                    SceneWriteOutcome::Deleted => report.scenes_deleted += 1,
+                    SceneWriteOutcome::Unchanged => report.scenes_unchanged += 1,
+                }
+            }
+            tx.commit()?;
+            Ok(report)
+        })
+    }
+
     pub fn upsert_memory_link(&self, l: &MemoryLink) -> Result<()> {
         self.with_write_conn(|guard| {
             guard.execute(
@@ -1736,14 +1861,54 @@ impl AssistantDatabase {
         })
     }
 
+    /// Inserts a `memory_links` edge only when an identical `(source, target, relation_type)`
+    /// (or reverse edge for undirected `related_entity`) does not already exist; returns `true` if inserted.
+    pub fn insert_memory_link_if_new(&self, l: &MemoryLink) -> Result<bool> {
+        let (src, dst) =
+            if l.relation_type == "related_entity" && l.source_memory_id > l.target_memory_id {
+                (l.target_memory_id.as_str(), l.source_memory_id.as_str())
+            } else {
+                (l.source_memory_id.as_str(), l.target_memory_id.as_str())
+            };
+        self.with_write_conn(|guard| {
+            let exists: bool = guard
+                .query_row(
+                    "SELECT 1 FROM memory_links
+                     WHERE relation_type = ?1
+                       AND ((source_memory_id = ?2 AND target_memory_id = ?3)
+                         OR (?1 = 'related_entity' AND source_memory_id = ?3 AND target_memory_id = ?2))
+                     LIMIT 1",
+                    params![l.relation_type, src, dst],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if exists {
+                return Ok(false);
+            }
+            let changed = guard.execute(
+                "INSERT OR IGNORE INTO memory_links(id, source_memory_id, target_memory_id, relation_type, weight, created_at_utc)
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![l.id, src, dst, l.relation_type, l.weight, l.created_at_utc],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
     pub fn list_linked_memory_ids(&self, memory_id: &str) -> Result<Vec<(String, f64)>> {
         self.with_read_conn(|guard| {
             let mut stmt = guard.prepare(
-                "SELECT CASE WHEN source_memory_id=?1 THEN target_memory_id ELSE source_memory_id END AS other_id, weight
-                 FROM memory_links
-                 WHERE (source_memory_id=?1 OR target_memory_id=?1)
-                   AND relation_type NOT IN ('supersedes', 'contradicts')
-                 ORDER BY weight DESC LIMIT 10",
+                "SELECT CASE WHEN ml.source_memory_id=?1 THEN ml.target_memory_id ELSE ml.source_memory_id END AS other_id, ml.weight
+                 FROM memory_links ml
+                 JOIN memory_items m_src ON m_src.id = ml.source_memory_id
+                 JOIN memory_items m_dst ON m_dst.id = ml.target_memory_id
+                 WHERE (ml.source_memory_id=?1 OR ml.target_memory_id=?1)
+                   AND ml.relation_type = 'related_entity'
+                   AND m_src.status = 'active' AND TRIM(m_src.superseded_by_id) = ''
+                   AND m_src.sensitivity_tier IN ('L0', 'L1')
+                   AND m_dst.status = 'active' AND TRIM(m_dst.superseded_by_id) = ''
+                   AND m_dst.sensitivity_tier IN ('L0', 'L1')
+                 ORDER BY ml.weight DESC LIMIT 10",
             )?;
             let rows = stmt.query_map(params![memory_id], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
@@ -1752,8 +1917,9 @@ impl AssistantDatabase {
         })
     }
 
-    /// Returns 1-hop semantic neighbors excluding `supersedes`/`contradicts`, paired with each neighbor's
-    /// semantic graph degree for inverse-degree hub damping (PPR damping).
+    /// V9 Hardened 1-hop associative neighbors: requires explicit `relation_type = 'related_entity'`
+    /// and live active, non-superseded, non-L2/L3 endpoints on BOTH sides (never traverses L2/L3 nodes),
+    /// paired with each neighbor's live associative degree for inverse-degree hub damping.
     pub fn list_semantic_links_with_degree(
         &self,
         memory_id: &str,
@@ -1762,14 +1928,26 @@ impl AssistantDatabase {
             let mut stmt = guard.prepare(
                 "SELECT other_id, weight,
                         (SELECT COUNT(*) FROM memory_links ml2
+                         JOIN memory_items ms2 ON ms2.id = ml2.source_memory_id
+                         JOIN memory_items md2 ON md2.id = ml2.target_memory_id
                          WHERE (ml2.source_memory_id = other_id OR ml2.target_memory_id = other_id)
-                           AND ml2.relation_type NOT IN ('supersedes', 'contradicts')) AS degree
+                           AND ml2.relation_type = 'related_entity'
+                           AND ms2.status = 'active' AND TRIM(ms2.superseded_by_id) = ''
+                           AND ms2.sensitivity_tier IN ('L0', 'L1')
+                           AND md2.status = 'active' AND TRIM(md2.superseded_by_id) = ''
+                           AND md2.sensitivity_tier IN ('L0', 'L1')) AS degree
                  FROM (
-                     SELECT CASE WHEN source_memory_id=?1 THEN target_memory_id ELSE source_memory_id END AS other_id, weight
-                     FROM memory_links
-                     WHERE (source_memory_id=?1 OR target_memory_id=?1)
-                       AND relation_type NOT IN ('supersedes', 'contradicts')
-                     ORDER BY weight DESC LIMIT 16
+                     SELECT CASE WHEN ml.source_memory_id=?1 THEN ml.target_memory_id ELSE ml.source_memory_id END AS other_id, ml.weight
+                     FROM memory_links ml
+                     JOIN memory_items m_src ON m_src.id = ml.source_memory_id
+                     JOIN memory_items m_dst ON m_dst.id = ml.target_memory_id
+                     WHERE (ml.source_memory_id=?1 OR ml.target_memory_id=?1)
+                       AND ml.relation_type = 'related_entity'
+                       AND m_src.status = 'active' AND TRIM(m_src.superseded_by_id) = ''
+                       AND m_src.sensitivity_tier IN ('L0', 'L1')
+                       AND m_dst.status = 'active' AND TRIM(m_dst.superseded_by_id) = ''
+                       AND m_dst.sensitivity_tier IN ('L0', 'L1')
+                     ORDER BY ml.weight DESC LIMIT 16
                  )",
             )?;
             let rows = stmt.query_map(params![memory_id], |r| {
@@ -2534,9 +2712,9 @@ impl AssistantDatabase {
                 }
                 let changed = tx.execute(
                     "INSERT OR IGNORE INTO conversation_messages(
-                         id, thread_id, role, content, llm_safe_content, is_incognito,
+                         id, thread_id, role, content, llm_safe_content, is_incognito, evidence_tainted,
                          provider_label, latency_ms, citations_json, created_at_utc
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9)",
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL, ?6, ?7, ?8, ?9)",
                     params![
                         m.id,
                         m.thread_id,
@@ -2823,11 +3001,12 @@ impl AssistantDatabase {
                 .optional()?
                 .unwrap_or(false);
             let stamped_incognito = m.is_incognito || thread_is_incognito;
+            let tainted_int: Option<i32> = m.evidence_tainted.map(i32::from);
             tx.execute(
                 "INSERT INTO conversation_messages(
-                     id, thread_id, role, content, llm_safe_content, is_incognito,
+                     id, thread_id, role, content, llm_safe_content, is_incognito, evidence_tainted,
                      provider_label, latency_ms, citations_json, created_at_utc
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                 params![
                     m.id,
                     m.thread_id,
@@ -2835,6 +3014,7 @@ impl AssistantDatabase {
                     m.content,
                     m.llm_safe_content,
                     i32::from(stamped_incognito),
+                    tainted_int,
                     m.provider_label,
                     m.latency_ms,
                     m.citations_json,
@@ -2853,7 +3033,7 @@ impl AssistantDatabase {
     pub fn list_messages(&self, thread_id: &str) -> Result<Vec<ConversationMessage>> {
         self.with_read_conn(|guard| {
             let mut stmt = guard.prepare(
-                "SELECT id, thread_id, role, content, llm_safe_content, is_incognito, provider_label, latency_ms, citations_json, created_at_utc
+                "SELECT id, thread_id, role, content, llm_safe_content, is_incognito, evidence_tainted, provider_label, latency_ms, citations_json, created_at_utc
                  FROM conversation_messages WHERE thread_id=?1 ORDER BY created_at_utc ASC",
             )?;
             let rows = stmt.query_map(params![thread_id], |r| {
@@ -2864,10 +3044,11 @@ impl AssistantDatabase {
                     content: r.get(3)?,
                     llm_safe_content: r.get(4)?,
                     is_incognito: r.get::<_, i32>(5)? != 0,
-                    provider_label: r.get(6)?,
-                    latency_ms: r.get(7)?,
-                    citations_json: r.get(8)?,
-                    created_at_utc: r.get(9)?,
+                    evidence_tainted: r.get::<_, Option<i32>>(6)?.map(|v| v != 0),
+                    provider_label: r.get(7)?,
+                    latency_ms: r.get(8)?,
+                    citations_json: r.get(9)?,
+                    created_at_utc: r.get(10)?,
                 })
             })?;
             Ok(rows.filter_map(Result::ok).collect())
@@ -3236,6 +3417,72 @@ pub fn is_memory_expired(item: &CanonicalMemoryItem, now: DateTime<Utc>) -> bool
     )
 }
 
+/// Returns `true` when a memory item is currently live & eligible for recall/scenes:
+/// `status == "active"`, not superseded (`superseded_by_id` empty), not expired,
+/// and within `[valid_from_utc, valid_until_utc)`.
+pub fn is_memory_currently_valid(item: &CanonicalMemoryItem, now: DateTime<Utc>) -> bool {
+    if item.status != "active" {
+        return false;
+    }
+    is_raw_memory_currently_valid(
+        item.expires_at_utc.as_deref(),
+        item.ttl_days,
+        &item.created_at_utc,
+        item.is_pinned,
+        &item.valid_from_utc,
+        item.valid_until_utc.as_deref(),
+        &item.superseded_by_id,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_raw_memory_currently_valid(
+    expires_at_utc: Option<&str>,
+    ttl_days: Option<i32>,
+    created_at_utc: &str,
+    is_pinned: bool,
+    valid_from_utc: &str,
+    valid_until_utc: Option<&str>,
+    superseded_by_id: &str,
+    now: DateTime<Utc>,
+) -> bool {
+    if !superseded_by_id.trim().is_empty() {
+        return false;
+    }
+    if is_raw_memory_expired(expires_at_utc, ttl_days, created_at_utc, is_pinned, now) {
+        return false;
+    }
+    if let Some(vf) = parse_utc_in_tx(valid_from_utc) {
+        if vf > now + Duration::seconds(1) {
+            return false;
+        }
+    }
+    if let Some(vu_raw) = valid_until_utc.filter(|s| !s.trim().is_empty()) {
+        if let Some(vu) = parse_utc_in_tx(vu_raw) {
+            if vu <= now {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Summary of unified transactional `memory_scenes` rebuild.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SceneRebuildReport {
+    pub scenes_updated: usize,
+    pub scenes_deleted: usize,
+    pub scenes_unchanged: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SceneWriteOutcome {
+    Updated,
+    Deleted,
+    Unchanged,
+}
+
 fn is_raw_memory_expired(
     expires_at_utc: Option<&str>,
     ttl_days: Option<i32>,
@@ -3424,6 +3671,31 @@ fn upsert_memory_item_in_tx(
             )?;
         }
     }
+
+    // V9 Immediate Scene Revocation/Escalation Sync: if any existing scene references this row
+    // (e.g. L0->L2 tier escalation, L3 isolation, archival, supersession, or scene move),
+    // synchronously rebuild affected scene(s) inside this transaction via the shared builder!
+    let mut scenes_to_refresh: HashSet<String> = HashSet::new();
+    {
+        let mut sc_stmt =
+            tx.prepare("SELECT scene_key, source_memory_ids_json FROM memory_scenes")?;
+        let sc_rows =
+            sc_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for (sc_key, ids_json) in sc_rows.flatten() {
+            if serde_json::from_str::<Vec<String>>(&ids_json)
+                .map(|ids| ids.iter().any(|id| id == &item.id))
+                .unwrap_or_else(|_| ids_json.contains(&item.id))
+            {
+                scenes_to_refresh.insert(sc_key);
+            }
+        }
+    }
+    if !scenes_to_refresh.is_empty() {
+        let now_iso = Utc::now().to_rfc3339();
+        for sc_key in scenes_to_refresh {
+            let _ = rebuild_scene_in_tx(tx, &sc_key, &now_iso)?;
+        }
+    }
     Ok(true)
 }
 
@@ -3526,16 +3798,22 @@ fn forget_memory_item_in_tx_with_hash(
     }
 
     let mut affected_scenes: HashSet<String> = HashSet::new();
-    if !old_scene_key.trim().is_empty() {
-        affected_scenes.insert(old_scene_key);
-    }
+    let norm_old_scene = if old_scene_key.trim().is_empty() {
+        "general_profile".to_string()
+    } else {
+        old_scene_key.trim().to_string()
+    };
+    affected_scenes.insert(norm_old_scene);
     {
         let mut scene_stmt =
             tx.prepare("SELECT scene_key, source_memory_ids_json FROM memory_scenes")?;
         let rows =
             scene_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         for row in rows.flatten() {
-            if row.1.contains(id) {
+            if serde_json::from_str::<Vec<String>>(&row.1)
+                .map(|ids| ids.iter().any(|mid| mid == id))
+                .unwrap_or_else(|_| row.1.contains(id))
+            {
                 affected_scenes.insert(row.0);
             }
         }
@@ -3628,84 +3906,201 @@ fn forget_memory_item_in_tx_with_hash(
     }
 
     for scene_key in affected_scenes {
-        rebuild_scene_in_tx(tx, &scene_key, now)?;
+        let _ = rebuild_scene_in_tx(tx, &scene_key, now)?;
     }
     Ok(changed > 0)
 }
 
-fn rebuild_scene_in_tx(tx: &rusqlite::Transaction<'_>, scene_key: &str, now: &str) -> Result<()> {
+/// Unified bounded deterministic `memory_scenes` builder (shared between `forget_memory_item`
+/// and scheduled `MemoryConsolidationService::run_consolidation`):
+/// - Re-validates live `status='active'`, non-L3, non-superseded, expiry, and `[valid_from, valid_until)`
+///   strictly inside the active SQLite transaction
+/// - Selects `<= 4` deduplicated members ordered by `(is_pinned DESC, importance DESC, updated_at_utc DESC, id ASC)`
+/// - Emits compact scrubbed local preview (`<= 4` bullets × `<= 90` chars; L2 uses scrubbed `search_summary` only)
+/// - Deletes disappeared/empty scenes
+/// - Skips identical writes (100% fixed-clock idempotent)
+fn rebuild_scene_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    scene_key: &str,
+    now: &str,
+) -> Result<SceneWriteOutcome> {
+    const MAX_SCENE_MEMBERS: usize = 4;
+    const MAX_BULLET_CHARS: usize = 90;
+
+    let norm_scene = if scene_key.trim().is_empty() {
+        "general_profile"
+    } else {
+        scene_key.trim()
+    };
     let now_dt = DateTime::parse_from_rfc3339(now)
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or_else(|_| Utc::now());
+
+    struct SceneCandidate {
+        id: String,
+        content: String,
+        search_summary: String,
+        is_encrypted: bool,
+        sensitivity_tier: String,
+        scope_tags: String,
+        importance: f64,
+        updated_at_utc: String,
+        is_pinned: bool,
+    }
+
     let mut stmt = tx.prepare(
         "SELECT id, content, search_summary, is_encrypted, sensitivity_tier, scope_tags,
-                expires_at_utc, ttl_days, created_at_utc, is_pinned
+                expires_at_utc, ttl_days, created_at_utc, is_pinned, importance, updated_at_utc,
+                valid_from_utc, valid_until_utc, superseded_by_id
          FROM memory_items
-         WHERE status = 'active' AND sensitivity_tier != 'L3' AND scene_key = ?1
-         ORDER BY importance DESC, updated_at_utc DESC
-         LIMIT 12",
+         WHERE status = 'active'
+           AND sensitivity_tier != 'L3'
+           AND TRIM(superseded_by_id) = ''
+           AND (CASE WHEN TRIM(scene_key) = '' THEN 'general_profile' ELSE TRIM(scene_key) END) = ?1",
     )?;
-    let rows: Vec<(String, String, String, bool, String, String)> = stmt
-        .query_map(params![scene_key], |r| {
+    let mut candidates: Vec<SceneCandidate> = stmt
+        .query_map(params![norm_scene], |r| {
             Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i32>(3)? != 0,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
+                SceneCandidate {
+                    id: r.get(0)?,
+                    content: r.get(1)?,
+                    search_summary: r.get(2)?,
+                    is_encrypted: r.get::<_, i32>(3)? != 0,
+                    sensitivity_tier: r.get(4)?,
+                    scope_tags: r.get(5)?,
+                    importance: r.get(10)?,
+                    updated_at_utc: r.get(11)?,
+                    is_pinned: r.get::<_, i32>(9)? != 0,
+                },
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, Option<i32>>(7)?,
                 r.get::<_, String>(8)?,
-                r.get::<_, i32>(9)? != 0,
+                r.get::<_, String>(12)?,
+                r.get::<_, Option<String>>(13)?,
+                r.get::<_, String>(14)?,
             ))
         })?
         .flatten()
-        .filter(|(_, _, _, _, _, _, exp, ttl, created, pinned)| {
-            !is_raw_memory_expired(exp.as_deref(), *ttl, created, *pinned, now_dt)
+        .filter(|(c, exp, ttl, created, vf, vu, sup)| {
+            MemorySensitivityTier::parse(&c.sensitivity_tier)
+                != MemorySensitivityTier::L3VaultSecret
+                && is_raw_memory_currently_valid(
+                    exp.as_deref(),
+                    *ttl,
+                    created,
+                    c.is_pinned,
+                    vf,
+                    vu.as_deref(),
+                    sup,
+                    now_dt,
+                )
         })
-        .take(6)
-        .map(|(id, c, s, enc, tier, scopes, _, _, _, _)| (id, c, s, enc, tier, scopes))
+        .map(|(c, _, _, _, _, _, _)| c)
         .collect();
     drop(stmt);
 
-    if rows.is_empty() {
-        tx.execute(
+    // Deterministic V9 sort: pin -> importance -> recency -> id (NO noisy cited_used_count sort!)
+    candidates.sort_by(|a, b| {
+        b.is_pinned
+            .cmp(&a.is_pinned)
+            .then_with(|| b.importance.total_cmp(&a.importance))
+            .then_with(|| {
+                let ta = parse_utc_in_tx(&a.updated_at_utc);
+                let tb = parse_utc_in_tx(&b.updated_at_utc);
+                match (ta, tb) {
+                    (Some(da), Some(db)) => db.cmp(&da),
+                    _ => b.updated_at_utc.cmp(&a.updated_at_utc),
+                }
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut selected: Vec<SceneCandidate> = Vec::with_capacity(MAX_SCENE_MEMBERS);
+    for c in candidates {
+        if selected.len() >= MAX_SCENE_MEMBERS {
+            break;
+        }
+        if seen_ids.insert(c.id.clone()) {
+            selected.push(c);
+        }
+    }
+
+    if selected.is_empty() {
+        let deleted = tx.execute(
             "DELETE FROM memory_scenes WHERE scene_key = ?1",
-            params![scene_key],
+            params![norm_scene],
         )?;
-        return Ok(());
+        return Ok(if deleted > 0 {
+            SceneWriteOutcome::Deleted
+        } else {
+            SceneWriteOutcome::Unchanged
+        });
     }
 
     let mut max_tier = MemorySensitivityTier::L0General;
-    let mut bullets = Vec::new();
-    let mut ids = Vec::new();
-    let mut primary_scope = "general".to_string();
+    let mut bullets: Vec<String> = Vec::with_capacity(MAX_SCENE_MEMBERS);
+    let mut ids: Vec<String> = Vec::with_capacity(MAX_SCENE_MEMBERS);
+    let mut primary_scope: Option<String> = None;
 
-    for (id, content, search_summary, is_encrypted, tier_str, scope_tags_json) in rows {
-        let tier = MemorySensitivityTier::parse(&tier_str);
+    for m in &selected {
+        let tier = MemorySensitivityTier::parse(&m.sensitivity_tier);
         if tier > max_tier {
             max_tier = tier;
         }
-        if let Ok(scopes) = serde_json::from_str::<Vec<String>>(&scope_tags_json) {
-            if let Some(first) = scopes.first() {
-                primary_scope = first.clone();
+        let scopes = crate::text::parse_canonical_scope_tags(&m.scope_tags);
+        if primary_scope.is_none() {
+            if let Some(specific) = scopes.iter().find(|s| s.as_str() != "general") {
+                primary_scope = Some(specific.clone());
             }
         }
-        let safe_text = if is_encrypted {
-            search_summary
+        let raw_preview = if m.is_encrypted || tier >= MemorySensitivityTier::L2SensitivePrivate {
+            crate::text::scrub_search_summary_for_v10_with_scopes(&m.search_summary, &scopes)
         } else {
-            content
+            m.content.clone()
         };
-        if !safe_text.trim().is_empty() {
-            bullets.push(format!("- {safe_text}"));
+        let single_line = raw_preview.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !single_line.is_empty() && bullets.len() < MAX_SCENE_MEMBERS {
+            let max_body = MAX_BULLET_CHARS.saturating_sub(2);
+            let clipped: String = if single_line.chars().count() > max_body {
+                let head: String = single_line
+                    .chars()
+                    .take(max_body.saturating_sub(3))
+                    .collect();
+                format!("{}...", head.trim_end())
+            } else {
+                single_line
+            };
+            bullets.push(format!("- {clipped}"));
         }
-        ids.push(id);
+        ids.push(m.id.clone());
     }
 
-    let title = scene_key.replace('_', " ");
+    let scope_tag = primary_scope.unwrap_or_else(|| "general".to_string());
+    let title = norm_scene.replace('_', " ");
     let summary_markdown = bullets.join("\n");
     let source_ids_json = serde_json::to_string(&ids)?;
+
+    // Fixed-clock idempotency: skip identical writes completely!
+    let existing: Option<(String, String, String, String, String)> = tx
+        .query_row(
+            "SELECT title, scope_tag, max_sensitivity_tier, summary_markdown, source_memory_ids_json
+             FROM memory_scenes WHERE scene_key = ?1",
+            params![norm_scene],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    if let Some((et, es, em, emd, eids)) = existing {
+        if et == title
+            && es == scope_tag
+            && em == max_tier.code()
+            && emd == summary_markdown
+            && eids == source_ids_json
+        {
+            return Ok(SceneWriteOutcome::Unchanged);
+        }
+    }
+
     tx.execute(
         "INSERT INTO memory_scenes(scene_key, title, scope_tag, max_sensitivity_tier, summary_markdown, source_memory_ids_json, updated_at_utc)
          VALUES (?1,?2,?3,?4,?5,?6,?7)
@@ -3714,16 +4109,16 @@ fn rebuild_scene_in_tx(tx: &rusqlite::Transaction<'_>, scene_key: &str, now: &st
            summary_markdown=excluded.summary_markdown, source_memory_ids_json=excluded.source_memory_ids_json,
            updated_at_utc=excluded.updated_at_utc",
         params![
-            scene_key,
+            norm_scene,
             title,
-            primary_scope,
+            scope_tag,
             max_tier.code(),
             summary_markdown,
             source_ids_json,
             now
         ],
     )?;
-    Ok(())
+    Ok(SceneWriteOutcome::Updated)
 }
 
 const MEMORY_COLS: &str =

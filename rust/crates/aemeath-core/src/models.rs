@@ -865,6 +865,12 @@ pub struct ConversationMessage {
     pub content: String,
     pub llm_safe_content: String,
     pub is_incognito: bool,
+    /// Schema v11 host-local tri-state taint flag (NEVER serialized onto Sync Wire v2):
+    /// `None` (`NULL`) = pre-v11 legacy or Wire v2 imported peer (unknown trust, fail-closed),
+    /// `Some(false)` (`0`) = locally attested clean,
+    /// `Some(true)` (`1`) = tainted by external/untrusted evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_tainted: Option<bool>,
     pub provider_label: String,
     pub latency_ms: i64,
     pub citations_json: String,
@@ -880,6 +886,7 @@ impl Default for ConversationMessage {
             content: String::new(),
             llm_safe_content: String::new(),
             is_incognito: false,
+            evidence_tainted: None,
             provider_label: "Local".to_string(),
             latency_ms: 0,
             citations_json: "[]".to_string(),

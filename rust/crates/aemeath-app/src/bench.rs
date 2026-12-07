@@ -1,8 +1,12 @@
 use crate::runtime_host::{current_process_memory, AppHost};
-use aemeath_core::{resolve_sprites_directory, AemeathStats, MemorySensitivityTier, PetState};
+use aemeath_core::{
+    resolve_sprites_directory, AemeathStats, CanonicalMemoryItem, MemoryEgressDestination,
+    MemorySensitivityTier, PetState,
+};
 use aemeath_engine::{AnimationEngine, BehaviorEngine, ParticleSystem, PhysicsEngine};
 use aemeath_memory::{
-    LocalSemanticHashEmbedder, PseudonymMap, ReversiblePseudonymizer, VectorMathSq8,
+    select_memories_mmr, LocalSemanticHashEmbedder, PseudonymMap, ReversiblePseudonymizer,
+    VectorMathSq8, MEMORY_MMR_LAMBDA,
 };
 use aemeath_server::JsonRpcRequest;
 use anyhow::Result;
@@ -19,6 +23,9 @@ pub struct RustBenchmarkSuite {
     pub memory_insert_1000_ms: f64,
     pub recall_4way_rrf_500x_over_1000_avg_us: f64,
     pub recall_4way_rrf_500x_over_1000_p95_us: f64,
+    pub v9_mmr_incremental_avg_us: f64,
+    pub v9_mmr_incremental_p95_us: f64,
+    pub v9_greeting_bypass_avg_us: f64,
     pub sq8_simd_dot_100k_x_512d_ms: f64,
     pub aes256_gcm_10k_roundtrips_ms: f64,
     pub option_b_pseudonymize_restore_5k_ms: f64,
@@ -100,7 +107,68 @@ pub async fn run_full_benchmark() -> Result<RustBenchmarkSuite> {
     }
     recall_latencies.sort_by(|a, b| a.total_cmp(b));
     let recall_avg_us = recall_latencies.iter().sum::<f64>() / recall_latencies.len() as f64;
-    let recall_p95_us = recall_latencies[(recall_latencies.len() as f64 * 0.95) as usize];
+    let recall_p95_us = recall_latencies[(recall_latencies.len() as f64 * 0.95_f64) as usize];
+
+    // 3b. V9 Incremental Lexical MMR (1,000x over 16-candidate duplicate-heavy pool) & Greeting Bypass (500x)
+    let mmr_items: Vec<CanonicalMemoryItem> = (0..16)
+        .map(|i| {
+            let content = match i {
+                0..=4 => format!(
+                    "Rust Cargo Workspace architecture uses SQLite WAL mode with zero warnings variant {i}"
+                ),
+                5..=7 => format!(
+                    "User prefers iced Americano coffee without sugar on weekday mornings note {i}"
+                ),
+                8 => "User is allergic to peanuts at team dinners".to_string(),
+                9 => "User does NOT eat cilantro or spicy hotpot".to_string(),
+                10 => "Sprint milestone release target is 2026-05-01".to_string(),
+                11 => "Follow-up audit milestone target is 2026-05-15".to_string(),
+                12..=13 => "[health] allergic to shellfish".to_string(),
+                _ => format!("Daily deep work block runs from 09:00 to 11:30 slot {i}"),
+            };
+            CanonicalMemoryItem {
+                id: format!("mmr-bench-{i}"),
+                content: content.clone(),
+                search_summary: content,
+                polarity: if i == 9 { -1 } else { 1 },
+                sensitivity_tier: if (12..=13).contains(&i) {
+                    "L2".to_string()
+                } else {
+                    "L0".to_string()
+                },
+                is_encrypted: (12..=13).contains(&i),
+                ..Default::default()
+            }
+        })
+        .collect();
+    let mmr_pool: Vec<(&CanonicalMemoryItem, f64)> = mmr_items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| (item, 1.0_f64 - (idx as f64) * 0.03_f64))
+        .collect();
+    let mut mmr_latencies = Vec::with_capacity(1000);
+    for _ in 0..1000 {
+        let s = Instant::now();
+        let selected = select_memories_mmr(&mmr_pool, 6, MEMORY_MMR_LAMBDA);
+        std::hint::black_box(&selected);
+        mmr_latencies.push(s.elapsed().as_secs_f64() * 1_000_000.0_f64);
+    }
+    mmr_latencies.sort_by(|a, b| a.total_cmp(b));
+    let v9_mmr_avg_us = mmr_latencies.iter().sum::<f64>() / mmr_latencies.len() as f64;
+    let v9_mmr_p95_us = mmr_latencies[(mmr_latencies.len() as f64 * 0.95_f64) as usize];
+
+    let greetings = [
+        "hi", "hello", "thanks", "ok", "你好", "谢谢", "好的", "晚安",
+    ];
+    let t_greet = Instant::now();
+    for i in 0..500 {
+        let g = greetings[i % greetings.len()];
+        let (blk, _) =
+            host.memory
+                .recall_for_destination(g, 6, MemoryEgressDestination::CloudLlm, false)?;
+        std::hint::black_box(&blk.prompt_text);
+    }
+    let v9_greeting_bypass_avg_us = (t_greet.elapsed().as_secs_f64() * 1_000_000.0_f64) / 500.0_f64;
 
     // 4. Raw SQ8 SIMD dot product throughput: 100,000 x 512-dim vectors
     let q512: Vec<f32> = (0..512).map(|i| ((i as f32) * 0.013).sin()).collect();
@@ -249,6 +317,9 @@ pub async fn run_full_benchmark() -> Result<RustBenchmarkSuite> {
         memory_insert_1000_ms: round2(memory_insert_1000_ms),
         recall_4way_rrf_500x_over_1000_avg_us: round2(recall_avg_us),
         recall_4way_rrf_500x_over_1000_p95_us: round2(recall_p95_us),
+        v9_mmr_incremental_avg_us: round2(v9_mmr_avg_us),
+        v9_mmr_incremental_p95_us: round2(v9_mmr_p95_us),
+        v9_greeting_bypass_avg_us: round2(v9_greeting_bypass_avg_us),
         sq8_simd_dot_100k_x_512d_ms: round2(sq8_dot_ms),
         aes256_gcm_10k_roundtrips_ms: round2(aes_10k_ms),
         option_b_pseudonymize_restore_5k_ms: round2(pseudo_5k_ms),

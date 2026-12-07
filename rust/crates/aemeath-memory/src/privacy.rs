@@ -60,7 +60,7 @@ impl PseudonymMap {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Default, Clone)]
 pub struct PreparedMemoryPromptBlock {
     pub prompt_text: String,
     pub included_ids: Vec<String>,
@@ -68,6 +68,13 @@ pub struct PreparedMemoryPromptBlock {
     pub pseudonymized_count: usize,
     pub blocked_count: usize,
 }
+
+/// Default V9 post-pseudonymization serialized evidence token budget (normal prompt pressure).
+pub const DEFAULT_EVIDENCE_TOKEN_BUDGET: usize = 600;
+/// Constrained V9 post-pseudonymization serialized evidence token budget (tight remaining context).
+pub const TIGHT_EVIDENCE_TOKEN_BUDGET: usize = 384;
+/// Maximum number of memory/scene references emitted per prompt evidence block.
+pub const DEFAULT_MAX_EVIDENCE_REFS: usize = 6;
 
 // =========================================================================
 // PrivacySensitivityClassifier (L0 / L1 / L2 / L3 + Checksums + 12-Domain Coupling)
@@ -1106,11 +1113,41 @@ impl ContextualIntegrityGate {
         is_work_mode: bool,
         scenes: &[MemorySceneRecord],
     ) -> PreparedMemoryPromptBlock {
+        Self::format_for_destination_with_budget(
+            items,
+            destination,
+            crypto,
+            query_scopes,
+            is_work_mode,
+            scenes,
+            DEFAULT_EVIDENCE_TOKEN_BUDGET,
+            DEFAULT_MAX_EVIDENCE_REFS,
+        )
+    }
+
+    /// Formats destination-gated memories (and optional backward-compatible scene summaries)
+    /// under ONE measured serialized post-pseudonymization token budget (`<=600` normal / `<=384` tight)
+    /// and reference cap (`<=6` refs), while dropping unsolicited `general` scene wildcard dumps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn format_for_destination_with_budget(
+        items: &[CanonicalMemoryItem],
+        destination: MemoryEgressDestination,
+        crypto: Option<&MemoryCryptoService>,
+        query_scopes: Option<&[String]>,
+        is_work_mode: bool,
+        scenes: &[MemorySceneRecord],
+        max_tokens: usize,
+        max_refs: usize,
+    ) -> PreparedMemoryPromptBlock {
+        let token_budget = max_tokens.max(64);
+        let ref_cap = max_refs.max(1);
         let mut pseudonym_map = PseudonymMap::default();
         let mut included_ids = Vec::new();
         let mut lines = Vec::new();
         let mut pseudonymized_count = 0usize;
         let mut blocked_count = 0usize;
+        let mut used_tokens = 0usize;
+        let mut emitted_refs = 0usize;
 
         for item in items {
             let decision = Self::evaluate(item, destination, query_scopes, is_work_mode);
@@ -1119,6 +1156,9 @@ impl ContextualIntegrityGate {
                     blocked_count += 1;
                 }
                 EgressDecisionKind::AllowDirect | EgressDecisionKind::AllowScoped => {
+                    if emitted_refs >= ref_cap || used_tokens >= token_budget {
+                        continue;
+                    }
                     let plain = match crypto {
                         Some(c) => c.resolve_plaintext_content(item),
                         None => {
@@ -1129,22 +1169,52 @@ impl ContextualIntegrityGate {
                             }
                         }
                     };
-                    if !plain.trim().is_empty() {
-                        lines.push(format!(
-                            "- [{}|{}] {}",
-                            item.sensitivity_tier, item.category, plain
-                        ));
+                    let trimmed = plain.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let candidate_line = format!(
+                        "- [{}|{}] {}",
+                        item.sensitivity_tier, item.category, trimmed
+                    );
+                    if let Some((accepted, cost)) = fit_serialized_line(
+                        &candidate_line,
+                        used_tokens,
+                        token_budget,
+                        lines.is_empty(),
+                    ) {
+                        lines.push(accepted);
+                        used_tokens += cost;
+                        emitted_refs += 1;
                         included_ids.push(item.id.clone());
                     }
                 }
                 EgressDecisionKind::Pseudonymize => {
+                    if emitted_refs >= ref_cap || used_tokens >= token_budget {
+                        continue;
+                    }
                     let plain = match crypto {
                         Some(c) => c.resolve_plaintext_content(item),
                         None => item.search_summary.clone(),
                     };
-                    let masked = ReversiblePseudonymizer::pseudonymize(&plain, &mut pseudonym_map);
-                    if !masked.trim().is_empty() {
-                        lines.push(format!("- [L2-Pseudonymized|{}] {}", item.category, masked));
+                    let mut staged_map = pseudonym_map.clone();
+                    let masked = ReversiblePseudonymizer::pseudonymize(&plain, &mut staged_map);
+                    let trimmed = masked.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let candidate_line =
+                        format!("- [L2-Pseudonymized|{}] {}", item.category, trimmed);
+                    if let Some((accepted, cost)) = fit_serialized_line(
+                        &candidate_line,
+                        used_tokens,
+                        token_budget,
+                        lines.is_empty(),
+                    ) {
+                        pseudonym_map = staged_map;
+                        lines.push(accepted);
+                        used_tokens += cost;
+                        emitted_refs += 1;
                         included_ids.push(item.id.clone());
                         pseudonymized_count += 1;
                     }
@@ -1152,7 +1222,8 @@ impl ContextualIntegrityGate {
             }
         }
 
-        // V8 P0 Fix: strictly enforce max_sensitivity_tier & scope isolation on memory_scenes
+        // V8/V9 Scene Gate: strictly enforce max_sensitivity_tier & scope isolation on memory_scenes,
+        // drop unsolicited `general` scene wildcards, and account for scenes in the same token & ref budget.
         let mut emitted_scenes = 0usize;
         for sc in scenes {
             if sc.summary_markdown.trim().is_empty() {
@@ -1187,6 +1258,11 @@ impl ContextualIntegrityGate {
                 continue;
             }
 
+            // V9: Drop unsolicited `general` scene wildcard dumps when query scopes are scoped
+            if scene_scope == "general" && query_scopes.is_some() {
+                continue;
+            }
+
             // L2 scene: require explicit non-general scope overlap when query_scopes provided
             if scene_tier == MemorySensitivityTier::L2SensitivePrivate {
                 if let Some(qs) = query_scopes {
@@ -1198,22 +1274,34 @@ impl ContextualIntegrityGate {
                 }
             }
 
-            if emitted_scenes >= 2 {
+            if emitted_scenes >= 2 || emitted_refs >= ref_cap || used_tokens >= token_budget {
                 continue;
             }
 
+            let mut staged_map = pseudonym_map.clone();
             let safe_summary = if scene_tier == MemorySensitivityTier::L2SensitivePrivate
                 && matches!(
                     destination,
                     MemoryEgressDestination::CloudLlm | MemoryEgressDestination::Antigravity
                 ) {
-                ReversiblePseudonymizer::pseudonymize(&sc.summary_markdown, &mut pseudonym_map)
+                ReversiblePseudonymizer::pseudonymize(&sc.summary_markdown, &mut staged_map)
             } else {
                 sc.summary_markdown.clone()
             };
 
-            lines.push(format!("### Scene: {}\n{}", sc.title, safe_summary));
-            emitted_scenes += 1;
+            let candidate_block = format!("### Scene: {}\n{}", sc.title, safe_summary);
+            if let Some((accepted, cost)) = fit_serialized_line(
+                &candidate_block,
+                used_tokens,
+                token_budget,
+                lines.is_empty(),
+            ) {
+                pseudonym_map = staged_map;
+                lines.push(accepted);
+                used_tokens += cost;
+                emitted_refs += 1;
+                emitted_scenes += 1;
+            }
         }
 
         PreparedMemoryPromptBlock {
@@ -1224,6 +1312,37 @@ impl ContextualIntegrityGate {
             blocked_count,
         }
     }
+}
+
+fn fit_serialized_line(
+    line: &str,
+    used_tokens: usize,
+    token_budget: usize,
+    is_first: bool,
+) -> Option<(String, usize)> {
+    let sep_tokens = usize::from(!is_first);
+    let line_tokens = aemeath_core::estimate_tokens(line);
+    if used_tokens + sep_tokens + line_tokens <= token_budget {
+        return Some((line.to_string(), sep_tokens + line_tokens));
+    }
+    if !is_first {
+        return None;
+    }
+    // First item exceeds total budget: clip deterministically so the serialized block stays <= token_budget
+    let mut clipped = String::new();
+    let suffix = "...";
+    let suffix_tokens = aemeath_core::estimate_tokens(suffix);
+    let target = token_budget.saturating_sub(suffix_tokens).max(8);
+    for ch in line.chars() {
+        clipped.push(ch);
+        if aemeath_core::estimate_tokens(&clipped) >= target {
+            clipped.pop();
+            break;
+        }
+    }
+    let final_line = format!("{}{}", clipped.trim_end(), suffix);
+    let final_cost = aemeath_core::estimate_tokens(&final_line);
+    Some((final_line, final_cost))
 }
 
 /// Checks explicit non-general scope overlap. `"general"` NEVER acts as a wildcard for L2 access!

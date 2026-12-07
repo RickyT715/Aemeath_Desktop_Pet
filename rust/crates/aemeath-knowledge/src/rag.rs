@@ -21,6 +21,15 @@ const CHUNK_LINES: usize = 24;
 const CHUNK_OVERLAP: usize = 4;
 const INDEXER_VERSION: &str = "v4.4-trunc-pem";
 
+/// V9 KB lexical MMR trade-off parameter (`λ = 0.75`).
+pub const KB_MMR_LAMBDA: f64 = 0.75_f64;
+/// V9 maximum lines returned by `kb.expand_lines` per call (`<= 24`).
+pub const MAX_EXPAND_LINES: usize = 24;
+/// V9 maximum characters returned by `kb.expand_lines` per call (`<= 2,400`).
+pub const MAX_EXPAND_CHARS: usize = 2_400;
+/// V9 maximum source file size read by `kb.expand_lines` (`<= 256 KiB`).
+pub const MAX_EXPAND_SOURCE_BYTES: u64 = 256 * 1024;
+
 const ALLOWED_EXTS: &[&str] = &[
     "md", "txt", "rs", "cs", "py", "json", "yaml", "yml", "xml", "csv", "log", "toml", "ini",
     "html", "htm", "ts", "js", "rst", "sql",
@@ -533,8 +542,12 @@ impl LocalKnowledgeService {
         Ok((created, total_redacted))
     }
 
-    /// ReadAgent `kb.expand_lines`: expands surrounding lines `[start_line - pad_lines ..= end_line + pad_lines]`
-    /// from an indexed document (enforcing canonical root confinement + live secret redaction).
+    /// ReadAgent / V9 hardened `kb.expand_lines`:
+    /// - Enforces live symlink rejection, canonical allowlisted root confinement, and `.aemeathignore` check
+    /// - Enforces `<= 256 KiB` source file size cap before reading into memory
+    /// - Enforces live `content_hash` staleness check against indexed document version
+    /// - Runs whole-document `redact_secrets` BEFORE line slicing (CRLF + lone-CR truncated PEM safe)
+    /// - Bounds returned slice to `<= 24` lines and `<= 2,400` chars
     pub fn expand_chunk_context(
         &self,
         doc_id: &str,
@@ -542,19 +555,19 @@ impl LocalKnowledgeService {
         end_line: i32,
         pad_lines: i32,
     ) -> Result<Option<ExpandedChunkContext>> {
-        let row: Option<(String, String, String)> = self.db.with_read_conn(|c| {
+        let row: Option<(String, String, String, String)> = self.db.with_read_conn(|c| {
             c.query_row(
-                "SELECT kd.relative_path, kd.full_path, kr.folder_path
+                "SELECT kd.relative_path, kd.full_path, kr.folder_path, kd.content_hash
                  FROM knowledge_documents kd
                  JOIN knowledge_roots kr ON kr.id = kd.root_id
                  WHERE kd.id = ?1",
                 params![doc_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .map_err(Into::into)
         })?;
-        let Some((rel_path, full_path, root_path)) = row else {
+        let Some((rel_path, full_path, root_path, stored_hash)) = row else {
             return Ok(None);
         };
 
@@ -586,27 +599,58 @@ impl LocalKnowledgeService {
             bail!("Refused to expand chunk excluded by .aemeathignore");
         }
 
+        // V9 Source File Cap: reject files > 256 KiB before reading into memory
+        let file_meta = std::fs::metadata(&canon_file)?;
+        if file_meta.len() > MAX_EXPAND_SOURCE_BYTES {
+            bail!(
+                "Refused to expand chunk: source file ({} bytes) exceeds 256 KiB limit",
+                file_meta.len()
+            );
+        }
+
+        // V9 Staleness Check: verify live `content_hash` matches the indexed document version
+        let raw = std::fs::read_to_string(&canon_file)?;
+        let live_hash = format!(
+            "{INDEXER_VERSION}:{}",
+            hex::encode(Sha256::digest(raw.as_bytes()))
+        );
+        if stored_hash != live_hash {
+            bail!(
+                "Refused to expand stale document '{rel_path}': file changed on disk (content_hash mismatch); please re-index"
+            );
+        }
+
         // NEW-3 Fix: Redact the WHOLE document FIRST so multi-line PEM blocks match even when
         // only interior/middle lines are requested, THEN split, clamp, and slice!
-        let raw = std::fs::read_to_string(&canon_file)?;
         let (redacted_full, _) = redact_secrets(&raw);
         let lines: Vec<&str> = redacted_full.lines().collect();
         if lines.is_empty() {
             return Ok(None);
         }
 
-        // Safely clamp BOTH start and end line indices against current file line count (no panic if file shrunk!)
+        // Safely clamp BOTH start and end line indices AND enforce <= 24 lines per read
         let total_lines = lines.len() as i32;
         let pad = pad_lines.max(0);
         let lo = start_line
             .min(end_line)
             .saturating_sub(pad)
             .clamp(1, total_lines) as usize;
-        let hi = start_line
+        let requested_hi = start_line
             .max(end_line)
             .saturating_add(pad)
             .clamp(lo as i32, total_lines) as usize;
-        let clean = lines[(lo - 1)..hi].join("\n");
+        let hi = requested_hi
+            .min(lo.saturating_add(MAX_EXPAND_LINES - 1))
+            .min(lines.len());
+        let mut clean = lines[(lo - 1)..hi].join("\n");
+
+        // Enforce <= 2,400 returned chars (without adding extra lines)
+        if clean.chars().count() > MAX_EXPAND_CHARS {
+            let suffix = " ...[truncated]";
+            let keep = MAX_EXPAND_CHARS.saturating_sub(suffix.chars().count());
+            let head: String = clean.chars().take(keep).collect();
+            clean = format!("{}{}", head.trim_end(), suffix);
+        }
 
         Ok(Some(ExpandedChunkContext {
             doc_id: doc_id.to_string(),
@@ -713,49 +757,52 @@ impl LocalKnowledgeService {
         }
 
         let mut ranked: Vec<(String, f64)> = rrf.into_iter().collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-        ranked.truncate(limit);
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let pool_limit = (limit.saturating_mul(4)).clamp(16, 32);
+        ranked.truncate(pool_limit);
 
-        let mut out = Vec::with_capacity(ranked.len());
+        let mut raw_hits: Vec<(KnowledgeSearchHit, String)> = Vec::with_capacity(ranked.len());
         self.db.with_read_conn(|c| {
             let mut stmt = c.prepare(
-                "SELECT kc.id, kc.doc_id, kd.relative_path, kd.full_path, kc.start_line, kc.end_line, kc.content, kc.section_breadcrumb
+                "SELECT kc.id, kc.doc_id, kd.relative_path, kd.full_path, kc.start_line, kc.end_line,
+                        kc.content, kc.section_breadcrumb, kd.content_hash
                  FROM knowledge_chunks kc
                  JOIN knowledge_documents kd ON kd.id = kc.doc_id
                  WHERE kc.id = ?1",
             )?;
             for (cid, score) in ranked {
-                if let Ok(mut hit) = stmt.query_row(params![cid], |r| {
+                if let Ok((mut hit, content_hash)) = stmt.query_row(params![cid], |r| {
                     let rel: String = r.get(2)?;
                     let start: i32 = r.get(4)?;
                     let end: i32 = r.get(5)?;
                     let breadcrumb: String = r.get(7)?;
-                    let citation = if breadcrumb.is_empty() {
-                        format!("{rel}:L{start}-L{end}")
-                    } else {
-                        format!("{rel}:L{start}-L{end} ({breadcrumb})")
-                    };
-                    Ok(KnowledgeSearchHit {
-                        chunk_id: r.get(0)?,
-                        doc_id: r.get(1)?,
-                        citation,
-                        relative_path: rel,
-                        full_path: r.get(3)?,
-                        start_line: start,
-                        end_line: end,
-                        content: r.get(6)?,
-                        section_breadcrumb: breadcrumb,
-                        score: 0.0,
-                    })
+                    let citation = format_kb_citation(&rel, start, end, &breadcrumb);
+                    let content_hash: String = r.get(8)?;
+                    Ok((
+                        KnowledgeSearchHit {
+                            chunk_id: r.get(0)?,
+                            doc_id: r.get(1)?,
+                            citation,
+                            relative_path: rel,
+                            full_path: r.get(3)?,
+                            start_line: start,
+                            end_line: end,
+                            content: r.get(6)?,
+                            section_breadcrumb: breadcrumb,
+                            score: 0.0_f64,
+                        },
+                        content_hash,
+                    ))
                 }) {
                     hit.score = score;
-                    out.push(hit);
+                    raw_hits.push((hit, content_hash));
                 }
             }
             Ok(())
         })?;
 
-        Ok(out)
+        let coalesced = coalesce_overlapping_hits_by_version(raw_hits);
+        Ok(select_kb_mmr(coalesced, limit, KB_MMR_LAMBDA))
     }
 
     /// Optional async search that leverages Qwen3 reranker when running locally on strict loopback (600ms budget).
@@ -980,4 +1027,201 @@ async fn try_rerank(
     }
     out.sort_by(|a, b| b.score.total_cmp(&a.score));
     Ok(out)
+}
+
+fn format_kb_citation(rel: &str, start: i32, end: i32, breadcrumb: &str) -> String {
+    if breadcrumb.is_empty() {
+        format!("{rel}:L{start}-L{end}")
+    } else {
+        format!("{rel}:L{start}-L{end} ({breadcrumb})")
+    }
+}
+
+/// Coalesces overlapping/adjacent line ranges belonging to the same `(doc_id, content_hash)` version,
+/// keeping the highest-scoring chunk's `chunk_id` and `section_breadcrumb` without duplicating overlap lines.
+fn coalesce_overlapping_hits_by_version(
+    hits_with_hash: Vec<(KnowledgeSearchHit, String)>,
+) -> Vec<KnowledgeSearchHit> {
+    if hits_with_hash.len() <= 1 {
+        return hits_with_hash.into_iter().map(|(h, _)| h).collect();
+    }
+    let mut grouped: HashMap<(String, String), Vec<KnowledgeSearchHit>> = HashMap::new();
+    for (hit, hash) in hits_with_hash {
+        let key = (hit.doc_id.clone(), hash);
+        grouped.entry(key).or_default().push(hit);
+    }
+
+    let mut coalesced = Vec::new();
+    for mut group in grouped.into_values() {
+        group.sort_by(|a, b| {
+            a.start_line
+                .cmp(&b.start_line)
+                .then_with(|| a.end_line.cmp(&b.end_line))
+                .then_with(|| b.score.total_cmp(&a.score))
+        });
+
+        let mut iter = group.into_iter();
+        let Some(mut cur) = iter.next() else {
+            continue;
+        };
+        for next in iter {
+            if next.start_line <= cur.end_line.saturating_add(1) {
+                // Merge content lines cleanly without duplicating overlapping lines
+                let merged_content = merge_overlapping_chunk_content(&cur, &next);
+                let merged_end = cur.end_line.max(next.end_line);
+                let next_wins_meta = next.score > cur.score;
+                if next_wins_meta {
+                    cur.chunk_id = next.chunk_id;
+                    cur.score = next.score;
+                    if !next.section_breadcrumb.is_empty() {
+                        cur.section_breadcrumb = next.section_breadcrumb;
+                    }
+                } else if cur.section_breadcrumb.is_empty() && !next.section_breadcrumb.is_empty() {
+                    cur.section_breadcrumb = next.section_breadcrumb;
+                }
+                cur.end_line = merged_end;
+                cur.content = merged_content;
+                cur.citation = format_kb_citation(
+                    &cur.relative_path,
+                    cur.start_line,
+                    cur.end_line,
+                    &cur.section_breadcrumb,
+                );
+            } else {
+                coalesced.push(cur);
+                cur = next;
+            }
+        }
+        coalesced.push(cur);
+    }
+
+    coalesced.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.chunk_id.cmp(&b.chunk_id))
+    });
+    coalesced
+}
+
+fn merge_overlapping_chunk_content(a: &KnowledgeSearchHit, b: &KnowledgeSearchHit) -> String {
+    if b.end_line <= a.end_line {
+        return a.content.clone();
+    }
+    let a_lines: Vec<&str> = a.content.lines().collect();
+    let b_lines: Vec<&str> = b.content.lines().collect();
+    let overlap_skip = (a.end_line - b.start_line + 1).max(0) as usize;
+    let mut combined: Vec<&str> = a_lines;
+    if overlap_skip < b_lines.len() {
+        combined.extend_from_slice(&b_lines[overlap_skip..]);
+    }
+    combined.join("\n")
+}
+
+/// Coalesces overlapping ranges on the same `doc_id` and selects up to `top_k` KB hits via
+/// lexical MMR (`λ = 0.75` default) over at most 16 candidates.
+pub fn coalesce_and_select_kb_mmr(
+    hits: Vec<KnowledgeSearchHit>,
+    top_k: usize,
+    lambda: f64,
+) -> Vec<KnowledgeSearchHit> {
+    let tagged = hits
+        .into_iter()
+        .map(|h| (h, String::new()))
+        .collect::<Vec<_>>();
+    let coalesced = coalesce_overlapping_hits_by_version(tagged);
+    select_kb_mmr(coalesced, top_k, lambda)
+}
+
+fn select_kb_mmr(
+    mut candidates: Vec<KnowledgeSearchHit>,
+    top_k: usize,
+    lambda: f64,
+) -> Vec<KnowledgeSearchHit> {
+    if candidates.is_empty() || top_k == 0 {
+        return Vec::new();
+    }
+    candidates.truncate(16);
+    let n = candidates.len();
+    let k = top_k.min(n);
+    if k == 1 {
+        return vec![candidates.remove(0)];
+    }
+
+    let lambda = lambda.clamp(0.0_f64, 1.0_f64);
+    let max_score = candidates
+        .iter()
+        .map(|h| h.score)
+        .fold(0.0_f64, f64::max)
+        .max(1e-9_f64);
+    let norm_rels: Vec<f64> = candidates
+        .iter()
+        .map(|h| (h.score / max_score).clamp(0.0_f64, 1.0_f64))
+        .collect();
+    let token_sets: Vec<HashSet<String>> = candidates
+        .iter()
+        .map(|h| aemeath_core::tokenize_bilingual(&h.content))
+        .collect();
+
+    let pair_sim = |i: usize, j: usize| -> f64 {
+        let ti = &token_sets[i];
+        let tj = &token_sets[j];
+        let lex = if ti.is_empty() || tj.is_empty() {
+            0.0_f64
+        } else {
+            let inter = ti.intersection(tj).count() as f64;
+            let union = (ti.len() + tj.len()) as f64 - inter;
+            if union <= 0.0_f64 {
+                0.0_f64
+            } else {
+                inter / union
+            }
+        };
+        if !candidates[i].doc_id.is_empty() && candidates[i].doc_id == candidates[j].doc_id {
+            lex.max(0.35_f64)
+        } else {
+            lex
+        }
+    };
+
+    let mut chosen: Vec<usize> = Vec::with_capacity(k);
+    let mut used = vec![false; n];
+    chosen.push(0);
+    used[0] = true;
+
+    while chosen.len() < k {
+        let mut best_idx: Option<usize> = None;
+        let mut best_mmr = f64::NEG_INFINITY;
+        for i in 0..n {
+            if used[i] {
+                continue;
+            }
+            let max_sim = chosen
+                .iter()
+                .map(|&s| pair_sim(i, s))
+                .fold(0.0_f64, f64::max);
+            let score = lambda * norm_rels[i] - (1.0_f64 - lambda) * max_sim;
+            let is_better = match best_idx {
+                None => true,
+                Some(bi) => {
+                    score > best_mmr + 1e-12_f64
+                        || ((score - best_mmr).abs() <= 1e-12_f64
+                            && norm_rels[i] > norm_rels[bi] + 1e-12_f64)
+                }
+            };
+            if is_better {
+                best_mmr = score;
+                best_idx = Some(i);
+            }
+        }
+        let Some(next) = best_idx else {
+            break;
+        };
+        used[next] = true;
+        chosen.push(next);
+    }
+
+    chosen
+        .into_iter()
+        .map(|idx| candidates[idx].clone())
+        .collect()
 }

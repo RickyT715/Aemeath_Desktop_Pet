@@ -782,7 +782,9 @@ impl CrossDeviceSyncService {
                     .db()
                     .list_messages(&t.id)?
                     .into_iter()
-                    .filter(|m| !m.is_incognito)
+                    // V9: Exclude incognito messages AND tainted messages (`evidence_tainted == 1`) from Wire v2 export
+                    // while exporting locally clean (`0`) and legacy (`NULL`) eligible non-incognito rows normally.
+                    .filter(|m| !m.is_incognito && m.evidence_tainted != Some(true))
                     .collect();
                 let start = msgs.len().saturating_sub(200);
                 for m in msgs.into_iter().skip(start) {
@@ -1233,6 +1235,8 @@ impl CrossDeviceSyncService {
                     content: remote_msg.content,
                     llm_safe_content: remote_msg.llm_safe_content,
                     is_incognito: false,
+                    // V9 Fail-Closed: ALL Wire v2 imported peer messages receive NULL (unknown trust)
+                    evidence_tainted: None,
                     provider_label: if remote_msg.provider_label.trim().is_empty() {
                         "Local".to_string()
                     } else {

@@ -185,7 +185,7 @@ async fn e2e_compiled_exe_server_only_http_sse_and_bearer_auth() {
     assert!(sse_text.contains("\"type\":\"token\""));
     assert!(sse_text.contains("\"type\":\"done\""));
 
-    // Verify Schema v10 live status & /incognito thread isolation over HTTP
+    // Verify Schema v11 live status & /incognito thread isolation over HTTP
     let status: serde_json::Value = client
         .get(format!("{base}/memory/status"))
         .bearer_auth(token)
@@ -195,7 +195,7 @@ async fn e2e_compiled_exe_server_only_http_sse_and_bearer_auth() {
         .json()
         .await
         .unwrap();
-    assert_eq!(status["schema_version"], 10);
+    assert_eq!(status["schema_version"], 11);
 
     let inc_reply: serde_json::Value = client
         .post(format!("{base}/agent/invoke"))
@@ -243,4 +243,40 @@ fn e2e_compiled_exe_live_gui_renders_all_6_tabs_and_pet_sprites() {
     );
     assert_eq!(report["wcag_aa_verified"], true);
     assert!(report["frames_rendered"].as_u64().unwrap() >= 12);
+}
+
+#[test]
+fn e2e_compiled_exe_benchmark_reports_v9_mmr_latency_and_idle_memory() {
+    let output = Command::new(bin_path())
+        .arg("--benchmark")
+        .output()
+        .expect("Failed to execute aemeath-rust --benchmark");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "--benchmark failed (exit {:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status.code()
+    );
+    let json_start = stdout
+        .find('{')
+        .expect("Expected JSON payload from --benchmark");
+    let report: serde_json::Value =
+        serde_json::from_str(&stdout[json_start..]).expect("Valid benchmark JSON");
+    let mmr_p95_us = report["v9_mmr_incremental_p95_us"].as_f64().unwrap();
+    let idle_mb = report["idle_working_set_mb"].as_f64().unwrap();
+    let greeting_us = report["v9_greeting_bypass_avg_us"].as_f64().unwrap();
+    assert!(
+        mmr_p95_us <= 2_000.0_f64,
+        "V9 incremental MMR p95 must be <=2ms (2000us), got {mmr_p95_us}us"
+    );
+    assert!(
+        idle_mb < 100.0_f64,
+        "Idle working set must be <100MB, got {idle_mb}MB"
+    );
+    assert!(
+        greeting_us < 1_000.0_f64,
+        "Standalone greeting bypass must be sub-millisecond, got {greeting_us}us"
+    );
 }

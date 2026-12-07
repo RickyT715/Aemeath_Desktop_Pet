@@ -30,17 +30,7 @@ pub struct BuiltContextWindow {
 }
 
 /// CJK-aware token estimator (`0.72` per CJK char, `0.26` per ASCII char).
-pub fn estimate_tokens(text: &str) -> usize {
-    let mut score = 0.0f64;
-    for ch in text.chars() {
-        if ('\u{4E00}'..='\u{9FFF}').contains(&ch) || ('\u{3000}'..='\u{30FF}').contains(&ch) {
-            score += 0.72;
-        } else {
-            score += 0.26;
-        }
-    }
-    score.ceil() as usize
-}
+pub use aemeath_core::estimate_tokens;
 
 static UNTRUSTED_TAG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)<\s*(/?)\s*untrusted_data\b[^>]*>").unwrap());
@@ -111,6 +101,7 @@ impl ContextWindowManager {
     ///   Spotlighting nonce (NEVER `role: "system"`!).
     /// - For Cloud LLM / Antigravity / Work Mode, reads `llm_safe_content` (pre-restore Option B text),
     ///   pseudonymizes legacy rows lacking `llm_safe_content`, and redacts non-work L2 prior turns under Work Mode!
+    /// - In `/incognito` threads (or incognito messages), NEVER writes offloaded payloads to `thread_scratch/` on disk.
     pub fn build_window_for_destination(
         &self,
         thread_id: &str,
@@ -119,10 +110,38 @@ impl ContextWindowManager {
         destination: MemoryEgressDestination,
         is_work_mode: bool,
     ) -> Result<BuiltContextWindow> {
+        self.build_window_with_options(
+            thread_id,
+            stable_system_prefix,
+            scratch_root,
+            destination,
+            is_work_mode,
+            false,
+        )
+    }
+
+    /// Destination-aware context window builder with explicit `is_incognito` latch.
+    /// When `is_incognito` is true (or the thread/message is marked incognito), oversized payloads
+    /// are strictly truncated in RAM with ZERO files or directories created under `thread_scratch/`.
+    pub fn build_window_with_options(
+        &self,
+        thread_id: &str,
+        stable_system_prefix: &str,
+        scratch_root: Option<&Path>,
+        destination: MemoryEgressDestination,
+        is_work_mode: bool,
+        is_incognito: bool,
+    ) -> Result<BuiltContextWindow> {
         let prefix_hash =
             hex::encode(Sha256::digest(stable_system_prefix.as_bytes()))[..16].to_string();
         let prefix_tokens = estimate_tokens(stable_system_prefix);
 
+        let thread_is_incognito = is_incognito
+            || self
+                .db
+                .get_thread(thread_id)?
+                .map(|t| t.is_incognito)
+                .unwrap_or(false);
         let all_msgs = self.db.list_messages(thread_id)?;
         let compaction = self.db.get_thread_compaction(thread_id)?;
 
@@ -191,13 +210,17 @@ impl ContextWindowManager {
             };
 
             let orig_char_count = body.chars().count();
-            // Tier-1 Head+Tail offload for oversized messages (>6000 chars)
+            let msg_incognito = thread_is_incognito || msg.is_incognito;
+            // Tier-1 Head+Tail offload for oversized messages (>6000 chars):
+            // V9 Security: NEVER create `thread_scratch/` files on disk when incognito!
             if orig_char_count > 6000 {
-                if let Some(root) = scratch_root {
-                    let dir = root.join("thread_scratch").join(thread_id);
-                    let _ = std::fs::create_dir_all(&dir);
-                    let file_path = dir.join(format!("{}.txt", msg.id));
-                    let _ = std::fs::write(&file_path, &body);
+                if !msg_incognito {
+                    if let Some(root) = scratch_root {
+                        let dir = root.join("thread_scratch").join(thread_id);
+                        let _ = std::fs::create_dir_all(&dir);
+                        let file_path = dir.join(format!("{}.txt", msg.id));
+                        let _ = std::fs::write(&file_path, &body);
+                    }
                 }
                 let head: String = body.chars().take(1800).collect();
                 let tail: String = body
@@ -208,7 +231,12 @@ impl ContextWindowManager {
                     .into_iter()
                     .rev()
                     .collect();
-                body = format!("{head}\n...[offloaded {orig_char_count} chars]...\n{tail}");
+                if msg_incognito {
+                    body =
+                        format!("{head}\n...[truncated {orig_char_count} chars in RAM]...\n{tail}");
+                } else {
+                    body = format!("{head}\n...[offloaded {orig_char_count} chars]...\n{tail}");
+                }
             } else if age_from_end > 3 && orig_char_count > 480 && msg.role == "tool" {
                 // Tier-1 observation masking for older verbose tool outputs
                 let preview: String = body.chars().take(240).collect();

@@ -280,6 +280,7 @@ async fn memory_retrieve(
     match st.memory.recall_sync(&query, top_k) {
         Ok(res) => {
             let mut blocked_count = 0usize;
+            let mut allowed_ids = Vec::new();
             let memories: Vec<Value> = res
                 .items
                 .iter()
@@ -294,6 +295,7 @@ async fn memory_retrieve(
                         blocked_count += 1;
                         return None;
                     }
+                    allowed_ids.push(m.id.clone());
                     let safe = if m.is_encrypted {
                         m.search_summary.clone()
                     } else {
@@ -309,6 +311,9 @@ async fn memory_retrieve(
                     }))
                 })
                 .collect();
+            if !allowed_ids.is_empty() {
+                st.memory.touch_recalled_memory_ids(&allowed_ids);
+            }
             Ok(Json(json!({
                 "memories": memories,
                 "blocked_count": blocked_count,
@@ -337,7 +342,7 @@ async fn memory_status(
         "vector_count": vectors,
         "pending_l2_proposals": pending.len(),
         "l3_vault_entries": vault.len(),
-        "schema_version": st.db.schema_version().unwrap_or(10)
+        "schema_version": st.db.schema_version().unwrap_or(11)
     })))
 }
 
